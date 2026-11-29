@@ -120,7 +120,59 @@ def _print_ecm_table(
         print("The Overall times can't be estimated without data for those levels.")
 
 
-def main() -> None:  # ruff:ignore[complex-structure, too-many-branches, too-many-locals, too-many-statements]
+def _print_probability_stats(stats: FactoringStats, digits: int) -> None:
+    """Print the statistics for trial factoring, rho and P-1, which always run single-threaded."""
+    for method, method_name in (("tf", "trial factoring"), ("rho", "rho"), ("pm1", "P-1")):
+        if (method_stats := stats.get_probability_stats(digits, method, 1)) is None:
+            print(f"No {method_name} data present for {digits} digits.")
+        else:
+            print(
+                f"Average time for {method_stats.run_count} {method_name} runs with a"
+                f" {method_stats.p_factor * 100:0.3f}% success rate is {method_stats.average_time:0.3f}s"
+            )
+
+
+def _print_final_methods(stats: FactoringStats, digits: int, config: Config, final_methods: Sequence[str]) -> None:
+    """Print each final factoring method's statistics and whether it is used."""
+    selected_method = stats.get_final_method(digits, config.max_threads, final_methods)
+
+    print("Final factoring methods:")
+    print(f"  {'Method':<8}  {'Runs':>8}  {'Avg time':>9}  Status")
+
+    for method, method_name in FINAL_METHOD_NAMES.items():
+        final_count, final_time = stats.get_final_stats(method, digits, config.max_threads)
+        final_time_str = f"{final_time:8.3f}s" if final_time is not None else f"{'N/A':>9}"
+
+        if method == selected_method:
+            status = "selected" if final_time is not None else "selected (to collect data)"
+        elif method in final_methods:
+            status = "eligible"
+        else:
+            status = f"not used ({_ineligible_reason(method, config)})"
+
+        print(f"  {method_name:<8}  {final_count:8}  {final_time_str}  {status}")
+
+
+def _print_ecm_cutoffs(cutoffs: ECMCutoffs) -> None:
+    """Print the optimal ECM cutoff and the one currently in use."""
+    optimal_ecm_level, current_ecm_level = cutoffs
+
+    if optimal_ecm_level is None:
+        print("Optimal ECM cutoff: N/A (insufficient data)")
+    else:
+        print(f"Optimal ECM cutoff: {optimal_ecm_level or 'none'}")
+
+    if optimal_ecm_level is None:
+        extra_text = " (initial estimate; insufficient data)"
+    elif current_ecm_level > optimal_ecm_level:
+        extra_text = " (extended to gather data)"
+    else:
+        extra_text = ""
+
+    print(f"Current ECM cutoff: {current_ecm_level or 'none'}{extra_text}")
+
+
+def main() -> None:
     """Analyze factorization statistics."""
     args = Arguments().parse_args()
 
@@ -140,47 +192,23 @@ def main() -> None:  # ruff:ignore[complex-structure, too-many-branches, too-man
         logger.error("{}", e)
         sys.exit(ExitStatus.INVALID_INPUT)
 
-    for method, method_name in (("tf", "trial factoring"), ("rho", "rho"), ("pm1", "P-1")):
-        if (method_stats := stats.get_probability_stats(args.digits, method, 1)) is None:
-            print(f"No {method_name} data present for {args.digits} digits.")
-        else:
-            print(
-                f"Average time for {method_stats.run_count} {method_name} runs with a"
-                f" {method_stats.p_factor * 100:0.3f}% success rate is {method_stats.average_time:0.3f}s"
-            )
+    _print_probability_stats(stats, args.digits)
 
     print()
 
     final_methods = config.final_methods.for_digits(args.digits)
-    final_stats = {
-        method: stats.get_final_stats(method, args.digits, config.max_threads) for method in FINAL_METHOD_NAMES
-    }
     yafu_count, yafu_time = stats.get_yafu_stats(args.digits, config.max_threads)
 
-    if yafu_count == 0 and all(count == 0 for count, _ in final_stats.values()):
+    if yafu_count == 0 and all(
+        stats.get_final_stats(method, args.digits, config.max_threads)[0] == 0 for method in FINAL_METHOD_NAMES
+    ):
         logger.error("No YAFU, SIQS or NFS data present for this digit count.")
         sys.exit(NO_DATA_EXIT_STATUS)
 
     print(f"ECM Crossover Analysis for {args.digits} digits:")
     print()
 
-    selected_method = stats.get_final_method(args.digits, config.max_threads, final_methods)
-
-    print("Final factoring methods:")
-    print(f"  {'Method':<8}  {'Runs':>8}  {'Avg time':>9}  Status")
-
-    for method, method_name in FINAL_METHOD_NAMES.items():
-        final_count, final_time = final_stats[method]
-        final_time_str = f"{final_time:8.3f}s" if final_time is not None else f"{'N/A':>9}"
-
-        if method == selected_method:
-            status = "selected" if final_time is not None else "selected (to collect data)"
-        elif method in final_methods:
-            status = "eligible"
-        else:
-            status = f"not used ({_ineligible_reason(method, config)})"
-
-        print(f"  {method_name:<8}  {final_count:8}  {final_time_str}  {status}")
+    _print_final_methods(stats, args.digits, config, final_methods)
 
     print()
 
@@ -189,22 +217,9 @@ def main() -> None:  # ruff:ignore[complex-structure, too-many-branches, too-man
         print()
 
     cutoffs = stats.get_ecm_cutoffs(args.digits, config.max_threads, final_methods)
-    optimal_ecm_level, current_ecm_level = cutoffs
 
     _print_ecm_table(stats, args.digits, config.max_threads, final_methods, cutoffs)
 
     print()
 
-    if optimal_ecm_level is None:
-        print("Optimal ECM cutoff: N/A (insufficient data)")
-    else:
-        print(f"Optimal ECM cutoff: {optimal_ecm_level or 'none'}")
-
-    if optimal_ecm_level is None:
-        extra_text = " (initial estimate; insufficient data)"
-    elif current_ecm_level > optimal_ecm_level:
-        extra_text = " (extended to gather data)"
-    else:
-        extra_text = ""
-
-    print(f"Current ECM cutoff: {current_ecm_level or 'none'}{extra_text}")
+    _print_ecm_cutoffs(cutoffs)
