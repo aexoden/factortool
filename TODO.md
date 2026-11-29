@@ -5,7 +5,6 @@ dropped as findings change the priorities.
 
 ## Independent Improvements
 
-- Fill remaining test coverage gaps and reduce lint suppressions where practical.
 - Review potentially unnecessary settings, including `max_siqs_digits`.
   Removed settings should produce an error explaining what to use instead.
 - Evaluate alternatives to Tap for argument parsing. Standardize option names
