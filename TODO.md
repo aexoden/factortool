@@ -5,8 +5,6 @@ dropped as findings change the priorities.
 
 ## Independent Improvements
 
-- Review potentially unnecessary settings, including `max_siqs_digits`.
-  Removed settings should produce an error explaining what to use instead.
 - Evaluate alternatives to Tap for argument parsing. Standardize option names
   on hyphens, preserve exit status 2 for invalid input, and consider parser
   support for range validation.
@@ -28,7 +26,9 @@ that need richer statistics or different saved progress after the migration.
   completing the factorization, including how cofactors inherit prior work.
 - Design final-method selection around multiple samples and uncertainty rather
   than single timings. Consider a dedicated tuning mode to reduce interference
-  from unrelated CPU load, and identify the per-run data needed.
+  from unrelated CPU load, and identify the per-run data needed. Reconsider
+  whether `max_siqs_digits` is still needed to keep SIQS from being sampled at
+  sizes where a run would take days.
 - Redesign preprocessing cutoffs so trial factoring, rho, P-1 and ECM can each
   be skipped when they offer no measurable benefit. Choose between theoretical
   probabilities and observed results that adapt to changing input distributions.
