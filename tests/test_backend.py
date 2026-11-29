@@ -331,7 +331,7 @@ def test_base_fetch_retries_failures_with_backoff(config: Config, wait: Mock) ->
     ],
     ids=["single", "uncapped", "at-cap", "capped"],
 )
-def test_base_fetch_caps_the_count_and_logs_it_once(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (Fixtures and parameters)
+def test_base_fetch_caps_the_count_and_logs_it_once(
     config: Config,
     wait: Mock,
     monkeypatch: pytest.MonkeyPatch,
@@ -505,7 +505,7 @@ def test_base_retries_failed_submissions_then_leaves_them_for_the_next_run(
     backend.submit(make_factored(config, backend, [3, 5], [3, 7], [5, 7]))
     backend.close()
 
-    assert backend.submitted.count(15) == 2  # ruff: ignore[magic-value-comparison]
+    assert backend.submitted.count(15) == 2
     assert backend.submitted.count(21) == SUBMIT_ATTEMPTS
     assert backend.submitted.count(35) == 1
     assert backend.get_successful_submission_count() == 1
@@ -523,7 +523,7 @@ def test_base_resubmits_what_a_previous_run_left_unsent(config: Config, sleep: M
     backend.close()
 
     assert backend.submitted == [15, 35]
-    assert backend.get_successful_submission_count() == 2  # ruff: ignore[magic-value-comparison]
+    assert backend.get_successful_submission_count() == 2
     assert not config.pending_submissions_path.exists()
     sleep.assert_not_called()
 
@@ -607,7 +607,7 @@ def test_base_fetch_stops_retrying_once_a_submission_request_is_refused(
     finally:
         backend.close()
 
-    assert time.monotonic() - start < 10.0  # ruff: ignore[magic-value-comparison]
+    assert time.monotonic() - start < 10.0
     assert backend.requested == [1]
     assert journaled(config) == [15]
 
@@ -675,7 +675,7 @@ def test_base_close_gives_up_on_an_unresponsive_service(config: Config, monkeypa
 
     backend.close()
 
-    assert time.monotonic() - start < 5.0  # ruff: ignore[magic-value-comparison]
+    assert time.monotonic() - start < 5.0
     assert backend.submitted == [15]
     assert backend.get_successful_submission_count() == 0
     assert journaled(config) == [15, 21]
@@ -694,7 +694,7 @@ def test_base_close_gives_up_at_once_on_an_interrupt(config: Config) -> None:
     finally:
         timer.cancel()
 
-    assert time.monotonic() - start < 5.0  # ruff: ignore[magic-value-comparison]
+    assert time.monotonic() - start < 5.0
     assert journaled(config) == [15]
 
 
@@ -735,7 +735,7 @@ def test_base_close_does_not_wait_out_a_rate_limit_once_told_to_abandon(config: 
 
     backend.close()
 
-    assert time.monotonic() - start < 5.0  # ruff: ignore[magic-value-comparison]
+    assert time.monotonic() - start < 5.0
     assert journaled(config) == [15]
 
 
@@ -752,7 +752,7 @@ def test_base_wait_is_cut_short_when_closing_begins(config: Config) -> None:
         timer.cancel()
         backend.close()
 
-    assert time.monotonic() - start < 5.0  # ruff: ignore[magic-value-comparison]
+    assert time.monotonic() - start < 5.0
 
 
 def test_base_close_survives_a_failed_worker(config: Config) -> None:
@@ -781,7 +781,7 @@ def test_base_close_survives_a_failed_worker(config: Config) -> None:
     ],
     ids=["complete", "partial", "prime-power", "repeated-largest"],
 )
-def test_factordb_submits_distinct_factors_in_one_call(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (Fixtures and parameters)
+def test_factordb_submits_distinct_factors_in_one_call(
     factordb: FactorDB,
     config: Config,
     http_request: Mock,
@@ -878,7 +878,7 @@ def test_factordb_retries_submission_errors(
     factordb.close()
 
     assert factordb.get_successful_submission_count() == 1
-    assert http_request.call_count == 3  # ruff: ignore[magic-value-comparison]
+    assert http_request.call_count == 3
     assert retry_wait.call_args_list == [call(1.0), call(2.0)]
     sleep.assert_not_called()
     assert not config.pending_submissions_path.exists()
@@ -1243,7 +1243,7 @@ def test_fetch_filters_max_digits(
 
     assert {number.n for number in numbers} == expected
     http_request.assert_called_once()
-    assert rpc_calls(http_request)[0][1]["max_digits"] == 3  # ruff: ignore[magic-value-comparison]
+    assert rpc_calls(http_request)[0][1]["max_digits"] == 3
 
 
 def test_fetch_requests_decimals_for_truncated_previews(factordb: FactorDB, http_request: Mock) -> None:
@@ -1502,7 +1502,7 @@ def test_base_sends_a_partial_batch_once_its_hold_ends(config: Config, monkeypat
         start = time.monotonic()
         backend.submit(make_factored(config, backend, [3, 5]))
         assert backend.batch_sent.wait(timeout=5.0)
-        assert time.monotonic() - start >= 0.5  # ruff: ignore[magic-value-comparison]
+        assert time.monotonic() - start >= 0.5
     finally:
         backend.close()
 
@@ -1546,7 +1546,7 @@ def test_base_close_sends_a_held_batch_at_once(config: Config) -> None:
     start = time.monotonic()
     backend.close()
 
-    assert time.monotonic() - start < 5.0  # ruff: ignore[magic-value-comparison]
+    assert time.monotonic() - start < 5.0
     assert backend.batches == [[15, 21]]
 
 

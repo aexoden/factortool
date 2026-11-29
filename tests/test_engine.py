@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import signal
-import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import subprocess
 import threading
 import time
 

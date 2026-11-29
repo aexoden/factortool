@@ -46,7 +46,7 @@ def run_threads(workers: Sequence[Callable[[], None]], background: Sequence[Call
 
                 while repeat and not done.is_set():
                     function()
-            except BaseException as e:  # ruff: ignore[blind-except]
+            except BaseException as e:  # ruff: ignore[blind-except] (Any error fails the test)
                 errors.append(e)
 
         return run

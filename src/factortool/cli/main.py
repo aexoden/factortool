@@ -481,7 +481,7 @@ def main() -> None:
     args = Arguments().parse_args()
 
     if args.version:
-        print(f"Factortool version: {__version__}")  # ruff: ignore[print]
+        print(f"Factortool version: {__version__}")  # ruff: ignore[print] (The version is the output)
         sys.exit(ExitStatus.SUCCESS)
 
     setup_logger(args.log_level)

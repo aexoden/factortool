@@ -45,7 +45,7 @@ TERMINATION_SIGNALS = frozenset(
 )
 
 
-class Interrupted(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class Interrupted(Exception):
     """Exception raised when an interrupt signal is received."""
 
 

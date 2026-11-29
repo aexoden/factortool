@@ -12,7 +12,7 @@ import os
 import re
 import shlex
 import signal
-import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import subprocess
 import sys
 import threading
 import time
@@ -34,11 +34,11 @@ if TYPE_CHECKING:
     from factortool.config import YafuPaths
 
 
-class ToolFailure(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class ToolFailure(Exception):
     """Exception raised when a single run of an external tool fails."""
 
 
-class ToolDeadlineExceeded(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class ToolDeadlineExceeded(Exception):
     """Exception raised when an external tool is killed for still running at its deadline."""
 
 
@@ -225,7 +225,7 @@ if sys.platform == "win32":
             OSError: If the tool could not be resumed.
         """
         access = PROCESS_TERMINATE | PROCESS_SET_QUOTA | PROCESS_SUSPEND_RESUME
-        process_handle = cast("int | None", _kernel32.OpenProcess(access, False, process.pid))  # ruff: ignore[boolean-positional-value-in-call]
+        process_handle = cast("int | None", _kernel32.OpenProcess(access, False, process.pid))  # ruff: ignore[boolean-positional-value-in-call] (A ctypes call takes no keywords)
 
         if process_handle is None:
             error = ctypes.WinError(ctypes.get_last_error())
@@ -256,8 +256,8 @@ def _kill_tool(process: subprocess.Popen[str], job: int | None) -> None:
             return
 
         # Walking the process tree can miss a helper that is started while the walk is underway.
-        _ = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],  # ruff: ignore[start-process-with-partial-path]
+        _ = subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],  # ruff: ignore[start-process-with-partial-path] (taskkill is a Windows system tool)
             capture_output=True,
             check=False,
         )
@@ -380,7 +380,7 @@ def run_tool(
     start_time = time.monotonic()
 
     try:
-        process = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
+        process = subprocess.Popen(
             cmd,
             cwd=cwd,
             env=_tool_environment(threads),
@@ -443,7 +443,7 @@ def _check_factors(n: int, factors: list[int], *, must_split: bool) -> str | Non
     if not factors:
         return "it reported no factors"
 
-    if min(factors) < 2 or math.prod(factors) != n:  # ruff: ignore[magic-value-comparison]
+    if min(factors) < 2 or math.prod(factors) != n:  # ruff: ignore[magic-value-comparison] (2 is the smallest prime)
         return f"its factors do not multiply back to the number: {' * '.join(map(str, factors))}"
 
     if must_split and len(factors) == 1:
@@ -476,7 +476,7 @@ def parse_yafu_factors(output: str) -> list[int]:
     return sorted(factors)
 
 
-def run_yafu(  # ruff: ignore[too-many-arguments]
+def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own expression and options)
     method: str, n: int, expression: str, threads: int, yafu: YafuPaths, *options: str, must_split: bool = False
 ) -> tuple[list[int], float]:
     """Evaluate an expression that factors a number using YAFU, allowing it to use the given number of threads.

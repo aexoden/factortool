@@ -84,7 +84,7 @@ class ResultSink(Protocol):
         ...
 
 
-class FinalMethodNeeded(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class FinalMethodNeeded(Exception):
     """Exception indicating that a final factoring method (SIQS or NFS) is needed for statistics."""
 
     def __init__(self, method: str) -> None:
@@ -94,7 +94,7 @@ class FinalMethodNeeded(Exception):  # ruff: ignore[error-suffix-on-exception-na
 
 
 @cache
-def factor_ecm(  # ruff:ignore[too-many-arguments, too-many-positional-arguments]
+def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
     n: int, level: int, final_methods: FinalMethods, max_threads: int, yafu: YafuPaths, stats: FactoringStats
 ) -> list[int]:
     """Factor a number using ECM via YAFU.
@@ -280,7 +280,7 @@ class Number:
     _backend: ResultSink | None
     _submitted: bool
 
-    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (Resuming needs factors and progress)
         self,
         n: int,
         config: Config,

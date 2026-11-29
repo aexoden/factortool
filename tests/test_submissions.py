@@ -52,7 +52,7 @@ def test_unresolved_submissions_survive_without_compaction(path: Path) -> None:
     assert journal.add([FIFTEEN, PARTIAL, LARGE])
     journal.resolve([PARTIAL])
 
-    assert journal.pending_count == 2  # ruff: ignore[magic-value-comparison]
+    assert journal.pending_count == 2
     assert SubmissionJournal(path, "factordb").load() == [FIFTEEN, LARGE]
 
 
@@ -209,7 +209,7 @@ def fail_appends_partway(monkeypatch: pytest.MonkeyPatch, path: Path, count: int
     remaining = [count]
     real_open = Path.open
 
-    def open_failing_partway(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (Mirrors Path.open)
+    def open_failing_partway(
         self: Path,
         mode: str = "r",
         buffering: int = -1,

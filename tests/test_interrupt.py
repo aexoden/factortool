@@ -257,7 +257,7 @@ def test_uninstalling_releases_everything_install_set_up(monkeypatch: pytest.Mon
     threads = threading.active_count()
     real_socketpair = socket.socketpair
     previous, other = real_socketpair()
-    previous.setblocking(False)  # ruff: ignore[boolean-positional-value-in-call]
+    previous.setblocking(False)  # ruff: ignore[boolean-positional-value-in-call] (socket.setblocking takes no keywords)
     created: list[socket.socket] = []
 
     def socketpair() -> tuple[socket.socket, socket.socket]:

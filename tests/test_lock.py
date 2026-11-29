@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import subprocess
 import sys
 
 from typing import IO, TYPE_CHECKING, cast
@@ -72,7 +72,7 @@ def test_a_refused_directory_releases_the_ones_already_locked(tmp_path: Path) ->
 
 def test_a_killed_instance_releases_its_lock(tmp_path: Path) -> None:
     """Test that another process's lock is honored, and that it does not outlive a process that is killed."""
-    with subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true]
+    with subprocess.Popen(
         [sys.executable, "-c", _HOLDER, str(tmp_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as holder:
         try:

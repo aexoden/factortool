@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import subprocess
 import sys
 import time
 
@@ -247,7 +247,7 @@ def test_a_long_running_tool_is_warned_about_until_it_finishes(monkeypatch: pyte
     result = run_tool([sys.executable, "-c", script], tmp_path, 1, stdin="factors", description="SIQS on 15")
 
     assert result.stdout.strip() == "factors"
-    assert len(warning.call_args_list) >= 2  # ruff: ignore[magic-value-comparison]
+    assert len(warning.call_args_list) >= 2
     assert warning.call_args.args[1] == "SIQS on 15"
 
 

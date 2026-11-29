@@ -8,7 +8,7 @@ import contextlib
 import os
 import shutil
 import signal
-import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import subprocess
 import sys
 import time
 
@@ -268,7 +268,7 @@ def test_a_killed_instance_has_its_directories_removed_while_its_tools_still_run
     command = [sys.executable, "-c", _DYING_INSTANCE, str(base), _ORPHANED_TOOL, str(heartbeat)]
 
     try:
-        with subprocess.Popen(command) as instance:  # ruff: ignore[subprocess-without-shell-equals-true]
+        with subprocess.Popen(command) as instance:
             wait_for_heartbeat(heartbeat)
             instance.kill()
 

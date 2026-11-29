@@ -490,6 +490,6 @@ def test_a_rate_limit_received_while_awaiting_a_turn_is_honored(monkeypatch: pyt
     rate_limited_at = START_TIME + sum(sleeps)
     _ = client.request("GET", "https://example.com/", wait=wait)
 
-    assert len(sent_at) == 3  # ruff: ignore[magic-value-comparison]
+    assert len(sent_at) == 3
     assert sent_at[2] >= client.rate_limited_until
     assert client.rate_limited_until >= rate_limited_at + 60.0

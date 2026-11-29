@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import os
-import subprocess  # ruff: ignore[suspicious-subprocess-import]
+import subprocess
 import sys
 
 from pathlib import Path
@@ -502,8 +502,8 @@ def test_a_factored_number_is_factored_whatever_else_happened(monkeypatch: pytes
     ids=["skipped", "cut short", "failed"],
 )
 def test_an_expired_assignment_outranks_everything_but_a_tool_failure(
-    started: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
-    tool_failed: bool,  # ruff: ignore[boolean-type-hint-positional-argument]
+    started: bool,
+    tool_failed: bool,
     outcome: Outcome,
 ) -> None:
     """Test that an unfactored number whose assignment ran out is expired unless a tool failed on it."""
@@ -621,7 +621,7 @@ def test_an_immediate_final_run_does_not_rename_the_method_for_later_composites(
     number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 5)))
 
     def factor_ecm(n: int, *_args: object) -> list[int]:
-        if n == 15:  # ruff: ignore[magic-value-comparison]
+        if n == 15:
             method = "siqs"
             raise FinalMethodNeeded(method)
 

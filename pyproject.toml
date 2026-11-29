@@ -98,6 +98,7 @@ select = ["ALL"]
 ignore = [
   "missing-trailing-comma",
   "docstring-extraneous-exception",  # Docstrings document the exceptions a function's callees raise through it.
+  "error-suffix-on-exception-name",  # Some exceptions signal control flow, such as an interrupt, rather than an error.
 ]
 
 [tool.ruff.lint.flake8-copyright]
@@ -110,7 +111,20 @@ runtime-evaluated-base-classes = ["pydantic.BaseModel"]
 lines-between-types = 1
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*.py" = ["assert", "private-member-access"]
+"src/factortool/tools.py" = [
+  "subprocess-without-shell-equals-true",  # The module runs the external tools, never through a shell.
+  "suspicious-subprocess-import",  # Running the external tools is the module's purpose.
+]
+"tests/*.py" = [
+  "assert",
+  "boolean-type-hint-positional-argument",  # Parametrized tests take their parameters positionally.
+  "magic-value-comparison",  # Tests compare against the values they expect.
+  "private-member-access",
+  "subprocess-without-shell-equals-true",  # Tests run fixed commands of their own.
+  "suspicious-subprocess-import",  # Tests start processes to check how tools and locks behave.
+  "too-many-arguments",  # Tests take fixtures and parameters as arguments.
+  "too-many-positional-arguments",  # pytest passes fixtures and parameters positionally.
+]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
