@@ -56,8 +56,8 @@ and killing external processes are platform-specific (see `interrupt.py`,
   them, such as Markdown, are annotated in `REUSE.toml`, whose later
   annotations give a year to files created after the first. The `reuse` hook
   checks that headers are present, not that the year is right.
-- User-facing behavior (options, exit statuses, state handling) is documented
-  in `README.md`; keep it in step with behavior changes. `TODO.md` holds
+- User-facing behavior (options, settings, exit statuses, state handling) is
+  documented in `README.md`; keep it in step with behavior changes. `TODO.md` holds
   planned work.
 - Settings are a closed set: an unknown key is an error, and removed settings
   are rejected with a message saying what to do instead

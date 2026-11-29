@@ -29,9 +29,10 @@ The recommended way to install the program is to have
 Copy the `config.dist.json` to `config.json` and edit it as appropriate. Only
 `backend`, `max_threads` and `yafu_path` are required. If you are using the
 `mersenne_ca` backend, you also need to set `gimps_login`, and if you enable
-`use_nfs_cado`, you also need to set `cado_nfs_path`. Anything unspecified
-defaults to the values in `config.dist.json`. An unrecognized setting is an
-error.
+`use_nfs_cado`, you also need to set `cado_nfs_path`. Any other setting left
+out takes its default, as in `config.dist.json`. An unrecognized setting is an
+error, as is one that has been removed or renamed, whose message says what to
+use instead. [Settings](#settings) describes each one.
 
 The configuration and the options below are checked before any work is fetched.
 `max_threads` must be at least 1, `yafu_path` must be an executable file, as
@@ -40,6 +41,9 @@ exist if it is set.
 
 You may then run the program. It accepts the following options:
 
+- `--help`: List the options and exit.
+- `--version`: Show the version of `factortool` and exit, without reading the
+  configuration.
 - `--config_path`: To specify a configuration file other than config.json.
 - `--backend`: The backend to use, overriding the `backend` setting for this
   run. One of `factordb` or `mersenne_ca`.
@@ -141,6 +145,63 @@ over from one run to the next, and only resets once that method succeeds.
 If you are using direct YAFU support (by setting `factoring_mode` to `yafu` in
 config.json), I recommend ensuring YAFU's NFS functionality is correctly
 configured.
+
+## Settings
+
+The configuration file is a JSON object with the following settings. Relative
+paths are taken from the directory `factortool` is run in, not the one holding
+the configuration file.
+
+- `backend` (required): Where composite numbers come from and results go. One
+  of `factordb` or `mersenne_ca`, as described under [Backends](#backends).
+- `max_threads` (required): The number of threads each YAFU or CADO-NFS run is
+  given, except for rho and P-1, which are single-threaded; instead, up to this
+  many of them run at once in `standard` mode. Must be at least 1. Automatic
+  batch sizes and the statistics for ECM and the final methods are kept
+  separately for each thread count.
+- `yafu_path` (required): The YAFU executable. Must be an executable file.
+- `cado_nfs_path`: The CADO-NFS script, `cado-nfs.py`. Required, and must be an
+  executable file, if `use_nfs_cado` is enabled. Default `null`.
+- `factordb_api_token`: The API token to submit FactorDB results as your
+  account. Results are submitted anonymously if it is empty (the default). The
+  token is checked when the run starts, and one FactorDB refuses ends the run
+  with status 5.
+- `factordb_request_interval`: The minimum number of seconds between the starts
+  of consecutive requests to FactorDB. Must be at least 0. Default 1.0.
+- `factoring_mode`: `standard` (the default) for factortool's own breadth-first
+  factoring, or `yafu` to run YAFU's `factor()` on each number.
+- `gimps_login`: Your GIMPS username, which also identifies you in the
+  User-Agent sent to mersenne.ca. Required by the `mersenne_ca` backend. Default
+  empty.
+- `log_level`: The minimum level of log messages to show. One of `TRACE`,
+  `DEBUG`, `INFO` (the default), `SUCCESS`, `WARNING`, `ERROR` or `CRITICAL`, in
+  any case.
+- `max_siqs_digits`: The largest composite, in digits, that may be finished with
+  SIQS. Must be at least 1. Default 100. SIQS is still used for a larger
+  composite if no NFS method is eligible for it.
+- `mersenne_ca_request_interval`: The minimum number of seconds between the
+  starts of consecutive requests to mersenne.ca. Must be at least 0. Default
+  1.0.
+- `result_output_path`: The directory each run's results file is written to, as
+  described under [Results Files](#results-files). Default `results`.
+- `state_path`: The directory holding the state kept between runs: statistics,
+  automatic batch sizes, unsent results, rate limits imposed by the backends,
+  mersenne.ca assignments and tool failure counts, along with the lock that
+  keeps a second instance out. Default `state`.
+- `use_nfs_cado`: Whether CADO-NFS may be used as a final factoring method.
+  Default `false`.
+- `use_nfs_yafu`: Whether YAFU's built-in NFS may be used as a final factoring
+  method. Default `false`.
+- `user_agent`: A replacement for the User-Agent header, as described under
+  [User Agent](#user-agent). Must be printable ASCII with no leading or trailing
+  spaces. The default, empty, sends the standard one.
+- `work_path`: The directory YAFU and CADO-NFS run in, as described under
+  [Working Directories](#working-directories). Default `work`.
+- `yafu_ini_path`: The `yafu.ini` to use, which must exist if set. Default
+  `null`, meaning the one next to the YAFU executable.
+
+`--backend`, `--factoring_mode`, `--log_level` and `--max_threads` override the
+settings of the same names for a single run.
 
 ## Final Factoring Methods
 
@@ -248,6 +309,23 @@ next to the YAFU binary; set `yafu_ini_path` to use a different file.
 I suspect using YAFU directly is faster, though I have not done an
 apples-to-apples test. The `standard` mode is left in both for fun and as a
 historical curiosity.
+
+## Analyzer
+
+The analyzer reports on the statistics `factortool` has gathered for one digit
+count:
+
+```sh
+uv run analyzer --digits 90
+```
+
+It shows the time and success rate of trial factoring, rho and P-1, the runs and
+average time of each final factoring method (and of YAFU in `yafu` mode), the
+time and success rate of each ECM level, and the ECM cutoff the data suggests
+alongside the one currently in use. It reads the same configuration file, and
+accepts `--config_path`, `--log_level` and `--max_threads` as `factortool` does.
+`--max_threads` chooses the ECM and final method statistics gathered with that
+thread count; those for trial factoring, rho and P-1 are always single-threaded.
 
 ## Exit Statuses
 
