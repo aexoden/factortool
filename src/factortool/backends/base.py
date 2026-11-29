@@ -328,7 +328,7 @@ class BaseBackend(ABC):
 
         return composites
 
-    def fetch(self, criteria: FetchCriteria) -> set[Number]:  # ruff: ignore[complex-structure]
+    def fetch(self, criteria: FetchCriteria) -> set[Number]:
         """Fetch up to criteria.count matching composites, possibly returning an empty set.
 
         A request for more than max_fetch_count composites is reduced to max_fetch_count. Composites above
@@ -350,6 +350,47 @@ class BaseBackend(ABC):
 
         self._raise_if_refused()
 
+        criteria = self._limit_fetch_count(criteria)
+        delay = RETRY_DELAY
+
+        while not self._interrupts.stop_fetching:
+            self._raise_if_refused()
+
+            try:
+                composites = self._try_request_composites(criteria, delay)
+            except Interrupted:
+                break
+
+            if composites is None:
+                if self._fetch_wait(delay):
+                    break
+
+                delay = min(MAX_DELAY, delay * 2)
+                continue
+
+            if numbers := self._to_numbers(composites, criteria):
+                # A request already sent when a submission request was refused can still return work.
+                assigned = self._assign(numbers)
+                self._raise_if_refused()
+
+                logger.info("Fetched {} from {}", format_count(len(numbers), "number"), self.name)
+                return assigned
+
+            if self._wait_for_work(criteria):
+                break
+
+        # The fetch may have been abandoned due to a refused submission request.
+        self._raise_if_refused()
+
+        logger.warning("Abandoning fetch from {} due to an interrupt", self.name)
+        return set()
+
+    def _limit_fetch_count(self, criteria: FetchCriteria) -> FetchCriteria:
+        """Reduce a fetch to the service's maximum count, logging how many composites will be fetched.
+
+        Returns:
+            FetchCriteria: The criteria, with the count reduced if it was above the maximum.
+        """
         if self.max_fetch_count is not None and criteria.count > self.max_fetch_count:
             logger.info(
                 "Fetching {} composite numbers from {} (reduced from the {} requested, due to the service maximum)",
@@ -357,63 +398,59 @@ class BaseBackend(ABC):
                 self.name,
                 criteria.count,
             )
-            criteria = replace(criteria, count=self.max_fetch_count)
-        else:
-            logger.info("Fetching {} from {}", format_count(criteria.count, "composite number"), self.name)
+            return replace(criteria, count=self.max_fetch_count)
 
-        delay = RETRY_DELAY
+        logger.info("Fetching {} from {}", format_count(criteria.count, "composite number"), self.name)
+        return criteria
 
-        while not self._interrupts.stop_fetching:
-            self._raise_if_refused()
+    def _try_request_composites(self, criteria: FetchCriteria, delay: float) -> list[int] | None:
+        """Request composites from the service, logging a failure that is worth retrying after the given delay.
 
-            try:
-                composites = self._request_composites(criteria)
-            except PermanentHttpError:
-                raise
-            except Interrupted:
-                break
-            except ValueError as e:
-                logger.error("Failed to parse response from {}: {}. Retrying in {} seconds...", self.name, e, delay)
-            except requests.RequestException as e:
-                logger.error("Failed to fetch numbers from {}: {}. Retrying in {} seconds...", self.name, e, delay)
-            else:
-                numbers = {
-                    Number(n, self._config, self._stats, self)
-                    for n in self._discard_non_composites(composites)
-                    if criteria.max_digits is None or len(str(n)) <= criteria.max_digits
-                }
+        Returns:
+            list[int] | None: The composites returned, or None if the request failed and should be retried.
 
-                if numbers:
-                    # A request already sent when a submission request was refused can still return work.
-                    assigned = self._assign(numbers)
-                    self._raise_if_refused()
+        Raises:
+            Interrupted: If an interrupt abandoned the request.
+            PermanentHttpError: If the service refused the request, which should not be retried.
+        """
+        try:
+            return self._request_composites(criteria)
+        except PermanentHttpError:
+            raise
+        except ValueError as e:
+            logger.error("Failed to parse response from {}: {}. Retrying in {} seconds...", self.name, e, delay)
+        except requests.RequestException as e:
+            logger.error("Failed to fetch numbers from {}: {}. Retrying in {} seconds...", self.name, e, delay)
 
-                    logger.info("Fetched {} from {}", format_count(len(numbers), "number"), self.name)
-                    return assigned
+        return None
 
-                logger.info(
-                    "No work available from {} between {} and {} digits. Retrying in {} seconds...",
-                    self.name,
-                    criteria.min_digits,
-                    criteria.max_digits if criteria.max_digits is not None else "unlimited",
-                    NO_WORK_DELAY,
-                )
+    def _wait_for_work(self, criteria: FetchCriteria) -> bool:
+        """Wait before asking again for work, after the service had none matching the criteria.
 
-                if self._fetch_wait(NO_WORK_DELAY):
-                    break
+        Returns:
+            bool: True if the fetch should be abandoned instead.
+        """
+        logger.info(
+            "No work available from {} between {} and {} digits. Retrying in {} seconds...",
+            self.name,
+            criteria.min_digits,
+            criteria.max_digits if criteria.max_digits is not None else "unlimited",
+            NO_WORK_DELAY,
+        )
 
-                continue
+        return self._fetch_wait(NO_WORK_DELAY)
 
-            if self._fetch_wait(delay):
-                break
+    def _to_numbers(self, composites: Sequence[int], criteria: FetchCriteria) -> set[Number]:
+        """Make numbers to factor from the composites a service returned, discarding any outside the criteria.
 
-            delay = min(MAX_DELAY, delay * 2)
-
-        # The fetch may have been abandoned due to a refused submission request.
-        self._raise_if_refused()
-
-        logger.warning("Abandoning fetch from {} due to an interrupt", self.name)
-        return set()
+        Returns:
+            set[Number]: The composites within criteria.max_digits.
+        """
+        return {
+            Number(n, self._config, self._stats, self)
+            for n in self._discard_non_composites(composites)
+            if criteria.max_digits is None or len(str(n)) <= criteria.max_digits
+        }
 
     def _raise_if_refused(self) -> None:
         """Raise an exception if a submission request was previously refused.
