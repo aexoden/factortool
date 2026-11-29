@@ -97,6 +97,14 @@ def test_tf_time_excludes_generating_the_primes(monkeypatch: pytest.MonkeyPatch)
     update_probability.assert_called_once_with(4, "tf", 1, 0.0, success=True)
 
 
+def test_tf_splits_a_square_of_a_prime_above_its_bound() -> None:
+    """Test that a cofactor that is the square of a prime too large to trial divide is split into both primes."""
+    p = 1_000_003
+    stats = FactoringStats(NO_STATS_PATH, read_only=True)
+
+    assert factor_tf(2 * p * p, stats) == [2, p, p]
+
+
 def resumed_number(n: int, factors: list[int]) -> Number:
     """Build a Number resuming from factors found by a previous run.
 
@@ -134,6 +142,29 @@ def test_a_number_below_two_is_rejected(n: int) -> None:
 def test_a_number_split_into_composites_is_partially_factored() -> None:
     """Test that progress is recognized even when no prime factor has been found yet."""
     assert resumed_number(1001 * 1003, [1001, 1003]).partially_factored
+
+
+def test_a_partial_result_is_reported_only_once() -> None:
+    """Test that reporting a partial factorization again does not submit it a second time."""
+    submit = Mock()
+    stats = FactoringStats(NO_STATS_PATH, read_only=True)
+    number = Number(2 * 1001, make_config(), stats, Mock(submit=submit), [2, 1001])
+
+    number.report_partial()
+    number.report_partial()
+
+    submit.assert_called_once_with([number])
+
+
+def test_a_partial_result_without_a_prime_factor_is_not_reported() -> None:
+    """Test that a number split only into composites has nothing worth reporting yet."""
+    submit = Mock()
+    stats = FactoringStats(NO_STATS_PATH, read_only=True)
+    number = Number(1001 * 1003, make_config(), stats, Mock(submit=submit), [1001, 1003])
+
+    number.report_partial()
+
+    submit.assert_not_called()
 
 
 def test_small_cofactors_use_statistical_ecm_cutoffs() -> None:

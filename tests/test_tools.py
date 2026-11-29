@@ -97,6 +97,17 @@ def test_a_tool_given_no_input_reads_from_the_null_device(monkeypatch: pytest.Mo
     assert result.stdout.strip() == "''"
 
 
+def test_a_tool_exiting_with_an_error_raises_with_its_output(tmp_path: Path) -> None:
+    """Test that a tool's non-zero exit status is raised along with what it printed."""
+    script = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
+
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        _ = run_tool([sys.executable, "-c", script], tmp_path, 1)
+
+    assert raised.value.returncode == 3
+    assert cast("tuple[str, str]", (raised.value.stdout, raised.value.stderr)) == ("out\n", "err\n")
+
+
 def fail(failures: ToolFailures, method: str, tool: type[YafuError | CadoNfsError] = YafuError) -> None:
     """Record a failure that is expected to be an isolated one."""
     with pytest.raises(ToolFailure, match="it broke"):

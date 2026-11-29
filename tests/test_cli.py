@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock, call
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Mapping, Sequence
     from pathlib import Path
 
     from factortool.config import Config
@@ -23,6 +23,7 @@ import pytest
 
 from loguru import logger
 
+from factortool.__about__ import __version__
 from factortool.backends.base import FetchCriteria
 from factortool.batch import BatchController, BatchKey, BatchMeasurement, BatchState
 from factortool.cli.main import (
@@ -254,6 +255,19 @@ def test_no_new_work_is_rejected_by_a_backend_that_assigns_nothing() -> None:
 
     with pytest.raises(SystemExit) as error:
         validate_arguments(args, "factordb")
+
+    assert error.value.code == ExitStatus.INVALID_INPUT
+
+
+@pytest.mark.parametrize(
+    "arguments", [["--skip_count", "0"], ["--max_digits", "80", "--skip_count", "1"]], ids=["unbounded", "skipping"]
+)
+def test_mersenne_ca_rejects_unbounded_or_skipping_requests(arguments: list[str]) -> None:
+    """Test that mersenne.ca work must have a maximum size, and cannot skip numbers, as it assigns distinct work."""
+    args = Arguments().parse_args(arguments)
+
+    with pytest.raises(SystemExit) as error:
+        validate_arguments(args, "mersenne_ca")
 
     assert error.value.code == ExitStatus.INVALID_INPUT
 
@@ -648,19 +662,21 @@ def run_main(
     *,
     backend: FakeBackend | None = None,
     close: Mock | None = None,
+    arguments: Sequence[str] = (),
+    settings: Mapping[str, object] | None = None,
 ) -> tuple[int, Mock]:
-    """Run main against a fake backend and a stand-in for the engine.
+    """Run main against a fake backend and a stand-in for the engine, with any given arguments and settings.
 
     Returns:
         tuple[int, Mock]: The exit status and the mock standing in for closing the backend.
     """
-    write_config(tmp_path)
+    write_config(tmp_path, **(settings or {}))
     backend = FakeBackend(assigns_work=False) if backend is None else backend
     close = Mock() if close is None else close
     monkeypatch.setattr(backend, "close", close)
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["factortool"])
+    monkeypatch.setattr(sys, "argv", ["factortool", *arguments])
     monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
@@ -983,3 +999,87 @@ def test_a_backend_that_cannot_start_ends_the_run(
         _ = start_backend(config, FactoringStats(config.stats_path, read_only=True), InterruptState())
 
     assert raised.value.code == exit_status
+
+
+def test_a_state_directory_that_cannot_be_created_ends_the_run_as_a_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a state directory that cannot be created is reported before any work is fetched."""
+    _ = (tmp_path / "state").write_text("not a directory", encoding="utf-8")
+    run = Mock()
+
+    status, close = run_main(monkeypatch, tmp_path, run)
+
+    assert status == ExitStatus.INVALID_INPUT
+    run.assert_not_called()
+    close.assert_not_called()
+
+
+def test_no_new_work_factors_only_the_retained_work(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a run told not to fetch new work factors what it already holds without asking for more."""
+    backend = FakeBackend(resumed=CARRIED_OVER)
+    run = factoring()
+    arguments = ["--backend", "mersenne_ca", "--max_digits", "80", "--no_new_work"]
+
+    status, _ = run_main(
+        monkeypatch, tmp_path, run, backend=backend, arguments=arguments, settings={"gimps_login": "user"}
+    )
+
+    assert status == ExitStatus.SUCCESS
+    assert backend.requested == []
+    (numbers, _limits) = cast("tuple[Collection[Number], TimeLimits]", run.call_args.args)
+    assert sorted(x.n for x in numbers) == CARRIED_OVER
+
+
+@pytest.mark.parametrize(
+    ("interrupted", "exit_status"),
+    [(False, ExitStatus.SUCCESS), (True, ExitStatus.INTERRUPTED)],
+    ids=["finished", "interrupted"],
+)
+def test_a_run_with_no_numbers_to_factor_ends_without_factoring(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, interrupted: bool, exit_status: int
+) -> None:
+    """Test that finding no work is not an error, unless the run was also interrupted."""
+    backend = FakeBackend(assigns_work=False)
+    monkeypatch.setattr(backend, "fetch", Mock(return_value=set()))
+    monkeypatch.setattr(InterruptState, "interrupted", interrupted)
+    run = Mock()
+
+    status, close = run_main(monkeypatch, tmp_path, run, backend=backend)
+
+    assert status == exit_status
+    run.assert_not_called()
+    close.assert_called_once_with()
+
+
+def test_an_invalid_statistics_file_ends_the_run_as_a_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that unreadable statistics end the run before the backend is started, leaving the file as it was."""
+    stats_path = tmp_path / "state" / "stats.json"
+    stats_path.parent.mkdir()
+    _ = stats_path.write_text("not statistics", encoding="utf-8")
+    run = Mock()
+
+    status, close = run_main(monkeypatch, tmp_path, run)
+
+    assert status == ExitStatus.INVALID_INPUT
+    assert stats_path.read_text(encoding="utf-8") == "not statistics"
+    run.assert_not_called()
+    close.assert_not_called()
+
+
+def test_the_version_option_prints_the_version_and_exits(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Test that the version option reports the version without reading the configuration."""
+    load_config = Mock()
+    monkeypatch.setattr(sys, "argv", ["factortool", "--version"])
+    monkeypatch.setattr("factortool.cli.main.load_config", load_config, raising=True)
+
+    with pytest.raises(SystemExit) as raised:
+        main()
+
+    assert raised.value.code == ExitStatus.SUCCESS
+    assert capsys.readouterr().out == f"Factortool version: {__version__}\n"
+    load_config.assert_not_called()

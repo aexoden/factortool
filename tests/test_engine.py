@@ -18,7 +18,9 @@ if TYPE_CHECKING:
 
 import pytest
 
-from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
+from loguru import logger
+
+from factortool.constants import ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
 from factortool.number import Number
@@ -369,6 +371,97 @@ def test_a_number_set_aside_is_skipped_by_the_later_stages(monkeypatch: pytest.M
 
     assert engine.run([failing, other]) == EngineStatus.SUCCESS
     assert attempted == [("pm1", other.n), ("final", other.n)]
+
+
+def run_acting_during(
+    monkeypatch: pytest.MonkeyPatch, stage: Literal["ecm", "final"], act: Callable[[FactorEngine, Number], None]
+) -> tuple[EngineStatus, list[tuple[str, int]], list[str]]:
+    """Run the standard mode on two numbers, acting on the second while the first is in the given stage.
+
+    Returns:
+        tuple[EngineStatus, list[tuple[str, int]], list[str]]: The status the engine reported, the ECM and final
+            attempts in order, and the messages logged.
+    """
+    engine = FactorEngine(make_config(), InterruptState())
+    first, second = (make_number(n) for n in COMPOSITES[:2])
+    attempted: list[tuple[str, int]] = []
+
+    def record(method: Literal["ecm", "final"]) -> Callable[..., None]:
+        def run_method(self: Number, level: int | None = None) -> None:
+            attempted.append((method, self.n))
+
+            if level is not None:
+                self._progress = {n: CompositeProgress(n=n, ecm_level=level) for n in self.composite_factors}
+
+            if method == stage and self is first:
+                act(engine, second)
+
+        return run_method
+
+    for method in ("factor_tf", "factor_rho", "factor_pm1"):
+        monkeypatch.setattr(f"factortool.number.Number.{method}", Mock(), raising=True)
+
+    monkeypatch.setattr("factortool.number.Number.factor_ecm", record("ecm"), raising=True)
+    monkeypatch.setattr("factortool.number.Number.factor_final", record("final"), raising=True)
+    monkeypatch.setattr(
+        "factortool.number.Number._ecm_cutoffs", Mock(return_value=ECMCutoffs(None, ECM_MIN_LEVEL)), raising=True
+    )
+
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}")
+
+    try:
+        status = engine.run([first, second])
+    finally:
+        logger.remove(sink)
+
+    return status, attempted, [message.rstrip("\n") for message in messages]
+
+
+def expire(_engine: FactorEngine, number: Number) -> None:
+    """Let a number's assignment expire."""
+    number.expires_at = time.time()
+
+
+def interrupt(engine: FactorEngine, _number: Number) -> None:
+    """Interrupt the engine so that it stops starting factorizations."""
+    engine._interrupts._level = STOP_SOON
+
+
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        ("ecm", [("ecm", COMPOSITES[0]), ("final", COMPOSITES[0])]),
+        ("final", [("ecm", COMPOSITES[0]), ("ecm", COMPOSITES[1]), ("final", COMPOSITES[0])]),
+    ],
+)
+def test_a_number_whose_assignment_expires_during_a_stage_is_skipped_for_the_rest_of_it(
+    monkeypatch: pytest.MonkeyPatch, stage: Literal["ecm", "final"], expected: list[tuple[str, int]]
+) -> None:
+    """Test that a number whose assignment expires while another is being factored is not started afterward."""
+    status, attempted, messages = run_acting_during(monkeypatch, stage, expire)
+
+    assert status == EngineStatus.SUCCESS
+    assert attempted == expected
+    assert f"Skipping {COMPOSITES[1]} <3> as its assignment has expired" in messages
+
+
+@pytest.mark.parametrize(
+    ("stage", "name", "expected"),
+    [
+        ("ecm", "ECM", [("ecm", COMPOSITES[0])]),
+        ("final", "final", [("ecm", COMPOSITES[0]), ("ecm", COMPOSITES[1]), ("final", COMPOSITES[0])]),
+    ],
+)
+def test_an_interrupt_during_a_stage_leaves_its_remaining_factorizations(
+    monkeypatch: pytest.MonkeyPatch, stage: Literal["ecm", "final"], name: str, expected: list[tuple[str, int]]
+) -> None:
+    """Test that an interrupt while a number is in ECM or its final method starts nothing else and says so."""
+    status, attempted, messages = run_acting_during(monkeypatch, stage, interrupt)
+
+    assert status == EngineStatus.INTERRUPTED
+    assert attempted == expected
+    assert f"Not finishing remaining {name} factorizations due to interrupt" in messages
 
 
 @pytest.mark.parametrize("error", [YafuError("YAFU failed"), RuntimeError("bug"), SystemExit(5)])
