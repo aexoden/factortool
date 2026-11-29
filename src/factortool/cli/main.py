@@ -79,53 +79,53 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
                 help="Backend to fetch numbers from and submit results to (overrides backend in config)",
             ),
             click.Option(
-                ["--factoring_mode"],
+                ["--factoring-mode"],
                 type=click.Choice(get_args(FactoringMode)),
                 help="Factoring mode to use (overrides factoring_mode in config)",
             ),
             click.Option(
-                ["--min_digits"],
+                ["--min-digits"],
                 type=int,
                 default=1,
                 help="Minimum number of digits fetched composite numbers should have",
             ),
             click.Option(
-                ["--max_digits"],
+                ["--max-digits"],
                 type=int,
                 default=0,
                 help="Maximum number of digits fetched composite numbers should have (required by mersenne.ca)",
             ),
             click.Option(
-                ["--batch_size"],
+                ["--batch-size"],
                 type=int,
                 default=0,
                 help="Number of composite numbers to work on at a time (0 for automatic)",
             ),
             click.Option(
-                ["--target_duration"],
+                ["--target-duration"],
                 type=float,
                 default=600.0,
-                help="Target duration in seconds for each batch (only used when batch_size is 0)",
+                help="Target duration in seconds for each batch (only used when --batch-size is 0)",
             ),
             click.Option(
-                ["--time_limit"],
+                ["--time-limit"],
                 type=float,
                 help="Seconds after which no new factorizations are started (0 for no limit)",
             ),
             click.Option(
-                ["--hard_time_limit"],
+                ["--hard-time-limit"],
                 type=float,
                 default=0.0,
                 help="Seconds after which running factorizations are abandoned (0 for no limit)",
             ),
             click.Option(
-                ["--skip_count"],
+                ["--skip-count"],
                 type=int,
                 default=0,
                 help="Skip this many numbers when fetching from FactorDB (to hopefully avoid conflict)",
             ),
             click.Option(
-                ["--no_new_work"],
+                ["--no-new-work"],
                 is_flag=True,
                 help="Do not fetch new work from the backend. Only supported by mersenne.ca.",
             ),
@@ -176,32 +176,32 @@ class Session:
 def validate_argument_ranges(args: Arguments) -> None:
     """Reject arguments that are out of range."""
     if args.min_digits < 1:
-        logger.error("--min_digits ({}) must be at least 1", args.min_digits)
+        logger.error("--min-digits ({}) must be at least 1", args.min_digits)
         sys.exit(ExitStatus.INVALID_INPUT)
 
     if args.max_digits < 0:
-        logger.error("--max_digits ({}) cannot be negative", args.max_digits)
+        logger.error("--max-digits ({}) cannot be negative", args.max_digits)
         sys.exit(ExitStatus.INVALID_INPUT)
 
     if 0 < args.max_digits < args.min_digits:
-        logger.error("--max_digits ({}) is below --min_digits ({})", args.max_digits, args.min_digits)
+        logger.error("--max-digits ({}) is below --min-digits ({})", args.max_digits, args.min_digits)
         sys.exit(ExitStatus.INVALID_INPUT)
 
     if args.batch_size < 0:
-        logger.error("--batch_size ({}) cannot be negative", args.batch_size)
+        logger.error("--batch-size ({}) cannot be negative", args.batch_size)
         sys.exit(ExitStatus.INVALID_INPUT)
 
     if not (math.isfinite(args.target_duration) and args.target_duration > 0):
-        logger.error("--target_duration ({}) must be a positive number of seconds", args.target_duration)
+        logger.error("--target-duration ({}) must be a positive number of seconds", args.target_duration)
         sys.exit(ExitStatus.INVALID_INPUT)
 
-    for option, limit in (("--time_limit", args.time_limit), ("--hard_time_limit", args.hard_time_limit)):
+    for option, limit in (("--time-limit", args.time_limit), ("--hard-time-limit", args.hard_time_limit)):
         if limit is not None and not (math.isfinite(limit) and limit >= 0):
             logger.error("{} ({}) must be a number of seconds, or 0 for no limit", option, limit)
             sys.exit(ExitStatus.INVALID_INPUT)
 
     if args.skip_count < 0:
-        logger.error("--skip_count ({}) cannot be negative", args.skip_count)
+        logger.error("--skip-count ({}) cannot be negative", args.skip_count)
         sys.exit(ExitStatus.INVALID_INPUT)
 
 
@@ -211,15 +211,15 @@ def validate_arguments(args: Arguments, backend_name: str) -> None:
 
     if backend_name == "mersenne_ca":
         if args.max_digits <= 0:
-            logger.error("The mersenne.ca backend requires --max_digits")
+            logger.error("The mersenne.ca backend requires --max-digits")
             sys.exit(ExitStatus.INVALID_INPUT)
 
         if args.skip_count != 0:
-            logger.error("The mersenne.ca backend does not support --skip_count, since it assigns distinct work")
+            logger.error("The mersenne.ca backend does not support --skip-count, since it assigns distinct work")
             sys.exit(ExitStatus.INVALID_INPUT)
     elif args.no_new_work:
         # FactorDB doesn't assign work, and we don't retain unfinished work, so this option would have no effect.
-        logger.error("The FactorDB backend does not support --no_new_work, since it does not assign work.")
+        logger.error("The FactorDB backend does not support --no-new-work, since it does not assign work.")
         sys.exit(ExitStatus.INVALID_INPUT)
 
 

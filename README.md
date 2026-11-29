@@ -45,46 +45,46 @@ You may then run the program. It accepts the following options:
 - `--help` (or `-h`): List the options and exit.
 - `--version`: Show the version of `factortool` and exit, without reading the
   configuration.
-- `--config_path`: To specify a configuration file other than config.json.
+- `--config-path`: To specify a configuration file other than config.json.
 - `--backend`: The backend to use, overriding the `backend` setting for this
   run. One of `factordb` or `mersenne_ca`.
-- `--factoring_mode`: The factoring mode to use, overriding the `factoring_mode`
+- `--factoring-mode`: The factoring mode to use, overriding the `factoring_mode`
   setting for this run. One of `standard` or `yafu`.
-- `--log_level`: The minimum level of log messages to show, overriding the
+- `--log-level`: The minimum level of log messages to show, overriding the
   `log_level` setting for this run. One of `TRACE`, `DEBUG`, `INFO`, `SUCCESS`,
   `WARNING`, `ERROR` or `CRITICAL`, in any case.
-- `--max_threads`: The maximum number of threads to use, overriding the
+- `--max-threads`: The maximum number of threads to use, overriding the
   `max_threads` setting for this run. Must be at least 1.
-- `--min_digits`: The minimium number of digits fetched composite numbers should
+- `--min-digits`: The minimium number of digits fetched composite numbers should
   have. Must be at least 1.
-- `--max_digits`: The maximum number of digits fetched composite numbers should
+- `--max-digits`: The maximum number of digits fetched composite numbers should
   have. Required by the mersenne.ca backend.
-- `--batch_size`: The number of composite numbers to fetch. A value of 0
+- `--batch-size`: The number of composite numbers to fetch. A value of 0
   (default) attempts to use an automatic batch size to meet a target time. With
   a nonzero value on `mersenne_ca`, a warning is given if the rate measured for
   the same selection suggests the batch will take longer than the assignment
   lifetime.
-- `--target_duration`: The number of seconds to target when using an automatic
+- `--target-duration`: The number of seconds to target when using an automatic
   batch size. Must be positive. The default is 600 seconds (ten minutes). On
   `mersenne_ca`, a batch is sized for at most half the assignment lifetime
   (about 30 minutes), with a warning if that is less than the target, so that
   it finishes before its assignments expire even if it runs twice as long as
   expected. Retained assignments resumed into a batch have less time left, and
   may still expire.
-- `--time_limit`: The number of seconds after which no more factorizations are
+- `--time-limit`: The number of seconds after which no more factorizations are
   started. The run ends once the current one finishes. A value of 0 means no
   limit. By default, a `factordb` run with an automatic batch size is limited to
   twice the target duration, and any other run has no limit.
-- `--hard_time_limit`: The number of seconds after which the factorizations
+- `--hard-time-limit`: The number of seconds after which the factorizations
   still running are abandoned, ending the run. A value of 0 (default) means no
   limit. This is the only protection against a hung tool on `factordb` (on
   `mersenne_ca`, the assignment expiry time will provide a limit), but it will
   also kill a slow factorization, so choose it to suit the largest numbers you
   expect to work on.
-- `--skip_count`: How many composite numbers to skip on FactorDB. Useful for
+- `--skip-count`: How many composite numbers to skip on FactorDB. Useful for
   working at an offset to avoid conflicts. Not supported by the mersenne.ca
   backend (which assigns distinct work to each user).
-- `--no_new_work`: Work only any retained assignments from a previous run, and
+- `--no-new-work`: Work only any retained assignments from a previous run, and
   don't fetch any more. Only supported by the mersenne.ca backend.
 
 An overridden setting is validated as if it were in the configuration file. The
@@ -109,7 +109,7 @@ the future. Until then, `factortool` exits with status 0 only when it is safe to
 start the next run, so a shell loop such as the following works well:
 
 ```sh
-while uv run factortool --min_digits 55 --batch_size 60 --skip_count 277; do
+while uv run factortool --min-digits 55 --batch-size 60 --skip-count 277; do
     sleep 1
 done
 ```
@@ -149,7 +149,7 @@ can send it more than once. A termination signal that was already ignored when
 
 A YAFU or CADO-NFS run that lasts more than half an hour is noted in the log
 with a warning, which repeats every half hour until it finishes. Nothing is done
-about it unless `--hard_time_limit` is set.
+about it unless `--hard-time-limit` is set.
 
 If YAFU or CADO-NFS fail on a number (by exiting with an error or returning an
 incomplete factorization), the failure is logged and the batch continues. A
@@ -217,7 +217,7 @@ the configuration file.
 - `yafu_ini_path`: The `yafu.ini` to use, which must exist if set. Default
   `null`, meaning the one next to the YAFU executable.
 
-`--backend`, `--factoring_mode`, `--log_level` and `--max_threads` override the
+`--backend`, `--factoring-mode`, `--log-level` and `--max-threads` override the
 settings of the same names for a single run.
 
 ## Final Factoring Methods
@@ -249,7 +249,7 @@ where factors are submitted.
 - `mersenne_ca`: fetches assigned composites from the [mersenne.ca Aliquot
   composite service](https://www.mersenne.ca/aliquot/?compositelist=1) and
   submits results through that service. Set `gimps_login` to your GIMPS
-  username. `--max_digits` is required, and `--skip_count` is not supported (or
+  username. `--max-digits` is required, and `--skip-count` is not supported (or
   needed to avoid conflict).
 
 For `factordb`, partial factorizations are submitted if a run ends after finding
@@ -340,8 +340,8 @@ It shows the time and success rate of trial factoring, rho and P-1, the runs and
 average time of each final factoring method (and of YAFU in `yafu` mode), the
 time and success rate of each ECM level, and the ECM cutoff the data suggests
 alongside the one currently in use. It reads the same configuration file, and
-accepts `--config_path`, `--log_level` and `--max_threads` as `factortool` does.
-`--max_threads` chooses the ECM and final method statistics gathered with that
+accepts `--config-path`, `--log-level` and `--max-threads` as `factortool` does.
+`--max-threads` chooses the ECM and final method statistics gathered with that
 thread count; those for trial factoring, rho and P-1 are always single-threaded.
 
 ## Exit Statuses

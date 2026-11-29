@@ -13,22 +13,22 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - A mersenne.ca backend, which works composites assigned by the mersenne.ca
   Aliquot composite service. Choose it with the new `backend` setting (or
   `--backend`), set `gimps_login`, and pace its requests with
-  `mersenne_ca_request_interval`. It requires `--max_digits`, submits only
+  `mersenne_ca_request_interval`. It requires `--max-digits`, submits only
   complete factorizations, and keeps its assignments in the state directory so
   that a later run can resume them, without repeating the work already done on
   their remaining composites in `standard` mode. An assignment is worked until
   it expires, an hour after it was fetched, when any tool still running on it is
   abandoned. An automatically sized batch is sized for at most half that hour,
-  so that it finishes before its assignments expire, and a `--batch_size`
-  expected to take longer than the hour is warned about. `--no_new_work` works
+  so that it finishes before its assignments expire, and a `--batch-size`
+  expected to take longer than the hour is warned about. `--no-new-work` works
   only the retained assignments without fetching more.
 - YAFU's built-in NFS as a final factoring method, enabled with `use_nfs_yafu`.
-- `--max_digits` limits the size of fetched composites, and `--max_threads`,
-  `--backend`, `--factoring_mode` and `--log_level` override the corresponding
-  settings for a single run. The analyzer also accepts `--max_threads` and
-  `--log_level`.
-- `--time_limit` sets when no more factorizations are started, and
-  `--hard_time_limit` sets when the running ones are abandoned.
+- `--max-digits` limits the size of fetched composites, and `--max-threads`,
+  `--backend`, `--factoring-mode` and `--log-level` override the corresponding
+  settings for a single run. The analyzer also accepts `--max-threads` and
+  `--log-level`.
+- `--time-limit` sets when no more factorizations are started, and
+  `--hard-time-limit` sets when the running ones are abandoned.
 - `--version`, with the version taken from git when the package is built.
 - Results are recorded in the state directory as soon as they are ready. One
   that fails to submit five times, or is still unsent when a run ends, is
@@ -82,7 +82,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   is rejected rather than silently stopping CADO-NFS. Set `use_nfs_cado` to
   `true` to keep using CADO-NFS.
 - **Breaking:** Log messages go to standard error rather than standard output,
-  and the level is set by the new `log_level` setting (or `--log_level`), which
+  and the level is set by the new `log_level` setting (or `--log-level`), which
   defaults to `INFO` rather than `DEBUG`. `LOGURU_LEVEL` no longer has an
   effect.
 - **Breaking:** Exit statuses are renumbered so that only 0 means it is safe to
@@ -94,9 +94,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   and missing data exits 1 (was 2). A shell loop that checked for status 2
   would now stop on a configuration error but carry on after Ctrl-C, so loop
   while `factortool` succeeds instead, as `README.md` shows.
-- **Breaking:** Options must be spelled out in full, as an abbreviation such as
-  `--min` for `--min_digits` is no longer accepted. Spell out any abbreviated
-  options in scripts.
+- **Breaking:** Options are spelled with hyphens rather than underscores, as in
+  `--min-digits`, `--batch-size`, `--skip-count`, `--target-duration` and
+  `--config-path`, and must be spelled out in full rather than abbreviated. An
+  old spelling is rejected with a message giving the new one. Update the options
+  in scripts and shell loops.
 - Repeated interrupts escalate: the first stops fetching (and ends any wait for
   work at once), the second stops starting factorizations, the third abandons
   the running tool, killing its helper processes too, and a fourth exits
@@ -109,7 +111,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - The time limit counts from the start of factoring rather than from startup,
   and only a `factordb` run with an automatic batch size is limited to twice
   the target duration by default. Any other run, including one with
-  `--batch_size`, now has no limit unless `--time_limit` is given.
+  `--batch-size`, now has no limit unless `--time-limit` is given.
 - The automatic batch size is measured separately for each backend, factoring
   mode, thread count, digit range and skip count, and each keeps its own
   measurement, so a run with different settings no longer starts the usual

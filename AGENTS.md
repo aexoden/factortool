@@ -72,7 +72,7 @@ factortool runs **one batch per invocation**; its exit status
 `parse_command` in `arguments.py`) → `load_config` with CLI overrides →
 validate args and tools → `lock_instance` (filelock on state and work dirs) →
 `run_session` → `run_batch`. A batch: `BatchController` picks a size (adapted
-toward `--target_duration`, persisted per backend/mode/threads/digit
+toward `--target-duration`, persisted per backend/mode/threads/digit
 range/skip count) → `acquire_numbers` (retained work, then a fetch) →
 `FactorEngine.run` → cleanup steps through `Cleanup.run`, each attempted even
 if another fails (results file, stats, tool state). `backend.close()` runs

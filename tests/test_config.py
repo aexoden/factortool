@@ -483,7 +483,7 @@ def test_load_config_names_an_invalid_override(tmp_path: Path, max_threads: int)
     """Test that an invalid override is reported as the option it came from, rather than raised."""
     messages = load_invalid_config(write_config(tmp_path, REQUIRED_SETTINGS), max_threads=max_threads)
 
-    assert messages == [f"--max_threads ({max_threads}) is invalid: Input should be greater than 0\n"]
+    assert messages == [f"--max-threads ({max_threads}) is invalid: Input should be greater than 0\n"]
 
 
 def test_load_config_reports_an_override_the_rest_of_the_configuration_rejects(tmp_path: Path) -> None:

@@ -379,7 +379,8 @@ def load_config(path: Path, **overrides: object) -> Config:
         for error in e.errors():
             # A model validator reports the problem without specifying which override caused it.
             if error["loc"]:
-                logger.error("--{} ({}) is invalid: {}", error["loc"][0], error["input"], error["msg"])
+                option = f"--{error['loc'][0]}".replace("_", "-")
+                logger.error("{} ({}) is invalid: {}", option, error["input"], error["msg"])
             else:
                 reason = cast("object", error.get("ctx", {}).get("error", error["msg"]))
                 logger.error("Configuration error with the given options: {}", reason)

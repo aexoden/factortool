@@ -42,20 +42,20 @@ def config_options(max_threads_help: str) -> list[click.Parameter]:
     """
     return [
         click.Option(
-            ["--config_path"],
+            ["--config-path"],
             type=click.Path(dir_okay=False, path_type=Path),
             default=Path("config.json"),
             help="Path to the configuration file",
         ),
         # Log levels are accepted in any case, as the configuration file does.
         click.Option(
-            ["--log_level"],
+            ["--log-level"],
             type=click.Choice(get_args(LogLevel), case_sensitive=False),
             # Click would list the levels in lowercase, unlike the configuration file.
             metavar=f"[{'|'.join(get_args(LogLevel))}]",
             help="Minimum level of log messages to show (overrides log_level in config)",
         ),
-        click.Option(["--max_threads"], type=int, help=max_threads_help),
+        click.Option(["--max-threads"], type=int, help=max_threads_help),
     ]
 
 
@@ -63,7 +63,8 @@ def parse_command[T](command: click.Command, arguments: Callable[..., T], args: 
     """Parse command-line arguments with a command whose parameters are the arguments' fields.
 
     The help and the version are shown on request, and exit with status 0. Invalid usage is reported and exits with
-    the status for invalid input.
+    the status for invalid input. An option spelled with underscores, as earlier versions did, is reported with its
+    current spelling.
 
     Args:
         command: The command that parses the arguments.
@@ -78,6 +79,26 @@ def parse_command[T](command: click.Command, arguments: Callable[..., T], args: 
             return arguments(**context.params)
     except click.exceptions.Exit as e:
         sys.exit(e.exit_code)
+    except click.NoSuchOption as e:
+        _renamed_option_error(command, e).show()
+        sys.exit(ExitStatus.INVALID_INPUT)
     except click.ClickException as e:
         e.show()
         sys.exit(ExitStatus.INVALID_INPUT)
+
+
+def _renamed_option_error(command: click.Command, error: click.NoSuchOption) -> click.NoSuchOption:
+    """Name the current spelling of an option given with underscores, rather than click's less certain suggestions.
+
+    Returns:
+        click.NoSuchOption: The error to report.
+    """
+    renamed = error.option_name.replace("_", "-")
+    options = {name for param in command.params for name in (*param.opts, *param.secondary_opts)}
+
+    if renamed == error.option_name or renamed not in options:
+        return error
+
+    return click.NoSuchOption(
+        error.option_name, f"No such option '{error.option_name}'. Use '{renamed}' instead.", ctx=error.ctx
+    )

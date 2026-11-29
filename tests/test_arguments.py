@@ -36,7 +36,7 @@ def test_the_shared_options_have_defaults_that_leave_the_configuration_alone() -
 
 
 @pytest.mark.parametrize(
-    ("argument", "expected"), [(["--log_level", "debug"], "DEBUG"), (["--log_level", "Info"], "INFO")]
+    ("argument", "expected"), [(["--log-level", "debug"], "DEBUG"), (["--log-level", "Info"], "INFO")]
 )
 def test_a_log_level_is_accepted_in_any_case(argument: list[str], expected: str) -> None:
     """Test that the log level option accepts a level in any case, giving it as the configuration names it."""
@@ -45,14 +45,14 @@ def test_a_log_level_is_accepted_in_any_case(argument: list[str], expected: str)
 
 def test_the_shared_options_are_parsed() -> None:
     """Test that the configuration path and thread count are taken from their options."""
-    args = parse(["--config_path", "other.json", "--max_threads", "8"])
+    args = parse(["--config-path", "other.json", "--max-threads", "8"])
 
     assert (args.config_path, args.max_threads) == (Path("other.json"), 8)
 
 
 @pytest.mark.parametrize(
     "arguments",
-    [["--log_level", "verbose"], ["--max_threads", "many"], ["--no_such_option"], ["extra"]],
+    [["--log-level", "verbose"], ["--max-threads", "many"], ["--no-such-option"], ["extra"]],
     ids=["unknown-level", "not-a-number", "unknown-option", "positional"],
 )
 def test_invalid_usage_is_reported_and_exits_as_invalid_input(
@@ -81,6 +81,17 @@ def test_the_help_lists_the_options_and_exits_successfully(capsys: pytest.Captur
     out = capsys.readouterr().out
 
     assert "A utility for testing." in out
-    assert all(name in out for name in ("--config_path", "--log_level", "--max_threads"))
+    assert all(name in out for name in ("--config-path", "--log-level", "--max-threads"))
     assert "[TRACE|DEBUG|INFO|SUCCESS|WARNING|ERROR|CRITICAL]" in out
     assert "config.json" in out
+
+
+def test_a_shared_option_spelled_with_underscores_is_rejected_with_its_new_spelling(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Test that every utility names the current spelling of an option given with underscores, even with a value."""
+    with pytest.raises(SystemExit) as raised:
+        _ = parse(["--config_path=other.json"])
+
+    assert raised.value.code == ExitStatus.INVALID_INPUT
+    assert "No such option '--config_path'. Use '--config-path' instead." in capsys.readouterr().err

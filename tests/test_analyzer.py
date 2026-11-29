@@ -50,7 +50,7 @@ def analyze(
     _ = config_path.write_text(json.dumps(config), encoding="utf-8")
 
     monkeypatch.setattr(
-        sys, "argv", ["analyzer", "--config_path", str(config_path), "--digits", str(digits), *arguments]
+        sys, "argv", ["analyzer", "--config-path", str(config_path), "--digits", str(digits), *arguments]
     )
     monkeypatch.setattr("factortool.analyzer.main.setup_logger", Mock(), raising=True)
 
@@ -98,7 +98,7 @@ def test_an_unusable_digit_count_is_rejected(monkeypatch: pytest.MonkeyPatch, di
 
 @pytest.mark.parametrize(
     ("argv", "expected"),
-    [([], [call(None), call("WARNING")]), (["--log_level", "debug"], [call("DEBUG"), call("DEBUG")])],
+    [([], [call(None), call("WARNING")]), (["--log-level", "debug"], [call("DEBUG"), call("DEBUG")])],
     ids=["configured", "overridden"],
 )
 def test_the_log_level_option_overrides_the_configuration(
@@ -115,7 +115,7 @@ def test_the_log_level_option_overrides_the_configuration(
     config_path = tmp_path / "config.json"
     _ = config_path.write_text(json.dumps(config), encoding="utf-8")
     setup_logger = Mock()
-    monkeypatch.setattr(sys, "argv", ["analyzer", "--config_path", str(config_path), "--digits", str(DIGITS), *argv])
+    monkeypatch.setattr(sys, "argv", ["analyzer", "--config-path", str(config_path), "--digits", str(DIGITS), *argv])
     monkeypatch.setattr("factortool.analyzer.main.setup_logger", setup_logger, raising=True)
 
     # Without any statistics, the analyzer exits once the configuration has been read.
@@ -181,7 +181,7 @@ def test_the_thread_count_option_selects_the_statistics_analyzed(
     stats.update_final("siqs", DIGITS, 4, 10.0)
     add_ecm_runs(stats, ECM_MIN_LEVEL, threads=4)
 
-    rows = [line.split() for line in run_analyzer(monkeypatch, capsys, tmp_path, stats, "--max_threads", "4")]
+    rows = [line.split() for line in run_analyzer(monkeypatch, capsys, tmp_path, stats, "--max-threads", "4")]
 
     assert rows[:2] == [
         ["none", "-", "-", "-", "10.000s", "N/A"],
@@ -201,7 +201,7 @@ def test_an_unusable_thread_count_is_rejected(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["analyzer", "--config_path", str(config_path), "--digits", str(DIGITS), "--max_threads", max_threads],
+        ["analyzer", "--config-path", str(config_path), "--digits", str(DIGITS), "--max-threads", max_threads],
     )
     monkeypatch.setattr("factortool.analyzer.main.setup_logger", Mock(), raising=True)
     monkeypatch.setattr("factortool.analyzer.main.FactoringStats", factoring_stats, raising=True)

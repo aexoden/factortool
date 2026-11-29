@@ -27,6 +27,7 @@ from factortool.__about__ import __version__
 from factortool.backends.base import FetchCriteria
 from factortool.batch import BatchController, BatchKey, BatchMeasurement, BatchState
 from factortool.cli.main import (
+    COMMAND,
     Cleanup,
     acquire_numbers,
     get_sizing_duration,
@@ -251,7 +252,7 @@ def test_a_partial_result_whose_assignment_expired_is_reported(monkeypatch: pyte
 
 def test_no_new_work_is_rejected_by_a_backend_that_assigns_nothing() -> None:
     """Test that the no new work option is refused on FactorDB, where it could only ever find no work."""
-    args = parse_arguments(["--no_new_work"])
+    args = parse_arguments(["--no-new-work"])
 
     with pytest.raises(SystemExit) as error:
         validate_arguments(args, "factordb")
@@ -260,7 +261,7 @@ def test_no_new_work_is_rejected_by_a_backend_that_assigns_nothing() -> None:
 
 
 @pytest.mark.parametrize(
-    "arguments", [["--skip_count", "0"], ["--max_digits", "80", "--skip_count", "1"]], ids=["unbounded", "skipping"]
+    "arguments", [["--skip-count", "0"], ["--max-digits", "80", "--skip-count", "1"]], ids=["unbounded", "skipping"]
 )
 def test_mersenne_ca_rejects_unbounded_or_skipping_requests(arguments: list[str]) -> None:
     """Test that mersenne.ca work must have a maximum size, and cannot skip numbers, as it assigns distinct work."""
@@ -275,20 +276,20 @@ def test_mersenne_ca_rejects_unbounded_or_skipping_requests(arguments: list[str]
 @pytest.mark.parametrize(
     "arguments",
     [
-        ["--min_digits", "0"],
-        ["--min_digits", "-3"],
-        ["--batch_size", "-1"],
-        ["--skip_count", "-1"],
-        ["--target_duration", "0"],
-        ["--target_duration", "-600"],
-        ["--target_duration", "nan"],
-        ["--target_duration", "inf"],
-        ["--time_limit", "-1"],
-        ["--time_limit", "nan"],
-        ["--hard_time_limit", "-1"],
-        ["--hard_time_limit", "inf"],
-        ["--max_digits", "-1"],
-        ["--min_digits", "60", "--max_digits", "50"],
+        ["--min-digits", "0"],
+        ["--min-digits", "-3"],
+        ["--batch-size", "-1"],
+        ["--skip-count", "-1"],
+        ["--target-duration", "0"],
+        ["--target-duration", "-600"],
+        ["--target-duration", "nan"],
+        ["--target-duration", "inf"],
+        ["--time-limit", "-1"],
+        ["--time-limit", "nan"],
+        ["--hard-time-limit", "-1"],
+        ["--hard-time-limit", "inf"],
+        ["--max-digits", "-1"],
+        ["--min-digits", "60", "--max-digits", "50"],
     ],
 )
 def test_out_of_range_arguments_are_rejected(arguments: list[str]) -> None:
@@ -305,9 +306,9 @@ def test_out_of_range_arguments_are_rejected(arguments: list[str]) -> None:
     "arguments",
     [
         [],
-        ["--min_digits", "1", "--max_digits", "1"],
-        ["--batch_size", "5", "--skip_count", "0"],
-        ["--time_limit", "0", "--hard_time_limit", "0"],
+        ["--min-digits", "1", "--max-digits", "1"],
+        ["--batch-size", "5", "--skip-count", "0"],
+        ["--time-limit", "0", "--hard-time-limit", "0"],
     ],
 )
 def test_arguments_at_the_edge_of_their_range_are_accepted(arguments: list[str]) -> None:
@@ -315,13 +316,25 @@ def test_arguments_at_the_edge_of_their_range_are_accepted(arguments: list[str])
     validate_arguments(parse_arguments(arguments), "factordb")
 
 
-@pytest.mark.parametrize("arguments", [["--min_digits", "many"], ["--no_such_option"]])
+@pytest.mark.parametrize("arguments", [["--min-digits", "many"], ["--no-such-option"]])
 def test_unparseable_arguments_exit_as_a_usage_error(arguments: list[str]) -> None:
     """Test that arguments the parser rejects exit with the same status as an invalid configuration."""
     with pytest.raises(SystemExit) as error:
         _ = parse_arguments(arguments)
 
     assert error.value.code == ExitStatus.INVALID_INPUT
+
+
+@pytest.mark.parametrize("option", [name for param in COMMAND.params for name in param.opts if "-" in name[2:]])
+def test_an_option_spelled_with_underscores_is_rejected_with_its_new_spelling(
+    capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    """Test that the underscore spelling of an option, as earlier versions used, is refused with a suggestion."""
+    with pytest.raises(SystemExit) as error:
+        _ = parse_arguments([f"--{option[2:].replace('-', '_')}", "1"])
+
+    assert error.value.code == ExitStatus.INVALID_INPUT
+    assert f"Use '{option}' instead." in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -356,7 +369,7 @@ def test_missing_tools_end_the_run_before_the_backend_is_started(
     [
         ([], ("factordb", "standard", 1)),
         (
-            ["--backend", "mersenne_ca", "--factoring_mode", "yafu", "--max_threads", "8", "--max_digits", "80"],
+            ["--backend", "mersenne_ca", "--factoring-mode", "yafu", "--max-threads", "8", "--max-digits", "80"],
             ("mersenne_ca", "yafu", 8),
         ),
     ],
@@ -381,7 +394,7 @@ def test_the_options_override_the_configuration(
     assert (config.backend, config.factoring_mode, config.max_threads) == expected
 
 
-@pytest.mark.parametrize("argv", [["--max_threads", "0"], ["--backend", "mersenne_ca", "--max_digits", "80"]])
+@pytest.mark.parametrize("argv", [["--max-threads", "0"], ["--backend", "mersenne_ca", "--max-digits", "80"]])
 def test_an_invalid_override_ends_the_run_as_a_configuration_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
 ) -> None:
@@ -402,7 +415,7 @@ def test_an_invalid_override_ends_the_run_as_a_configuration_error(
 
 @pytest.mark.parametrize(
     ("argv", "expected"),
-    [([], [call(None), call("WARNING")]), (["--log_level", "debug"], [call("DEBUG"), call("DEBUG")])],
+    [([], [call(None), call("WARNING")]), (["--log-level", "debug"], [call("DEBUG"), call("DEBUG")])],
     ids=["configured", "overridden"],
 )
 def test_the_log_level_option_overrides_the_configuration(
@@ -429,7 +442,7 @@ def test_a_tool_failure_exits_with_the_tool_failure_status_after_cleaning_up(
     """Test that a tool failure during the run still saves state before exiting with the tool failure status."""
     write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["factortool", "--batch_size", "3"])
+    monkeypatch.setattr(sys, "argv", ["factortool", "--batch-size", "3"])
     monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=FakeBackend(assigns_work=False)))
@@ -463,7 +476,7 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
         return EngineStatus.SUCCESS
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["factortool", "--batch_size", "3"])
+    monkeypatch.setattr(sys, "argv", ["factortool", "--batch-size", "3"])
     monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
     monkeypatch.setattr("factortool.cli.main.FactorEngine.run", run, raising=True)
@@ -484,15 +497,15 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
 @pytest.mark.parametrize(
     ("arguments", "assigns_work", "limits"),
     [
-        (["--target_duration", "300"], False, TimeLimits(soft=600.0)),
-        (["--target_duration", "300"], True, TimeLimits()),
-        (["--batch_size", "3", "--target_duration", "300"], False, TimeLimits()),
-        (["--time_limit", "900"], True, TimeLimits(soft=900.0)),
-        (["--batch_size", "3", "--time_limit", "900"], False, TimeLimits(soft=900.0)),
-        (["--time_limit", "0"], False, TimeLimits()),
-        (["--hard_time_limit", "7200"], False, TimeLimits(soft=1200.0, hard=7200.0)),
-        (["--hard_time_limit", "7200"], True, TimeLimits(hard=7200.0)),
-        (["--time_limit", "0", "--hard_time_limit", "7200"], False, TimeLimits(hard=7200.0)),
+        (["--target-duration", "300"], False, TimeLimits(soft=600.0)),
+        (["--target-duration", "300"], True, TimeLimits()),
+        (["--batch-size", "3", "--target-duration", "300"], False, TimeLimits()),
+        (["--time-limit", "900"], True, TimeLimits(soft=900.0)),
+        (["--batch-size", "3", "--time-limit", "900"], False, TimeLimits(soft=900.0)),
+        (["--time-limit", "0"], False, TimeLimits()),
+        (["--hard-time-limit", "7200"], False, TimeLimits(soft=1200.0, hard=7200.0)),
+        (["--hard-time-limit", "7200"], True, TimeLimits(hard=7200.0)),
+        (["--time-limit", "0", "--hard-time-limit", "7200"], False, TimeLimits(hard=7200.0)),
     ],
     ids=[
         "automatic-batch",
@@ -523,7 +536,7 @@ def test_a_batch_of_assigned_work_is_sized_to_finish_well_before_it_expires(
     target_duration: float, duration: float, *, assigns_work: bool
 ) -> None:
     """Test that assigned work is sized for at most half its assignment lifetime, and other work for its target."""
-    args = parse_arguments(["--target_duration", str(target_duration)])
+    args = parse_arguments(["--target-duration", str(target_duration)])
 
     assert get_sizing_duration(args, FakeBackend(assigns_work=assigns_work)) == duration
 
@@ -531,11 +544,11 @@ def test_a_batch_of_assigned_work_is_sized_to_finish_well_before_it_expires(
 @pytest.mark.parametrize(
     ("arguments", "assigns_work", "warned"),
     [
-        (["--target_duration", "1801"], True, True),
-        (["--target_duration", "1800"], True, False),
-        (["--target_duration", "1801"], False, False),
-        (["--target_duration", "1801", "--batch_size", "3"], True, False),
-        (["--target_duration", "1801", "--no_new_work"], True, False),
+        (["--target-duration", "1801"], True, True),
+        (["--target-duration", "1800"], True, False),
+        (["--target-duration", "1801"], False, False),
+        (["--target-duration", "1801", "--batch-size", "3"], True, False),
+        (["--target-duration", "1801", "--no-new-work"], True, False),
     ],
 )
 def test_a_target_duration_cut_short_by_the_assignment_lifetime_is_warned_about(
@@ -565,7 +578,7 @@ def test_a_batch_size_expected_to_outlast_its_assignments_is_warned_about(
     controller = Mock(spec=BatchController, expected_duration=Mock(return_value=expected))
 
     warn_if_assignments_may_expire(
-        FakeBackend(assigns_work=assigns_work), parse_arguments(["--batch_size", "5"]), controller
+        FakeBackend(assigns_work=assigns_work), parse_arguments(["--batch-size", "5"]), controller
     )
 
     assert warning.called == warned
@@ -577,7 +590,7 @@ def test_a_batch_size_is_not_warned_about_without_new_work(monkeypatch: pytest.M
     monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
     controller = Mock(spec=BatchController, expected_duration=Mock(return_value=7200.0))
 
-    warn_if_assignments_may_expire(FakeBackend(), parse_arguments(["--batch_size", "5", "--no_new_work"]), controller)
+    warn_if_assignments_may_expire(FakeBackend(), parse_arguments(["--batch-size", "5", "--no-new-work"]), controller)
 
     assert not warning.called
 
@@ -596,7 +609,7 @@ def test_an_automatic_batch_of_assigned_work_is_fetched_for_the_capped_duration(
     backend = FakeBackend()
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["factortool", "--target_duration", "3000"])
+    monkeypatch.setattr(sys, "argv", ["factortool", "--target-duration", "3000"])
     monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
@@ -609,7 +622,7 @@ def test_an_automatic_batch_of_assigned_work_is_fetched_for_the_capped_duration(
 
 @pytest.mark.parametrize(
     ("arguments", "limits"),
-    [([], TimeLimits(soft=1200.0)), (["--batch_size", "3", "--hard_time_limit", "60"], TimeLimits(hard=60.0))],
+    [([], TimeLimits(soft=1200.0)), (["--batch-size", "3", "--hard-time-limit", "60"], TimeLimits(hard=60.0))],
 )
 def test_the_run_is_given_the_time_limits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, arguments: list[str], limits: TimeLimits
@@ -1015,7 +1028,7 @@ def test_no_new_work_factors_only_the_retained_work(monkeypatch: pytest.MonkeyPa
     """Test that a run told not to fetch new work factors what it already holds without asking for more."""
     backend = FakeBackend(resumed=CARRIED_OVER)
     run = factoring()
-    arguments = ["--backend", "mersenne_ca", "--max_digits", "80", "--no_new_work"]
+    arguments = ["--backend", "mersenne_ca", "--max-digits", "80", "--no-new-work"]
 
     status, _ = run_main(
         monkeypatch, tmp_path, run, backend=backend, arguments=arguments, settings={"gimps_login": "user"}
