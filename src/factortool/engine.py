@@ -260,11 +260,23 @@ class FactorEngine:
 
         return EngineStatus.SUCCESS
 
-    def _run_standard(self, numbers: Collection[Number]) -> EngineStatus:  # ruff: ignore[complex-structure, too-many-branches]
+    def _run_standard(self, numbers: Collection[Number]) -> EngineStatus:
         """Factor numbers using the built-in sequence of methods.
 
         Returns:
             EngineStatus: The ending status of the factorization run.
+        """
+        for stage in (self._preprocess, self._run_ecm, self._run_final):
+            if (status := stage(numbers)) is not None:
+                return status
+
+        return EngineStatus.SUCCESS
+
+    def _preprocess(self, numbers: Collection[Number]) -> EngineStatus | None:
+        """Run trial factoring, rho and P-1 on each number.
+
+        Returns:
+            EngineStatus | None: The status to end the run with, or None if it should continue.
         """
         # Attempt to trial factor each number.
         logger.info("Attempting trial factoring on {}", format_count(len(numbers), "number"))
@@ -291,10 +303,14 @@ class FactorEngine:
 
         self._factor_concurrently(numbers, Number.factor_pm1)
 
-        if (status := self._stop_status()) is not None:
-            return status
+        return self._stop_status()
 
-        # Attempt to factor each number via ECM.
+    def _run_ecm(self, numbers: Collection[Number]) -> EngineStatus | None:
+        """Run ECM level by level on the numbers that still need it.
+
+        Returns:
+            EngineStatus | None: The status to end the run with, or None if it should continue.
+        """
         for ecm_level in range(ECM_MIN_LEVEL, ECM_MAX_LEVEL + 1):
             overall_number_count = len([x for x in numbers if x.active])
             ecm_numbers = [x for x in numbers if x.ecm_needed(ecm_level) and not self._skip_expired(x)]
@@ -327,6 +343,14 @@ class FactorEngine:
                 if (status := self._stop_status("ECM")) is not None:
                     return status
 
+        return None
+
+    def _run_final(self, numbers: Collection[Number]) -> EngineStatus | None:
+        """Finish each remaining number with its final method.
+
+        Returns:
+            EngineStatus | None: The status to end the run with, or None if it should continue.
+        """
         # Finish the remaining numbers with their preferred final method, grouped by method. We generate the groups
         # first, as the runs could conceivably change the statistics enough for a number's preferred final method to
         # change. If its new preferred method has already run its group, it would be silently dropped.
@@ -360,4 +384,4 @@ class FactorEngine:
                 if (status := self._stop_status("final")) is not None:
                     return status
 
-        return EngineStatus.SUCCESS
+        return None
