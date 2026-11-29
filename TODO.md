@@ -5,9 +5,6 @@ dropped as findings change the priorities.
 
 ## Independent Improvements
 
-- Evaluate alternatives to Tap for argument parsing. Standardize option names
-  on hyphens, preserve exit status 2 for invalid input, and consider parser
-  support for range validation.
 - Evaluate FactorDB's download endpoint for larger fetches. Account for the
   loss of offsets, random fetching limited to one digit count, and the resulting
   risk of overlapping work between users.
