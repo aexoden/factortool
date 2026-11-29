@@ -55,7 +55,7 @@ class TimeLimits:
 class FactorEngine:
     """Engine for managing factorization tasks."""
 
-    def __init__(self, config: Config, interrupts: InterruptState | None = None) -> None:
+    def __init__(self, config: Config, interrupts: InterruptState) -> None:
         """Initialize the factorization engine."""
         self._config: Config = config
 
@@ -63,10 +63,6 @@ class FactorEngine:
         self._start_time: float = time.monotonic()
         self._expired: set[Number] = set()
         self._expired_lock: threading.Lock = threading.Lock()
-
-        if interrupts is None:
-            interrupts = InterruptState()
-            interrupts.install()
 
         self._interrupts: InterruptState = interrupts
 
