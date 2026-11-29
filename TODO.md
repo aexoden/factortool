@@ -5,8 +5,6 @@ dropped as findings change the priorities.
 
 ## Independent Improvements
 
-- Document `--version` and configuration settings in the README, and reconcile
-  its Ctrl-C description with the interrupt escalation list.
 - Account for mersenne.ca assignment expiry when sizing batches. Consider
   warning when the target duration risks taking more work than can be completed
   within the assignment window.

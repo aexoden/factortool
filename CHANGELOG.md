@@ -90,10 +90,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   would now stop on a configuration error but carry on after Ctrl-C, so loop
   while `factortool` succeeds instead, as `README.md` shows.
 - Repeated interrupts escalate: the first stops fetching (and ends any wait for
-  work at once), the second stops starting factorizations, and the third
-  abandons the running tool, killing its helper processes too. Each submits the
-  results in hand before exiting. SIGTERM, SIGHUP and, on Windows, Ctrl-Break
-  act as the third, and one more signal after that exits immediately.
+  work at once), the second stops starting factorizations, the third abandons
+  the running tool, killing its helper processes too, and a fourth exits
+  immediately. Short of the fourth, the results in hand are submitted before
+  exiting, though after the third, not if that means waiting out a rate limit.
+  SIGTERM, SIGHUP and, on Windows, Ctrl-Break act as the third.
 - A YAFU or CADO-NFS failure on one number is logged and the batch continues,
   and a failed final method is retried with the other eligible ones. Only three
   consecutive failures of the same method, counted across runs, end the run.

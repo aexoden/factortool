@@ -109,27 +109,34 @@ The loop stops as soon as `factortool` exits with any other status. To pin
 `factortool` (and the processes it spawns) to specific CPU cores, prefix the
 command in the loop with something like 'taskset -c 12-15'.
 
-To stop the loop, simply press Ctrl-C. `factortool` will finish the current
-batch it is working on, submit any finished results, and then exit with status
-130, ending the loop.
-
-Repeated interrupts escalate:
+To stop the loop, press Ctrl-C. Whichever of the interrupts below ends the run,
+`factortool` exits with status 130 (unless an error takes precedence, as listed
+under [Exit Statuses](#exit-statuses)), ending the loop. Pressing Ctrl-C again
+stops it sooner:
 
 - The first stops `factortool` from fetching any more work, but lets the already
   fetched batch run to completion as normal (subject to the time limit, if any).
-- The second gives up on the rest of the batch, but completes the current
-  factorization. Unfinished work is handled as described under
-  [Backends](#backends).
-- The third abandons the current factorization.
+  This is usually all that's needed.
+- The second gives up on the rest of the batch, but lets each number already
+  being worked on finish its current step. That step can still start further
+  YAFU or CADO-NFS runs on the number: on its other composite factors, on the
+  cofactors a run leaves, or with another final method after one fails.
+  Unfinished work is handled as described under [Backends](#backends).
+- The third abandons the runs under way.
+- A fourth exits immediately, without saving anything further or submitting the
+  remaining results.
 
-All three submit whatever results are in hand before exiting. An interrupt that
-arrives while those results are being submitted stops the submission, and leaves
-the rest for the next run.
+Short of the fourth, `factortool` saves whatever results are in hand and
+submits them before exiting, first waiting out any rate limit the backend has
+imposed. After the third, it doesn't wait for a rate limit, and leaves those
+results for the next run. An interrupt that arrives while the results are being
+submitted stops the submission, and leaves the rest for the next run.
 
-SIGTERM, SIGHUP and, on Windows, Ctrl-Break have the same effect as the third
-interrupt. Once the current factorization has been abandoned, one more signal
-exits immediately, without saving anything further or submitting the remaining
-results.
+SIGTERM, SIGHUP and, on Windows, Ctrl-Break act as the third interrupt. Any
+signal after the third interrupt or one of these exits immediately, like the
+fourth interrupt, except SIGHUP, which is then ignored, as a closing terminal
+can send it more than once. A termination signal that was already ignored when
+`factortool` started, as under `nohup`, stays ignored.
 
 A YAFU or CADO-NFS run that lasts more than half an hour is noted in the log
 with a warning, which repeats every half hour until it finishes. Nothing is done
