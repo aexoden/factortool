@@ -448,3 +448,14 @@ def test_load_config_reports_an_override_the_rest_of_the_configuration_rejects(t
     messages = load_invalid_config(write_config(tmp_path, REQUIRED_SETTINGS), backend="mersenne_ca")
 
     assert messages == ["Configuration error with the given options: the mersenne_ca backend requires gimps_login\n"]
+
+
+def test_read_config_rejects_a_file_that_is_not_an_object(tmp_path: Path) -> None:
+    """Test that a configuration file holding something other than a JSON object is a configuration error."""
+    path = write_config(tmp_path, {})
+    _ = path.write_text(json.dumps([REQUIRED_SETTINGS]), encoding="utf-8")
+
+    [message] = read_invalid_config(path)
+
+    assert message.startswith("Error while processing configuration file: ")
+    assert "Input should be an object" in message

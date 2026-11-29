@@ -17,7 +17,14 @@ if TYPE_CHECKING:
 import pytest
 
 from factortool.constants import ECM_MIN_LEVEL
-from factortool.stats import ECMCutoffs, FactoringStats, ProbabilityStats
+from factortool.stats import (
+    ECMCutoffs,
+    FactoringData,
+    FactoringStats,
+    InvalidStatsError,
+    ProbabilityRunData,
+    ProbabilityStats,
+)
 
 THREADS = 8
 UPDATES = 100
@@ -317,6 +324,30 @@ def test_reads_and_explicit_saves_are_safe_alongside_updates(tmp_path: Path) -> 
         assert source.get_ecm_stats(1000 + total - 1, ECM_LEVEL, 1) == (1, 1.0, 0.0)
 
 
+def test_probability_stats_are_none_without_runs(tmp_path: Path) -> None:
+    """Test that there are no probabilistic or ECM statistics for a digit, level or thread count with no runs."""
+    path = tmp_path / "stats.json"
+    stats = FactoringStats(path)
+    stats.update_probability(DIGITS, "rho", 1, 1.0, success=True)
+    stats.update_ecm(DIGITS, ECM_LEVEL, 1, 1.0, success=True)
+    stats.save_data()
+
+    # A recorded entry without runs, such as one written by hand, has no averages to give.
+    data = FactoringData.model_validate_json(path.read_text(encoding="utf-8"))
+    data.rho[DIGITS].thread_data[2] = ProbabilityRunData()
+    _ = path.write_text(data.model_dump_json(), encoding="utf-8")
+    stats = FactoringStats(path, read_only=True)
+
+    assert stats.get_probability_stats(DIGITS, "rho", 1) is not None
+    assert stats.get_probability_stats(DIGITS + 1, "rho", 1) is None
+    assert stats.get_probability_stats(DIGITS, "rho", 4) is None
+    assert stats.get_probability_stats(DIGITS, "rho", 2) is None
+    assert stats.get_ecm_stats(DIGITS, ECM_LEVEL, 1) is not None
+    assert stats.get_ecm_stats(DIGITS + 1, ECM_LEVEL, 1) is None
+    assert stats.get_ecm_stats(DIGITS, ECM_LEVEL + 1, 1) is None
+    assert stats.get_ecm_stats(DIGITS, ECM_LEVEL, 2) is None
+
+
 @pytest.mark.parametrize("method", ["tf", "rho", "pm1", "yafu"])
 def test_probability_data_is_kept_for_each_method(tmp_path: Path, method: str) -> None:
     """Test that each probabilistic method's runs are recorded under that method alone."""
@@ -359,3 +390,37 @@ def test_unknown_final_methods_are_rejected(tmp_path: Path, method: str) -> None
 
     with pytest.raises(ValueError, match="not a final factoring method"):
         _ = stats.get_final_stats(method, DIGITS, 1)
+
+
+def test_an_invalid_statistics_file_is_refused_and_left_unchanged(tmp_path: Path) -> None:
+    """Test that a statistics file that can't be read as statistics raises an error, rather than being replaced."""
+    path = tmp_path / "stats.json"
+    _ = path.write_text('{"schema_version": "one"}', encoding="utf-8")
+
+    with pytest.raises(InvalidStatsError, match="is invalid or incompatible"):
+        _ = FactoringStats(path)
+
+    assert path.read_text(encoding="utf-8") == '{"schema_version": "one"}'
+
+
+def test_yafu_stats_average_the_runs_for_the_thread_count(tmp_path: Path) -> None:
+    """Test that the direct YAFU statistics are the run count and average time for the digit and thread counts."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_probability(DIGITS, "yafu", 4, 1.0, success=True)
+    stats.update_probability(DIGITS, "yafu", 4, 3.0, success=True)
+
+    assert stats.get_yafu_stats(DIGITS, 4) == (2, 2.0)
+    assert stats.get_yafu_stats(DIGITS, 1) == (0, None)
+    assert stats.get_yafu_stats(DIGITS + 1, 4) == (0, None)
+
+
+def test_average_times_need_final_method_data(tmp_path: Path) -> None:
+    """Test that no average time is estimated without data for a final method, however much else there is."""
+    stats = make_ecm_stats(tmp_path, None, [(1.0, 4, 2)])
+
+    for method in ("tf", "rho", "pm1"):
+        stats.update_probability(DIGITS, method, 1, 1.0, success=False)
+
+    assert stats.get_ecm_average_time(DIGITS, ECM_LEVEL, 1, ["siqs"]) == (0, None)
+    assert stats.get_average_time(DIGITS, 0, 1, ["siqs"]) == (0, None)
+    assert stats.get_average_time(DIGITS, ECM_LEVEL, 1, ["siqs"]) == (0, None)

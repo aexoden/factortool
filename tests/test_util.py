@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.metadata
 import os
 import shutil
 import signal
@@ -23,6 +24,7 @@ import pytest
 
 from loguru import logger
 
+from factortool import __about__, util
 from factortool.exit_status import ExitStatus
 from factortool.lock import LOCK_FILE_NAME, lock_directories
 from factortool.util import (
@@ -354,6 +356,59 @@ def test_get_work_dir_tolerates_missing_ini(tmp_path: Path) -> None:
     """Tests that a missing yafu.ini is not fatal."""
     with get_work_dir(tmp_path / "work", tmp_path / "absent.ini", "test-") as work_dir:
         assert not (work_dir / "yafu.ini").exists()
+
+
+def place_yafu_ini_logging(ini_path: Path, work_dir: Path) -> list[str]:
+    """Place yafu.ini in a working directory, capturing the log messages.
+
+    Returns:
+        list[str]: The log messages.
+    """
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{level} {message}")
+
+    try:
+        util._place_yafu_ini(ini_path, work_dir)
+    finally:
+        logger.remove(sink)
+
+    return messages
+
+
+def test_an_unreadable_ini_is_warned_about_and_not_placed(tmp_path: Path) -> None:
+    """Test that a yafu.ini that can't be read leaves YAFU to its defaults, with a warning rather than an error."""
+    # Reading a directory fails on every platform, though with a different error on each.
+    ini = tmp_path / "yafu.ini"
+    ini.mkdir()
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    [message] = place_yafu_ini_logging(ini, work_dir)
+
+    assert message.startswith(f"WARNING Failed to read {ini}: ")
+    assert message.endswith(". YAFU will use its built-in defaults\n")
+    assert list(work_dir.iterdir()) == []
+
+
+def test_an_ini_that_cannot_be_written_is_warned_about(tmp_path: Path) -> None:
+    """Test that a failure to write yafu.ini into the working directory is a warning rather than an error."""
+    ini = tmp_path / "yafu.ini"
+    _ = ini.write_text("B1pm1=100000\n", encoding="utf-8")
+    work_dir = tmp_path / "missing"
+
+    [message] = place_yafu_ini_logging(ini, work_dir)
+
+    assert message.startswith(f"WARNING Failed to write yafu.ini in {work_dir}: ")
+    assert message.endswith(". YAFU will use its built-in defaults\n")
+
+
+def test_the_version_is_unknown_without_package_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that running without installed package metadata reports a placeholder version rather than failing."""
+    monkeypatch.setattr(
+        importlib.metadata, "version", Mock(side_effect=importlib.metadata.PackageNotFoundError("factortool"))
+    )
+
+    assert __about__._get_version() == __about__.UNKNOWN_VERSION
 
 
 @pytest.fixture
