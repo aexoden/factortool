@@ -150,7 +150,6 @@ class FactoringStats:
     _data: FactoringData
     _min_write_interval: float
     _last_write_time: int
-    _data_changed: bool
     _read_only: bool
     _lock: threading.Lock
 
@@ -159,7 +158,6 @@ class FactoringStats:
         self._path = path
         self._min_write_interval = int(min_write_interval * 1_000_000_000)
         self._last_write_time = 0
-        self._data_changed = False
         self._read_only = read_only
         self._lock = threading.Lock()
 
@@ -189,16 +187,12 @@ class FactoringStats:
         if not force and (current_time - self._last_write_time < self._min_write_interval):
             return
 
-        if not force and not self._data_changed:
-            return
-
         # Work around pydantic not offering a way to sort keys.
         model_dict = self._data.model_dump()
         data = json.dumps(model_dict, sort_keys=True, indent=2).encode("utf-8")
         safe_write(self._path, data)
 
         self._last_write_time = current_time
-        self._data_changed = False
 
     def save_data(self) -> None:
         """Force saving the factoring statistics data."""
@@ -261,7 +255,6 @@ class FactoringStats:
             if success:
                 run_data.success_count += 1
 
-            self._data_changed = True
             self._save_data()
 
     def update_final(self, method: str, digits: int, threads: int, execution_time: float) -> None:
@@ -273,7 +266,6 @@ class FactoringStats:
             run_data.total_time += execution_time
             run_data.run_count += 1
 
-            self._data_changed = True
             self._save_data()
 
     def update_ecm(self, digits: int, ecm_level: int, threads: int, execution_time: float, *, success: bool) -> None:
@@ -289,7 +281,6 @@ class FactoringStats:
             if success:
                 run_data.success_count += 1
 
-            self._data_changed = True
             self._save_data()
 
     def get_final_stats(self, method: str, digits: int, threads: int) -> tuple[int, float | None]:
