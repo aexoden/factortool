@@ -77,7 +77,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   delete it to start over. Remove the old settings. A batch state file from an
   earlier version is discarded and the batch size measured afresh.
 - **Breaking:** CADO-NFS is used only when `use_nfs_cado` is `true`, and
-  `cado_nfs_path` is needed only then. Set it to keep using CADO-NFS.
+  `cado_nfs_path` is needed only then. A configuration that sets
+  `cado_nfs_path` must also set `use_nfs_cado`, so one from an earlier version
+  is rejected rather than silently stopping CADO-NFS. Set `use_nfs_cado` to
+  `true` to keep using CADO-NFS.
 - **Breaking:** Log messages go to standard error rather than standard output,
   and the level is set by the new `log_level` setting (or `--log_level`), which
   defaults to `INFO` rather than `DEBUG`. `LOGURU_LEVEL` no longer has an

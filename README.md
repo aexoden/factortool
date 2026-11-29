@@ -29,7 +29,8 @@ The recommended way to install the program is to have
 Copy the `config.dist.json` to `config.json` and edit it as appropriate. Only
 `backend`, `max_threads` and `yafu_path` are required. If you are using the
 `mersenne_ca` backend, you also need to set `gimps_login`, and if you enable
-`use_nfs_cado`, you also need to set `cado_nfs_path`. Any other setting left
+`use_nfs_cado`, you also need to set `cado_nfs_path`. If you set
+`cado_nfs_path`, you must also set `use_nfs_cado`. Any other setting left
 out takes its default, as in `config.dist.json`. An unrecognized setting is an
 error, as is one that has been removed or renamed, whose message says what to
 use instead. [Settings](#settings) describes each one.
@@ -176,7 +177,8 @@ the configuration file.
   separately for each thread count.
 - `yafu_path` (required): The YAFU executable. Must be an executable file.
 - `cado_nfs_path`: The CADO-NFS script, `cado-nfs.py`. Required, and must be an
-  executable file, if `use_nfs_cado` is enabled. Default `null`.
+  executable file, if `use_nfs_cado` is enabled. If it is set, `use_nfs_cado`
+  must be set as well, to `true` or `false`. Default `null`.
 - `factordb_api_token`: The API token to submit FactorDB results as your
   account. Results are submitted anonymously if it is empty (the default). The
   token is checked when the run starts, and one FactorDB refuses ends the run

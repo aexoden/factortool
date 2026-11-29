@@ -125,6 +125,25 @@ def test_cado_nfs_requires_its_path() -> None:
     assert make_config(**CADO_NFS).cado_nfs_path == Path("cado-nfs.py")
 
 
+def test_a_cado_nfs_path_requires_an_explicit_choice_whether_to_use_it() -> None:
+    """Test that a path to CADO-NFS, which an older configuration always used, must say whether to use CADO-NFS."""
+    with pytest.raises(ValidationError, match="cado_nfs_path requires use_nfs_cado"):
+        _ = make_config(cado_nfs_path="cado-nfs.py")
+
+
+@pytest.mark.parametrize("use_nfs_cado", [False, True])
+def test_a_cado_nfs_path_may_be_kept_with_cado_nfs_either_way(use_nfs_cado: bool) -> None:
+    """Test that CADO-NFS may be turned on or off without removing its path."""
+    assert make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=use_nfs_cado).use_nfs_cado is use_nfs_cado
+
+
+def test_read_config_rejects_a_cado_nfs_path_without_use_nfs_cado(tmp_path: Path) -> None:
+    """Test that a configuration file from before use_nfs_cado is rejected rather than silently dropping CADO-NFS."""
+    (message,) = read_invalid_config(write_config(tmp_path, {**REQUIRED_SETTINGS, "cado_nfs_path": "cado-nfs.py"}))
+
+    assert "cado_nfs_path requires use_nfs_cado" in message
+
+
 @pytest.mark.parametrize(
     ("setting", "value"),
     [
@@ -195,7 +214,9 @@ def test_missing_tools_are_all_reported(tmp_path: Path) -> None:
 
 def test_cado_nfs_and_the_default_yafu_ini_are_only_needed_when_used(tmp_path: Path) -> None:
     """Test that a disabled CADO-NFS and the optional yafu.ini beside YAFU may both be missing."""
-    config = make_config(cado_nfs_path=tmp_path / "cado-nfs.py", yafu_path=make_executable(tmp_path / "yafu"))
+    config = make_config(
+        cado_nfs_path=tmp_path / "cado-nfs.py", use_nfs_cado=False, yafu_path=make_executable(tmp_path / "yafu")
+    )
 
     assert config.find_tool_problems() == []
 

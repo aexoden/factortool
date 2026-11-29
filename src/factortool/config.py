@@ -214,16 +214,26 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def validate_cado_nfs_path(self) -> Config:
-        """Require the path to CADO-NFS when it is enabled.
+        """Require the path to CADO-NFS when it is enabled, and use_nfs_cado when the path is given.
+
+        Before use_nfs_cado, CADO-NFS was always used, so a path given without it may come from a configuration that
+        expects CADO-NFS to be used.
 
         Returns:
             Config: The validated configuration object.
 
         Raises:
-            ValueError: If CADO-NFS is enabled without a path to it.
+            ValueError: If CADO-NFS is enabled without a path to it, or a path is given without use_nfs_cado.
         """
         if self.use_nfs_cado and self.cado_nfs_path is None:
             msg = "use_nfs_cado requires cado_nfs_path"
+            raise ValueError(msg)
+
+        if self.cado_nfs_path is not None and "use_nfs_cado" not in self.model_fields_set:
+            msg = (
+                "cado_nfs_path requires use_nfs_cado, as CADO-NFS is no longer used just because its path is set. "
+                "Set use_nfs_cado to true to keep using it, or to false to keep the path without using it."
+            )
             raise ValueError(msg)
 
         return self
