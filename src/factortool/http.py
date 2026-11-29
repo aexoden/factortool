@@ -232,6 +232,21 @@ class HttpClient:
         """
         self._await_turn(wait, reserve=False, announce=True)
 
+    def _retry_reason(self, response: requests.Response) -> tuple[str, float | None] | None:
+        """Decide whether a response is a transient failure to retry, noting any rate limit it reports.
+
+        Returns:
+            tuple[str, float | None] | None: Why the request should be retried and, for a 429 response, how long the
+                rate limit lasts, or None if the response is not a transient failure.
+        """
+        if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
+            return f"Rate limited by {self._service_name} (429)", self._note_rate_limit(response)
+
+        if response.status_code in self._transient_status_codes:
+            return f"Transient HTTP {response.status_code} from {self._service_name}", None
+
+        return None
+
     def _note_rate_limit(self, response: requests.Response) -> float:
         """Record the rate limit reported by a 429 response.
 
@@ -297,7 +312,7 @@ class HttpClient:
 
             start_time = time.monotonic()
 
-            try:  # ruff: ignore[too-many-statements-in-try-clause]
+            try:
                 response = self.session.request(
                     method, url, params=params, data=data, files=files, json=json, timeout=timeout
                 )
@@ -309,14 +324,11 @@ class HttpClient:
                     time.monotonic() - start_time,
                 )
 
-                if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
-                    rate_limit_delay = self._note_rate_limit(response)
-                    reason = f"Rate limited by {self._service_name} (429)"
-                elif response.status_code in self._transient_status_codes:
-                    reason = f"Transient HTTP {response.status_code} from {self._service_name}"
-                else:
+                if (retry := self._retry_reason(response)) is None:
                     response.raise_for_status()
                     return response
+
+                reason, rate_limit_delay = retry
             except requests.Timeout as e:
                 error = e
                 reason = f"HTTP timeout contacting {self._service_name}: {e}"
