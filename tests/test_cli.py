@@ -184,7 +184,7 @@ def test_an_early_exit_reports_partial_progress_without_an_assignment(tmp_path: 
     assert backend.submitted == [200]
 
 
-def make_unfinished(expires_at: float | None) -> tuple[list[Number], Mock]:
+def make_unfinished(monkeypatch: pytest.MonkeyPatch, expires_at: float | None) -> tuple[list[Number], Mock]:
     """Build a finished, a partially factored and an untouched number sharing an assignment expiry.
 
     Returns:
@@ -199,7 +199,7 @@ def make_unfinished(expires_at: float | None) -> tuple[list[Number], Mock]:
     partially_factored.prime_factors = [2]
     partially_factored.composite_factors = [100]
     report_partial = Mock()
-    partially_factored.report_partial = report_partial  # type: ignore[method-assign]
+    monkeypatch.setattr(partially_factored, "report_partial", report_partial)
 
     numbers = [done, partially_factored, make_number(300)]
 
@@ -217,7 +217,7 @@ def test_unfinished_work_whose_assignment_is_held_is_left_to_the_backend(
     warning = Mock()
     monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
     backend = FakeBackend(accepts_partial_results=accepts_partial_results)
-    numbers, report_partial = make_unfinished(time.time() + 3600.0)
+    numbers, report_partial = make_unfinished(monkeypatch, time.time() + 3600.0)
 
     report_unfinished(backend, numbers)
 
@@ -230,7 +230,7 @@ def test_a_partial_result_the_backend_does_not_want_is_discarded(monkeypatch: py
     warning = Mock()
     monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
     backend = FakeBackend(accepts_partial_results=False)
-    numbers, report_partial = make_unfinished(time.time() - 1.0)
+    numbers, report_partial = make_unfinished(monkeypatch, time.time() - 1.0)
 
     report_unfinished(backend, numbers)
 
@@ -238,10 +238,10 @@ def test_a_partial_result_the_backend_does_not_want_is_discarded(monkeypatch: py
     assert [call.args[1] for call in warning.call_args_list] == ["200 <3>"]
 
 
-def test_a_partial_result_whose_assignment_expired_is_reported() -> None:
+def test_a_partial_result_whose_assignment_expired_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a backend accepting partial factorizations is sent one that can no longer be completed."""
     backend = FakeBackend(accepts_partial_results=True)
-    numbers, report_partial = make_unfinished(time.time() - 1.0)
+    numbers, report_partial = make_unfinished(monkeypatch, time.time() - 1.0)
 
     report_unfinished(backend, numbers)
 
@@ -435,7 +435,8 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
     """Test that a run ended by SIGTERM saves its state and results, and exits with the interrupted status."""
     write_config(tmp_path)
     backend = FakeBackend(assigns_work=False)
-    backend.close = Mock()  # type: ignore[method-assign]
+    close = Mock()
+    monkeypatch.setattr(backend, "close", close)
     interrupts = InterruptState()
 
     def run(_self: FactorEngine, numbers: Collection[Number], _limits: TimeLimits) -> EngineStatus:
@@ -463,7 +464,7 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
     assert raised.value.code == ExitStatus.INTERRUPTED
     assert (tmp_path / "state" / "stats.json").exists()
     assert len(list((tmp_path / "results").iterdir())) == 1
-    backend.close.assert_called_once()
+    close.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -656,7 +657,7 @@ def run_main(
     write_config(tmp_path)
     backend = FakeBackend(assigns_work=False) if backend is None else backend
     close = Mock() if close is None else close
-    backend.close = close  # type: ignore[method-assign]
+    monkeypatch.setattr(backend, "close", close)
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["factortool"])
@@ -913,7 +914,7 @@ def test_an_unexpected_engine_failure_still_cleans_up(monkeypatch: pytest.Monkey
 def test_a_permanent_fetch_error_closes_the_backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a fetch the backend permanently refuses ends the run with its status after closing the backend."""
     backend = FakeBackend(assigns_work=False)
-    backend.fetch = Mock(side_effect=PermanentHttpError("forbidden"))  # type: ignore[method-assign]
+    monkeypatch.setattr(backend, "fetch", Mock(side_effect=PermanentHttpError("forbidden")))
     run = Mock()
 
     status, close = run_main(monkeypatch, tmp_path, run, backend=backend)
