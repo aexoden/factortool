@@ -94,6 +94,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   and missing data exits 1 (was 2). A shell loop that checked for status 2
   would now stop on a configuration error but carry on after Ctrl-C, so loop
   while `factortool` succeeds instead, as `README.md` shows.
+- **Breaking:** Options must be spelled out in full, as an abbreviation such as
+  `--min` for `--min_digits` is no longer accepted. Spell out any abbreviated
+  options in scripts.
 - Repeated interrupts escalate: the first stops fetching (and ends any wait for
   work at once), the second stops starting factorizations, the third abandons
   the running tool, killing its helper processes too, and a fourth exits

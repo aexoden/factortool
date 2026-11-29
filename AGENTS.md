@@ -68,7 +68,8 @@ and killing external processes are platform-specific (see `interrupt.py`,
 factortool runs **one batch per invocation**; its exit status
 (`exit_status.py`) tells a wrapping shell loop whether it is safe to run again.
 
-**Run flow** (`cli/main.py`): parse args → `load_config` with CLI overrides →
+**Run flow** (`cli/main.py`): parse args (click, with the shared options and
+`parse_command` in `arguments.py`) → `load_config` with CLI overrides →
 validate args and tools → `lock_instance` (filelock on state and work dirs) →
 `run_session` → `run_batch`. A batch: `BatchController` picks a size (adapted
 toward `--target_duration`, persisted per backend/mode/threads/digit

@@ -25,12 +25,10 @@ import pytest
 from loguru import logger
 
 from factortool import __about__, util
-from factortool.exit_status import ExitStatus
 from factortool.lock import LOCK_FILE_NAME, lock_directories
 from factortool.util import (
     NUMBER_DISPLAY_WIDTH,
     WORK_DIR_MARKER,
-    ConfigArguments,
     LogLevel,
     format_count,
     format_number,
@@ -449,24 +447,3 @@ def test_setup_logger_replaces_the_previous_setup(capsys: pytest.CaptureFixture[
     logger.info("info message")
 
     assert len(capsys.readouterr().err.splitlines()) == 1
-
-
-@pytest.mark.parametrize(("argument", "expected"), [([], None), (["--log_level", "debug"], "DEBUG")])
-def test_config_arguments_accept_a_log_level_in_any_case(argument: list[str], expected: str | None) -> None:
-    """Test that the log level option is optional, and accepts a level in any case."""
-    assert ConfigArguments().parse_args(argument).log_level == expected
-
-
-def test_config_arguments_reject_an_unknown_log_level(capsys: pytest.CaptureFixture[str]) -> None:
-    """Test that an unknown log level is reported as invalid usage."""
-    with pytest.raises(SystemExit) as raised:
-        _ = ConfigArguments().parse_args(["--log_level", "verbose"])
-
-    assert raised.value.code == ExitStatus.INVALID_INPUT
-    assert "invalid choice" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(("argument", "expected"), [([], None), (["--max_threads", "8"], 8)])
-def test_config_arguments_accept_a_thread_count(argument: list[str], expected: int | None) -> None:
-    """Test that the thread count option is optional, leaving the configured setting unchanged by default."""
-    assert ConfigArguments().parse_args(argument).max_threads == expected

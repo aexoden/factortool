@@ -42,7 +42,7 @@ exist if it is set.
 
 You may then run the program. It accepts the following options:
 
-- `--help`: List the options and exit.
+- `--help` (or `-h`): List the options and exit.
 - `--version`: Show the version of `factortool` and exit, without reading the
   configuration.
 - `--config_path`: To specify a configuration file other than config.json.

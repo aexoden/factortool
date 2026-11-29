@@ -1,21 +1,23 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2024-2026 Jason Lynch <jason@aexoden.com>
 # ruff:file-ignore[print] (print() used for output)
-# Tap sets the arguments without defaults, such as digits, from the command line.
-# pyright: reportUninitializedInstanceVariable=false
 """Utility for analyzing factorization statistics."""
 
 from __future__ import annotations
 
 import sys
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+import click
+
 from loguru import logger
 
+from factortool.arguments import CONTEXT_SETTINGS, ConfigArguments, config_options, parse_command
 from factortool.config import Config, load_config
 from factortool.constants import (
     ECM_MIN_LEVEL,
@@ -25,17 +27,37 @@ from factortool.constants import (
 )
 from factortool.exit_status import ExitStatus
 from factortool.stats import ECMCutoffs, FactoringStats, InvalidStatsError
-from factortool.util import ConfigArguments, setup_logger
+from factortool.util import setup_logger
 
 # Like grep finding no match, there being no data to analyze is reported apart from an error.
 NO_DATA_EXIT_STATUS = 1
 
 
+@dataclass(frozen=True, kw_only=True)
 class Arguments(ConfigArguments):
-    """Utility for analyzing statistics gathered by factortool."""
+    """Arguments of the analyzer."""
 
-    digits: int  # Digits to analyze
-    max_threads: int | None = None  # Analyze statistics gathered with this many threads (overrides config max_threads)
+    digits: int
+
+
+COMMAND = click.Command(
+    "analyzer",
+    help="Utility for analyzing statistics gathered by factortool.",
+    context_settings=CONTEXT_SETTINGS,
+    params=[
+        click.Option(["--digits"], type=int, required=True, help="Digits to analyze"),
+        *config_options("Analyze statistics gathered with this many threads (overrides max_threads in config)"),
+    ],
+)
+
+
+def parse_arguments(args: Sequence[str] | None = None) -> Arguments:
+    """Parse the analyzer's command-line arguments, exiting if they are invalid or the help was asked for.
+
+    Returns:
+        Arguments: The parsed arguments.
+    """
+    return parse_command(COMMAND, Arguments, args)
 
 
 def _ineligible_reason(method: str, config: Config) -> str:
@@ -174,7 +196,7 @@ def _print_ecm_cutoffs(cutoffs: ECMCutoffs) -> None:
 
 def main() -> None:
     """Analyze factorization statistics."""
-    args = Arguments().parse_args()
+    args = parse_arguments()
 
     setup_logger(args.log_level)
 

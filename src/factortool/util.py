@@ -13,7 +13,7 @@ import tempfile
 
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, get_args, override
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 import gmpy2
 
 from loguru import logger
-from tap import Tap
 
 # Trial factoring divides by every prime below this.
 SMALL_PRIME_LIMIT = 10**6
@@ -48,20 +47,6 @@ def small_primes() -> tuple[int, ...]:
 LogLevel = Literal["TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"]
 
 DEFAULT_LOG_LEVEL: LogLevel = "INFO"
-
-
-class ConfigArguments(Tap):
-    """An argument parser for a utility that reads the configuration file, with options that override its settings."""
-
-    config_path: Path = Path("config.json")  # Path to the configuration file
-    log_level: LogLevel | None = None  # Minimum level of log messages to show (overrides log_level in config)
-    max_threads: int | None = None  # Maximum number of threads to use (overrides max_threads in config)
-
-    @override
-    def configure(self) -> None:
-        """Accept log levels in any case, as the configuration file does."""
-        # Tap leaves add_argument's parameters unannotated.
-        self.add_argument("--log_level", type=str.upper, choices=get_args(LogLevel))  # pyright: ignore[reportUnknownMemberType]
 
 
 # The width of a number truncated for display, including its digit count.

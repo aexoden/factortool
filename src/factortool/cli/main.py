@@ -11,17 +11,20 @@ import time
 
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 if TYPE_CHECKING:
     import contextlib
 
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
+
+import click
 
 from loguru import logger
 
 from factortool.__about__ import __version__
+from factortool.arguments import CONTEXT_SETTINGS, ConfigArguments, config_options, parse_command
 from factortool.backends.base import Backend, FetchCriteria
 from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
@@ -34,7 +37,7 @@ from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.number import Number, Outcome, format_results
 from factortool.stats import FactoringStats, InvalidStatsError
 from factortool.tools import ToolError, tool_failures
-from factortool.util import ConfigArguments, format_count, format_number, remove_stale_work_dirs, setup_logger
+from factortool.util import format_count, format_number, remove_stale_work_dirs, setup_logger
 
 if TYPE_CHECKING:
     from factortool.config import Config
@@ -47,20 +50,97 @@ TIME_LIMIT_FACTOR = 2.0
 NON_ERROR_EXIT_STATUSES = frozenset({ExitStatus.SUCCESS, ExitStatus.INTERRUPTED})
 
 
+@dataclass(frozen=True, kw_only=True)
 class Arguments(ConfigArguments):
-    """Utility for factoring numbers using various methods."""
+    """Arguments of factortool."""
 
-    version: bool = False  # Show the version of the utility and exit
-    backend: BackendName | None = None  # Backend to fetch numbers from and submit results to (overrides config backend)
-    factoring_mode: FactoringMode | None = None  # Factoring mode to use (overrides config factoring_mode)
-    min_digits: int = 1  # Minimum number of digits fetched composite numbers should have
-    max_digits: int = 0  # Maximum number of digits fetched composite numbers should have (required by mersenne.ca)
-    batch_size: int = 0  # Number of composite numbers to work on at a time (0 for automatic)
-    target_duration: float = 600.0  # Target duration in seconds for each batch (only used when batch_size is 0)
-    time_limit: float | None = None  # Seconds after which no new factorizations are started (0 for no limit)
-    hard_time_limit: float = 0.0  # Seconds after which running factorizations are abandoned (0 for no limit)
-    skip_count: int = 0  # Skip this many numbers when fetching from FactorDB (to hopefully avoid conflict)
-    no_new_work: bool = False  # Do not fetch new work from the backend. Only supported by mersenne.ca.
+    backend: BackendName | None
+    factoring_mode: FactoringMode | None
+    min_digits: int
+    max_digits: int
+    batch_size: int
+    target_duration: float
+    time_limit: float | None
+    hard_time_limit: float
+    skip_count: int
+    no_new_work: bool
+
+
+COMMAND = click.version_option(__version__, message="Factortool version: %(version)s")(
+    click.Command(
+        "factortool",
+        help="Utility for factoring numbers using various methods.",
+        context_settings=CONTEXT_SETTINGS,
+        params=[
+            *config_options("Maximum number of threads to use (overrides max_threads in config)"),
+            click.Option(
+                ["--backend"],
+                type=click.Choice(get_args(BackendName)),
+                help="Backend to fetch numbers from and submit results to (overrides backend in config)",
+            ),
+            click.Option(
+                ["--factoring_mode"],
+                type=click.Choice(get_args(FactoringMode)),
+                help="Factoring mode to use (overrides factoring_mode in config)",
+            ),
+            click.Option(
+                ["--min_digits"],
+                type=int,
+                default=1,
+                help="Minimum number of digits fetched composite numbers should have",
+            ),
+            click.Option(
+                ["--max_digits"],
+                type=int,
+                default=0,
+                help="Maximum number of digits fetched composite numbers should have (required by mersenne.ca)",
+            ),
+            click.Option(
+                ["--batch_size"],
+                type=int,
+                default=0,
+                help="Number of composite numbers to work on at a time (0 for automatic)",
+            ),
+            click.Option(
+                ["--target_duration"],
+                type=float,
+                default=600.0,
+                help="Target duration in seconds for each batch (only used when batch_size is 0)",
+            ),
+            click.Option(
+                ["--time_limit"],
+                type=float,
+                help="Seconds after which no new factorizations are started (0 for no limit)",
+            ),
+            click.Option(
+                ["--hard_time_limit"],
+                type=float,
+                default=0.0,
+                help="Seconds after which running factorizations are abandoned (0 for no limit)",
+            ),
+            click.Option(
+                ["--skip_count"],
+                type=int,
+                default=0,
+                help="Skip this many numbers when fetching from FactorDB (to hopefully avoid conflict)",
+            ),
+            click.Option(
+                ["--no_new_work"],
+                is_flag=True,
+                help="Do not fetch new work from the backend. Only supported by mersenne.ca.",
+            ),
+        ],
+    )
+)
+
+
+def parse_arguments(args: Sequence[str] | None = None) -> Arguments:
+    """Parse factortool's command-line arguments, exiting if they are invalid or the help or version was asked for.
+
+    Returns:
+        Arguments: The parsed arguments.
+    """
+    return parse_command(COMMAND, Arguments, args)
 
 
 class Cleanup:
@@ -478,11 +558,7 @@ def run_session(args: Arguments, config: Config) -> ExitStatus:
 
 def main() -> None:
     """Factor numbers using various methods."""
-    args = Arguments().parse_args()
-
-    if args.version:
-        print(f"Factortool version: {__version__}")  # ruff: ignore[print] (The version is the output)
-        sys.exit(ExitStatus.SUCCESS)
+    args = parse_arguments()
 
     setup_logger(args.log_level)
 

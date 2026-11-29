@@ -27,12 +27,12 @@ from factortool.__about__ import __version__
 from factortool.backends.base import FetchCriteria
 from factortool.batch import BatchController, BatchKey, BatchMeasurement, BatchState
 from factortool.cli.main import (
-    Arguments,
     Cleanup,
     acquire_numbers,
     get_sizing_duration,
     get_time_limits,
     main,
+    parse_arguments,
     report_summary,
     report_unfinished,
     start_backend,
@@ -251,7 +251,7 @@ def test_a_partial_result_whose_assignment_expired_is_reported(monkeypatch: pyte
 
 def test_no_new_work_is_rejected_by_a_backend_that_assigns_nothing() -> None:
     """Test that the no new work option is refused on FactorDB, where it could only ever find no work."""
-    args = Arguments().parse_args(["--no_new_work"])
+    args = parse_arguments(["--no_new_work"])
 
     with pytest.raises(SystemExit) as error:
         validate_arguments(args, "factordb")
@@ -264,7 +264,7 @@ def test_no_new_work_is_rejected_by_a_backend_that_assigns_nothing() -> None:
 )
 def test_mersenne_ca_rejects_unbounded_or_skipping_requests(arguments: list[str]) -> None:
     """Test that mersenne.ca work must have a maximum size, and cannot skip numbers, as it assigns distinct work."""
-    args = Arguments().parse_args(arguments)
+    args = parse_arguments(arguments)
 
     with pytest.raises(SystemExit) as error:
         validate_arguments(args, "mersenne_ca")
@@ -293,7 +293,7 @@ def test_mersenne_ca_rejects_unbounded_or_skipping_requests(arguments: list[str]
 )
 def test_out_of_range_arguments_are_rejected(arguments: list[str]) -> None:
     """Test that arguments no run could honor are refused up front."""
-    args = Arguments().parse_args(arguments)
+    args = parse_arguments(arguments)
 
     with pytest.raises(SystemExit) as error:
         validate_arguments(args, "factordb")
@@ -312,14 +312,14 @@ def test_out_of_range_arguments_are_rejected(arguments: list[str]) -> None:
 )
 def test_arguments_at_the_edge_of_their_range_are_accepted(arguments: list[str]) -> None:
     """Test that the smallest usable values are not refused."""
-    validate_arguments(Arguments().parse_args(arguments), "factordb")
+    validate_arguments(parse_arguments(arguments), "factordb")
 
 
 @pytest.mark.parametrize("arguments", [["--min_digits", "many"], ["--no_such_option"]])
 def test_unparseable_arguments_exit_as_a_usage_error(arguments: list[str]) -> None:
     """Test that arguments the parser rejects exit with the same status as an invalid configuration."""
     with pytest.raises(SystemExit) as error:
-        _ = Arguments().parse_args(arguments)
+        _ = parse_arguments(arguments)
 
     assert error.value.code == ExitStatus.INVALID_INPUT
 
@@ -512,7 +512,7 @@ def test_the_time_limits_follow_the_arguments_and_the_backend(
     """Test that only an automatic batch of unassigned work is limited by default, and that the options override it."""
     backend = FakeBackend(assigns_work=assigns_work)
 
-    assert get_time_limits(Arguments().parse_args(arguments), backend) == limits
+    assert get_time_limits(parse_arguments(arguments), backend) == limits
 
 
 @pytest.mark.parametrize(
@@ -523,7 +523,7 @@ def test_a_batch_of_assigned_work_is_sized_to_finish_well_before_it_expires(
     target_duration: float, duration: float, *, assigns_work: bool
 ) -> None:
     """Test that assigned work is sized for at most half its assignment lifetime, and other work for its target."""
-    args = Arguments().parse_args(["--target_duration", str(target_duration)])
+    args = parse_arguments(["--target_duration", str(target_duration)])
 
     assert get_sizing_duration(args, FakeBackend(assigns_work=assigns_work)) == duration
 
@@ -547,9 +547,7 @@ def test_a_target_duration_cut_short_by_the_assignment_lifetime_is_warned_about(
 
     controller = Mock(spec=BatchController, expected_duration=Mock(return_value=None))
 
-    warn_if_assignments_may_expire(
-        FakeBackend(assigns_work=assigns_work), Arguments().parse_args(arguments), controller
-    )
+    warn_if_assignments_may_expire(FakeBackend(assigns_work=assigns_work), parse_arguments(arguments), controller)
 
     assert warning.called == warned
 
@@ -567,7 +565,7 @@ def test_a_batch_size_expected_to_outlast_its_assignments_is_warned_about(
     controller = Mock(spec=BatchController, expected_duration=Mock(return_value=expected))
 
     warn_if_assignments_may_expire(
-        FakeBackend(assigns_work=assigns_work), Arguments().parse_args(["--batch_size", "5"]), controller
+        FakeBackend(assigns_work=assigns_work), parse_arguments(["--batch_size", "5"]), controller
     )
 
     assert warning.called == warned
@@ -579,9 +577,7 @@ def test_a_batch_size_is_not_warned_about_without_new_work(monkeypatch: pytest.M
     monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
     controller = Mock(spec=BatchController, expected_duration=Mock(return_value=7200.0))
 
-    warn_if_assignments_may_expire(
-        FakeBackend(), Arguments().parse_args(["--batch_size", "5", "--no_new_work"]), controller
-    )
+    warn_if_assignments_may_expire(FakeBackend(), parse_arguments(["--batch_size", "5", "--no_new_work"]), controller)
 
     assert not warning.called
 
