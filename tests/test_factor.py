@@ -29,7 +29,7 @@ from factortool.number import (
     factor_yafu_direct,
 )
 from factortool.progress import CompositeProgress
-from factortool.stats import ECMCutoffs, FactoringStats
+from factortool.stats import ECMCutoffs, FactoringStats, ProbabilityStats
 from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuError, run_tool
 
 from .helpers import NO_STATS_PATH, fake_time, make_config, make_number
@@ -352,6 +352,15 @@ def failing_tools(tmp_path: Path, stats: FactoringStats) -> dict[str, tuple[Call
 TOOLS = ["ecm", "rho", "siqs", "yafu_direct", "nfs_cado"]
 
 
+def run_count(method_stats: ProbabilityStats | None) -> int:
+    """Count the runs averaged in probabilistic method statistics.
+
+    Returns:
+        int: The number of runs, or zero if there are none.
+    """
+    return method_stats.run_count if method_stats is not None else 0
+
+
 def recorded_runs(stats: FactoringStats) -> int:
     """Count the runs recorded in the statistics for a 90-digit composite.
 
@@ -360,8 +369,8 @@ def recorded_runs(stats: FactoringStats) -> int:
     """
     return (
         sum(stats.get_final_stats(method, 90, 1)[0] for method in ("siqs", "nfs_yafu", "nfs_cado"))
-        + sum(stats.get_probability_stats(90, method, 1)[0] for method in ("rho", "pm1", "yafu"))
-        + stats.get_ecm_stats(90, 2, 1)[0]
+        + sum(run_count(stats.get_probability_stats(90, method, 1)) for method in ("rho", "pm1", "yafu"))
+        + run_count(stats.get_ecm_stats(90, 2, 1))
     )
 
 

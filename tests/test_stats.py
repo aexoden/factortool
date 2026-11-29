@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 import pytest
 
 from factortool.constants import ECM_MIN_LEVEL
-from factortool.stats import ECMCutoffs, FactoringStats
+from factortool.stats import ECMCutoffs, FactoringStats, ProbabilityStats
 
 THREADS = 8
 UPDATES = 100
@@ -74,6 +74,15 @@ def run_threads(workers: Sequence[Callable[[], None]], background: Sequence[Call
         sys.setswitchinterval(interval)
 
     assert errors == []
+
+
+def run_count(method_stats: ProbabilityStats | None) -> int:
+    """Count the runs averaged in probabilistic method statistics.
+
+    Returns:
+        int: The number of runs, or zero if there are none.
+    """
+    return method_stats.run_count if method_stats is not None else 0
 
 
 def make_ecm_stats(
@@ -282,12 +291,13 @@ def test_reads_and_explicit_saves_are_safe_alongside_updates(tmp_path: Path) -> 
         previous = (0, 0, 0)
 
         while previous != (total, total, total):
-            rho_count, rho_time, rho_p_factor = stats.get_probability_stats(DIGITS, "rho", 1)
+            rho = stats.get_probability_stats(DIGITS, "rho", 1)
             final_count, final_time = stats.get_final_stats("siqs", DIGITS, 1)
-            ecm_count, ecm_time, ecm_p_factor = stats.get_ecm_stats(DIGITS, ECM_LEVEL, 1)
-            counts = (rho_count, final_count, ecm_count)
+            ecm = stats.get_ecm_stats(DIGITS, ECM_LEVEL, 1)
+            counts = (run_count(rho), final_count, run_count(ecm))
 
-            assert {rho_time, rho_p_factor, final_time, ecm_time, ecm_p_factor} <= {None, 1.0}
+            assert final_time in {None, 1.0}
+            assert all(x is None or (x.average_time, x.p_factor) == (1.0, 1.0) for x in (rho, ecm))
             assert all(count >= earlier for count, earlier in zip(counts, previous, strict=True))
             previous = counts
 

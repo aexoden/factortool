@@ -91,7 +91,7 @@ def _print_ecm_table(
 
         previous_level = ecm_level
 
-        ecm_count, ecm_time, ecm_p_factor = stats.get_ecm_stats(digits, ecm_level, threads)
+        ecm = stats.get_ecm_stats(digits, ecm_level, threads)
         _, ecm_average_time = stats.get_ecm_average_time(digits, ecm_level, threads, final_methods)
         _, average_time = stats.get_average_time(digits, ecm_level, threads, final_methods)
 
@@ -107,10 +107,10 @@ def _print_ecm_table(
 
         if ecm_level == 0:
             ecm_str = f"{'none':>4}  {'-':>8}  {'-':>8}  {'-':>8}"
-        elif ecm_p_factor is None:
-            ecm_str = f"{ecm_level:4}  {ecm_count:8}  {'-':>8}  {'-':>8}"
+        elif ecm is None:
+            ecm_str = f"{ecm_level:4}  {0:8}  {'-':>8}  {'-':>8}"
         else:
-            ecm_str = f"{ecm_level:4}  {ecm_count:8}  {_format_time(ecm_time)}  {ecm_p_factor * 100:7.3f}%"
+            ecm_str = f"{ecm_level:4}  {ecm.run_count:8}  {_format_time(ecm.average_time)}  {ecm.p_factor * 100:7.3f}%"
 
         print(f"  {ecm_str}  {_format_time(ecm_average_time)}  {_format_time(average_time)}{marker_str}")
 
@@ -140,36 +140,14 @@ def main() -> None:  # ruff:ignore[complex-structure, too-many-branches, too-man
         logger.error("{}", e)
         sys.exit(ExitStatus.INVALID_INPUT)
 
-    tf_count, tf_time, tf_p_factor = stats.get_probability_stats(args.digits, "tf", 1)
-
-    if tf_count == 0:
-        print(f"No trial factoring data present for {args.digits} digits.")
-    else:
-        assert tf_p_factor is not None  # ruff:ignore[assert]
-        print(
-            f"Average time for {tf_count} trial factoring runs with a"
-            f" {tf_p_factor * 100:0.3f}% success rate is {tf_time:0.3f}s"
-        )
-
-    rho_count, rho_time, rho_p_factor = stats.get_probability_stats(args.digits, "rho", 1)
-
-    if rho_count == 0:
-        print(f"No rho data present for {args.digits} digits.")
-    else:
-        assert rho_p_factor is not None  # ruff:ignore[assert]
-        print(
-            f"Average time for {rho_count} rho runs with a {rho_p_factor * 100:0.3f}% success rate is {rho_time:0.3f}s"
-        )
-
-    pm1_count, pm1_time, pm1_p_factor = stats.get_probability_stats(args.digits, "pm1", 1)
-
-    if pm1_count == 0:
-        print(f"No P-1 data present for {args.digits} digits.")
-    else:
-        assert pm1_p_factor is not None  # ruff:ignore[assert]
-        print(
-            f"Average time for {pm1_count} P-1 runs with a {pm1_p_factor * 100:0.3f}% success rate is {pm1_time:0.3f}s"
-        )
+    for method, method_name in (("tf", "trial factoring"), ("rho", "rho"), ("pm1", "P-1")):
+        if (method_stats := stats.get_probability_stats(args.digits, method, 1)) is None:
+            print(f"No {method_name} data present for {args.digits} digits.")
+        else:
+            print(
+                f"Average time for {method_stats.run_count} {method_name} runs with a"
+                f" {method_stats.p_factor * 100:0.3f}% success rate is {method_stats.average_time:0.3f}s"
+            )
 
     print()
 

@@ -82,6 +82,35 @@ class ECMCutoffs(NamedTuple):
     target: int
 
 
+class ProbabilityStats(NamedTuple):
+    """Averages over the recorded runs of a probabilistic factoring method (TF, rho, P-1 or an ECM level)."""
+
+    # Number of runs, which is always at least one.
+    run_count: int
+
+    # Average time per run, in seconds.
+    average_time: float
+
+    # Fraction of runs that found a factor.
+    p_factor: float
+
+    @classmethod
+    def from_runs(cls, run_data: ProbabilityRunData | None) -> ProbabilityStats | None:
+        """Average the recorded runs.
+
+        Returns:
+            ProbabilityStats | None: The averages, or None if there are no runs.
+        """
+        if run_data is None or run_data.run_count == 0:
+            return None
+
+        return cls(
+            run_data.run_count,
+            run_data.total_time / run_data.run_count,
+            run_data.success_count / run_data.run_count,
+        )
+
+
 class FactoringData(BaseModel):
     """All factoring statistics data."""
 
@@ -331,60 +360,28 @@ class FactoringStats:
 
             return (0, None)
 
-    def get_probability_stats(self, digits: int, method: str, threads: int) -> tuple[int, float | None, float | None]:
+    def get_probability_stats(self, digits: int, method: str, threads: int) -> ProbabilityStats | None:
         """Get probabilistic factorization statistics.
 
         Returns:
-            A tuple containing the number of runs, the average time per run, and the success probability,
-            or None values if no data is available.
+            ProbabilityStats | None: The averages over the recorded runs, or None if there are none.
         """
         with self._lock:
-            data = self._probability_data(method)
+            digit_data = self._probability_data(method).get(digits)
 
-            if digits not in data:
-                return (0, None, None)
+            return ProbabilityStats.from_runs(digit_data.thread_data.get(threads) if digit_data is not None else None)
 
-            if threads not in data[digits].thread_data:
-                return (0, None, None)
-
-            run_data = data[digits].thread_data[threads]
-
-            if run_data.run_count > 0:
-                return (
-                    run_data.run_count,
-                    run_data.total_time / run_data.run_count,
-                    run_data.success_count / run_data.run_count,
-                )
-
-            return (0, None, None)
-
-    def get_ecm_stats(self, digits: int, ecm_level: int, threads: int) -> tuple[int, float | None, float | None]:
+    def get_ecm_stats(self, digits: int, ecm_level: int, threads: int) -> ProbabilityStats | None:
         """Get ECM factorization statistics.
 
         Returns:
-            A tuple containing the number of ECM runs, the average time per run, and the success probability,
-            or None values if no data is available.
+            ProbabilityStats | None: The averages over the recorded runs at the level, or None if there are none.
         """
         with self._lock:
-            if digits not in self._data.ecm:
-                return (0, None, None)
+            digit_data = self._data.ecm.get(digits)
+            level_data = digit_data.level_data.get(ecm_level) if digit_data is not None else None
 
-            if ecm_level not in self._data.ecm[digits].level_data:
-                return (0, None, None)
-
-            if threads not in self._data.ecm[digits].level_data[ecm_level].thread_data:
-                return (0, None, None)
-
-            run_data = self._data.ecm[digits].level_data[ecm_level].thread_data[threads]
-
-            if run_data.run_count > 0:
-                return (
-                    run_data.run_count,
-                    run_data.total_time / run_data.run_count,
-                    run_data.success_count / run_data.run_count,
-                )
-
-            return (0, None, None)
+            return ProbabilityStats.from_runs(level_data.thread_data.get(threads) if level_data is not None else None)
 
     def get_ecm_levels(self, digits: int, threads: int) -> list[int]:
         """Get the ECM levels with data for the given digit count, which need not be consecutive.
@@ -418,39 +415,22 @@ class FactoringStats:
         if maximum_ecm_level >= ECM_MIN_LEVEL and self.get_ecm_levels(digits, threads)[:1] != [ECM_MIN_LEVEL]:
             return (0, None)
 
-        tf_count, tf_time, tf_p_factor = self.get_probability_stats(digits, "tf", 1)
+        tf = self.get_probability_stats(digits, "tf", 1)
+        rho = self.get_probability_stats(digits, "rho", 1)
+        pm1 = self.get_probability_stats(digits, "pm1", 1)
 
-        if tf_count == 0:
+        if tf is None or rho is None or pm1 is None:
             return (0, None)
-
-        assert tf_time is not None  # ruff:ignore[assert]
-        assert tf_p_factor is not None  # ruff:ignore[assert]
-
-        rho_count, rho_time, rho_p_factor = self.get_probability_stats(digits, "rho", 1)
-
-        if rho_count == 0:
-            return (0, None)
-
-        assert rho_time is not None  # ruff:ignore[assert]
-        assert rho_p_factor is not None  # ruff:ignore[assert]
-
-        pm1_count, pm1_time, pm1_p_factor = self.get_probability_stats(digits, "pm1", 1)
-
-        if pm1_count == 0:
-            return (0, None)
-
-        assert pm1_time is not None  # ruff:ignore[assert]
-        assert pm1_p_factor is not None  # ruff:ignore[assert]
 
         ecm_count, ecm_final_time = self.get_ecm_average_time(digits, maximum_ecm_level, threads, methods)
 
         if ecm_final_time is None:
             return (0, None)
 
-        total_time = tf_time
-        total_time += rho_time * (1 - tf_p_factor)
-        total_time += pm1_time * (1 - tf_p_factor) * (1 - rho_p_factor)
-        total_time += ecm_final_time * (1 - tf_p_factor) * (1 - rho_p_factor) * (1 - pm1_p_factor)
+        total_time = tf.average_time
+        total_time += rho.average_time * (1 - tf.p_factor)
+        total_time += pm1.average_time * (1 - tf.p_factor) * (1 - rho.p_factor)
+        total_time += ecm_final_time * (1 - tf.p_factor) * (1 - rho.p_factor) * (1 - pm1.p_factor)
 
         return (ecm_count, total_time)
 
@@ -513,10 +493,8 @@ class FactoringStats:
                 digits, threads, final_time, first_ecm_level, ecm_level
             )
 
-            if ecm_count == 0:
+            if average_time is None:
                 break
-
-            assert average_time is not None  # ruff:ignore[assert]
 
             if average_time < best_maximum_ecm_level_time:
                 best_maximum_ecm_level = ecm_level
@@ -531,9 +509,9 @@ class FactoringStats:
         # final method can never be worthwhile, no matter how often it finds a factor, so there's no point collecting
         # more data. We do apply a fudge factor in case of measurement inaccuracy.
         for ecm_level in range(ECM_MIN_LEVEL, maximum_ecm_level + 1):
-            test_ecm_time = self.get_ecm_stats(digits, ecm_level, threads)[1]
+            test_ecm = self.get_ecm_stats(digits, ecm_level, threads)
 
-            if test_ecm_time is not None and final_time * 1.25 < test_ecm_time:
+            if test_ecm is not None and final_time * 1.25 < test_ecm.average_time:
                 maximum_ecm_level = ecm_level - 1
                 break
 
@@ -559,15 +537,13 @@ class FactoringStats:
     def _get_average_time_internal(
         self, digits: int, threads: int, final_time: float, next_ecm_level: int, maximum_ecm_level: int
     ) -> tuple[int, float | None]:
-        ecm_count, ecm_time, ecm_p_factor = self.get_ecm_stats(digits, next_ecm_level, threads)
+        ecm = self.get_ecm_stats(digits, next_ecm_level, threads)
 
         # If there is no ECM data at this level, we're stuck.
-        if ecm_count == 0:
+        if ecm is None:
             return (0, None)
 
-        # It is a bug for any of the following to be violated, and it helps the static type checker.
-        assert ecm_time is not None  # ruff:ignore[assert]
-        assert ecm_p_factor is not None  # ruff:ignore[assert]
+        ecm_count, ecm_time, ecm_p_factor = ecm
 
         # Adjust the probability of finding a factor by applying an exponentially decaying weighted average. This
         # minimizes the impact of only having a few samples.
