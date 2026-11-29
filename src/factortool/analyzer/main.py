@@ -45,7 +45,7 @@ COMMAND = click.Command(
     help="Utility for analyzing statistics gathered by factortool.",
     context_settings=CONTEXT_SETTINGS,
     params=[
-        click.Option(["--digits"], type=int, required=True, help="Digits to analyze"),
+        click.Option(["--digits"], type=click.IntRange(min=1), required=True, help="Digits to analyze"),
         *config_options("Analyze statistics gathered with this many threads (overrides max_threads in config)"),
     ],
 )
@@ -199,10 +199,6 @@ def main() -> None:
     args = parse_arguments()
 
     setup_logger(args.log_level)
-
-    if args.digits < 1:
-        logger.error("--digits ({}) must be at least 1", args.digits)
-        sys.exit(ExitStatus.INVALID_INPUT)
 
     config = load_config(args.config_path, log_level=args.log_level, max_threads=args.max_threads)
 

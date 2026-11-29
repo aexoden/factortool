@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 
 from dataclasses import dataclass
@@ -55,8 +56,24 @@ def config_options(max_threads_help: str) -> list[click.Parameter]:
             metavar=f"[{'|'.join(get_args(LogLevel))}]",
             help="Minimum level of log messages to show (overrides log_level in config)",
         ),
-        click.Option(["--max-threads"], type=int, help=max_threads_help),
+        click.Option(["--max-threads"], type=click.IntRange(min=1), help=max_threads_help),
     ]
+
+
+def require_finite(context: click.Context, param: click.Parameter, value: float | None) -> float | None:
+    """Reject an infinite or NaN value of a floating-point option, which its range does not exclude.
+
+    Returns:
+        float | None: The value, unchanged.
+
+    Raises:
+        click.BadParameter: If the value is not finite.
+    """
+    if value is not None and not math.isfinite(value):
+        msg = f"{value} is not a finite number."
+        raise click.BadParameter(msg, ctx=context, param=param)
+
+    return value
 
 
 def parse_command[T](command: click.Command, arguments: Callable[..., T], args: Sequence[str] | None = None) -> T:

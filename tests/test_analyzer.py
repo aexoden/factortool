@@ -86,7 +86,7 @@ def add_ecm_runs(stats: FactoringStats, level: int, runs: int = 1024, threads: i
 
 @pytest.mark.parametrize("digits", ["0", "-5", "many"])
 def test_an_unusable_digit_count_is_rejected(monkeypatch: pytest.MonkeyPatch, digits: str) -> None:
-    """Test that a digit count no number could have is refused, with the status of a configuration error."""
+    """Test that a digit count no number could have is refused as invalid input."""
     monkeypatch.setattr(sys, "argv", ["analyzer", "--digits", digits])
     monkeypatch.setattr("factortool.analyzer.main.setup_logger", Mock(), raising=True)
 
@@ -193,7 +193,7 @@ def test_the_thread_count_option_selects_the_statistics_analyzed(
 def test_an_unusable_thread_count_is_rejected(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, max_threads: str
 ) -> None:
-    """Test that a thread count the configuration rejects is refused before the statistics are opened."""
+    """Test that a thread count no run could use is refused before the statistics are opened."""
     config = {"backend": "factordb", "max_threads": 1, "state_path": str(tmp_path), "yafu_path": "yafu"}
     config_path = tmp_path / "config.json"
     _ = config_path.write_text(json.dumps(config), encoding="utf-8")

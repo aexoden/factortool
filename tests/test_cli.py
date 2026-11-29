@@ -278,6 +278,7 @@ def test_mersenne_ca_rejects_unbounded_or_skipping_requests(arguments: list[str]
     [
         ["--min-digits", "0"],
         ["--min-digits", "-3"],
+        ["--max-digits", "-1"],
         ["--batch-size", "-1"],
         ["--skip-count", "-1"],
         ["--target-duration", "0"],
@@ -288,13 +289,34 @@ def test_mersenne_ca_rejects_unbounded_or_skipping_requests(arguments: list[str]
         ["--time-limit", "nan"],
         ["--hard-time-limit", "-1"],
         ["--hard-time-limit", "inf"],
-        ["--max-digits", "-1"],
-        ["--min-digits", "60", "--max-digits", "50"],
+        ["--max-threads", "0"],
     ],
 )
-def test_out_of_range_arguments_are_rejected(arguments: list[str]) -> None:
-    """Test that arguments no run could honor are refused up front."""
-    args = parse_arguments(arguments)
+def test_out_of_range_arguments_are_rejected(capsys: pytest.CaptureFixture[str], arguments: list[str]) -> None:
+    """Test that arguments no run could honor are refused by the parser, naming the option."""
+    with pytest.raises(SystemExit) as error:
+        _ = parse_arguments(arguments)
+
+    assert error.value.code == ExitStatus.INVALID_INPUT
+    assert f"Invalid value for '{arguments[0]}'" in capsys.readouterr().err
+
+
+def test_the_help_shows_the_range_of_each_option(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that the help gives the values each ranged option accepts."""
+    with pytest.raises(SystemExit) as raised:
+        _ = parse_arguments(["--help"])
+
+    assert raised.value.code == ExitStatus.SUCCESS
+
+    out = capsys.readouterr().out
+
+    assert "x>=1" in out
+    assert "x>0" in out
+
+
+def test_a_maximum_size_below_the_minimum_is_rejected() -> None:
+    """Test that a digit range no number could fall within is refused up front."""
+    args = parse_arguments(["--min-digits", "60", "--max-digits", "50"])
 
     with pytest.raises(SystemExit) as error:
         validate_arguments(args, "factordb")
@@ -394,15 +416,15 @@ def test_the_options_override_the_configuration(
     assert (config.backend, config.factoring_mode, config.max_threads) == expected
 
 
-@pytest.mark.parametrize("argv", [["--max-threads", "0"], ["--backend", "mersenne_ca", "--max-digits", "80"]])
 def test_an_invalid_override_ends_the_run_as_a_configuration_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Test that an override the configuration rejects ends the run before the backend is started."""
     write_config(tmp_path)
     create_backend = Mock()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(sys, "argv", ["factortool", *argv])
+    # mersenne.ca also needs gimps_login, which the configuration doesn't set.
+    monkeypatch.setattr(sys, "argv", ["factortool", "--backend", "mersenne_ca", "--max-digits", "80"])
     monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.create_backend", create_backend)
 
@@ -1078,12 +1100,13 @@ def test_an_invalid_statistics_file_ends_the_run_as_a_configuration_error(
     close.assert_not_called()
 
 
+@pytest.mark.parametrize("argv", [["--version"], ["--min-digits", "0", "--version"]], ids=["alone", "with-invalid"])
 def test_the_version_option_prints_the_version_and_exits(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
 ) -> None:
-    """Test that the version option reports the version without reading the configuration."""
+    """Test that the version option reports the version without reading the configuration, whatever else is given."""
     load_config = Mock()
-    monkeypatch.setattr(sys, "argv", ["factortool", "--version"])
+    monkeypatch.setattr(sys, "argv", ["factortool", *argv])
     monkeypatch.setattr("factortool.cli.main.load_config", load_config, raising=True)
 
     with pytest.raises(SystemExit) as raised:

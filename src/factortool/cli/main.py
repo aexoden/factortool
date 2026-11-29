@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import math
 import sys
 import time
 
@@ -24,7 +23,7 @@ import click
 from loguru import logger
 
 from factortool.__about__ import __version__
-from factortool.arguments import CONTEXT_SETTINGS, ConfigArguments, config_options, parse_command
+from factortool.arguments import CONTEXT_SETTINGS, ConfigArguments, config_options, parse_command, require_finite
 from factortool.backends.base import Backend, FetchCriteria
 from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
@@ -85,42 +84,45 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
             ),
             click.Option(
                 ["--min-digits"],
-                type=int,
+                type=click.IntRange(min=1),
                 default=1,
                 help="Minimum number of digits fetched composite numbers should have",
             ),
             click.Option(
                 ["--max-digits"],
-                type=int,
+                type=click.IntRange(min=0),
                 default=0,
                 help="Maximum number of digits fetched composite numbers should have (required by mersenne.ca)",
             ),
             click.Option(
                 ["--batch-size"],
-                type=int,
+                type=click.IntRange(min=0),
                 default=0,
                 help="Number of composite numbers to work on at a time (0 for automatic)",
             ),
             click.Option(
                 ["--target-duration"],
-                type=float,
+                type=click.FloatRange(min=0, min_open=True),
+                callback=require_finite,
                 default=600.0,
                 help="Target duration in seconds for each batch (only used when --batch-size is 0)",
             ),
             click.Option(
                 ["--time-limit"],
-                type=float,
+                type=click.FloatRange(min=0),
+                callback=require_finite,
                 help="Seconds after which no new factorizations are started (0 for no limit)",
             ),
             click.Option(
                 ["--hard-time-limit"],
-                type=float,
+                type=click.FloatRange(min=0),
+                callback=require_finite,
                 default=0.0,
                 help="Seconds after which running factorizations are abandoned (0 for no limit)",
             ),
             click.Option(
                 ["--skip-count"],
-                type=int,
+                type=click.IntRange(min=0),
                 default=0,
                 help="Skip this many numbers when fetching from FactorDB (to hopefully avoid conflict)",
             ),
@@ -173,41 +175,14 @@ class Session:
     cleanup: Cleanup = field(default_factory=Cleanup)
 
 
-def validate_argument_ranges(args: Arguments) -> None:
-    """Reject arguments that are out of range."""
-    if args.min_digits < 1:
-        logger.error("--min-digits ({}) must be at least 1", args.min_digits)
-        sys.exit(ExitStatus.INVALID_INPUT)
+def validate_arguments(args: Arguments, backend_name: str) -> None:
+    """Reject combinations of arguments that conflict, or that the selected backend cannot honor.
 
-    if args.max_digits < 0:
-        logger.error("--max-digits ({}) cannot be negative", args.max_digits)
-        sys.exit(ExitStatus.INVALID_INPUT)
-
+    Each argument's own range is checked by the parser.
+    """
     if 0 < args.max_digits < args.min_digits:
         logger.error("--max-digits ({}) is below --min-digits ({})", args.max_digits, args.min_digits)
         sys.exit(ExitStatus.INVALID_INPUT)
-
-    if args.batch_size < 0:
-        logger.error("--batch-size ({}) cannot be negative", args.batch_size)
-        sys.exit(ExitStatus.INVALID_INPUT)
-
-    if not (math.isfinite(args.target_duration) and args.target_duration > 0):
-        logger.error("--target-duration ({}) must be a positive number of seconds", args.target_duration)
-        sys.exit(ExitStatus.INVALID_INPUT)
-
-    for option, limit in (("--time-limit", args.time_limit), ("--hard-time-limit", args.hard_time_limit)):
-        if limit is not None and not (math.isfinite(limit) and limit >= 0):
-            logger.error("{} ({}) must be a number of seconds, or 0 for no limit", option, limit)
-            sys.exit(ExitStatus.INVALID_INPUT)
-
-    if args.skip_count < 0:
-        logger.error("--skip-count ({}) cannot be negative", args.skip_count)
-        sys.exit(ExitStatus.INVALID_INPUT)
-
-
-def validate_arguments(args: Arguments, backend_name: str) -> None:
-    """Reject arguments that are out of range and combinations the selected backend cannot honor."""
-    validate_argument_ranges(args)
 
     if backend_name == "mersenne_ca":
         if args.max_digits <= 0:
