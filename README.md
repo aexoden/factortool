@@ -59,7 +59,10 @@ You may then run the program. It accepts the following options:
 - `--max_digits`: The maximum number of digits fetched composite numbers should
   have. Required by the mersenne.ca backend.
 - `--batch_size`: The number of composite numbers to fetch. A value of 0
-  (default) attempts to use an automatic batch size to meet a target time.
+  (default) attempts to use an automatic batch size to meet a target time. With
+  a nonzero value on `mersenne_ca`, a warning is given if the rate measured for
+  the same selection suggests the batch will take longer than the assignment
+  lifetime.
 - `--target_duration`: The number of seconds to target when using an automatic
   batch size. Must be positive. The default is 600 seconds (ten minutes). On
   `mersenne_ca`, a batch is sized for at most half the assignment lifetime

@@ -298,10 +298,27 @@ def get_sizing_duration(args: Arguments, backend: Backend) -> float:
     return min(args.target_duration, backend.assignment_lifetime / TIME_LIMIT_FACTOR)
 
 
-def warn_if_assignments_may_expire(backend: Backend, args: Arguments) -> None:
-    """Warn if the target duration is cut short so that a batch finishes before its assignments expire."""
+def warn_if_assignments_may_expire(backend: Backend, args: Arguments, batch_controller: BatchController) -> None:
+    """Warn if a batch is sized to avoid outlasting its assignments, or if a batch of a given size may outlast them.
+
+    A batch of a given size is only warned about once its selection has a measured throughput.
+    """
     # Without new work, nothing is sized or fetched, and only the retained assignments are worked.
-    if args.batch_size > 0 or args.no_new_work:
+    if not backend.assigns_work or args.no_new_work:
+        return
+
+    if args.batch_size > 0:
+        expected = batch_controller.expected_duration(args.batch_size)
+
+        if expected is not None and expected > backend.assignment_lifetime:
+            logger.warning(
+                "A batch of {} is expected to take {:.0f}s, so assignments may expire before they are completed "
+                "(they last {:.0f}s)",
+                format_count(args.batch_size, "number"),
+                expected,
+                backend.assignment_lifetime,
+            )
+
         return
 
     if (duration := get_sizing_duration(args, backend)) < args.target_duration:
@@ -359,7 +376,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
     if args.no_new_work:
         logger.info("As requested, not fetching new work")
 
-    warn_if_assignments_may_expire(backend, args)
+    warn_if_assignments_may_expire(backend, args, batch_controller)
 
     try:
         numbers = acquire_numbers(

@@ -5,9 +5,6 @@ dropped as findings change the priorities.
 
 ## Independent Improvements
 
-- Account for mersenne.ca assignment expiry when sizing batches. Consider
-  warning when the target duration risks taking more work than can be completed
-  within the assignment window.
 - Fill remaining test coverage gaps and reduce lint suppressions where practical.
 - Review potentially unnecessary settings, including `max_siqs_digits`.
   Removed settings should produce an error explaining what to use instead.

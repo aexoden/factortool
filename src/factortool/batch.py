@@ -116,6 +116,16 @@ class BatchController:
 
         return max(1, min(expected, BATCH_MAX_GROWTH * measurement.largest_batch))
 
+    def expected_duration(self, batch_size: int) -> float | None:
+        """Estimate how long a batch of the given size takes at the measured throughput.
+
+        Returns:
+            float | None: The expected duration in seconds, or None if no throughput has been measured.
+        """
+        items_per_second = self._measurement.items_per_second
+
+        return batch_size / items_per_second if items_per_second > 0 else None
+
     def record_batch(self, batch_size: int, duration: float) -> None:
         """Record the processing of a batch.
 

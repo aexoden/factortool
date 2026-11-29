@@ -24,7 +24,7 @@ import pytest
 from loguru import logger
 
 from factortool.backends.base import FetchCriteria
-from factortool.batch import BatchKey, BatchMeasurement, BatchState
+from factortool.batch import BatchController, BatchKey, BatchMeasurement, BatchState
 from factortool.cli.main import (
     Arguments,
     Cleanup,
@@ -530,9 +530,45 @@ def test_a_target_duration_cut_short_by_the_assignment_lifetime_is_warned_about(
     warning = Mock()
     monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
 
-    warn_if_assignments_may_expire(FakeBackend(assigns_work=assigns_work), Arguments().parse_args(arguments))
+    controller = Mock(spec=BatchController, expected_duration=Mock(return_value=None))
+
+    warn_if_assignments_may_expire(
+        FakeBackend(assigns_work=assigns_work), Arguments().parse_args(arguments), controller
+    )
 
     assert warning.called == warned
+
+
+@pytest.mark.parametrize(
+    ("expected", "assigns_work", "warned"),
+    [(3601.0, True, True), (3600.0, True, False), (None, True, False), (3601.0, False, False)],
+)
+def test_a_batch_size_expected_to_outlast_its_assignments_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, expected: float | None, *, assigns_work: bool, warned: bool
+) -> None:
+    """Test that a given batch size is warned about only if its measured duration exceeds the assignment lifetime."""
+    warning = Mock()
+    monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
+    controller = Mock(spec=BatchController, expected_duration=Mock(return_value=expected))
+
+    warn_if_assignments_may_expire(
+        FakeBackend(assigns_work=assigns_work), Arguments().parse_args(["--batch_size", "5"]), controller
+    )
+
+    assert warning.called == warned
+
+
+def test_a_batch_size_is_not_warned_about_without_new_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a batch size is not warned about when nothing is fetched, as it then sets no batch's size."""
+    warning = Mock()
+    monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
+    controller = Mock(spec=BatchController, expected_duration=Mock(return_value=7200.0))
+
+    warn_if_assignments_may_expire(
+        FakeBackend(), Arguments().parse_args(["--batch_size", "5", "--no_new_work"]), controller
+    )
+
+    assert not warning.called
 
 
 def test_an_automatic_batch_of_assigned_work_is_fetched_for_the_capped_duration(

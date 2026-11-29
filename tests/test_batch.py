@@ -177,3 +177,17 @@ def test_a_slow_first_number_lets_the_batch_double_while_batches_stay_short(tmp_
         controller.record_batch(controller.batch_size, controller.batch_size * 1.0)
 
     assert sizes == [2, 4, 8, 16]
+
+
+def test_the_expected_duration_follows_the_measured_throughput(tmp_path: Path) -> None:
+    """Test that a batch is expected to take its size divided by the measured throughput."""
+    save_throughput(tmp_path / "batch_state.json", KEY.model_dump())
+
+    controller = BatchController(TARGET_DURATION, KEY, tmp_path / "batch_state.json")
+
+    assert controller.expected_duration(50) == pytest.approx(50 / ITEMS_PER_SECOND)
+
+
+def test_no_duration_is_expected_without_a_measured_throughput(tmp_path: Path) -> None:
+    """Test that a selection with no measured throughput gives no expected duration."""
+    assert BatchController(TARGET_DURATION, KEY, tmp_path / "batch_state.json").expected_duration(50) is None
