@@ -392,7 +392,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
     if not numbers:
         logger.warning("No numbers to factor")
-        return ExitStatus.INTERRUPTED if session.interrupts.interrupted else ExitStatus.SUCCESS
+        return ExitStatus.SUCCESS
 
     status = EngineStatus.SUCCESS
     tool_failed = False
