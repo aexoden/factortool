@@ -18,8 +18,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   that a later run can resume them, without repeating the work already done on
   their remaining composites in `standard` mode. An assignment is worked until
   it expires, an hour after it was fetched, when any tool still running on it is
-  abandoned. `--no_new_work` works only the retained assignments without
-  fetching more.
+  abandoned. An automatically sized batch is sized for at most half that hour,
+  so that it finishes before its assignments expire. `--no_new_work` works only
+  the retained assignments without fetching more.
 - YAFU's built-in NFS as a final factoring method, enabled with `use_nfs_yafu`.
 - `--max_digits` limits the size of fetched composites, and `--max_threads`,
   `--backend`, `--factoring_mode` and `--log_level` override the corresponding

@@ -24,10 +24,12 @@ import pytest
 from loguru import logger
 
 from factortool.backends.base import FetchCriteria
+from factortool.batch import BatchKey, BatchMeasurement, BatchState
 from factortool.cli.main import (
     Arguments,
     Cleanup,
     acquire_numbers,
+    get_sizing_duration,
     get_time_limits,
     main,
     report_summary,
@@ -499,23 +501,63 @@ def test_the_time_limits_follow_the_arguments_and_the_backend(
 
 
 @pytest.mark.parametrize(
-    ("arguments", "warned"),
+    ("target_duration", "assigns_work", "duration"),
+    [(1801.0, True, 1800.0), (1800.0, True, 1800.0), (600.0, True, 600.0), (7200.0, False, 7200.0)],
+)
+def test_a_batch_of_assigned_work_is_sized_to_finish_well_before_it_expires(
+    target_duration: float, duration: float, *, assigns_work: bool
+) -> None:
+    """Test that assigned work is sized for at most half its assignment lifetime, and other work for its target."""
+    args = Arguments().parse_args(["--target_duration", str(target_duration)])
+
+    assert get_sizing_duration(args, FakeBackend(assigns_work=assigns_work)) == duration
+
+
+@pytest.mark.parametrize(
+    ("arguments", "assigns_work", "warned"),
     [
-        (["--target_duration", "3601"], True),
-        (["--target_duration", "3600"], False),
-        (["--target_duration", "3601", "--batch_size", "3"], False),
+        (["--target_duration", "1801"], True, True),
+        (["--target_duration", "1800"], True, False),
+        (["--target_duration", "1801"], False, False),
+        (["--target_duration", "1801", "--batch_size", "3"], True, False),
+        (["--target_duration", "1801", "--no_new_work"], True, False),
     ],
 )
-def test_a_target_duration_that_outlasts_assignments_is_warned_about(
-    monkeypatch: pytest.MonkeyPatch, arguments: list[str], *, warned: bool
+def test_a_target_duration_cut_short_by_the_assignment_lifetime_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, arguments: list[str], *, assigns_work: bool, warned: bool
 ) -> None:
-    """Test that the expiry warning depends on the target duration, and is skipped for an explicit batch size."""
+    """Test that the warning is given only when the assignment lifetime shortens an automatically sized batch."""
     warning = Mock()
     monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
 
-    warn_if_assignments_may_expire(FakeBackend(), Arguments().parse_args(arguments))
+    warn_if_assignments_may_expire(FakeBackend(assigns_work=assigns_work), Arguments().parse_args(arguments))
 
     assert warning.called == warned
+
+
+def test_an_automatic_batch_of_assigned_work_is_fetched_for_the_capped_duration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that the batch fetched from a backend that assigns work is sized for the capped duration."""
+    write_config(tmp_path)
+    key = BatchKey(factoring_mode="standard", max_threads=1, min_digits=1)
+    measurement = BatchMeasurement(key=key, last_update=time.time(), numbers=1.0, seconds=1.0, largest_batch=10_000)
+    (tmp_path / "state").mkdir()
+    _ = (tmp_path / "state" / "batch_state.json").write_text(
+        BatchState(measurements=[measurement]).model_dump_json(), encoding="utf-8"
+    )
+    backend = FakeBackend()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool", "--target_duration", "3000"])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
+
+    main()
+
+    assert backend.requested == [1800]
 
 
 @pytest.mark.parametrize(

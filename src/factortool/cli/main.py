@@ -39,7 +39,8 @@ from factortool.util import ConfigArguments, format_count, format_number, remove
 if TYPE_CHECKING:
     from factortool.config import Config
 
-# How far past the target duration an automatically sized batch may run by default before no more work is started.
+# How far past the target duration an automatically sized batch may run by default before no more work is started. A
+# batch of assigned work is sized for at most the assignment lifetime divided by this, for the same margin.
 TIME_LIMIT_FACTOR = 2.0
 
 # Exit statuses that do not report an error, and so give way to a cleanup failure.
@@ -281,14 +282,35 @@ def get_time_limits(args: Arguments, backend: Backend) -> TimeLimits:
     return TimeLimits(soft=TIME_LIMIT_FACTOR * args.target_duration, hard=hard)
 
 
+def get_sizing_duration(args: Arguments, backend: Backend) -> float:
+    """Determine the duration an automatically sized batch is sized for.
+
+    A backend that assigns work caps it at the assignment lifetime divided by TIME_LIMIT_FACTOR, so a batch can overrun
+    its estimate by as much as an unassigned batch may overrun its target and still finish before its assignments
+    expire. Retained assignments resumed into the batch have less of their lifetime left, so they may still expire.
+
+    Returns:
+        float: The duration, in seconds, to size the batch for.
+    """
+    if not backend.assigns_work:
+        return args.target_duration
+
+    return min(args.target_duration, backend.assignment_lifetime / TIME_LIMIT_FACTOR)
+
+
 def warn_if_assignments_may_expire(backend: Backend, args: Arguments) -> None:
-    """Warn if a run may outlast the assignments it fetches."""
-    if args.batch_size > 0 or not backend.assigns_work:
+    """Warn if the target duration is cut short so that a batch finishes before its assignments expire."""
+    # Without new work, nothing is sized or fetched, and only the retained assignments are worked.
+    if args.batch_size > 0 or args.no_new_work:
         return
 
-    if args.target_duration > backend.assignment_lifetime:
+    if (duration := get_sizing_duration(args, backend)) < args.target_duration:
         logger.warning(
-            "With a target duration of {:.0f}s, assignments may expire before completion", args.target_duration
+            "Sizing the batch for {:.0f}s instead of the {:.0f}s target duration, so that it finishes well within the "
+            "{:.0f}s assignment lifetime",
+            duration,
+            args.target_duration,
+            backend.assignment_lifetime,
         )
 
 
@@ -321,7 +343,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
     max_digits = args.max_digits if args.max_digits > 0 else None
     batch_controller = BatchController(
-        args.target_duration,
+        get_sizing_duration(args, backend),
         BatchKey(
             backend=config.backend,
             factoring_mode=config.factoring_mode,

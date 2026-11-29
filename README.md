@@ -61,7 +61,12 @@ You may then run the program. It accepts the following options:
 - `--batch_size`: The number of composite numbers to fetch. A value of 0
   (default) attempts to use an automatic batch size to meet a target time.
 - `--target_duration`: The number of seconds to target when using an automatic
-  batch size. Must be positive. The default is 600 seconds (ten minutes).
+  batch size. Must be positive. The default is 600 seconds (ten minutes). On
+  `mersenne_ca`, a batch is sized for at most half the assignment lifetime
+  (about 30 minutes), with a warning if that is less than the target, so that
+  it finishes before its assignments expire even if it runs twice as long as
+  expected. Retained assignments resumed into a batch have less time left, and
+  may still expire.
 - `--time_limit`: The number of seconds after which no more factorizations are
   started. The run ends once the current one finishes. A value of 0 means no
   limit. By default, a `factordb` run with an automatic batch size is limited to
