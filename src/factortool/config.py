@@ -70,6 +70,11 @@ REMOVED_STATE_SETTINGS = {
     "stats_path": "stats.json",
 }
 
+# Settings for logging in to FactorDB's web site, before the switch to its JSON-RPC API.
+REMOVED_FACTORDB_SETTINGS = frozenset(
+    {"factordb_password", "factordb_response_path", "factordb_session_path", "factordb_username"}
+)
+
 # Settings that were renamed, with their new names.
 RENAMED_SETTINGS = {
     "factordb_cooldown_period": "factordb_request_interval",
@@ -159,24 +164,35 @@ class Config(BaseModel):
         """
         settings = _setting_names(data)
         removed = sorted(settings & REMOVED_STATE_SETTINGS.keys())
+        removed_factordb = sorted(settings & REMOVED_FACTORDB_SETTINGS)
         renamed = sorted(settings & RENAMED_SETTINGS.keys())
+        messages: list[str] = []
 
         if removed:
-            msg = (
+            messages.append(
                 f"no longer supported: {', '.join(removed)}. State files now have fixed names in the state_path "
                 f"directory ({', '.join(REMOVED_STATE_SETTINGS[key] for key in removed)}). Move the existing "
                 "files there and remove the old settings."
             )
-            raise ValueError(msg)
+
+        if removed_factordb:
+            messages.append(
+                f"no longer supported: {', '.join(removed_factordb)}. FactorDB is now reached through its API, "
+                "which needs no login, session or response files. Results are submitted as your account with "
+                "factordb_api_token, found on your FactorDB account page. Remove the old settings."
+            )
 
         if renamed:
-            msg = (
+            messages.append(
                 f"no longer supported: {', '.join(renamed)}. Use "
                 f"{', '.join(RENAMED_SETTINGS[key] for key in renamed)} instead, which "
                 f"{pluralize(len(renamed), 'is', 'are')} the minimum time in seconds between requests to the "
                 "service rather than the initial delay before a retry."
             )
-            raise ValueError(msg)
+
+        # Every kind of removed setting is reported at once, so that upgrading needs only one attempt.
+        if messages:
+            raise ValueError(" ".join(messages))
 
         return data
 

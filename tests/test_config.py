@@ -278,6 +278,28 @@ def test_read_config_rejects_the_removed_state_file_settings(tmp_path: Path) -> 
     assert "state_path" in message
 
 
+@pytest.mark.parametrize(
+    "setting", ["factordb_password", "factordb_response_path", "factordb_session_path", "factordb_username"]
+)
+def test_read_config_rejects_the_removed_factordb_login_settings(tmp_path: Path, setting: str) -> None:
+    """Test that a setting for logging in to FactorDB's web site is an error pointing to the API token."""
+    (message,) = read_invalid_config(write_config(tmp_path, {**REQUIRED_SETTINGS, setting: "old"}))
+
+    assert f"no longer supported: {setting}." in message
+    assert "factordb_api_token" in message
+
+
+def test_read_config_reports_every_kind_of_removed_setting_at_once(tmp_path: Path) -> None:
+    """Test that a configuration from an old version learns of all its removed settings in one attempt."""
+    settings = {**REQUIRED_SETTINGS, "factordb_cooldown_period": 1.0, "factordb_username": "x", "stats_path": "x"}
+
+    (message,) = read_invalid_config(write_config(tmp_path, settings))
+
+    assert "no longer supported: stats_path." in message
+    assert "no longer supported: factordb_username." in message
+    assert "no longer supported: factordb_cooldown_period." in message
+
+
 def test_read_config_rejects_the_renamed_cooldown_settings(tmp_path: Path) -> None:
     """Test that a cooldown setting is an error naming its replacement, as its meaning changed along with its name."""
     settings = {**REQUIRED_SETTINGS, "factordb_cooldown_period": 1.0}
