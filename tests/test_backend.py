@@ -413,6 +413,23 @@ def test_base_fetch_abandons_the_wait_on_an_interrupt(config: Config, wait: Mock
     assert wait.call_count == 1
 
 
+def test_base_fetch_is_abandoned_when_the_request_is_interrupted(config: Config, wait: Mock) -> None:
+    """Test that an interrupt during a fetch request abandons the fetch without retrying it."""
+    backend = make_fake_backend(config, [Interrupted(), "15\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        assert backend.fetch(FetchCriteria(count=3, min_digits=2)) == set()
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert backend.requested == [3]
+    assert messages == ["Abandoning fetch from Fake due to an interrupt\n"]
+    wait.assert_not_called()
+
+
 def test_base_close_flushes_submissions(config: Config, sleep: Mock) -> None:
     """Test that closing submits every queued number with factors and counts the accepted factorizations."""
     backend = make_fake_backend(config)
@@ -429,6 +446,20 @@ def test_base_close_flushes_submissions(config: Config, sleep: Mock) -> None:
     assert backend.submitted == [15, 21]
     assert backend.get_successful_submission_count() == len(factored)
     sleep.assert_not_called()
+
+
+def test_base_submit_ignores_numbers_without_factors(config: Config) -> None:
+    """Test that submitting only numbers with no factors found records and sends nothing."""
+    backend = make_fake_backend(config)
+    unfactored = Number(35, config, FactoringStats(config.stats_path, read_only=True), backend)
+
+    backend.submit([unfactored])
+    backend.submit([])
+    backend.close()
+
+    assert backend.submitted == []
+    assert backend.get_successful_submission_count() == 0
+    assert not config.pending_submissions_path.exists()
 
 
 def test_base_summarizes_each_batch_that_resolves_a_submission(config: Config, retry_wait: Mock) -> None:
@@ -541,6 +572,57 @@ def test_base_discards_a_new_result_whose_assignment_has_expired(config: Config,
     assert backend.get_successful_submission_count() == 0
     retry_wait.assert_not_called()
     assert not config.pending_submissions_path.exists()
+
+
+def test_base_discards_a_failed_result_whose_assignment_expired_before_a_retry(
+    config: Config, monkeypatch: pytest.MonkeyPatch, retry_wait: Mock
+) -> None:
+    """Test that a failed submission is not attempted again once its assignment has expired during the attempt."""
+    clock = [time.time()]
+    monkeypatch.setattr("factortool.backends.base.time", fake_time(time=lambda: clock[0]))
+
+    class ExpiringBackend(FakeBackend):
+        @override
+        def _submit_number(self, submission: Submission) -> SubmitOutcome:
+            self.submitted.append(submission.n)
+            clock[0] = submission.expires_at + 1.0
+            return SubmitOutcome.FAILED
+
+    backend = ExpiringBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    (number,) = make_factored(config, backend, [3, 5])
+    number.expires_at = clock[0] + 600.0
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        backend.submit([number])
+        backend.close()
+    finally:
+        logger.remove(sink)
+
+    assert backend.submitted == [15]
+    assert messages == ["Discarding the result for 15 <2>, as it was not submitted in time\n"]
+    retry_wait.assert_not_called()
+    assert not config.pending_submissions_path.exists()
+
+
+def test_base_leaves_a_failed_result_for_the_next_run_when_the_retry_wait_is_abandoned(
+    config: Config, retry_wait: Mock
+) -> None:
+    """Test that the worker stops, keeping a failed submission, when its wait before another attempt is abandoned."""
+    retry_wait.return_value = True
+    backend = make_fake_backend(config)
+    backend.outcomes[15] = [SubmitOutcome.FAILED, SubmitOutcome.ACCEPTED]
+
+    backend.submit(make_factored(config, backend, [3, 5]))
+    backend._submit_thread.join(timeout=5.0)
+    assert not backend._submit_thread.is_alive()
+    backend.close()
+
+    assert backend.submitted == [15]
+    assert backend.get_successful_submission_count() == 0
+    retry_wait.assert_called_once_with(1.0)
+    assert journaled(config) == [15]
 
 
 def test_base_stops_submitting_once_a_request_is_refused(config: Config, sleep: Mock, retry_wait: Mock) -> None:
@@ -1022,6 +1104,26 @@ def rpc_batch(*entries: object) -> Mock:
         for i, entry in enumerate(entries)
     ]
     return Mock(spec=requests.Response, json=Mock(return_value=body))
+
+
+def test_factordb_submits_a_single_number(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that a single submission is reported as a batch of one call."""
+    http_request.return_value = rpc_batch({"status": "FF"})
+
+    assert factordb._submit_number(make_submission(3, 5)) is SubmitOutcome.ACCEPTED
+
+    assert rpc_calls(http_request) == [
+        ("report_factors", {"target": {"expr": "15"}, "factors": ["3"], "credit": False}),
+    ]
+
+
+def test_factordb_does_not_report_a_number_as_its_own_factor(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that a malformed submission whose only factor to report is the number itself is not sent."""
+    submission = Submission(n=7, prime_factors=(7, 7), composite_factors=(), expires_at=time.time() + 3600.0)
+
+    assert factordb._submit_numbers([submission]) == [SubmitOutcome.REJECTED]
+
+    http_request.assert_not_called()
 
 
 def test_factordb_submits_a_batch_in_one_request(factordb: FactorDB, http_request: Mock) -> None:
@@ -1868,6 +1970,19 @@ def test_progress_is_not_recorded_for_a_number_the_backend_does_not_hold(config:
     backend = make_assigning_backend(config)
     number = Number(15, config, FactoringStats(config.stats_path, read_only=True), backend)
     number.expires_at = time.time() + 600.0
+
+    try:
+        backend.checkpoint(number)
+    finally:
+        backend.close()
+
+    assert retained(config) == []
+
+
+def test_progress_is_not_recorded_for_a_number_without_an_assignment(config: Config) -> None:
+    """Test that a number with no assignment expiry is not recorded, even by a backend that assigns work."""
+    backend = make_assigning_backend(config)
+    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), backend)
 
     try:
         backend.checkpoint(number)

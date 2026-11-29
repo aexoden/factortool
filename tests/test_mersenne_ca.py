@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 import pytest
 import requests
 
+from loguru import logger
+
 from factortool.backends.base import FetchCriteria, SubmitOutcome
 from factortool.backends.mersenne_ca import MersenneCA, check_factorization
 from factortool.http import HttpClient, PermanentHttpError
@@ -43,6 +45,15 @@ def mersenne_ca(tmp_path: Path) -> Iterator[MersenneCA]:
         yield backend
     finally:
         backend.close()
+
+
+def test_backend_requires_a_gimps_login(tmp_path: Path) -> None:
+    """Test that a configuration built without validation and lacking a GIMPS login is refused."""
+    config = make_config(backend="mersenne_ca", gimps_login="tester", state_path=tmp_path)
+    unvalidated = config.model_copy(update={"gimps_login": ""})
+
+    with pytest.raises(ValueError, match="No GIMPS login is configured"):
+        _ = MersenneCA(unvalidated, FactoringStats(tmp_path / "stats.json", read_only=True))
 
 
 def test_check_factorization_accepts_a_consistent_factorization() -> None:
@@ -105,6 +116,22 @@ def test_submit_reports_the_outcome_of_a_response(
 
     assert mersenne_ca._submit_number(submission) is outcome
     assert request.call_args.kwargs["files"]["compositefactorization"] == (None, "100=2*2*5*5")
+
+
+def test_submit_logs_a_warning_from_the_service(mersenne_ca: MersenneCA, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a warning in an otherwise accepted response is logged without changing the outcome."""
+    submission = Submission(n=100, prime_factors=(2, 2, 5, 5), composite_factors=(), expires_at=0.0)
+    response = Mock(spec_set=requests.Response, json=Mock(return_value={"warning": "already known"}))
+    monkeypatch.setattr(HttpClient, "request", Mock(return_value=response))
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        assert mersenne_ca._submit_number(submission) is SubmitOutcome.ACCEPTED
+    finally:
+        logger.remove(sink)
+
+    assert messages == ["mersenne.ca reported a warning for 100 <3>: already known\n"]
 
 
 def test_submit_leaves_a_request_error_for_another_attempt(
