@@ -58,9 +58,12 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `factordb_api_token`, found on your FactorDB account page, and
   `factordb_response_path` and `factordb_session_path` are gone. Remove the old
   settings and set the token.
-- A FactorDB fetch asks for up to 50,000 composites at once (1,000 with
-  `--skip-count`), up from 50, and FactorDB returns them in full in a single
-  request.
+- A FactorDB fetch is a random sample of the composites with the fewest digits
+  in the range, moving on to larger sizes as the smallest run out, so that users
+  working on the same range rarely collide. `--sequential` fetches the smallest
+  composites first as before, as does `--skip-count`, which now implies it. A
+  fetch asks for up to 50,000 composites at once (1,000 with `--skip-count`), up
+  from 50.
 - **Breaking:** Settings not given in `config.json` take the defaults in
   `config.dist.json` (renamed from `config.json.dist`), and an unrecognized
   setting is now an error. Only `backend` (new, and required: add
@@ -116,9 +119,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   the target duration by default. Any other run, including one with
   `--batch-size`, now has no limit unless `--time-limit` is given.
 - The automatic batch size is measured separately for each backend, factoring
-  mode, thread count, digit range and skip count, and each keeps its own
-  measurement, so a run with different settings no longer starts the usual
-  measurement over.
+  mode, thread count, digit range, skip count and fetch order, and each keeps
+  its own measurement, so a run with different settings no longer starts the
+  usual measurement over.
 - ECM cutoffs are reevaluated during a run as the statistics change, rather
   than fixed at its start.
 - The results file lists only the numbers a run found new factors of, in

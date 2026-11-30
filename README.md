@@ -81,21 +81,25 @@ You may then run the program. It accepts the following options:
   `mersenne_ca`, the assignment expiry time will provide a limit), but it will
   also kill a slow factorization, so choose it to suit the largest numbers you
   expect to work on.
-- `--skip-count`: How many composite numbers to skip on FactorDB. Useful for
-  working at an offset to avoid conflicts. Not supported by the mersenne.ca
-  backend (which assigns distinct work to each user).
+- `--sequential`: Fetch the smallest composites from FactorDB first, rather than
+  a random sample (see [Backends](#backends)). Not supported by the mersenne.ca
+  backend (which chooses the work it assigns).
+- `--skip-count`: How many of the smallest composite numbers to skip on
+  FactorDB, another way to avoid working on the same numbers as other users.
+  Implies `--sequential`, and limits a fetch to 1,000 numbers. Not supported by
+  the mersenne.ca backend (which assigns distinct work to each user).
 - `--no-new-work`: Work only any retained assignments from a previous run, and
   don't fetch any more. Only supported by the mersenne.ca backend.
 
 An overridden setting is validated as if it were in the configuration file. The
 automatic batch size is measured separately for each backend, factoring mode and
-thread count (as well as for each digit range and skip count). Each combination
-keeps its own measurement, so a run with different settings doesn't disturb the
-others, and a measurement not updated for two hours is discarded. Every number
-factored counts equally toward the measured rate, with recent ones counting
-more than older ones. A new measurement starts with a batch of one, and each
-batch is at most twice the most numbers factored in one batch so far, so the
-batch size works up to the target duration over several runs rather than
+thread count (as well as for each digit range, skip count and fetch order). Each
+combination keeps its own measurement, so a run with different settings doesn't
+disturb the others, and a measurement not updated for two hours is discarded.
+Every number factored counts equally toward the measured rate, with recent ones
+counting more than older ones. A new measurement starts with a batch of one, and
+each batch is at most twice the most numbers factored in one batch so far, so
+the batch size works up to the target duration over several runs rather than
 trusting the first few numbers.
 
 Log messages are written to standard error. The `log_level` setting (`INFO` by
@@ -109,10 +113,14 @@ the future. Until then, `factortool` exits with status 0 only when it is safe to
 start the next run, so a shell loop such as the following works well:
 
 ```sh
-while uv run factortool --min-digits 55 --batch-size 60 --skip-count 277; do
+while uv run factortool --min-digits 60 --max-digits 120; do
     sleep 1
 done
 ```
+
+Each run works on random composites between 60 and 120 digits from the smallest
+sizes that still have any, with a batch size measured to take about ten minutes.
+The options above adjust the selection, the batch size and the time limits.
 
 The loop stops as soon as `factortool` exits with any other status. To pin
 `factortool` (and the processes it spawns) to specific CPU cores, prefix the
@@ -246,11 +254,20 @@ where factors are submitted.
   otherwise, results are submitted anonymously. You can get your API token by
   signing in and clicking your username in the upper right to access your
   account page.
+
+  By default, each fetch is a random sample of the composites with the fewest
+  digits within `--min-digits` and `--max-digits`, so that users working on the
+  same range rarely get the same numbers. FactorDB samples one digit count at a
+  time, so when the smallest has fewer composites than the batch needs, all of
+  them are taken and the rest are sampled from the next digit count that has
+  any. Users working on a size with only a few composites left can still get the
+  same ones. `--sequential` fetches the smallest composites instead, and
+  `--skip-count` skips some of those.
 - `mersenne_ca`: fetches assigned composites from the [mersenne.ca Aliquot
   composite service](https://www.mersenne.ca/aliquot/?compositelist=1) and
   submits results through that service. Set `gimps_login` to your GIMPS
-  username. `--max-digits` is required, and `--skip-count` is not supported (or
-  needed to avoid conflict).
+  username. `--max-digits` is required, and `--skip-count` and `--sequential`
+  are not supported (or needed to avoid conflict).
 
 For `factordb`, partial factorizations are submitted if a run ends after finding
 one or more factors.

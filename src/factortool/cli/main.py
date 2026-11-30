@@ -62,7 +62,13 @@ class Arguments(ConfigArguments):
     time_limit: float | None
     hard_time_limit: float
     skip_count: int
+    sequential: bool
     no_new_work: bool
+
+    @property
+    def fetch_sequentially(self) -> bool:
+        """Whether to fetch the smallest composites first, as asked for or as a skip count needs."""
+        return self.sequential or self.skip_count > 0
 
 
 COMMAND = click.version_option(__version__, message="Factortool version: %(version)s")(
@@ -124,7 +130,12 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
                 ["--skip-count"],
                 type=click.IntRange(min=0),
                 default=0,
-                help="Skip this many numbers when fetching from FactorDB (to hopefully avoid conflict)",
+                help="Skip this many numbers when fetching from FactorDB (implies --sequential)",
+            ),
+            click.Option(
+                ["--sequential"],
+                is_flag=True,
+                help="Fetch the smallest composites from FactorDB first, rather than a random sample",
             ),
             click.Option(
                 ["--no-new-work"],
@@ -191,6 +202,10 @@ def validate_arguments(args: Arguments, backend_name: str) -> None:
 
         if args.skip_count != 0:
             logger.error("The mersenne.ca backend does not support --skip-count, since it assigns distinct work")
+            sys.exit(ExitStatus.INVALID_INPUT)
+
+        if args.sequential:
+            logger.error("The mersenne.ca backend does not support --sequential, since it chooses the work it assigns")
             sys.exit(ExitStatus.INVALID_INPUT)
     elif args.no_new_work:
         # FactorDB doesn't assign work, and we don't retain unfinished work, so this option would have no effect.
@@ -423,6 +438,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
             min_digits=args.min_digits,
             max_digits=max_digits,
             skip_count=args.skip_count,
+            sequential=args.fetch_sequentially,
         ),
         config.batch_state_path,
     )
@@ -437,7 +453,11 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
         numbers = acquire_numbers(
             backend,
             FetchCriteria(
-                count=batch_size, min_digits=args.min_digits, max_digits=max_digits, skip_count=args.skip_count
+                count=batch_size,
+                min_digits=args.min_digits,
+                max_digits=max_digits,
+                skip_count=args.skip_count,
+                sequential=args.fetch_sequentially,
             ),
             fetch=not args.no_new_work,
         )

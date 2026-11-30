@@ -1300,8 +1300,8 @@ def test_factordb_counts_unaccepted_submission_as_failure(
 
 
 def test_fetch_downloads_the_smallest_composites(factordb: FactorDB, http_request: Mock) -> None:
-    """Test that fetch criteria map to a download call returning full decimals."""
-    numbers = factordb.fetch(FetchCriteria(count=7, min_digits=2))
+    """Test that sequential fetch criteria map to a download call returning full decimals."""
+    numbers = factordb.fetch(FetchCriteria(count=7, min_digits=2, sequential=True))
 
     assert {number.n for number in numbers} == {15}
     http_request.assert_called_once_with(
@@ -1328,7 +1328,7 @@ def test_fetch_lists_composites_to_skip_some(factordb: FactorDB, http_request: M
     """Test that a skip count is honored with list_by_type, which unlike download takes an offset."""
     http_request.return_value = rpc_response({"rows": [row(15)], "has_more": False})
 
-    numbers = factordb.fetch(FetchCriteria(count=7, min_digits=2, max_digits=9, skip_count=11))
+    numbers = factordb.fetch(FetchCriteria(count=7, min_digits=2, max_digits=9, skip_count=11, sequential=True))
 
     assert {number.n for number in numbers} == {15}
     assert rpc_calls(http_request) == [
@@ -1348,7 +1348,9 @@ def test_fetch_caps_count(
     if method == "list_by_type":
         http_request.return_value = rpc_response({"rows": [row(15)], "has_more": False})
 
-    numbers = factordb.fetch(FetchCriteria(count=MAX_DOWNLOAD_COUNT + 1, min_digits=2, skip_count=skip_count))
+    numbers = factordb.fetch(
+        FetchCriteria(count=MAX_DOWNLOAD_COUNT + 1, min_digits=2, skip_count=skip_count, sequential=True)
+    )
 
     assert {number.n for number in numbers} == {15}
     ((called, params),) = rpc_calls(http_request)
@@ -1373,11 +1375,11 @@ def test_fetch_zero_skips_http_request(factordb: FactorDB, http_request: Mock) -
 def test_fetch_filters_max_digits(
     factordb: FactorDB, http_request: Mock, returned: list[int], expected: set[int]
 ) -> None:
-    """Test that max_digits, which download does not take, is enforced locally, once some composite is in range."""
+    """Test that max_digits, which a sequential download does not take, is enforced locally, once one is in range."""
     # A finite side effect makes an unexpected retry fail instead of hanging.
     http_request.side_effect = [download(returned[0]), download(*returned)]
 
-    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3))
+    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3, sequential=True))
 
     assert {number.n for number in numbers} == expected
     assert rpc_calls(http_request) == [
@@ -1393,11 +1395,103 @@ def test_fetch_checks_for_a_composite_in_range_first(
     """Test that a range without composites costs one small request, not a batch of composites that are too large."""
     http_request.side_effect = [download(*returned), download(15), download(15)]
 
-    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3))
+    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3, sequential=True))
 
     assert {number.n for number in numbers} == {15}
     assert [params["count"] for _, params in rpc_calls(http_request)] == [1, 1, 3]
     assert wait.call_args_list == [call(NO_WORK_DELAY)]
+
+
+def sample(digits: int, count: int) -> tuple[str, dict[str, object]]:
+    """Build the download call for a random sample at one digit count.
+
+    Returns:
+        tuple[str, dict[str, object]]: The method and parameters of the call.
+    """
+    return ("download", {"table": "C", "digits": digits, "count": count, "decimal": True, "random": True})
+
+
+def smallest(digits: int) -> tuple[str, dict[str, object]]:
+    """Build the download call finding the smallest composite with at least the given digit count.
+
+    Returns:
+        tuple[str, dict[str, object]]: The method and parameters of the call.
+    """
+    return ("download", {"table": "C", "digits": digits, "count": 1, "decimal": True})
+
+
+def test_fetch_samples_at_the_minimum_digit_count(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that by default a random sample is taken at the minimum digit count, if it has enough composites."""
+    http_request.return_value = download(15, 21, 25)
+
+    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=5))
+
+    assert {number.n for number in numbers} == {15, 21, 25}
+    assert rpc_calls(http_request) == [sample(2, 3)]
+
+
+def test_fetch_samples_the_next_digit_counts_with_composites(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that a short sample is topped up from the next digit count that has composites, skipping empty ones."""
+    http_request.side_effect = [download(15), download(10001), download(10001, 10003), download(), download()]
+
+    numbers = factordb.fetch(FetchCriteria(count=5, min_digits=2))
+
+    assert {number.n for number in numbers} == {15, 10001, 10003}
+    assert rpc_calls(http_request) == [sample(2, 5), smallest(3), sample(5, 4), smallest(6)]
+
+
+def test_fetch_samples_no_further_than_the_maximum_digit_count(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that the next digit count with composites is not sampled if it is above the maximum."""
+    http_request.side_effect = [download(15), download(10001)]
+
+    numbers = factordb.fetch(FetchCriteria(count=5, min_digits=2, max_digits=4))
+
+    assert {number.n for number in numbers} == {15}
+    assert rpc_calls(http_request) == [sample(2, 5), smallest(3)]
+
+
+@pytest.mark.parametrize(
+    ("max_digits", "expected", "calls"),
+    [(5, {15, 10001}, [sample(2, 5), smallest(3), sample(5, 4)]), (2, {15}, [sample(2, 5)])],
+    ids=["top", "at"],
+)
+def test_fetch_samples_up_to_and_including_the_maximum_digit_count(
+    factordb: FactorDB,
+    http_request: Mock,
+    max_digits: int,
+    expected: set[int],
+    calls: list[tuple[str, dict[str, object]]],
+) -> None:
+    """Test that the maximum digit count is sampled, and nothing is looked for above it once it has been."""
+    http_request.side_effect = [download(15), download(10001), download(10001)]
+
+    numbers = factordb.fetch(FetchCriteria(count=5, min_digits=2, max_digits=max_digits))
+
+    assert {number.n for number in numbers} == expected
+    assert rpc_calls(http_request) == calls
+
+
+def test_fetch_samples_ever_larger_digit_counts(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that a smallest composite below the digit count asked for still moves the sample to the next one."""
+    http_request.side_effect = [download(), download(15), download(121), download()]
+
+    numbers = factordb.fetch(FetchCriteria(count=2, min_digits=2))
+
+    assert {number.n for number in numbers} == {121}
+    assert rpc_calls(http_request) == [sample(2, 2), smallest(3), sample(3, 2), smallest(4)]
+
+
+def test_fetch_stops_sampling_once_told_to_stop_fetching(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that an interrupt between digit counts keeps the composites already sampled."""
+
+    def stop_after_sampling(*_args: object, **_kwargs: object) -> Mock:
+        factordb._interrupts._level = 1
+        return download(15)
+
+    http_request.side_effect = stop_after_sampling
+
+    assert factordb._request_composites(FetchCriteria(count=5, min_digits=2)) == [15]
+    assert rpc_calls(http_request) == [sample(2, 5)]
 
 
 @pytest.mark.parametrize("decimal", ["+15", " 15", "1_5", "15.0", "", "\u0661\u0665"])
@@ -1405,7 +1499,7 @@ def test_fetch_skips_a_download_that_is_not_decimal(factordb: FactorDB, http_req
     """Test that a downloaded number that is not plainly decimal is skipped, keeping the rest."""
     http_request.return_value = rpc_response({"count": 2, "numbers": [decimal, "21"]})
 
-    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2)) == [21]
+    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2, sequential=True)) == [21]
 
 
 def test_fetch_skips_a_download_too_long_to_convert(
@@ -1415,7 +1509,7 @@ def test_fetch_skips_a_download_too_long_to_convert(
     monkeypatch.setattr(sys, "get_int_max_str_digits", Mock(return_value=640))
     http_request.return_value = download(21, 10**640 + 1)
 
-    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2)) == [21]
+    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2, sequential=True)) == [21]
 
 
 def test_fetch_requests_decimals_for_truncated_previews(factordb: FactorDB, http_request: Mock) -> None:
@@ -1426,7 +1520,7 @@ def test_fetch_requests_decimals_for_truncated_previews(factordb: FactorDB, http
         rpc_response({"decimal": str(large[0])}, {"decimal": str(large[1])}),
     ]
 
-    numbers = factordb._request_composites(FetchCriteria(count=3, min_digits=2, skip_count=1))
+    numbers = factordb._request_composites(FetchCriteria(count=3, min_digits=2, skip_count=1, sequential=True))
 
     assert numbers == [15, *large]
     assert rpc_calls(http_request)[1:] == [
@@ -1442,7 +1536,7 @@ def test_fetch_skips_numbers_without_decimals(factordb: FactorDB, http_request: 
         rpc_response({"decimal_omitted": True}),
     ]
 
-    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2, skip_count=1)) == [15]
+    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2, skip_count=1, sequential=True)) == [15]
 
 
 def test_fetch_skips_decimals_of_the_wrong_length(factordb: FactorDB, http_request: Mock) -> None:
@@ -1452,7 +1546,7 @@ def test_fetch_skips_decimals_of_the_wrong_length(factordb: FactorDB, http_reque
         rpc_response({"decimal": "123"}),
     ]
 
-    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2, skip_count=1)) == [15]
+    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2, skip_count=1, sequential=True)) == [15]
 
 
 def test_parse_rpc_responses_orders_results_by_id() -> None:
@@ -1589,6 +1683,7 @@ def test_factordb_retries_method_not_allowed(factordb: FactorDB, monkeypatch: py
         (1, 0, None, 0, "min_digits must be at least 1"),
         (1, -1, None, 0, "min_digits must be at least 1"),
         (1, 3, 2, 0, "max_digits must be at least min_digits"),
+        (1, 1, None, 1, "skip_count requires sequential"),
     ],
 )
 def test_fetch_criteria_rejects_invalid_constraints(

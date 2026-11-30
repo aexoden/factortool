@@ -62,6 +62,9 @@ class FetchCriteria:
     max_digits: int | None = None
     skip_count: int = 0
 
+    # Whether the smallest composites must be fetched first, rather than whichever the service picks.
+    sequential: bool = False
+
     def __post_init__(self) -> None:
         """Validate fetch constraints.
 
@@ -73,6 +76,9 @@ class FetchCriteria:
             raise ValueError(message)
         if self.skip_count < 0:
             message = "skip_count must be nonnegative"
+            raise ValueError(message)
+        if self.skip_count > 0 and not self.sequential:
+            message = "skip_count requires sequential"
             raise ValueError(message)
         if self.min_digits < 1:
             message = "min_digits must be at least 1"

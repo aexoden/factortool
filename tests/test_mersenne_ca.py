@@ -195,7 +195,13 @@ def test_fetch_requires_max_digits(mersenne_ca: MersenneCA) -> None:
 def test_fetch_rejects_skip_count(mersenne_ca: MersenneCA) -> None:
     """Test that specifying a skip count raises a ValueError."""
     with pytest.raises(ValueError, match="skip count"):
-        _ = mersenne_ca.fetch(FetchCriteria(count=3, min_digits=50, max_digits=60, skip_count=5))
+        _ = mersenne_ca.fetch(FetchCriteria(count=3, min_digits=50, max_digits=60, skip_count=5, sequential=True))
+
+
+def test_fetch_rejects_sequential_order(mersenne_ca: MersenneCA) -> None:
+    """Test that asking for the smallest composites first raises a ValueError, as the service chooses the work."""
+    with pytest.raises(ValueError, match="sequential"):
+        _ = mersenne_ca.fetch(FetchCriteria(count=3, min_digits=50, max_digits=60, sequential=True))
 
 
 def test_fetch_maps_criteria(mersenne_ca: MersenneCA, monkeypatch: pytest.MonkeyPatch) -> None:

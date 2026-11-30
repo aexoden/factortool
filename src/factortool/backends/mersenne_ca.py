@@ -79,10 +79,11 @@ class MersenneCA(BaseBackend):
     def _validate_criteria(self, criteria: FetchCriteria) -> None:
         """Reject unsupported criteria.
 
-        Supports all criteria except the skip count, which does not apply. In addition, max_digits is required.
+        Supports all criteria except the skip count and sequential order, which do not apply. In addition, max_digits is
+        required.
 
         Raises:
-            ValueError: If no maximum digit count was supplied, or if a skip count was specified.
+            ValueError: If no maximum digit count was supplied, or if a skip count or sequential order was specified.
         """
         if criteria.max_digits is None:
             msg = "mersenne.ca requires a maximum digit count"
@@ -91,6 +92,11 @@ class MersenneCA(BaseBackend):
         # The service assigns distinct work to each caller, so there is nothing to skip.
         if criteria.skip_count != 0:
             msg = "mersenne.ca does not support a skip count"
+            raise ValueError(msg)
+
+        # The service chooses which composites to assign.
+        if criteria.sequential:
+            msg = "mersenne.ca does not support sequential fetching"
             raise ValueError(msg)
 
     @override

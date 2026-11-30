@@ -344,7 +344,7 @@ class FactorDB(BaseBackend):
 
     @override
     def _request_composites(self, criteria: FetchCriteria) -> list[int]:
-        """Request composites from FactorDB, smallest first.
+        """Request composites from FactorDB, smallest first if criteria.sequential, otherwise a random sample.
 
         All criteria are respected, max_digits only through the filtering done by fetch when no composites are skipped.
         The count is at most _fetch_limit, as guaranteed by fetch.
@@ -358,7 +358,10 @@ class FactorDB(BaseBackend):
         if criteria.skip_count > 0:
             return self._list_composites(criteria)
 
-        return self._download_smallest(criteria)
+        if criteria.sequential:
+            return self._download_smallest(criteria)
+
+        return self._sample_composites(criteria)
 
     def _download_smallest(self, criteria: FetchCriteria) -> list[int]:
         """Download the smallest composites within the criteria.
@@ -380,9 +383,53 @@ class FactorDB(BaseBackend):
 
         return self._download(criteria.min_digits, criteria.count)
 
-    def _download(self, digits: int, count: int) -> list[int]:
+    def _sample_composites(self, criteria: FetchCriteria) -> list[int]:
+        """Request a random sample of composites, from the smallest digit counts within the criteria that have any.
+
+        FactorDB samples only at a single digit count, and returns every composite of that size when it has fewer than
+        requested, so the rest are sampled from the next digit count that has any. Users sampling the same small pool
+        may still get the same composites.
+
+        Returns:
+            list[int]: The composite numbers returned by FactorDB.
+
+        Raises:
+            ValueError: If the response is malformed.
+        """
+        composites: list[int] = []
+        digits = criteria.min_digits
+
+        while True:
+            remaining = criteria.count - len(composites)
+            sample = self._download(digits, remaining, random=True)
+            logger.debug("Sampled {} at {} digits from FactorDB", format_count(len(sample), "composite"), digits)
+            composites.extend(sample)
+
+            # An interrupt between digit counts keeps what has been sampled so far.
+            if len(sample) >= remaining or self._interrupts.stop_fetching:
+                break
+
+            if criteria.max_digits is not None and digits >= criteria.max_digits:
+                break
+
+            # The smallest composite above this digit count gives the next one that has any.
+            smallest = self._download(digits + 1, 1)
+
+            if not smallest:
+                break
+
+            # Guard against looping forever should FactorDB ever return a smaller composite than asked for.
+            digits = max(digits + 1, len(str(smallest[0])))
+
+            if criteria.max_digits is not None and digits > criteria.max_digits:
+                break
+
+        return composites
+
+    def _download(self, digits: int, count: int, *, random: bool = False) -> list[int]:
         """Download up to count composites with at least the given number of digits, smallest first.
 
+        If random is true, the composites are instead a random sample of those with exactly the given number of digits.
         Anything other than a plain decimal is skipped, as is a decimal too long for Python to convert.
 
         Returns:
@@ -391,7 +438,11 @@ class FactorDB(BaseBackend):
         Raises:
             ValueError: If the response is malformed.
         """
-        params = {"table": "C", "digits": digits, "count": count, "decimal": True}
+        params: dict[str, object] = {"table": "C", "digits": digits, "count": count, "decimal": True}
+
+        if random:
+            params["random"] = True
+
         (result,) = self._rpc([("download", params)], timeout=DOWNLOAD_TIMEOUT, wait=self._fetch_wait)
         max_length = sys.get_int_max_str_digits()
         composites: list[int] = []

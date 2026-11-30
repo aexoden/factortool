@@ -80,6 +80,7 @@ class FakeBackend:
         self.accepts_partial_results: bool = accepts_partial_results
         self.resumed: Collection[int] = resumed
         self.requested: list[int] = []
+        self.criteria: list[FetchCriteria] = []
         self.submitted: list[int] = []
         self.submissions_refused: bool = False
 
@@ -98,6 +99,7 @@ class FakeBackend:
             set[Number]: The composites this backend always returns.
         """
         self.requested.append(criteria.count)
+        self.criteria.append(criteria)
         config = make_config()
         stats = FactoringStats(NO_STATS_PATH, read_only=True)
 
@@ -261,10 +263,12 @@ def test_no_new_work_is_rejected_by_a_backend_that_assigns_nothing() -> None:
 
 
 @pytest.mark.parametrize(
-    "arguments", [["--skip-count", "0"], ["--max-digits", "80", "--skip-count", "1"]], ids=["unbounded", "skipping"]
+    "arguments",
+    [["--skip-count", "0"], ["--max-digits", "80", "--skip-count", "1"], ["--max-digits", "80", "--sequential"]],
+    ids=["unbounded", "skipping", "sequential"],
 )
-def test_mersenne_ca_rejects_unbounded_or_skipping_requests(arguments: list[str]) -> None:
-    """Test that mersenne.ca work must have a maximum size, and cannot skip numbers, as it assigns distinct work."""
+def test_mersenne_ca_rejects_unbounded_skipping_or_sequential_requests(arguments: list[str]) -> None:
+    """Test that mersenne.ca work must have a maximum size, and cannot be chosen by order, as it assigns the work."""
     args = parse_arguments(arguments)
 
     with pytest.raises(SystemExit) as error:
@@ -640,6 +644,31 @@ def test_an_automatic_batch_of_assigned_work_is_fetched_for_the_capped_duration(
     main()
 
     assert backend.requested == [1800]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "sequential", "skip_count"),
+    [([], False, 0), (["--sequential"], True, 0), (["--skip-count", "5"], True, 5)],
+    ids=["random", "sequential", "skipping"],
+)
+def test_the_fetch_order_reaches_the_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, arguments: list[str], *, sequential: bool, skip_count: int
+) -> None:
+    """Test that composites are fetched randomly unless asked for sequentially, as a skip count implies."""
+    write_config(tmp_path)
+    backend = FakeBackend(assigns_work=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool", "--batch-size", "3", *arguments])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
+
+    main()
+
+    assert [(c.sequential, c.skip_count) for c in backend.criteria] == [(sequential, skip_count)]
+    state = BatchState.model_validate_json((tmp_path / "state" / "batch_state.json").read_text(encoding="utf-8"))
+    assert [m.key.sequential for m in state.measurements] == [sequential]
 
 
 @pytest.mark.parametrize(

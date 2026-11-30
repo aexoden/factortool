@@ -38,6 +38,7 @@ class BatchKey(BaseModel):
     min_digits: int
     max_digits: int | None = None
     skip_count: int = 0
+    sequential: bool = False
 
 
 class BatchMeasurement(BaseModel):

@@ -73,10 +73,10 @@ factortool runs **one batch per invocation**; its exit status
 validate args and tools → `lock_instance` (filelock on state and work dirs) →
 `run_session` → `run_batch`. A batch: `BatchController` picks a size (adapted
 toward `--target-duration`, persisted per backend/mode/threads/digit
-range/skip count) → `acquire_numbers` (retained work, then a fetch) →
-`FactorEngine.run` → cleanup steps through `Cleanup.run`, each attempted even
-if another fails (results file, stats, tool state). `backend.close()` runs
-last, as it flushes pending submissions.
+range/skip count/fetch order) → `acquire_numbers` (retained work, then a
+fetch) → `FactorEngine.run` → cleanup steps through `Cleanup.run`, each
+attempted even if another fails (results file, stats, tool state).
+`backend.close()` runs last, as it flushes pending submissions.
 
 **Engine** (`engine.py`): two modes. `yafu` runs YAFU's `factor()` on each
 number. `standard` works breadth-first across the whole batch: trial factoring
