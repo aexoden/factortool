@@ -58,6 +58,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `factordb_api_token`, found on your FactorDB account page, and
   `factordb_response_path` and `factordb_session_path` are gone. Remove the old
   settings and set the token.
+- A FactorDB fetch asks for up to 50,000 composites at once (1,000 with
+  `--skip-count`), up from 50, and FactorDB returns them in full in a single
+  request.
 - **Breaking:** Settings not given in `config.json` take the defaults in
   `config.dist.json` (renamed from `config.json.dist`), and an unrecognized
   setting is now an error. Only `backend` (new, and required: add

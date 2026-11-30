@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from http import HTTPStatus
 from typing import TYPE_CHECKING, ClassVar, NoReturn, cast, override
 
@@ -29,8 +31,15 @@ if TYPE_CHECKING:
 
 API_URL = "https://factordb.com/rpc"
 
-# The most rows list_by_type returns for a single request.
-MAX_FETCH_COUNT = 1000
+# The most numbers the download call returns for a single request.
+MAX_DOWNLOAD_COUNT = 50000
+
+# The most rows list_by_type returns for a single request. It is only used to skip composites, since download has no
+# offset.
+MAX_LIST_COUNT = 1000
+
+# The timeout for a download call, which can return several megabytes.
+DOWNLOAD_TIMEOUT = 60.0
 
 # The most report_factors calls to send in a single batch. FactorDB runs the calls in a batch sequentially and applies
 # per-client quotas.
@@ -87,6 +96,12 @@ class ListResult(BaseModel):
     """The result of list_by_type."""
 
     rows: list[ListedNumber]
+
+
+class DownloadResult(BaseModel):
+    """The result of download."""
+
+    numbers: list[str]
 
 
 class NumberRecord(BaseModel):
@@ -219,8 +234,6 @@ class FactorDB(BaseBackend):
 
     accepts_partial_results: bool = True
 
-    max_fetch_count: ClassVar[int | None] = MAX_FETCH_COUNT
-
     submit_batch_size: ClassVar[int] = SUBMIT_BATCH_SIZE
 
     # FactorDB occasionally answers 405 Method Not Allowed to a request that succeeds when retried.
@@ -321,10 +334,88 @@ class FactorDB(BaseBackend):
         return parse_rpc_batch(cast("object", response.json()), len(calls))
 
     @override
+    def _fetch_limit(self, criteria: FetchCriteria) -> int | None:
+        """The most composites one fetch can return, which is lower when composites must be skipped.
+
+        Returns:
+            int | None: The maximum count for the criteria.
+        """
+        return MAX_LIST_COUNT if criteria.skip_count > 0 else MAX_DOWNLOAD_COUNT
+
+    @override
     def _request_composites(self, criteria: FetchCriteria) -> list[int]:
         """Request composites from FactorDB, smallest first.
 
-        All criteria are respected. The count is at most MAX_FETCH_COUNT, as guaranteed by fetch.
+        All criteria are respected, max_digits only through the filtering done by fetch when no composites are skipped.
+        The count is at most _fetch_limit, as guaranteed by fetch.
+
+        Returns:
+            list[int]: The composite numbers returned by FactorDB.
+
+        Raises:
+            ValueError: If the response is malformed.
+        """
+        if criteria.skip_count > 0:
+            return self._list_composites(criteria)
+
+        return self._download_smallest(criteria)
+
+    def _download_smallest(self, criteria: FetchCriteria) -> list[int]:
+        """Download the smallest composites within the criteria.
+
+        Download takes no maximum digit count, so when there is one, the smallest composite is checked first, rather
+        than downloading a whole batch of composites that are all too large whenever there are none in range.
+
+        Returns:
+            list[int]: The composite numbers returned by FactorDB.
+
+        Raises:
+            ValueError: If the response is malformed.
+        """
+        if criteria.max_digits is not None and criteria.count > 1:
+            smallest = self._download(criteria.min_digits, 1)
+
+            if not smallest or len(str(smallest[0])) > criteria.max_digits:
+                return []
+
+        return self._download(criteria.min_digits, criteria.count)
+
+    def _download(self, digits: int, count: int) -> list[int]:
+        """Download up to count composites with at least the given number of digits, smallest first.
+
+        Anything other than a plain decimal is skipped, as is a decimal too long for Python to convert.
+
+        Returns:
+            list[int]: The composite numbers returned by FactorDB.
+
+        Raises:
+            ValueError: If the response is malformed.
+        """
+        params = {"table": "C", "digits": digits, "count": count, "decimal": True}
+        (result,) = self._rpc([("download", params)], timeout=DOWNLOAD_TIMEOUT, wait=self._fetch_wait)
+        max_length = sys.get_int_max_str_digits()
+        composites: list[int] = []
+
+        for decimal in DownloadResult.model_validate(result).numbers:
+            # int() would also accept signs, spaces and underscores.
+            if not (decimal.isascii() and decimal.isdigit()):
+                logger.warning("Skipping {!r} from FactorDB, as it is not a decimal number", decimal)
+                continue
+
+            if 0 < max_length < len(decimal):
+                logger.warning(
+                    "Skipping a {}-digit number from FactorDB, as it is longer than the {} digits Python converts",
+                    len(decimal),
+                    max_length,
+                )
+                continue
+
+            composites.append(int(decimal))
+
+        return composites
+
+    def _list_composites(self, criteria: FetchCriteria) -> list[int]:
+        """List composites from FactorDB, smallest first, skipping criteria.skip_count of them.
 
         Returns:
             list[int]: The composite numbers returned by FactorDB.

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
 
@@ -33,7 +34,9 @@ from factortool.backends.base import (
 )
 from factortool.backends.factordb import (
     API_URL,
-    MAX_FETCH_COUNT,
+    DOWNLOAD_TIMEOUT,
+    MAX_DOWNLOAD_COUNT,
+    MAX_LIST_COUNT,
     REJECTED_FACTORS_ERROR,
     FactorDB,
     RpcError,
@@ -204,6 +207,15 @@ def rpc_error_body(code: int, message: str) -> list[dict[str, object]]:
     return [{"jsonrpc": "2.0", "id": 0, "error": {"code": code, "message": message}}]
 
 
+def download(*numbers: int) -> Mock:
+    """Build an HTTP response carrying the result of a download call.
+
+    Returns:
+        Mock: The response mock.
+    """
+    return rpc_response({"count": len(numbers), "numbers": [str(n) for n in numbers]})
+
+
 def row(n: int, fid: int = 1) -> dict[str, object]:
     """Build a list_by_type row, truncating the preview as FactorDB does.
 
@@ -244,7 +256,7 @@ def http_request(monkeypatch: pytest.MonkeyPatch) -> Mock:
     Returns:
         Mock: The recording request mock.
     """
-    request = Mock(return_value=rpc_response({"rows": [row(15)], "has_more": False}))
+    request = Mock(return_value=download(15))
     monkeypatch.setattr(HttpClient, "request", request)
     return request
 
@@ -317,7 +329,7 @@ def test_base_fetch_retries_failures_with_backoff(config: Config, wait: Mock) ->
 
 
 @pytest.mark.parametrize(
-    ("max_fetch_count", "count", "requested", "expected"),
+    ("fetch_limit", "count", "requested", "expected"),
     [
         (None, 1, 1, "Fetching 1 composite number from Fake\n"),
         (None, 3, 3, "Fetching 3 composite numbers from Fake\n"),
@@ -335,13 +347,13 @@ def test_base_fetch_caps_the_count_and_logs_it_once(
     config: Config,
     wait: Mock,
     monkeypatch: pytest.MonkeyPatch,
-    max_fetch_count: int | None,
+    fetch_limit: int | None,
     count: int,
     requested: int,
     expected: str,
 ) -> None:
     """Test that a request is reduced to the most the service returns at once, logged once despite retries."""
-    monkeypatch.setattr(FakeBackend, "max_fetch_count", max_fetch_count)
+    monkeypatch.setattr(FakeBackend, "_fetch_limit", Mock(return_value=fetch_limit))
     backend = make_fake_backend(config, [requests.RequestException("rejected"), "", "15\n"])
     messages: list[str] = []
     sink = logger.add(messages.append, format="{message}", filter=lambda record: record["level"].name == "INFO")
@@ -1287,9 +1299,9 @@ def test_factordb_counts_unaccepted_submission_as_failure(
     sleep.assert_not_called()
 
 
-def test_fetch_maps_criteria(factordb: FactorDB, http_request: Mock) -> None:
-    """Test that fetch criteria map to list_by_type parameters."""
-    numbers = factordb.fetch(FetchCriteria(count=7, min_digits=2, skip_count=11))
+def test_fetch_downloads_the_smallest_composites(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that fetch criteria map to a download call returning full decimals."""
+    numbers = factordb.fetch(FetchCriteria(count=7, min_digits=2))
 
     assert {number.n for number in numbers} == {15}
     http_request.assert_called_once_with(
@@ -1302,22 +1314,46 @@ def test_fetch_maps_criteria(factordb: FactorDB, http_request: Mock) -> None:
             {
                 "jsonrpc": "2.0",
                 "id": 0,
-                "method": "list_by_type",
-                "params": {"table": "C", "min_digits": 2, "offset": 11, "limit": 7},
+                "method": "download",
+                "params": {"table": "C", "digits": 2, "count": 7, "decimal": True},
             }
         ],
-        timeout=10.0,
+        timeout=DOWNLOAD_TIMEOUT,
         max_attempts=None,
         wait=factordb._fetch_wait,
     )
 
 
-def test_fetch_caps_count(factordb: FactorDB, http_request: Mock) -> None:
-    """Test that requests for more numbers than list_by_type allows are capped."""
-    numbers = factordb.fetch(FetchCriteria(count=MAX_FETCH_COUNT + 1, min_digits=2))
+def test_fetch_lists_composites_to_skip_some(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that a skip count is honored with list_by_type, which unlike download takes an offset."""
+    http_request.return_value = rpc_response({"rows": [row(15)], "has_more": False})
+
+    numbers = factordb.fetch(FetchCriteria(count=7, min_digits=2, max_digits=9, skip_count=11))
 
     assert {number.n for number in numbers} == {15}
-    assert rpc_calls(http_request)[0][1]["limit"] == MAX_FETCH_COUNT
+    assert rpc_calls(http_request) == [
+        ("list_by_type", {"table": "C", "min_digits": 2, "offset": 11, "limit": 7, "max_digits": 9})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("skip_count", "method", "limit_param", "limit"),
+    [(0, "download", "count", MAX_DOWNLOAD_COUNT), (1, "list_by_type", "limit", MAX_LIST_COUNT)],
+    ids=["download", "list"],
+)
+def test_fetch_caps_count(
+    factordb: FactorDB, http_request: Mock, skip_count: int, method: str, limit_param: str, limit: int
+) -> None:
+    """Test that requests for more numbers than FactorDB returns at once are capped, by the call used."""
+    if method == "list_by_type":
+        http_request.return_value = rpc_response({"rows": [row(15)], "has_more": False})
+
+    numbers = factordb.fetch(FetchCriteria(count=MAX_DOWNLOAD_COUNT + 1, min_digits=2, skip_count=skip_count))
+
+    assert {number.n for number in numbers} == {15}
+    ((called, params),) = rpc_calls(http_request)
+    assert called == method
+    assert params[limit_param] == limit
 
 
 def test_fetch_zero_skips_http_request(factordb: FactorDB, http_request: Mock) -> None:
@@ -1327,25 +1363,59 @@ def test_fetch_zero_skips_http_request(factordb: FactorDB, http_request: Mock) -
 
 
 @pytest.mark.parametrize(
-    ("rows", "expected"),
+    ("returned", "expected"),
     [
-        ([row(15), row(999), row(1001)], {15, 999}),
-        ([row(999)], {999}),
+        ([15, 999, 1001], {15, 999}),
+        ([999], {999}),
     ],
     ids=["mixed", "inclusive-bound"],
 )
 def test_fetch_filters_max_digits(
-    factordb: FactorDB, http_request: Mock, rows: list[dict[str, object]], expected: set[int]
+    factordb: FactorDB, http_request: Mock, returned: list[int], expected: set[int]
 ) -> None:
-    """Test that max_digits is sent to FactorDB and also enforced locally."""
+    """Test that max_digits, which download does not take, is enforced locally, once some composite is in range."""
     # A finite side effect makes an unexpected retry fail instead of hanging.
-    http_request.side_effect = [rpc_response({"rows": rows, "has_more": False})]
+    http_request.side_effect = [download(returned[0]), download(*returned)]
 
     numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3))
 
     assert {number.n for number in numbers} == expected
-    http_request.assert_called_once()
-    assert rpc_calls(http_request)[0][1]["max_digits"] == 3
+    assert rpc_calls(http_request) == [
+        ("download", {"table": "C", "digits": 2, "count": 1, "decimal": True}),
+        ("download", {"table": "C", "digits": 2, "count": 3, "decimal": True}),
+    ]
+
+
+@pytest.mark.parametrize("returned", [[], [1001]], ids=["none", "too-large"])
+def test_fetch_checks_for_a_composite_in_range_first(
+    factordb: FactorDB, http_request: Mock, wait: Mock, returned: list[int]
+) -> None:
+    """Test that a range without composites costs one small request, not a batch of composites that are too large."""
+    http_request.side_effect = [download(*returned), download(15), download(15)]
+
+    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3))
+
+    assert {number.n for number in numbers} == {15}
+    assert [params["count"] for _, params in rpc_calls(http_request)] == [1, 1, 3]
+    assert wait.call_args_list == [call(NO_WORK_DELAY)]
+
+
+@pytest.mark.parametrize("decimal", ["+15", " 15", "1_5", "15.0", "", "\u0661\u0665"])
+def test_fetch_skips_a_download_that_is_not_decimal(factordb: FactorDB, http_request: Mock, decimal: str) -> None:
+    """Test that a downloaded number that is not plainly decimal is skipped, keeping the rest."""
+    http_request.return_value = rpc_response({"count": 2, "numbers": [decimal, "21"]})
+
+    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2)) == [21]
+
+
+def test_fetch_skips_a_download_too_long_to_convert(
+    factordb: FactorDB, http_request: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a decimal longer than Python converts to an integer is skipped, keeping the rest."""
+    monkeypatch.setattr(sys, "get_int_max_str_digits", Mock(return_value=640))
+    http_request.return_value = download(21, 10**640 + 1)
+
+    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2)) == [21]
 
 
 def test_fetch_requests_decimals_for_truncated_previews(factordb: FactorDB, http_request: Mock) -> None:
@@ -1356,7 +1426,7 @@ def test_fetch_requests_decimals_for_truncated_previews(factordb: FactorDB, http
         rpc_response({"decimal": str(large[0])}, {"decimal": str(large[1])}),
     ]
 
-    numbers = factordb._request_composites(FetchCriteria(count=3, min_digits=2))
+    numbers = factordb._request_composites(FetchCriteria(count=3, min_digits=2, skip_count=1))
 
     assert numbers == [15, *large]
     assert rpc_calls(http_request)[1:] == [
@@ -1372,7 +1442,7 @@ def test_fetch_skips_numbers_without_decimals(factordb: FactorDB, http_request: 
         rpc_response({"decimal_omitted": True}),
     ]
 
-    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2)) == [15]
+    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2, skip_count=1)) == [15]
 
 
 def test_fetch_skips_decimals_of_the_wrong_length(factordb: FactorDB, http_request: Mock) -> None:
@@ -1382,7 +1452,7 @@ def test_fetch_skips_decimals_of_the_wrong_length(factordb: FactorDB, http_reque
         rpc_response({"decimal": "123"}),
     ]
 
-    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2)) == [15]
+    assert factordb._request_composites(FetchCriteria(count=2, min_digits=2, skip_count=1)) == [15]
 
 
 def test_parse_rpc_responses_orders_results_by_id() -> None:
@@ -1503,7 +1573,7 @@ def test_factordb_retries_method_not_allowed(factordb: FactorDB, monkeypatch: py
     """Test that FactorDB's occasional 405 Method Not Allowed is retried as a transient failure."""
     not_allowed = requests.Response()
     not_allowed.status_code = HTTPStatus.METHOD_NOT_ALLOWED
-    ok = rpc_response({"rows": [row(15)], "has_more": False})
+    ok = download(15)
     ok.status_code = HTTPStatus.OK
     monkeypatch.setattr(factordb._http_client.session, "request", Mock(side_effect=[not_allowed, ok]))
 

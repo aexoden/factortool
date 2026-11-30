@@ -210,9 +210,6 @@ class BaseBackend(ABC):
     # Whether the service accepts factorizations that include composite factors.
     accepts_partial_results: bool
 
-    # The most composites the service returns for a single request, or None if it has no limit.
-    max_fetch_count: ClassVar[int | None] = None
-
     # The largest number of composites to submit in a single batch.
     submit_batch_size: ClassVar[int] = 1
 
@@ -331,9 +328,9 @@ class BaseBackend(ABC):
     def fetch(self, criteria: FetchCriteria) -> set[Number]:
         """Fetch up to criteria.count matching composites, possibly returning an empty set.
 
-        A request for more than max_fetch_count composites is reduced to max_fetch_count. Composites above
-        criteria.max_digits are discarded even if the service would otherwise return them. Retries continue until
-        composites are found, unless an interrupt arrives, in which case an empty set is returned.
+        A request for more composites than the service returns at once (_fetch_limit) is reduced to that limit.
+        Composites above criteria.max_digits are discarded even if the service would otherwise return them. Retries
+        continue until composites are found, unless an interrupt arrives, in which case an empty set is returned.
 
         Returns:
             set[Number]: A set of composite numbers matching the criteria.
@@ -391,14 +388,16 @@ class BaseBackend(ABC):
         Returns:
             FetchCriteria: The criteria, with the count reduced if it was above the maximum.
         """
-        if self.max_fetch_count is not None and criteria.count > self.max_fetch_count:
+        limit = self._fetch_limit(criteria)
+
+        if limit is not None and criteria.count > limit:
             logger.info(
                 "Fetching {} composite numbers from {} (reduced from the {} requested, due to the service maximum)",
-                self.max_fetch_count,
+                limit,
                 self.name,
                 criteria.count,
             )
-            return replace(criteria, count=self.max_fetch_count)
+            return replace(criteria, count=limit)
 
         logger.info("Fetching {} from {}", format_count(criteria.count, "composite number"), self.name)
         return criteria
@@ -446,11 +445,10 @@ class BaseBackend(ABC):
         Returns:
             set[Number]: The composites within criteria.max_digits.
         """
-        return {
-            Number(n, self._config, self._stats, self)
-            for n in self._discard_non_composites(composites)
-            if criteria.max_digits is None or len(str(n)) <= criteria.max_digits
-        }
+        # Composites out of range are discarded first, sparing a primality test.
+        in_range = [n for n in composites if criteria.max_digits is None or len(str(n)) <= criteria.max_digits]
+
+        return {Number(n, self._config, self._stats, self) for n in self._discard_non_composites(in_range)}
 
     def _raise_if_refused(self) -> None:
         """Raise an exception if a submission request was previously refused.
@@ -674,6 +672,14 @@ class BaseBackend(ABC):
                     self.name,
                 )
                 announced = True
+
+    def _fetch_limit(self, criteria: FetchCriteria) -> int | None:  # ruff: ignore[no-self-use, unused-method-argument] (Overridable hook)
+        """The most composites the service returns for one fetch with the given criteria. By default, there is none.
+
+        Returns:
+            int | None: The maximum count, or None if there is no limit.
+        """
+        return None
 
     def _validate_criteria(self, criteria: FetchCriteria) -> None:  # ruff: ignore[empty-method-without-abstract-decorator] (Optional hook)
         """Reject criteria the service cannot honor by raising a ValueError. By default, all criteria are supported."""
