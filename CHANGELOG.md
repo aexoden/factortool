@@ -50,6 +50,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - A YAFU or CADO-NFS run lasting more than half an hour is noted in the log,
   and again every half hour until it ends.
 - The analyzer shows the optimal and current ECM cutoffs.
+- A `benchmark-threads` utility, which finds how best to divide a number of
+  CPUs between concurrent SIQS, YAFU NFS or CADO-NFS jobs, by timing each
+  division on the same generated balanced semiprimes and comparing its
+  throughput with a single job's. Its measurements are kept, so they can be
+  gathered over several runs.
 
 ### Changed
 

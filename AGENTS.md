@@ -99,6 +99,15 @@ cutoffs (`get_ecm_cutoffs`) and the fastest final method (`get_final_method`;
 a method with no data is run first to collect a sample). The `analyzer` CLI
 reports on the same data.
 
+**Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times
+SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs` directly, so
+no statistics are recorded, on seeded balanced semiprimes from
+`composites.py`. Each round is one set of composites that every layout
+(threads × jobs using exactly `--cpus`) factors, so layouts are compared
+round by round on the same work. It keeps its measurements apart from real work
+(`Config.thread_benchmark_path`), and works in and locks only
+`Config.benchmark_work_path`, so it can run alongside factortool.
+
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a
 temporary directory under `work_path` (`util.get_work_dir`, which copies and
 rewrites `yafu.ini`). It tracks running processes so `abandon_tools` can kill

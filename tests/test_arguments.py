@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 import click
 import pytest
 
-from factortool.arguments import CONTEXT_SETTINGS, ConfigArguments, config_options, parse_command
+from factortool.arguments import CONTEXT_SETTINGS, CommaSeparated, ConfigArguments, config_options, parse_command
 from factortool.exit_status import ExitStatus
 
 COMMAND = click.Command(
@@ -95,3 +95,39 @@ def test_a_shared_option_spelled_with_underscores_is_rejected_with_its_new_spell
 
     assert raised.value.code == ExitStatus.INVALID_INPUT
     assert "No such option '--config_path'. Use '--config-path' instead." in capsys.readouterr().err
+
+
+def test_a_comma_separated_list_is_converted_item_by_item_without_duplicates() -> None:
+    """Test that each item of a list is converted by the item type, in order, with repeats dropped."""
+    command = click.Command("utility", params=[click.Option(["--counts"], type=CommaSeparated(click.IntRange(min=1)))])
+
+    with command.make_context("utility", ["--counts", "4, 1,4,2"]) as context:
+        assert context.params["counts"] == (4, 1, 2)
+
+
+@pytest.mark.parametrize("value", ["", "1,", "1,,2", "1,0"])
+def test_a_comma_separated_list_with_an_empty_or_invalid_item_is_refused(value: str) -> None:
+    """Test that an empty item, or one the item type refuses, is reported as invalid usage."""
+    command = click.Command("utility", params=[click.Option(["--counts"], type=CommaSeparated(click.IntRange(min=1)))])
+
+    with pytest.raises(click.BadParameter):
+        _ = command.make_context("utility", ["--counts", value])
+
+
+def test_a_comma_separated_list_is_described_by_its_item_type() -> None:
+    """Test that the help describes a list by the item type's own metavar, noting that more may follow."""
+    command = click.Command(
+        "utility", params=[click.Option(["--modes"], type=CommaSeparated(click.Choice(["a", "b"])))]
+    )
+
+    assert "--modes [a|b][,...]" in command.get_help(click.Context(command))
+
+
+def test_the_thread_option_can_be_left_out() -> None:
+    """Test that a utility choosing its own thread counts can leave out --max-threads."""
+    assert [param.name for param in config_options(None)] == ["config_path", "log_level"]
+
+
+def test_a_comma_separated_list_already_converted_is_kept() -> None:
+    """Test that a value click has already converted, such as a default given as a tuple, is passed through."""
+    assert CommaSeparated(click.IntRange(min=1)).convert((4, 2), None, None) == (4, 2)

@@ -9,7 +9,7 @@ import sys
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, get_args
+from typing import TYPE_CHECKING, get_args, override
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -35,13 +35,17 @@ class ConfigArguments:
     max_threads: int | None
 
 
-def config_options(max_threads_help: str) -> list[click.Parameter]:
+def config_options(max_threads_help: str | None) -> list[click.Parameter]:
     """Create the options that set ConfigArguments.
+
+    Args:
+        max_threads_help: The help for --max-threads, or None to leave the option out, for a utility that chooses its
+            own thread counts.
 
     Returns:
         list[click.Parameter]: The options, in the order the help lists them.
     """
-    return [
+    options: list[click.Parameter] = [
         click.Option(
             ["--config-path"],
             type=click.Path(dir_okay=False, path_type=Path),
@@ -56,8 +60,51 @@ def config_options(max_threads_help: str) -> list[click.Parameter]:
             metavar=f"[{'|'.join(get_args(LogLevel))}]",
             help="Minimum level of log messages to show (overrides log_level in config)",
         ),
-        click.Option(["--max-threads"], type=click.IntRange(min=1), help=max_threads_help),
     ]
+
+    if max_threads_help is not None:
+        options.append(click.Option(["--max-threads"], type=click.IntRange(min=1), help=max_threads_help))
+
+    return options
+
+
+class CommaSeparated[T](click.ParamType[tuple[T, ...], str]):
+    """A list of values separated by commas, each converted by another type, such as `1,2,4` for integers."""
+
+    def __init__(self, item_type: click.ParamType[T, str]) -> None:
+        """Initialize the type for lists of values of the given type."""
+        self.item_type: click.ParamType[T, str] = item_type
+        self.name: str = f"{item_type.name} list"
+
+    @override
+    def convert(
+        self, value: str | tuple[T, ...], param: click.Parameter | None, ctx: click.Context | None
+    ) -> tuple[T, ...]:
+        """Convert a string of comma-separated values. A value already converted, as click may pass, is kept.
+
+        Returns:
+            tuple[T, ...]: The converted values, in the order given, without duplicates.
+        """
+        if isinstance(value, tuple):
+            return value
+
+        items = [item.strip() for item in value.split(",")]
+
+        if any(not item for item in items):
+            self.fail(f"{value!r} is not a list of values separated by commas.", param, ctx)
+
+        return tuple(dict.fromkeys(self.item_type.convert(item, param, ctx) for item in items))
+
+    @override
+    def get_metavar(self, param: click.Parameter, ctx: click.Context) -> str:
+        """Describe the values as the item type would, followed by a note that several may be given.
+
+        Returns:
+            str: The metavar for the help.
+        """
+        item = self.item_type.get_metavar(param, ctx) or self.item_type.name.upper()
+
+        return f"{item}[,...]"
 
 
 def require_finite(context: click.Context, param: click.Parameter, value: float | None) -> float | None:

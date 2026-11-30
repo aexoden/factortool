@@ -274,6 +274,16 @@ class Config(BaseModel):
         return self.state_path / "assignment_state.json"
 
     @property
+    def benchmark_work_path(self) -> Path:
+        """Path to the benchmarks' own working directory within the working directory."""
+        return self.work_path / "benchmark"
+
+    @property
+    def thread_benchmark_path(self) -> Path:
+        """Path to the thread benchmark's measurements, kept within the state directory but apart from real work."""
+        return self.state_path / "benchmark" / "threads.json"
+
+    @property
     def batch_state_path(self) -> Path:
         """Path to the batch state file within the state directory."""
         return self.state_path / "batch_state.json"

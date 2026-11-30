@@ -10,6 +10,8 @@ that need richer statistics or different saved progress after the migration.
 
 - Measure thread scaling for SIQS, YAFU NFS and CADO-NFS across digit counts.
   Consider running multiple SIQS jobs concurrently where that improves throughput.
+  `uv run benchmark-threads` makes the measurements (see the README); what is
+  left is running it on an otherwise idle machine and recording what it shows.
 - Compare YAFU's GGNFS and hybrid CADO/msieve NFS modes, including their minimum
   practical digit counts and failure modes. Determine whether to support both
   and whether the minimum digit count should be configurable.

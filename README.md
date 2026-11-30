@@ -212,7 +212,8 @@ the configuration file.
 - `state_path`: The directory holding the state kept between runs: statistics,
   automatic batch sizes, unsent results, rate limits imposed by the backends,
   mersenne.ca assignments and tool failure counts, along with the lock that
-  keeps a second instance out. Default `state`.
+  keeps a second instance out. The [thread benchmark](#thread-benchmark) also
+  keeps its measurements here by default. Default `state`.
 - `use_nfs_cado`: Whether CADO-NFS may be used as a final factoring method.
   Default `false`.
 - `use_nfs_yafu`: Whether YAFU's built-in NFS may be used as a final factoring
@@ -361,6 +362,78 @@ accepts `--config-path`, `--log-level` and `--max-threads` as `factortool` does.
 `--max-threads` chooses the ECM and final method statistics gathered with that
 thread count; those for trial factoring, rho and P-1 are always single-threaded.
 
+## Thread Benchmark
+
+`benchmark-threads` measures how best to divide a number of CPUs between SIQS,
+YAFU NFS or CADO-NFS jobs: one job given every CPU, or several jobs at once,
+each given a share:
+
+```sh
+taskset -c 0-3 uv run benchmark-threads --methods siqs --digits 70,80
+```
+
+For each number of CPUs in `--cpus` (by default, the number the process may
+use), it times every layout that keeps them all busy: for 4 CPUs, 4 jobs of 1
+thread, 2 jobs of 2 threads and 1 job of 4 threads. A number larger than the
+CPUs available is refused. The CPUs counted are logical ones, and the operating
+system decides which a job runs on, so pinning the benchmark with `taskset` to
+CPUs kept otherwise idle gives steadier timings. On a machine with simultaneous
+multithreading, choosing one logical CPU of each physical core (which `lscpu -e`
+lists) measures the cores alone. By default it times SIQS (`--methods` takes any
+of `siqs`, `nfs_yafu` and `nfs_cado`). `--digits` is required. YAFU NFS needs at
+least 85 digits and CADO-NFS at least 57, and CADO-NFS must be configured with
+`cado_nfs_path` and `use_nfs_cado`.
+
+Each number of CPUs is timed for `--rounds` rounds (3 by default). A round is a
+set of `--composites` balanced semiprimes (twice the CPUs by default, and a
+multiple of each number of CPUs, so that every job gets as many), generated
+from `--seed` (0 by default), and every layout factors the same ones, so that
+the layouts are compared on equal work. The layouts of a round are timed one
+after another, in the opposite order in every other round and rotated every two
+rounds, so that a change in the machine's load falls on all of them alike.
+A layout's jobs each take the next of the round's composites as they finish
+the last, as a long batch would. If one fails, the others are abandoned. The
+tools are run with the options `factortool` uses, but no statistics are
+recorded.
+
+Every layout's round is kept as soon as it finishes in `benchmark/threads.json`
+under `state_path`, or in the file given with `--results-path`, and one already
+there is not timed again, so a large set of measurements can be made over
+several runs, and repeating a run only reports on it. Raising `--rounds` later
+times only the new rounds. Rounds are told apart by the CPUs available (on
+Linux, which ones; elsewhere, how many), so a run under a different `taskset`
+restriction times its layouts again, and the report gives it its own table. A
+layout's round on which a tool fails is left for the next run, and the log
+says how many were.
+
+The report has a table for each method, digit count and number of CPUs asked
+for, combining the rounds of every seed, with a row for each layout measured.
+It summarizes only the rounds every layout has measured, so that each row is of
+the same composites, and says how many it left out. Each row gives:
+
+- the rounds measured,
+- the time a round took per composite in it (the inverse of the throughput),
+- the relative standard deviation of the round times, which includes the
+  differences between the rounds' composites,
+- how busy the jobs were: the share of the round for which they had a composite
+  to factor, which falls short of 100% when some jobs finish their last
+  composite while others are still working,
+- the throughput compared with a single job given every CPU (`Round`), as the
+  geometric mean over the rounds, with the lowest and highest of them. As both
+  factored the same composites, ranges that stay on one side of 1.00 over
+  several rounds suggest a real difference, and ranges straddling it call for
+  more rounds.
+- the same comparison over the time the jobs were busy (the second `Busy` and
+  `Range`), leaving out the wait for the last job of a round. A long batch,
+  whose jobs rarely run out of work, would come closer to this figure.
+
+The benchmark works in `benchmark` under `work_path`, and locks only that
+directory, so it can run alongside `factortool`, though the two then compete for
+the CPUs and distort the timings. Interrupts work much as they do for
+`factortool`: the first lets the current layout finish its round, the second
+lets it finish only the composites it has started, leaving its round for the
+next run, and the third abandons those too.
+
 ## Exit Statuses
 
 `factortool` exits with one of the following statuses:
@@ -378,6 +451,10 @@ thread count; those for trial factoring, rho and P-1 are always single-threaded.
 The analyzer exits with status 2 for invalid arguments, configuration or
 statistics data, and with status 1 if it has no YAFU, SIQS or NFS data for the
 requested digit count.
+
+The thread benchmark uses the same statuses as `factortool` where they apply: 0,
+1, 2 (including a results file it can't read), 3 (another benchmark is running),
+4, 6 (a measurement could not be saved) and 130.
 
 ## Development
 
