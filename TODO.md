@@ -3,12 +3,6 @@
 Potential improvements, roughly in implementation order. Items may be revised or
 dropped as findings change the priorities.
 
-## Independent Improvements
-
-- Evaluate FactorDB's download endpoint for larger fetches. Account for the
-  loss of offsets, random fetching limited to one digit count, and the resulting
-  risk of overlapping work between users.
-
 ## Performance and Model Design
 
 Resolve these questions before designing the SQLite schema; implement changes
