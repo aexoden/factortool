@@ -130,6 +130,29 @@ def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-argument
     return factors
 
 
+# YAFU methods that use a single thread, so the engine runs several of them at once instead.
+SINGLE_THREADED_YAFU_METHODS = frozenset({"pm1", "rho"})
+
+
+def yafu_options(method: str, threads: int) -> list[str]:
+    """Build the YAFU options for running a method on its own with the given number of threads.
+
+    Returns:
+        list[str]: The options, to follow the expression on YAFU's command line.
+    """
+    options = ["-inmem", "200"]
+
+    # The single-threaded methods aren't given a thread count.
+    if method not in SINGLE_THREADED_YAFU_METHODS:
+        options.extend(["-threads", str(threads)])
+
+    if method == "nfs":
+        # YAFU silently runs SIQS instead of NFS below its QS/NFS crossover.
+        options.extend(["-xover", "1"])
+
+    return options
+
+
 @cache
 def factor_yafu(n: int, method: str, max_threads: int, yafu: YafuPaths, stats: FactoringStats) -> list[int]:
     """Factor a number using YAFU with a specified method.
@@ -147,17 +170,8 @@ def factor_yafu(n: int, method: str, max_threads: int, yafu: YafuPaths, stats: F
         msg = f"YAFU NFS needs at least {NFS_YAFU_MIN_DIGITS} digits, but {n} has {digits}"
         raise ValueError(msg)
 
-    options = ["-inmem", "200"]
-    threads = 1
-
-    # Rho and P-1 are single-threaded, so the engine runs several of them at once instead.
-    if method not in {"pm1", "rho"}:
-        options.extend(["-threads", str(max_threads)])
-        threads = max_threads
-
-    if method == "nfs":
-        # YAFU silently runs SIQS instead of NFS below its QS/NFS crossover.
-        options.extend(["-xover", "1"])
+    threads = 1 if method in SINGLE_THREADED_YAFU_METHODS else max_threads
+    options = yafu_options(method, threads)
 
     # The final methods are expected to find a factor, so failure is considered an error.
     factors, execution_time = run_yafu(
