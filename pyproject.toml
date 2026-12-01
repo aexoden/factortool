@@ -17,7 +17,7 @@ classifiers = [
 ]
 dependencies = [
   "click==8.5.1",
-  "filelock==4.3.1",
+  "filelock==4.3.2",
   "gmpy2==2.3.2",
   "loguru==0.8.0",
   "pydantic==2.14.4",
