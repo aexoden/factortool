@@ -529,8 +529,18 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
 
     try:
         with get_work_dir(work_path, None, CADO_NFS_WORK_DIR_PREFIX) as work_dir:
-            # CADO-NFS requires an absolute path to its working directory.
-            cmd = [str(cado_nfs_path.absolute()), str(n), "-t", str(threads), "--workdir", str(work_dir.absolute())]
+            # CADO-NFS requires an absolute path to its working directory. Its parameter files give its server a
+            # fixed port, which would stop a second CADO-NFS from running at the same time; port 0 lets it pick one.
+            # Parameters must directly follow the number, as CADO-NFS takes them together as one list of arguments.
+            cmd = [
+                str(cado_nfs_path.absolute()),
+                str(n),
+                "server.port=0",
+                "-t",
+                str(threads),
+                "--workdir",
+                str(work_dir.absolute()),
+            ]
             result = run_tool(cmd, work_dir, threads, description=f"{method} on {format_number(n)}")
     except (OSError, subprocess.CalledProcessError) as e:
         tool_failures.failed(

@@ -86,6 +86,19 @@ def test_cado_nfs_works_in_the_managed_working_directory(monkeypatch: pytest.Mon
     assert "stdin" not in run_tool.call_args.kwargs
 
 
+def test_cado_nfs_picks_a_free_port(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that CADO-NFS's server isn't given the fixed port in its parameter files, so two can run at once.
+
+    CADO-NFS accepts a parameter only next to the number, as it parses them together as one list of arguments.
+    """
+    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, "3 5\n", ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+
+    _ = run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), tmp_path)
+
+    assert cast("list[str]", run_tool.call_args.args[0])[1:3] == ["15", "server.port=0"]
+
+
 def test_a_tool_given_no_input_reads_from_the_null_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a tool given no input doesn't inherit the terminal, which it would be stopped for reading."""
     popen = Mock(wraps=subprocess.Popen)

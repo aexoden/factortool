@@ -164,6 +164,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - A `Retry-After` date in any HTTP-date format is understood, as GMT and
   regardless of locale, and permanent HTTP client errors are no longer
   retried.
+- CADO-NFS no longer fails when another CADO-NFS is already running on the
+  machine, as its server now listens on a free port rather than always 8001.
 - State files are replaced more reliably on Windows, and a failed write no
   longer leaves a temporary file behind.
 
