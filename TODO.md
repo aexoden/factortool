@@ -8,10 +8,11 @@ dropped as findings change the priorities.
 Resolve these questions before designing the SQLite schema; implement changes
 that need richer statistics or different saved progress after the migration.
 
-- Measure thread scaling for SIQS, YAFU NFS and CADO-NFS across digit counts.
-  Consider running multiple SIQS jobs concurrently where that improves throughput.
-  `uv run benchmark-threads` makes the measurements (see the README); what is
-  left is running it on an otherwise idle machine and recording what it shows.
+- Measure how ECM's throughput depends on its job layout, as
+  `benchmark-threads` did for the final methods, by adding ECM to it with a
+  fixed number of curves at each level. The ECM cutoffs weigh ECM against the
+  final method, so both need to be measured before their costs can be compared
+  under the job layouts factortool will use.
 - Compare YAFU's GGNFS and hybrid CADO/msieve NFS modes, including their minimum
   practical digit counts and failure modes. Determine whether to support both
   and whether the minimum digit count should be configurable.
@@ -21,7 +22,41 @@ that need richer statistics or different saved progress after the migration.
   than single timings. Consider a dedicated tuning mode to reduce interference
   from unrelated CPU load, and identify the per-run data needed. Reconsider
   whether `max_siqs_digits` is still needed to keep SIQS from being sampled at
-  sizes where a run would take days.
+  sizes where a run would take days. Final methods will run as concurrent jobs
+  (see the note), so each run must record its thread count, the number of jobs
+  running alongside it and the CPUs they shared, as concurrency changes a run's
+  time. Costs must then be compared in CPU time rather than wall time, so that
+  a single-threaded job running beside others can be weighed against ECM using
+  every CPU, and so that runs at different thread counts can be pooled instead
+  of each count being sampled separately.
+  - Note: `benchmark-threads` measured on a Ryzen 9 9950X pinned to one CCD
+    (December 2026). Throughput relative to one job using every CPU, paired on
+    the same composites, as 4 CPUs (cores 12-15) / 8 CPUs (cores 0-7):
+
+    | Method   | Digits | Best layout | Gain over one job |
+    | -------- | -----: | ----------- | ----------------- |
+    | SIQS     |     60 | 1 thread    | 1.7× / 2.5×       |
+    | SIQS     |     70 | 1 thread    | 1.3× / 1.5×       |
+    | SIQS     |     80 | 1-2 threads | 1.0-1.1× / 1.15×  |
+    | SIQS     |     90 | any         | 0.95-1.03× / -    |
+    | YAFU NFS |     90 | any         | 1.0× / 1.1×       |
+    | YAFU NFS |    100 | any         | 1.0-1.1× / -      |
+    | CADO-NFS |     90 | 1 thread    | 1.05× / 1.2×      |
+    | CADO-NFS |    100 | 1 thread    | 1.06× / -         |
+
+    SIQS ratios varied by only a few percent between rounds, so three rounds
+    were enough. The NFS figures are from a single round, run one layout
+    after another, but every composite showed the same ordering. Running one
+    single-threaded job per CPU was never more than about 6% slower than the
+    best layout and up to 2.5× faster, so a simple rule (one thread per job,
+    with spare CPUs going to the last jobs of a batch) captures nearly all of
+    the gain without per-machine tuning. Adding SMT siblings to 4 cores
+    (12-15,28-31) gave about 25-30% more SIQS throughput with the same
+    pattern. Comparisons across CPU sets are confounded by the CCDs differing,
+    so they say nothing reliable about crossing the CCD boundary; independent
+    jobs shouldn't suffer much from it, unlike one job threaded across both.
+    On the same composites, YAFU NFS was about 1.4× as fast as CADO-NFS at 90
+    digits and 1.75× at 100, and SIQS about 3× as fast as YAFU NFS at 90.
 - Redesign preprocessing cutoffs so trial factoring, rho, P-1 and ECM can each
   be skipped when they offer no measurable benefit. Choose between theoretical
   probabilities and observed results that adapt to changing input distributions.
@@ -50,6 +85,9 @@ that need richer statistics or different saved progress after the migration.
 
 - Implement robust final-method selection and the revised preprocessing cutoffs,
   including any tuning mode and analyzer changes agreed on during model design.
+- Run final methods as concurrent single-threaded jobs, giving the CPUs left
+  idle at the end of a batch to the jobs still running, and record each run's
+  layout as the model design calls for. Weigh the memory of concurrent NFS jobs.
 - Apply the revised ECM schedule with migration of saved progress and statistics.
   Map retained work to YAFU's `-work` option if the levels support it.
 - Compare standard and yafu modes before changing the default. Tune once on a
