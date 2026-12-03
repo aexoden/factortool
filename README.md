@@ -211,11 +211,14 @@ the configuration file.
   1.0.
 - `result_output_path`: The directory each run's results file is written to, as
   described under [Results Files](#results-files). Default `results`.
-- `state_path`: The directory holding the state kept between runs: statistics,
-  automatic batch sizes, unsent results, rate limits imposed by the backends,
-  mersenne.ca assignments and tool failure counts, along with the lock that
-  keeps a second instance out. The [thread benchmark](#thread-benchmark) also
-  keeps its measurements here by default. Default `state`.
+- `state_path`: The directory holding the state kept between runs, along with
+  the lock that keeps a second instance out. Statistics are kept in
+  `stats.json`, unsent results and rate limits imposed by the backends in
+  `pending_submissions.jsonl`, mersenne.ca assignments in
+  `assignment_state.json`, and automatic batch sizes and tool failure counts in
+  the SQLite database `factortool.db`. The [thread
+  benchmark](#thread-benchmark) also keeps its measurements here by default.
+  Default `state`.
 - `use_nfs_cado`: Whether CADO-NFS may be used as a final factoring method.
   Default `false`.
 - `use_nfs_yafu`: Whether YAFU's built-in NFS may be used as a final factoring

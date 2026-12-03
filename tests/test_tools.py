@@ -9,7 +9,7 @@ import sys
 import time
 
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 import pytest
@@ -21,7 +21,6 @@ from factortool.tools import (
     ToolDeadlineExceeded,
     ToolFailure,
     ToolFailures,
-    ToolState,
     YafuError,
     parse_yafu_factors,
     run_cado_nfs,
@@ -30,6 +29,9 @@ from factortool.tools import (
     tool_deadline,
     tool_failures,
 )
+
+if TYPE_CHECKING:
+    from factortool.database import StateDatabase
 
 from .helpers import TOOL_STOP_TIMEOUT, heartbeat_stopped, make_config, make_tool_with_helper
 
@@ -211,27 +213,24 @@ def test_failures_are_counted_separately_for_each_method() -> None:
         failures.failed(YafuError, "YAFU NFS", "it broke")
 
 
-def test_a_run_of_failures_continues_from_one_run_to_the_next(tmp_path: Path) -> None:
+def test_a_run_of_failures_continues_from_one_run_to_the_next(database: StateDatabase) -> None:
     """Test that a tool run too rarely to fail repeatedly within a batch is still noticed across batches."""
-    state_path = tmp_path / "tool_state.json"
-
     for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES - 1):
         failures = ToolFailures()
-        failures.load(state_path)
+        failures.load(database)
         failures.succeeded("ECM")
         fail(failures, "CADO-NFS", CadoNfsError)
-        failures.save(state_path)
+        failures.save(database)
 
     failures = ToolFailures()
-    failures.load(state_path)
+    failures.load(database)
 
     with pytest.raises(CadoNfsError, match="CADO-NFS has failed 3 times in a row"):
         failures.failed(CadoNfsError, "CADO-NFS", "it broke")
 
 
-def test_a_broken_tool_is_reported_again_on_its_next_failure(tmp_path: Path) -> None:
+def test_a_broken_tool_is_reported_again_on_its_next_failure(database: StateDatabase) -> None:
     """Test that a method reported as broken gets no fresh allowance of failures in the next run."""
-    state_path = tmp_path / "tool_state.json"
     failures = ToolFailures()
 
     for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES - 1):
@@ -240,46 +239,32 @@ def test_a_broken_tool_is_reported_again_on_its_next_failure(tmp_path: Path) -> 
     with pytest.raises(YafuError):
         failures.failed(YafuError, "ECM", "it broke")
 
-    failures.save(state_path)
+    failures.save(database)
     failures = ToolFailures()
-    failures.load(state_path)
+    failures.load(database)
 
     with pytest.raises(YafuError, match="ECM has failed 4 times in a row"):
         failures.failed(YafuError, "ECM", "it broke")
 
 
-def test_a_success_in_a_later_run_ends_a_saved_run_of_failures(tmp_path: Path) -> None:
+def test_a_success_in_a_later_run_ends_a_saved_run_of_failures(database: StateDatabase) -> None:
     """Test that a method that works again is forgiven the failures saved by earlier runs."""
-    state_path = tmp_path / "tool_state.json"
     failures = ToolFailures()
 
     for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES - 1):
         fail(failures, "ECM")
 
-    failures.save(state_path)
+    failures.save(database)
     failures = ToolFailures()
-    failures.load(state_path)
+    failures.load(database)
     failures.succeeded("ECM")
-    failures.save(state_path)
+    failures.save(database)
 
-    assert ToolState.model_validate_json(state_path.read_text(encoding="utf-8")).streaks == {}
+    with database.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM tool_failure_streaks").fetchone() == (0,)
 
     failures = ToolFailures()
-    failures.load(state_path)
-    fail(failures, "ECM")
-
-
-@pytest.mark.parametrize("content", [b"not json", b'{"streaks": {"ECM": -1}}', b'{"streaks": []}', b"\xff"])
-def test_unreadable_tool_state_is_ignored(tmp_path: Path, content: bytes) -> None:
-    """Test that a damaged state file costs the saved failures rather than the run."""
-    state_path = tmp_path / "tool_state.json"
-    _ = state_path.write_bytes(content)
-    failures = ToolFailures()
-    fail(failures, "ECM")
-    fail(failures, "ECM")
-
-    failures.load(state_path)
-
+    failures.load(database)
     fail(failures, "ECM")
 
 

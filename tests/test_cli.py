@@ -25,7 +25,7 @@ from loguru import logger
 
 from factortool.__about__ import __version__
 from factortool.backends.base import FetchCriteria
-from factortool.batch import BatchController, BatchKey, BatchMeasurement, BatchState
+from factortool.batch import BatchController, BatchKey, BatchMeasurement, load_measurements, save_measurements
 from factortool.cli.main import (
     COMMAND,
     Cleanup,
@@ -42,6 +42,7 @@ from factortool.cli.main import (
     write_results,
 )
 from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.database import DatabaseError, StateDatabase
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.exit_status import ExitStatus
 from factortool.http import PermanentHttpError
@@ -628,10 +629,12 @@ def test_an_automatic_batch_of_assigned_work_is_fetched_for_the_capped_duration(
     write_config(tmp_path)
     key = BatchKey(factoring_mode="standard", max_threads=1, min_digits=1)
     measurement = BatchMeasurement(key=key, last_update=time.time(), numbers=1.0, seconds=1.0, largest_batch=10_000)
-    (tmp_path / "state").mkdir()
-    _ = (tmp_path / "state" / "batch_state.json").write_text(
-        BatchState(measurements=[measurement]).model_dump_json(), encoding="utf-8"
-    )
+    database = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    with database.transaction() as db:
+        save_measurements(db, [measurement])
+
+    database.close()
     backend = FakeBackend()
 
     monkeypatch.chdir(tmp_path)
@@ -667,8 +670,13 @@ def test_the_fetch_order_reaches_the_backend(
     main()
 
     assert [(c.sequential, c.skip_count) for c in backend.criteria] == [(sequential, skip_count)]
-    state = BatchState.model_validate_json((tmp_path / "state" / "batch_state.json").read_text(encoding="utf-8"))
-    assert [m.key.sequential for m in state.measurements] == [sequential]
+    database = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            assert [m.key.sequential for m in load_measurements(db)] == [sequential]
+    finally:
+        database.close()
 
 
 @pytest.mark.parametrize(
@@ -1144,3 +1152,69 @@ def test_the_version_option_prints_the_version_and_exits(
     assert raised.value.code == ExitStatus.SUCCESS
     assert capsys.readouterr().out == f"Factortool version: {__version__}\n"
     load_config.assert_not_called()
+
+
+def test_an_unusable_state_database_ends_the_run_as_a_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a state database that can't be used, such as one that isn't a database, stops the run at once."""
+    (tmp_path / "state").mkdir()
+    _ = (tmp_path / "state" / "factortool.db").write_bytes(b"not a database, but long enough for SQLite to read" * 4)
+    run = Mock(return_value=EngineStatus.SUCCESS)
+
+    status, close = run_main(monkeypatch, tmp_path, run, arguments=["--batch-size", "1"])
+
+    assert status == ExitStatus.INVALID_INPUT
+    run.assert_not_called()
+    close.assert_not_called()
+
+
+def test_state_files_from_an_earlier_version_are_moved_into_the_database(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a run imports the state files an earlier version left, and removes them."""
+    (tmp_path / "state").mkdir()
+    tool_state = tmp_path / "state" / "tool_state.json"
+    _ = tool_state.write_text(json.dumps({"streaks": {"ECM": 2}}), encoding="utf-8")
+
+    status, _ = run_main(
+        monkeypatch, tmp_path, Mock(return_value=EngineStatus.SUCCESS), arguments=["--batch-size", "1"]
+    )
+
+    assert status == ExitStatus.SUCCESS
+    assert not tool_state.exists()
+    database = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            assert db.execute("SELECT method, streak FROM tool_failure_streaks").fetchall() == [("ECM", 2)]
+    finally:
+        database.close()
+
+
+def test_state_that_cannot_be_imported_ends_the_run_as_a_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that an old state file that can't be imported stops the run before any work is fetched."""
+    (tmp_path / "state").mkdir()
+    monkeypatch.setattr("factortool.cli.main.import_legacy_state", Mock(side_effect=PermissionError("denied")))
+    run = Mock(return_value=EngineStatus.SUCCESS)
+
+    status, _ = run_main(monkeypatch, tmp_path, run, arguments=["--batch-size", "1"])
+
+    assert status == ExitStatus.INVALID_INPUT
+    run.assert_not_called()
+
+
+def test_batch_state_that_cannot_be_read_ends_the_batch_as_a_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a failure to read the batch measurements ends the run with status 2 rather than a traceback."""
+    monkeypatch.setattr("factortool.cli.main.BatchController", Mock(side_effect=DatabaseError("disk I/O error")))
+    run = Mock(return_value=EngineStatus.SUCCESS)
+
+    status, close = run_main(monkeypatch, tmp_path, run)
+
+    assert status == ExitStatus.INVALID_INPUT
+    run.assert_not_called()
+    close.assert_called_once_with()

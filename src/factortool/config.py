@@ -290,7 +290,7 @@ class Config(BaseModel):
 
     @property
     def batch_state_path(self) -> Path:
-        """Path to the batch state file within the state directory."""
+        """Path to the batch state file earlier versions kept, which is imported into the state database."""
         return self.state_path / "batch_state.json"
 
     @property
@@ -305,7 +305,7 @@ class Config(BaseModel):
 
     @property
     def tool_state_path(self) -> Path:
-        """Path to the tool state file within the state directory."""
+        """Path to the tool state file earlier versions kept, which is imported into the state database."""
         return self.state_path / "tool_state.json"
 
     @property

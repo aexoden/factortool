@@ -28,10 +28,12 @@ from factortool.backends.base import Backend, FetchCriteria
 from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
 from factortool.config import BackendName, FactoringMode, load_config
+from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.exit_status import ExitStatus
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
+from factortool.legacy import import_legacy_state
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.number import Number, Outcome, format_results
 from factortool.stats import FactoringStats, InvalidStatsError
@@ -181,6 +183,7 @@ class Session:
 
     config: Config
     stats: FactoringStats
+    database: StateDatabase
     backend: Backend
     interrupts: InterruptState
     cleanup: Cleanup = field(default_factory=Cleanup)
@@ -429,19 +432,22 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
     limits = get_time_limits(args, backend)
 
     max_digits = args.max_digits if args.max_digits > 0 else None
-    batch_controller = BatchController(
-        get_sizing_duration(args, backend),
-        BatchKey(
-            backend=config.backend,
-            factoring_mode=config.factoring_mode,
-            max_threads=config.max_threads,
-            min_digits=args.min_digits,
-            max_digits=max_digits,
-            skip_count=args.skip_count,
-            sequential=args.fetch_sequentially,
-        ),
-        config.batch_state_path,
+    key = BatchKey(
+        backend=config.backend,
+        factoring_mode=config.factoring_mode,
+        max_threads=config.max_threads,
+        min_digits=args.min_digits,
+        max_digits=max_digits,
+        skip_count=args.skip_count,
+        sequential=args.fetch_sequentially,
     )
+
+    try:
+        batch_controller = BatchController(get_sizing_duration(args, backend), key, session.database)
+    except OSError as e:
+        logger.error("Unable to read the batch state in {}: {}", config.state_path, e)
+        return ExitStatus.INVALID_INPUT
+
     batch_size = args.batch_size if args.batch_size > 0 else batch_controller.batch_size
 
     if args.no_new_work:
@@ -496,7 +502,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
         cleanup.run("report summary", report_summary, numbers)
         cleanup.run("write results", write_results, numbers, config.result_output_path)
         cleanup.run("save statistics", stats.save_data)
-        cleanup.run("save tool state", tool_failures.save, config.tool_state_path)
+        cleanup.run("save tool state", tool_failures.save, session.database)
 
     if tool_failed:
         return ExitStatus.TOOL_FAILURE
@@ -506,6 +512,29 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
     # Reaching the time limit is the expected end of a batch that overran its target, and it's not an error.
     return ExitStatus.SUCCESS
+
+
+def open_state(config: Config) -> StateDatabase:
+    """Open the state database, importing any state files a previous version left, and load the tool state.
+
+    Returns:
+        StateDatabase: The open database.
+    """
+    try:
+        database = StateDatabase(config.database_path)
+    except UnusableDatabaseError as e:
+        logger.error("{}", e)
+        sys.exit(ExitStatus.INVALID_INPUT)
+
+    try:
+        import_legacy_state(database, config)
+        tool_failures.load(database)
+    except OSError as e:
+        logger.error("Unable to read the state in {}: {}", config.state_path, e)
+        database.close()
+        sys.exit(ExitStatus.INVALID_INPUT)
+
+    return database
 
 
 def run_session(args: Arguments, config: Config) -> ExitStatus:
@@ -523,9 +552,23 @@ def run_session(args: Arguments, config: Config) -> ExitStatus:
         logger.error("{}", e)
         sys.exit(ExitStatus.INVALID_INPUT)
 
-    tool_failures.load(config.tool_state_path)
+    database = open_state(config)
 
-    session = Session(config, stats, start_backend(config, stats, interrupts), interrupts)
+    try:
+        return run_session_with_state(args, config, stats, database, interrupts)
+    finally:
+        database.close()
+
+
+def run_session_with_state(
+    args: Arguments, config: Config, stats: FactoringStats, database: StateDatabase, interrupts: InterruptState
+) -> ExitStatus:
+    """Run a factoring session once its state is open.
+
+    Returns:
+        ExitStatus: The exit status for the session.
+    """
+    session = Session(config, stats, database, start_backend(config, stats, interrupts), interrupts)
 
     logger.info("Using backend: {}", config.backend)
     logger.info("Using factoring mode: {}", config.factoring_mode)

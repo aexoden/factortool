@@ -24,14 +24,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
 from loguru import logger
-from pydantic import BaseModel, NonNegativeInt, ValidationError
 
 from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.interrupt import Interrupted
-from factortool.util import CADO_NFS_WORK_DIR_PREFIX, YAFU_WORK_DIR_PREFIX, format_number, get_work_dir, safe_write
+from factortool.util import CADO_NFS_WORK_DIR_PREFIX, YAFU_WORK_DIR_PREFIX, format_number, get_work_dir
 
 if TYPE_CHECKING:
     from factortool.config import YafuPaths
+    from factortool.database import StateDatabase
 
 
 class ToolFailure(Exception):
@@ -60,12 +60,6 @@ class CadoNfsError(ToolError):
     tool_name: ClassVar[str] = "CADO-NFS"
 
 
-class ToolState(BaseModel):
-    """Persistent state for external tools."""
-
-    streaks: dict[str, NonNegativeInt] = {}
-
-
 class ToolFailures:
     """Record of how the external tools have fared."""
 
@@ -79,29 +73,32 @@ class ToolFailures:
         with self._lock:
             self._streaks.clear()
 
-    def load(self, state_path: Path) -> None:
-        """Replace the record with the one saved by a previous run, if any."""
-        streaks: dict[str, int] = {}
+    def load(self, database: StateDatabase) -> None:
+        """Replace the record with the one saved by a previous run, if any.
 
-        if state_path.exists():
-            try:
-                streaks = ToolState.model_validate_json(state_path.read_bytes()).streaks
-            except (OSError, ValidationError) as e:
-                logger.warning("Ignoring unreadable tool state at {}: {}", state_path, e)
+        Raises:
+            DatabaseError: If the record cannot be read.
+        """
+        with database.transaction() as db:
+            rows = cast(
+                "list[tuple[str, int]]", db.execute("SELECT method, streak FROM tool_failure_streaks").fetchall()
+            )
 
         with self._lock:
-            self._streaks = streaks
+            self._streaks = dict(rows)
 
-    def save(self, state_path: Path) -> None:
+    def save(self, database: StateDatabase) -> None:
         """Save the record for the next run.
 
         Raises:
-            OSError: If the state file cannot be written.
+            DatabaseError: If the record cannot be written.
         """
         with self._lock:
-            state = ToolState(streaks={method: streak for method, streak in self._streaks.items() if streak > 0})
+            streaks = [(method, streak) for method, streak in self._streaks.items() if streak > 0]
 
-        safe_write(state_path, state.model_dump_json().encode("utf-8"))
+        with database.transaction() as db:
+            _ = db.execute("DELETE FROM tool_failure_streaks")
+            _ = db.executemany("INSERT INTO tool_failure_streaks (method, streak) VALUES (?, ?)", streaks)
 
     def succeeded(self, method: str) -> None:
         """Record a run of a tool that returned a usable result for the given factoring method."""

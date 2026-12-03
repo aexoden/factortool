@@ -7,15 +7,16 @@ from __future__ import annotations
 import math
 import time
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterable
+    from sqlite3 import Connection
+
+    from factortool.database import StateDatabase
 
 from loguru import logger
-from pydantic import BaseModel, ValidationError
-
-from factortool.util import safe_write
+from pydantic import BaseModel
 
 # The fraction of the measured numbers and seconds forgotten per second, so the throughput follows changes in the work.
 BATCH_DECAY_RATE = 2 / 1800
@@ -60,10 +61,75 @@ class BatchMeasurement(BaseModel):
         return self.numbers / self.seconds if self.seconds > 0 else 0.0
 
 
-class BatchState(BaseModel):
-    """The throughputs measured for each recently used work selection."""
+def load_measurements(db: Connection) -> list[BatchMeasurement]:
+    """Read every stored batch measurement.
 
-    measurements: list[BatchMeasurement]
+    Returns:
+        list[BatchMeasurement]: The measurements.
+    """
+    rows = cast(
+        "list[tuple[str, str, int, int, int, int, int, float, float, float, int]]",
+        db.execute(
+            "SELECT backend, factoring_mode, max_threads, min_digits, max_digits, skip_count, sequential, "
+            "last_update, numbers, seconds, largest_batch FROM batch_measurements"
+        ).fetchall(),
+    )
+
+    return [
+        BatchMeasurement(
+            key=BatchKey(
+                backend=backend,
+                factoring_mode=factoring_mode,
+                max_threads=max_threads,
+                min_digits=min_digits,
+                max_digits=max_digits or None,
+                skip_count=skip_count,
+                sequential=bool(sequential),
+            ),
+            last_update=last_update,
+            numbers=numbers,
+            seconds=seconds,
+            largest_batch=largest_batch,
+        )
+        for (
+            backend,
+            factoring_mode,
+            max_threads,
+            min_digits,
+            max_digits,
+            skip_count,
+            sequential,
+            last_update,
+            numbers,
+            seconds,
+            largest_batch,
+        ) in rows
+    ]
+
+
+def save_measurements(db: Connection, measurements: Iterable[BatchMeasurement]) -> None:
+    """Store batch measurements, replacing any for the same selection."""
+    _ = db.executemany(
+        "INSERT OR REPLACE INTO batch_measurements (backend, factoring_mode, "
+        "max_threads, min_digits, max_digits, skip_count, sequential, last_update, numbers, seconds, largest_batch) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                m.key.backend,
+                m.key.factoring_mode,
+                m.key.max_threads,
+                m.key.min_digits,
+                m.key.max_digits or 0,
+                m.key.skip_count,
+                int(m.key.sequential),
+                m.last_update,
+                m.numbers,
+                m.seconds,
+                m.largest_batch,
+            )
+            for m in measurements
+        ],
+    )
 
 
 class BatchController:
@@ -74,16 +140,21 @@ class BatchController:
     """
 
     _measurement: BatchMeasurement
-    _others: list[BatchMeasurement]
 
-    def __init__(self, target_duration: float, key: BatchKey, state_path: Path) -> None:
-        """Initialize the batch controller."""
+    def __init__(self, target_duration: float, key: BatchKey, database: StateDatabase) -> None:
+        """Initialize the batch controller.
+
+        Raises:
+            DatabaseError: If the measurements cannot be read.
+        """
         self._target_duration: float = target_duration
-        self._state_path: Path = state_path
+        self._database: StateDatabase = database
 
         now = time.time()
-        measurements = [m for m in self._load_measurements() if now - m.last_update <= BATCH_RESET_AGE]
-        self._others = [m for m in measurements if m.key != key]
+
+        with database.transaction() as db:
+            measurements = [m for m in load_measurements(db) if now - m.last_update <= BATCH_RESET_AGE]
+
         matching = [m for m in measurements if m.key == key]
 
         if matching:
@@ -92,22 +163,11 @@ class BatchController:
             logger.info("No recent batch measurement for this selection, so the batch size is measured afresh")
             self._measurement = BatchMeasurement(key=key, last_update=now, numbers=0, seconds=0, largest_batch=0)
 
-    def _load_measurements(self) -> list[BatchMeasurement]:
-        if not self._state_path.exists():
-            return []
-
-        try:
-            return BatchState.model_validate_json(self._state_path.read_text(encoding="utf-8")).measurements
-        except ValidationError:
-            # A state file written in an earlier format carries no usable throughput.
-            logger.info("Discarding batch state written in an older format")
-            return []
-
     def _save_state(self) -> None:
-        now = time.time()
-        others = [m for m in self._others if now - m.last_update <= BATCH_RESET_AGE]
-        state = BatchState(measurements=[self._measurement, *others])
-        safe_write(self._state_path, state.model_dump_json().encode("utf-8"))
+        """Store the measurement, discarding any measurement that has gone stale."""
+        with self._database.transaction() as db:
+            _ = db.execute("DELETE FROM batch_measurements WHERE last_update < ?", (time.time() - BATCH_RESET_AGE,))
+            save_measurements(db, [self._measurement])
 
     @property
     def batch_size(self) -> int:
@@ -133,6 +193,9 @@ class BatchController:
         Args:
             batch_size: How many numbers were factored.
             duration: How long the batch took, in seconds.
+
+        Raises:
+            DatabaseError: If the measurement cannot be stored.
         """
         measurement = self._measurement
         previous = measurement.items_per_second

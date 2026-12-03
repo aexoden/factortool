@@ -4,8 +4,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from pathlib import Path
+
 import pytest
 
+from factortool.database import StateDatabase
 from factortool.tools import tool_failures
 
 
@@ -14,3 +21,18 @@ from factortool.tools import tool_failures
 def _fresh_tool_failures() -> None:
     """Keep the tool failures of one test from counting toward another's."""
     tool_failures.reset()
+
+
+@pytest.fixture
+def database(tmp_path: Path) -> Generator[StateDatabase]:
+    """Provide an empty state database in the test's temporary directory.
+
+    Yields:
+        StateDatabase: The database, closed once the test ends.
+    """
+    state = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    try:
+        yield state
+    finally:
+        state.close()
