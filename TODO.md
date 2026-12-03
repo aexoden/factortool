@@ -8,47 +8,6 @@ dropped as findings change the priorities.
 Resolve these questions before designing the SQLite schema; implement changes
 that need richer statistics or different saved progress after the migration.
 
-- Design final-method selection around multiple samples and uncertainty rather
-  than single timings. Consider a dedicated tuning mode to reduce interference
-  from unrelated CPU load, and identify the per-run data needed. Reconsider
-  whether `max_siqs_digits` is still needed to keep SIQS from being sampled at
-  sizes where a run would take days. Final methods and ECM will run as
-  concurrent jobs (see the notes), so each run must record its thread count,
-  the number of jobs running alongside it and the CPUs they shared, as
-  concurrency changes a run's time. Costs must then be compared in CPU time
-  rather than wall time, so that ECM and the final methods can be weighed
-  against each other whatever their layouts, and so that runs at different
-  thread counts can be pooled instead of each count being sampled separately.
-  The costs compared are of completing a composite, as the note under the
-  preprocessing cutoffs item describes.
-  - Note: `benchmark-threads` measured on a Ryzen 9 9950X pinned to one CCD
-    (December 2026). Throughput relative to one job using every CPU, paired on
-    the same composites, as 4 CPUs (cores 12-15) / 8 CPUs (cores 0-7):
-
-    | Method   | Digits | Best layout | Gain over one job |
-    | -------- | -----: | ----------- | ----------------- |
-    | SIQS     |     60 | 1 thread    | 1.7× / 2.5×       |
-    | SIQS     |     70 | 1 thread    | 1.3× / 1.5×       |
-    | SIQS     |     80 | 1-2 threads | 1.0-1.1× / 1.15×  |
-    | SIQS     |     90 | any         | 0.95-1.03× / -    |
-    | YAFU NFS |     90 | any         | 1.0× / 1.1×       |
-    | YAFU NFS |    100 | any         | 1.0-1.1× / -      |
-    | CADO-NFS |     90 | 1 thread    | 1.05× / 1.2×      |
-    | CADO-NFS |    100 | 1 thread    | 1.06× / -         |
-
-    SIQS ratios varied by only a few percent between rounds, so three rounds
-    were enough. The NFS figures are from a single round, run one layout
-    after another, but every composite showed the same ordering. Running one
-    single-threaded job per CPU was never more than about 6% slower than the
-    best layout and up to 2.5× faster, so a simple rule (one thread per job,
-    with spare CPUs going to the last jobs of a batch) captures nearly all of
-    the gain without per-machine tuning. Adding SMT siblings to 4 cores
-    (12-15,28-31) gave about 25-30% more SIQS throughput with the same
-    pattern. Comparisons across CPU sets are confounded by the CCDs differing,
-    so they say nothing reliable about crossing the CCD boundary; independent
-    jobs shouldn't suffer much from it, unlike one job threaded across both.
-    On the same composites, YAFU NFS was about 1.4× as fast as CADO-NFS at 90
-    digits and 1.75× at 100, and SIQS about 3× as fast as YAFU NFS at 90.
 - Redesign preprocessing cutoffs so trial factoring, rho, P-1 and ECM can each
   be skipped when they offer no measurable benefit. Choose between theoretical
   probabilities and observed results that adapt to changing input distributions.
@@ -129,23 +88,97 @@ that need richer statistics or different saved progress after the migration.
     692 MB on one machine in two years, so the new records cost no extra space
     overall. Removing the setting is a breaking change, rejected through
     `Config.reject_removed_settings`.
+  - Note: Each run is to record its method, the composite, its start time,
+    CPU time and wall time, threads, the CPUs it held, the jobs running
+    alongside it, whether it was a tuning or a production run, its outcome
+    (a split, no factor, a tool failure, or abandoned), the tool versions,
+    the CPU model and CPU set, the parameters it ran with, and the parameter
+    set the tool chose where it reports one.
 - Retain unfinished FactorDB work so it can resume across invocations, using
   the same progress storage as assignments.
 
 ## Factoring Changes After the Migration
 
-- Implement robust final-method selection and the revised preprocessing cutoffs,
-  including any tuning mode and analyzer changes agreed on during model design.
 - Run ECM and the final methods as concurrent single-threaded jobs, running
   each ECM level across the batch's numbers as P-1 already is, giving the CPUs
   left idle at the end of a batch or level to the jobs still running, and
   record each run's layout as the model design calls for. Weigh the memory of
   concurrent NFS jobs.
+  - Note: `benchmark-threads` measured on a Ryzen 9 9950X pinned to one CCD
+    (December 2026). Throughput relative to one job using every CPU, paired on
+    the same composites, as 4 CPUs (cores 12-15) / 8 CPUs (cores 0-7):
+
+    | Method   | Digits | Best layout | Gain over one job |
+    | -------- | -----: | ----------- | ----------------- |
+    | SIQS     |     60 | 1 thread    | 1.7× / 2.5×       |
+    | SIQS     |     70 | 1 thread    | 1.3× / 1.5×       |
+    | SIQS     |     80 | 1-2 threads | 1.0-1.1× / 1.15×  |
+    | SIQS     |     90 | any         | 0.95-1.03× / -    |
+    | YAFU NFS |     90 | any         | 1.0× / 1.1×       |
+    | YAFU NFS |    100 | any         | 1.0-1.1× / -      |
+    | CADO-NFS |     90 | 1 thread    | 1.05× / 1.2×      |
+    | CADO-NFS |    100 | 1 thread    | 1.06× / -         |
+
+    SIQS ratios varied by only a few percent between rounds, so three rounds
+    were enough. The NFS figures are from a single round, run one layout
+    after another, but every composite showed the same ordering. Running one
+    single-threaded job per CPU was never more than about 6% slower than the
+    best layout and up to 2.5× faster, so a simple rule (one thread per job,
+    with spare CPUs going to the last jobs of a batch) captures nearly all of
+    the gain without per-machine tuning. Adding SMT siblings to 4 cores
+    (12-15,28-31) gave about 25-30% more SIQS throughput with the same
+    pattern. Comparisons across CPU sets are confounded by the CCDs differing,
+    so they say nothing reliable about crossing the CCD boundary; independent
+    jobs shouldn't suffer much from it, unlike one job threaded across both.
+    On the same composites, YAFU NFS was about 1.4× as fast as CADO-NFS at 90
+    digits and 1.75× at 100, and SIQS about 3× as fast as YAFU NFS at 90.
+- Add a `tune` command that measures each step's cost, as production timings
+  are skewed by unrelated load on the CPUs factortool shares. Built like
+  `benchmark-threads`, it runs seeded composites of the sizes it chooses in the
+  production layout, on CPUs nothing else uses, SMT siblings included, and
+  records its runs in the database as tuning runs. It can run alongside
+  factortool on other CPUs. For the final methods it samples where their fitted
+  costs are close, near their crossovers, until the choice between them is
+  clear, and for ECM and the pretests, each step's cost over the sizes in use.
+  - Note: A run's cost is the CPU time of its process tree, which preemption
+    by unrelated tasks doesn't inflate as it does wall time, so costs at
+    different thread counts pool, and ECM and the final methods are compared
+    whatever their layouts. Sharing cores does inflate it: SMT siblings gave
+    only 25-30% more SIQS throughput, so a task on a run's sibling CPUs can
+    add half to its CPU time unseen, which is why tuning needs its CPUs to
+    itself. A single-threaded run whose CPU time falls well below its wall
+    time is flagged as contended; runs given spare CPUs at the end of a batch
+    can't be checked that way, as their threads idle in single-threaded
+    phases.
+- Implement final-method selection and the revised preprocessing cutoffs from
+  fitted costs, with matching analyzer changes.
+  - Note: Costs come from tuning runs. Production runs feed only their
+    outcomes (whether a step found a factor, and the sizes of its factors)
+    into the model, as contention doesn't skew those. Their timings are kept
+    for the analyzer and, from runs that pass the contention check, as a
+    fallback where tuning has no data near a size, with a log message that
+    the estimate is untuned. Only in that fallback does production run a
+    method with no data to sample it, and only within reach of data: a few
+    digits beyond the sizes where the method has runs or, with none
+    anywhere, below a built-in starting size for the method (for SIQS, YAFU
+    NFS's minimum of 85 digits when an NFS method is eligible), and never
+    where its extrapolated cost is far beyond the best.
+  - Note: Each method's cost is fitted as a smooth function of the
+    composite's size, taken as its log rather than its digit count, with
+    prediction intervals, pooling nearby sizes rather than sampling each
+    digit count apart. The tools switch parameter sets at fixed sizes, which
+    may step the cost, so fits are made within each set, with neighbouring
+    sets as a prior for one with few runs. Fits use only runs on the current
+    CPU model and tool versions, so an upgrade or another machine means
+    tuning again. Production takes the method with the lowest predicted cost
+    of completing the composite. `max_siqs_digits` is to be removed, as the
+    fallback's bound replaces it.
 - Apply the revised ECM schedule with migration of saved progress and statistics.
   Map retained work to YAFU's `-work` option if the levels support it.
 - Compare standard and yafu modes before changing the default. Tune once on a
-  representative set of random or pretested composites, then evaluate across
-  input regimes. Include retained-work handling in the comparison.
+  representative set of random or pretested composites (real inputs, unlike the
+  `tune` command's seeded ones), then evaluate across input regimes. Include
+  retained-work handling in the comparison.
 - Consider a depth-first standard mode if it offers benefits beyond yafu mode
   and retained progress. Evaluate its effect on concurrency and interrupted work.
 - Support mersenne.ca's ECM-only pretest assignments, reusing per-composite
