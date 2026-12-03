@@ -39,7 +39,6 @@ from factortool.cli.main import (
     start_backend,
     validate_arguments,
     warn_if_assignments_may_expire,
-    write_results,
 )
 from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.database import DatabaseError, StateDatabase
@@ -48,7 +47,7 @@ from factortool.exit_status import ExitStatus
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import lock_directories
-from factortool.number import Number, Outcome
+from factortool.number import Number
 from factortool.runs import RunLog
 from factortool.stats import FactoringStats
 from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuError, tool_failures
@@ -481,13 +480,13 @@ def test_a_tool_failure_exits_with_the_tool_failure_status_after_cleaning_up(
 
     assert raised.value.code == ExitStatus.TOOL_FAILURE
     assert (tmp_path / "state" / "stats.json").exists()
-    assert len(list((tmp_path / "results").iterdir())) == 1
+    assert batch_recorded(tmp_path)
 
 
 def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that a run ended by SIGTERM saves its state and results, and exits with the interrupted status."""
+    """Test that a run ended by SIGTERM saves its state, and exits with the interrupted status."""
     write_config(tmp_path)
     backend = FakeBackend(assigns_work=False)
     close = Mock()
@@ -518,7 +517,7 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
 
     assert raised.value.code == ExitStatus.INTERRUPTED
     assert (tmp_path / "state" / "stats.json").exists()
-    assert len(list((tmp_path / "results").iterdir())) == 1
+    assert batch_recorded(tmp_path)
     close.assert_called_once()
 
 
@@ -726,6 +725,21 @@ def test_a_cleanup_without_failures_is_not_failed() -> None:
     assert not cleanup.failed
 
 
+def batch_recorded(tmp_path: Path) -> bool:
+    """Check that a run in the directory recorded its batch, as its cleanup does.
+
+    Returns:
+        bool: True if a batch measurement is stored.
+    """
+    database = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            return bool(load_measurements(db))
+    finally:
+        database.close()
+
+
 def run_main(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -765,7 +779,7 @@ def run_main(
     return status, close
 
 
-@pytest.mark.parametrize("failing", ["BatchController.record_batch", "write_results", "report_summary"])
+@pytest.mark.parametrize("failing", ["BatchController.record_batch", "report_unfinished", "report_summary"])
 def test_a_failed_cleanup_step_still_saves_the_rest_and_closes_the_backend(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failing: str
 ) -> None:
@@ -791,7 +805,7 @@ def test_a_cleanup_failure_only_gives_way_to_another_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, run: Mock, exit_status: int
 ) -> None:
     """Test that a tool failure keeps its own exit status, while an interrupt or time limit yields to the failure."""
-    monkeypatch.setattr("factortool.cli.main.write_results", Mock(side_effect=OSError("disk full")), raising=True)
+    monkeypatch.setattr("factortool.cli.main.report_summary", Mock(side_effect=OSError("disk full")), raising=True)
 
     status, close = run_main(monkeypatch, tmp_path, run)
 
@@ -829,7 +843,7 @@ def test_a_failure_to_close_the_backend_is_reported_by_the_exit_status(
 
     assert status == ExitStatus.CLEANUP_FAILED
     assert (tmp_path / "state" / "stats.json").exists()
-    assert len(list((tmp_path / "results").iterdir())) == 1
+    assert batch_recorded(tmp_path)
 
 
 @pytest.mark.parametrize("directory", ["state", "work"])
@@ -928,64 +942,6 @@ def test_the_summary_of_a_run_that_started_nothing_lists_no_methods() -> None:
     assert summarize([make_number(100), make_number(102)]) == ["Factored 0 of 2 numbers (2 not started)"]
 
 
-# A product of two primes too large for trial factoring to find.
-HARD_COMPOSITE = 1000003 * 1000033
-
-
-def read_results(output_path: Path) -> list[str]:
-    """Read the contents of every results file in a directory.
-
-    Returns:
-        list[str]: The contents of each file, in order of file name.
-    """
-    return [path.read_text(encoding="utf-8") for path in sorted(output_path.iterdir())]
-
-
-def test_results_written_in_the_same_second_do_not_overwrite_each_other(tmp_path: Path) -> None:
-    """Test that a result file whose name is already taken is left alone."""
-    numbers = [make_number(n) for n in (4, 6)]
-
-    for number in numbers:
-        number.factor_tf()
-        write_results([number], tmp_path)
-
-    assert sorted(read_results(tmp_path)) == ["4=2 2\n", "6=2 3\n"]
-
-
-def test_results_only_list_numbers_the_run_found_a_factor_of(tmp_path: Path) -> None:
-    """Test that numbers the run learned nothing about are left out, whatever state they ended in."""
-    not_started, failed, expired, no_factor, partial, factored = numbers = [
-        make_number(n) for n in (100, 102, 104, HARD_COMPOSITE, 2 * HARD_COMPOSITE, 106)
-    ]
-    failed.tool_failed = True
-    expired.expires_at = 0.0
-
-    for number in (no_factor, partial, factored):
-        number.factor_tf()
-
-    assert not_started.outcome is Outcome.NOT_STARTED
-    assert no_factor.outcome is Outcome.UNFINISHED
-
-    write_results(set(numbers), tmp_path)
-
-    assert read_results(tmp_path) == [f"106=2 53\n{2 * HARD_COMPOSITE}=2 {HARD_COMPOSITE}\n"]
-
-
-def test_results_leave_out_a_resumed_number_until_it_gains_a_factor(tmp_path: Path) -> None:
-    """Test that factors carried over from an earlier run are not recorded again until the number gets further."""
-    config, stats = make_config(), FactoringStats(NO_STATS_PATH, read_only=True)
-    number = Number(4 * HARD_COMPOSITE, config, stats, None, [4, HARD_COMPOSITE])
-
-    write_results([number], tmp_path / "results")
-
-    assert not (tmp_path / "results").exists()
-
-    number.factor_tf()
-    write_results([number], tmp_path / "results")
-
-    assert read_results(tmp_path / "results") == [f"{4 * HARD_COMPOSITE}=2 2 {HARD_COMPOSITE}\n"]
-
-
 def test_an_unexpected_engine_failure_still_cleans_up(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a failure other than a tool error is raised only after the state is saved and the backend closed."""
     close = Mock()
@@ -994,7 +950,7 @@ def test_an_unexpected_engine_failure_still_cleans_up(monkeypatch: pytest.Monkey
         _ = run_main(monkeypatch, tmp_path, factoring(RuntimeError("bug")), close=close)
 
     assert (tmp_path / "state" / "stats.json").exists()
-    assert len(list((tmp_path / "results").iterdir())) == 1
+    assert batch_recorded(tmp_path)
     close.assert_called_once_with()
 
 

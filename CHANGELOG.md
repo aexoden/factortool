@@ -103,6 +103,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `"schema_version": 1`, and move it into the state directory; otherwise, delete
   it to start over. Remove the old settings. A batch state file from 0.1.0 is
   discarded and the batch size measured afresh.
+- **Breaking:** Results files are no longer written, and `result_output_path`
+  is rejected, as every factoring run and the factors it found are recorded in
+  the state database instead. Remove the setting; existing results files can be
+  deleted or kept as they are.
 - **Breaking:** CADO-NFS is used only when `use_nfs_cado` is `true`, and
   `cado_nfs_path` is needed only then. A configuration that sets
   `cado_nfs_path` must also set `use_nfs_cado`, so one from an earlier version
@@ -145,8 +149,6 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   usual measurement over.
 - ECM cutoffs are reevaluated during a run as the statistics change, rather
   than fixed at its start.
-- The results file lists only the numbers a run found new factors of, in
-  ascending order, and is not written when there are none.
 - Every logged number shows its digit count.
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.
@@ -180,9 +182,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   longer lets the run exit 0.
 - The summary no longer counts numbers that were never started, because of an
   interrupt or the time limit, as failures.
-- A failure to write the results file no longer skips saving the statistics
-  and submitting results: it is logged, the remaining steps still run, and the
-  run exits 6.
+- A failure in one of the steps that end a run, such as saving the
+  statistics, no longer skips the others or submitting results: it is logged,
+  the remaining steps still run, and the run exits 6.
 - Numbers from the backend that are not composite are discarded instead of
   being worked.
 - A `Retry-After` date in any HTTP-date format is understood, as GMT and

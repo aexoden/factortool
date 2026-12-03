@@ -174,7 +174,6 @@ def config(tmp_path: Path) -> Config:
     return make_config(
         factordb_request_interval=0.0,
         mersenne_ca_request_interval=0.0,
-        result_output_path=tmp_path / "results",
         state_path=tmp_path,
         work_path=tmp_path / "work",
         yafu_path=tmp_path / "yafu",

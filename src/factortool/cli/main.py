@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import sys
 import time
 
@@ -16,7 +15,6 @@ if TYPE_CHECKING:
     import contextlib
 
     from collections.abc import Callable, Collection, Sequence
-    from pathlib import Path
 
 import click
 
@@ -35,7 +33,7 @@ from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.legacy import import_legacy_state
 from factortool.lock import DirectoryInUseError, lock_directories
-from factortool.number import Number, Outcome, format_results
+from factortool.number import Number, Outcome
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.stats import FactoringStats, InvalidStatsError
 from factortool.tools import ToolError, tool_failures
@@ -262,31 +260,6 @@ def report_summary(numbers: Collection[Number]) -> None:
         )
 
 
-def write_results(numbers: Collection[Number], output_path: Path) -> None:
-    """Write the factorizations the run made progress on to a timestamped file."""
-    results = format_results(number for number in numbers if number.methods)
-
-    if not results:
-        return
-
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    timestamp = dt.datetime.now(tz=dt.UTC).strftime("%Y%m%d-%H%M%S")
-    attempt = 0
-
-    # Instances with separate state can share an output directory.
-    while True:
-        output_filename = f"{timestamp}-{attempt}.txt" if attempt > 0 else f"{timestamp}.txt"
-
-        try:
-            with output_path.joinpath(output_filename).open("x", encoding="utf-8") as f:
-                _ = f.write(results)
-        except FileExistsError:
-            attempt += 1
-        else:
-            return
-
-
 def acquire_numbers(backend: Backend, criteria: FetchCriteria, *, fetch: bool = True) -> set[Number]:
     """Collect a batch of numbers to work on by resuming retained assignments and optionally fetching new work.
 
@@ -511,7 +484,6 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
         cleanup.run("report unfinished work", report_unfinished, backend, numbers)
         cleanup.run("report summary", report_summary, numbers)
-        cleanup.run("write results", write_results, numbers, config.result_output_path)
         cleanup.run("save statistics", stats.save_data)
         cleanup.run("save tool state", tool_failures.save, session.database)
 

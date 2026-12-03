@@ -861,12 +861,3 @@ def format_factorization(number: Number | Submission, separator: str) -> str:
         str: Formatted factorization of the number.
     """
     return f"{number.n}={separator.join(map(str, (*number.prime_factors, *number.composite_factors)))}"
-
-
-def format_results(numbers: Iterable[Number]) -> str:
-    """Format the factoring results for output, one number per line in ascending order.
-
-    Returns:
-        str: Formatted factoring results.
-    """
-    return "".join(f"{format_factorization(x, ' ')}\n" for x in sorted(numbers))

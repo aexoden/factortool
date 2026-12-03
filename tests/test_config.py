@@ -300,6 +300,24 @@ def test_read_config_rejects_the_removed_state_file_settings(tmp_path: Path) -> 
     assert "state_path" in message
 
 
+def test_read_config_rejects_the_removed_results_setting(tmp_path: Path) -> None:
+    """Test that the setting for the results files is an error pointing to the runs recorded in the state database."""
+    (message,) = read_invalid_config(write_config(tmp_path, {**REQUIRED_SETTINGS, "result_output_path": "results"}))
+
+    assert "no longer supported: result_output_path" in message
+    assert "state database" in message
+
+
+def test_read_config_reports_the_results_setting_with_the_other_removed_settings(tmp_path: Path) -> None:
+    """Test that the results setting is reported alongside the other removed settings, so one attempt fixes them all."""
+    settings = {**REQUIRED_SETTINGS, "result_output_path": "results", "stats_path": "old.json"}
+
+    (message,) = read_invalid_config(write_config(tmp_path, settings))
+
+    assert "no longer supported: stats_path" in message
+    assert "no longer supported: result_output_path" in message
+
+
 @pytest.mark.parametrize(
     "setting", ["factordb_password", "factordb_response_path", "factordb_session_path", "factordb_username"]
 )

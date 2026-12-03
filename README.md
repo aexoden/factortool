@@ -209,8 +209,6 @@ the configuration file.
 - `mersenne_ca_request_interval`: The minimum number of seconds between the
   starts of consecutive requests to mersenne.ca. Must be at least 0. Default
   1.0.
-- `result_output_path`: The directory each run's results file is written to, as
-  described under [Results Files](#results-files). Default `results`.
 - `state_path`: The directory holding the state kept between runs, along with
   the lock that keeps a second instance out. Statistics are kept in
   `stats.json`, and the rest (automatic batch sizes, unsent results, rate limits
@@ -291,15 +289,7 @@ later run resumes them without repeating that work. A run in `yafu` mode leaves
 YAFU to choose its own methods, but keeps the saved progress for a later
 `standard` run. Work continues on an assignment until it expires, an hour after
 it was fetched. Once it has expired, it is dropped, and any factors found for it
-are recorded only in the results file.
-
-## Results Files
-
-Each run writes the factorizations it made progress on to a timestamped file in
-`result_output_path`, one per line as `n=f1 f2 ...`. A number is listed only if
-the run found at least one new factor of it. A partial factorization lists its
-remaining composite factors alongside the primes, so the product of the listed
-factors is always the number itself.
+are recorded only with the runs that found them in the state database.
 
 ## Unsent Results
 
@@ -484,7 +474,7 @@ next run, and the third abandons those too.
 - 3: Another instance is using the state or working directory
 - 4: YAFU or CADO-NFS failed repeatedly
 - 5: The backend refused a request with a permanent HTTP error
-- 6: Error saving state or results or during shutdown
+- 6: Error saving state or during shutdown
 - 130: Interrupted (any interrupt level) or asked to end by a signal
 
 The analyzer exits with status 2 for invalid arguments, configuration or

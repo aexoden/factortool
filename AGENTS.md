@@ -75,7 +75,7 @@ validate args and tools → `lock_instance` (filelock on state and work dirs) �
 toward `--target-duration`, persisted per backend/mode/threads/digit
 range/skip count/fetch order) → `acquire_numbers` (retained work, then a
 fetch) → `FactorEngine.run` → cleanup steps through `Cleanup.run`, each
-attempted even if another fails (results file, stats, tool state).
+attempted even if another fails (batch measurement, stats, tool state).
 `backend.close()` runs last, as it flushes pending submissions.
 
 **Engine** (`engine.py`): two modes. `yafu` runs YAFU's `factor()` on each

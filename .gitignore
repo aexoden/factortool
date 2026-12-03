@@ -12,7 +12,7 @@ __pycache__/
 dist/
 htmlcov/
 
-# factortool's configuration, and the files and directories it writes
+# factortool's configuration, the files and directories it writes, and the results files earlier versions wrote
 /config.json
 /results/*.txt
 /state

@@ -75,6 +75,9 @@ REMOVED_FACTORDB_SETTINGS = frozenset(
     {"factordb_password", "factordb_response_path", "factordb_session_path", "factordb_username"}
 )
 
+# The setting that named the directory of each run's results file, before runs were recorded in the state database.
+REMOVED_RESULTS_SETTING = "result_output_path"
+
 # Settings that were renamed, with their new names.
 RENAMED_SETTINGS = {
     "factordb_cooldown_period": "factordb_request_interval",
@@ -143,7 +146,6 @@ class Config(BaseModel):
     log_level: CaseInsensitiveLogLevel = DEFAULT_LOG_LEVEL
     max_siqs_digits: PositiveInt = 100
     mersenne_ca_request_interval: RequestInterval = 1.0
-    result_output_path: Path = Path("results")
     state_path: Path = Path("state")
     use_nfs_cado: bool = False
     use_nfs_yafu: bool = False
@@ -167,6 +169,13 @@ class Config(BaseModel):
         removed_factordb = sorted(settings & REMOVED_FACTORDB_SETTINGS)
         renamed = sorted(settings & RENAMED_SETTINGS.keys())
         messages: list[str] = []
+
+        if REMOVED_RESULTS_SETTING in settings:
+            messages.append(
+                f"no longer supported: {REMOVED_RESULTS_SETTING}. Results files are no longer written, as every "
+                "factoring run and the factors it found are recorded in the state database instead. Remove the "
+                "setting; any existing results files can be deleted or kept as they are."
+            )
 
         if removed:
             messages.append(
