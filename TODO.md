@@ -8,16 +8,6 @@ dropped as findings change the priorities.
 Resolve these questions before designing the SQLite schema; implement changes
 that need richer statistics or different saved progress after the migration.
 
-- Measure how ECM's throughput depends on its job layout, as
-  `benchmark-threads` did for the final methods, by adding ECM to it with a
-  fixed number of curves at each level. The ECM cutoffs weigh ECM against the
-  final method, so both need to be measured before their costs can be compared
-  under the job layouts factortool will use.
-  - Note: `benchmark-threads` now times ECM (`--methods ecm --ecm-levels`),
-    running a fixed number of curves a composite (by default 8 a CPU) at each
-    level's B1, so the measurements remain to be made, for example with
-    `--ecm-levels 20,25,30,35 --digits 90,100` on the same pinned CPU sets as
-    the final methods.
 - Compare YAFU's GGNFS and hybrid CADO/msieve NFS modes, including their minimum
   practical digit counts and failure modes. Determine whether to support both
   and whether the minimum digit count should be configurable.
@@ -27,13 +17,13 @@ that need richer statistics or different saved progress after the migration.
   than single timings. Consider a dedicated tuning mode to reduce interference
   from unrelated CPU load, and identify the per-run data needed. Reconsider
   whether `max_siqs_digits` is still needed to keep SIQS from being sampled at
-  sizes where a run would take days. Final methods will run as concurrent jobs
-  (see the note), so each run must record its thread count, the number of jobs
-  running alongside it and the CPUs they shared, as concurrency changes a run's
-  time. Costs must then be compared in CPU time rather than wall time, so that
-  a single-threaded job running beside others can be weighed against ECM using
-  every CPU, and so that runs at different thread counts can be pooled instead
-  of each count being sampled separately.
+  sizes where a run would take days. Final methods and ECM will run as
+  concurrent jobs (see the notes), so each run must record its thread count,
+  the number of jobs running alongside it and the CPUs they shared, as
+  concurrency changes a run's time. Costs must then be compared in CPU time
+  rather than wall time, so that ECM and the final methods can be weighed
+  against each other whatever their layouts, and so that runs at different
+  thread counts can be pooled instead of each count being sampled separately.
   - Note: `benchmark-threads` measured on a Ryzen 9 9950X pinned to one CCD
     (December 2026). Throughput relative to one job using every CPU, paired on
     the same composites, as 4 CPUs (cores 12-15) / 8 CPUs (cores 0-7):
@@ -68,6 +58,33 @@ that need richer statistics or different saved progress after the migration.
   Account for prior stages and throughput at different thread counts, and use a
   consistent model in the analyzer. Must be careful to consider the effects of
   multithreading.
+  - Note: `benchmark-threads` measured ECM on the same machine and CPU sets as
+    the final methods (December 2026), with 8 curves a CPU on each composite
+    (one AVX-ECM batch a thread) and three rounds. Throughput of
+    single-threaded jobs relative to one job using every CPU, as 4 CPUs / 8
+    CPUs:
+
+    | Digits | Level | Gain over one job |
+    | -----: | ----: | ----------------- |
+    |     60 |   t15 | 3.3× / 5.2×       |
+    |     60 |   t20 | 2.6× / 4.0×       |
+    |     70 |   t20 | 2.5× / 3.6×       |
+    |     80 |   t25 | 1.9× / 2.5×       |
+    |     90 |   t30 | 1.4× / 1.7×       |
+    |     90 |   t35 | 1.15× / 1.4×      |
+    |    100 |   t35 | 1.2× / 1.3×       |
+
+    Fewer threads a job was faster on average in every case, ordered the same
+    way (1, 2, 4, then 8 threads) in all but 2 of 78 rounds, both at t35,
+    where 2 threads beat 1 by 0.3%, and rounds differed by only a few percent.
+    So one single-threaded job per CPU is best for ECM as for the final
+    methods, and matters more. The gain shrinks as B1 grows and widens
+    with more CPUs. Single-threaded jobs cost the same CPU time a curve on 4
+    and 8 CPUs (about 0.01 CPU-seconds at t25, 0.03 at t30 and 0.10-0.125 at
+    t35, from 90 to 100 digits), so they scale with the CPUs and suit
+    comparisons in CPU time. At the lowest levels a round took under a
+    second, so the cost of starting YAFU is much of the gain, but factortool
+    pays it too, running YAFU once for each level of each number.
 - Review ECM curve counts and B1 bounds, including the value of the lowest
   levels and differences with AVX-ECM. Define how saved work and statistics
   remain meaningful when the schedule changes, and whether levels can map to
@@ -95,9 +112,11 @@ that need richer statistics or different saved progress after the migration.
 
 - Implement robust final-method selection and the revised preprocessing cutoffs,
   including any tuning mode and analyzer changes agreed on during model design.
-- Run final methods as concurrent single-threaded jobs, giving the CPUs left
-  idle at the end of a batch to the jobs still running, and record each run's
-  layout as the model design calls for. Weigh the memory of concurrent NFS jobs.
+- Run ECM and the final methods as concurrent single-threaded jobs, running
+  each ECM level across the batch's numbers as P-1 already is, giving the CPUs
+  left idle at the end of a batch or level to the jobs still running, and
+  record each run's layout as the model design calls for. Weigh the memory of
+  concurrent NFS jobs.
 - Apply the revised ECM schedule with migration of saved progress and statistics.
   Map retained work to YAFU's `-work` option if the levels support it.
 - Compare standard and yafu modes before changing the default. Tune once on a
