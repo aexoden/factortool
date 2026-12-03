@@ -24,7 +24,7 @@ from factortool.number import format_factorization
 from factortool.stats import FactoringStats
 from factortool.submissions import Submission
 
-from .helpers import make_config, make_number
+from .helpers import make_config, make_number, state_database
 
 
 @pytest.fixture
@@ -39,7 +39,7 @@ def mersenne_ca(tmp_path: Path) -> Iterator[MersenneCA]:
         mersenne_ca_request_interval=0.0,
         state_path=tmp_path,
     )
-    backend = MersenneCA(config, FactoringStats(tmp_path / "stats.json", read_only=True))
+    backend = MersenneCA(config, FactoringStats(tmp_path / "stats.json", read_only=True), state_database(config))
 
     try:
         yield backend
@@ -53,7 +53,9 @@ def test_backend_requires_a_gimps_login(tmp_path: Path) -> None:
     unvalidated = config.model_copy(update={"gimps_login": ""})
 
     with pytest.raises(ValueError, match="No GIMPS login is configured"):
-        _ = MersenneCA(unvalidated, FactoringStats(tmp_path / "stats.json", read_only=True))
+        _ = MersenneCA(
+            unvalidated, FactoringStats(tmp_path / "stats.json", read_only=True), state_database(unvalidated)
+        )
 
 
 def test_check_factorization_accepts_a_consistent_factorization() -> None:

@@ -44,18 +44,19 @@ from factortool.backends.factordb import (
 )
 from factortool.backends.factory import create_backend
 from factortool.backends.mersenne_ca import MersenneCA
+from factortool.database import DatabaseError
 from factortool.engine import EngineStatus, FactorEngine
 from factortool.http import HttpClient, PermanentHttpError, build_user_agent
 from factortool.interrupt import ABORT, Interrupted, InterruptState
 from factortool.number import Number, Outcome
 from factortool.progress import CompositeProgress
 from factortool.stats import ECMCutoffs, FactoringStats
-from factortool.submissions import Submission, SubmissionJournal
+from factortool.submissions import Submission, SubmissionStore
 
 if TYPE_CHECKING:
     from factortool.config import BackendName, Config
 
-from .helpers import fake_time, make_config
+from .helpers import fake_time, make_config, state_database
 
 
 class FakeBackend(BaseBackend):
@@ -70,7 +71,7 @@ class FakeBackend(BaseBackend):
         self.requested: list[int] = []
         self.submitted: list[int] = []
         self.outcomes: dict[int, list[SubmitOutcome]] = {}
-        super().__init__(config, stats, 1.0, "")
+        super().__init__(config, stats, state_database(config), 1.0, "")
         self._start_submitting()
 
     @override
@@ -268,7 +269,7 @@ def factordb(config: Config) -> Iterator[FactorDB]:
     Yields:
         FactorDB: The test backend.
     """
-    backend = FactorDB(config, FactoringStats(config.stats_path, read_only=True))
+    backend = FactorDB(config, FactoringStats(config.stats_path, read_only=True), state_database(config))
     try:
         yield backend
     finally:
@@ -471,7 +472,7 @@ def test_base_submit_ignores_numbers_without_factors(config: Config) -> None:
 
     assert backend.submitted == []
     assert backend.get_successful_submission_count() == 0
-    assert not config.pending_submissions_path.exists()
+    assert pending(config) == []
 
 
 def test_base_summarizes_each_batch_that_resolves_a_submission(config: Config, retry_wait: Mock) -> None:
@@ -505,7 +506,7 @@ def test_base_submit_records_the_factorization_as_it_stood(config: Config) -> No
     class RecordingBackend(FakeBackend):
         @override
         def _submit_number(self, submission: Submission) -> SubmitOutcome:
-            recorded.append(SubmissionJournal(config.pending_submissions_path, config.backend).load())
+            recorded.append(SubmissionStore(state_database(config), config.backend).load())
             return super()._submit_number(submission)
 
     backend = RecordingBackend(config, FactoringStats(config.stats_path, read_only=True), ())
@@ -519,7 +520,7 @@ def test_base_submit_records_the_factorization_as_it_stood(config: Config) -> No
     backend.close()
 
     assert recorded == [[Submission(n=15015, prime_factors=(3, 5), composite_factors=(1001,), expires_at=expires_at)]]
-    assert not config.pending_submissions_path.exists()
+    assert pending(config) == []
 
 
 def test_base_submit_gives_unassigned_work_the_backends_lifetime(config: Config, retry_wait: Mock) -> None:
@@ -531,7 +532,7 @@ def test_base_submit_gives_unassigned_work_the_backends_lifetime(config: Config,
     backend.submit(make_factored(config, backend, [3, 5]))
     backend.close()
 
-    (submission,) = SubmissionJournal(config.pending_submissions_path, config.backend).load()
+    (submission,) = SubmissionStore(state_database(config), config.backend).load()
     assert submission.expires_at == pytest.approx(start + FakeBackend.submission_lifetime, abs=5.0)
     assert retry_wait.called
 
@@ -554,20 +555,20 @@ def test_base_retries_failed_submissions_then_leaves_them_for_the_next_run(
     assert backend.get_successful_submission_count() == 1
     assert retry_wait.call_args_list[0] == call(1.0)
     sleep.assert_not_called()
-    assert journaled(config) == [21]
+    assert pending(config) == [21]
 
 
 def test_base_resubmits_what_a_previous_run_left_unsent(config: Config, sleep: Mock) -> None:
-    """Test that submissions left in the journal are sent when the next run starts, unless they have expired."""
-    journal = SubmissionJournal(config.pending_submissions_path, config.backend)
-    assert journal.add([make_submission(3, 5), make_submission(3, 7, lifetime=-1.0), make_submission(5, 7)])
+    """Test that submissions left in the database are sent when the next run starts, unless they have expired."""
+    store = SubmissionStore(state_database(config), config.backend)
+    assert store.add([make_submission(3, 5), make_submission(3, 7, lifetime=-1.0), make_submission(5, 7)])
 
     backend = make_fake_backend(config)
     backend.close()
 
     assert backend.submitted == [15, 35]
     assert backend.get_successful_submission_count() == 2
-    assert not config.pending_submissions_path.exists()
+    assert pending(config) == []
     sleep.assert_not_called()
 
 
@@ -583,7 +584,7 @@ def test_base_discards_a_new_result_whose_assignment_has_expired(config: Config,
     assert backend.submitted == []
     assert backend.get_successful_submission_count() == 0
     retry_wait.assert_not_called()
-    assert not config.pending_submissions_path.exists()
+    assert pending(config) == []
 
 
 def test_base_discards_a_failed_result_whose_assignment_expired_before_a_retry(
@@ -615,7 +616,7 @@ def test_base_discards_a_failed_result_whose_assignment_expired_before_a_retry(
     assert backend.submitted == [15]
     assert messages == ["Discarding the result for 15 <2>, as it was not submitted in time\n"]
     retry_wait.assert_not_called()
-    assert not config.pending_submissions_path.exists()
+    assert pending(config) == []
 
 
 def test_base_leaves_a_failed_result_for_the_next_run_when_the_retry_wait_is_abandoned(
@@ -634,7 +635,7 @@ def test_base_leaves_a_failed_result_for_the_next_run_when_the_retry_wait_is_aba
     assert backend.submitted == [15]
     assert backend.get_successful_submission_count() == 0
     retry_wait.assert_called_once_with(1.0)
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
 
 
 def test_base_stops_submitting_once_a_request_is_refused(config: Config, sleep: Mock, retry_wait: Mock) -> None:
@@ -652,13 +653,13 @@ def test_base_stops_submitting_once_a_request_is_refused(config: Config, sleep: 
     assert backend.submissions_refused
     assert backend.get_successful_submission_count() == 0
     retry_wait.assert_not_called()
-    assert journaled(config) == [15, 21, 35]
+    assert pending(config) == [15, 21, 35]
     sleep.assert_not_called()
 
 
 def test_base_refuses_to_fetch_once_a_submission_request_is_refused(config: Config, sleep: Mock) -> None:
     """Test that no work is fetched once the service has refused to accept the results of earlier work."""
-    assert SubmissionJournal(config.pending_submissions_path, config.backend).add([make_submission(3, 5)])
+    assert SubmissionStore(state_database(config), config.backend).add([make_submission(3, 5)])
 
     backend = RefusingBackend(config, FactoringStats(config.stats_path, read_only=True), ["21\n"])
     backend._submit_thread.join(timeout=5.0)
@@ -671,7 +672,7 @@ def test_base_refuses_to_fetch_once_a_submission_request_is_refused(config: Conf
         backend.close()
 
     assert backend.requested == []
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
     sleep.assert_not_called()
 
 
@@ -703,7 +704,7 @@ def test_base_fetch_stops_retrying_once_a_submission_request_is_refused(
 
     assert time.monotonic() - start < 10.0
     assert backend.requested == [1]
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
 
 
 def test_base_keeps_the_assignments_fetched_as_a_submission_request_is_refused(config: Config) -> None:
@@ -730,7 +731,7 @@ def test_base_keeps_the_assignments_fetched_as_a_submission_request_is_refused(c
         backend.close()
 
     assert [x.n for x in retained(config)] == [21]
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
 
 
 def test_base_defers_the_rest_of_a_batch_after_a_refused_request(config: Config) -> None:
@@ -750,7 +751,7 @@ def test_base_defers_the_rest_of_a_batch_after_a_refused_request(config: Config)
 def test_base_honors_a_rate_limit_from_a_previous_run(config: Config) -> None:
     """Test that a rate limit recorded by a previous run holds back the next run's requests, however long it is."""
     rate_limited_until = time.time() + 6 * 3600.0
-    SubmissionJournal(config.pending_submissions_path, config.backend).note_rate_limit(rate_limited_until)
+    SubmissionStore(state_database(config), config.backend).note_rate_limit(rate_limited_until)
 
     backend = make_fake_backend(config)
 
@@ -772,7 +773,7 @@ def test_base_close_gives_up_on_an_unresponsive_service(config: Config, monkeypa
     assert time.monotonic() - start < 5.0
     assert backend.submitted == [15]
     assert backend.get_successful_submission_count() == 0
-    assert journaled(config) == [15, 21]
+    assert pending(config) == [15, 21]
 
 
 def test_base_close_gives_up_at_once_on_an_interrupt(config: Config) -> None:
@@ -789,7 +790,7 @@ def test_base_close_gives_up_at_once_on_an_interrupt(config: Config) -> None:
         timer.cancel()
 
     assert time.monotonic() - start < 5.0
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
 
 
 def test_base_close_waits_out_a_rate_limit(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -816,7 +817,7 @@ def test_base_close_waits_out_a_rate_limit(config: Config, monkeypatch: pytest.M
 
     assert time.monotonic() - start >= rate_limit * 0.9
     assert backend.submitted == [15]
-    assert not config.pending_submissions_path.exists()
+    assert pending(config) == []
 
 
 def test_base_close_does_not_wait_out_a_rate_limit_once_told_to_abandon(config: Config) -> None:
@@ -830,7 +831,7 @@ def test_base_close_does_not_wait_out_a_rate_limit_once_told_to_abandon(config: 
     backend.close()
 
     assert time.monotonic() - start < 5.0
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
 
 
 def test_base_wait_is_cut_short_when_closing_begins(config: Config) -> None:
@@ -850,7 +851,7 @@ def test_base_wait_is_cut_short_when_closing_begins(config: Config) -> None:
 
 
 def test_base_close_survives_a_failed_worker(config: Config) -> None:
-    """Test that a bug in a submission leaves the results in the journal instead of hanging or losing them."""
+    """Test that a bug in a submission leaves the results in the database instead of hanging or losing them."""
 
     class BrokenBackend(FakeBackend):
         @override
@@ -862,7 +863,7 @@ def test_base_close_survives_a_failed_worker(config: Config) -> None:
     backend.submit(make_factored(config, backend, [3, 5]))
     backend.close()
 
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
 
 
 @pytest.mark.parametrize(
@@ -952,7 +953,7 @@ def test_factordb_leaves_repeated_submission_errors_for_the_next_run(
     assert http_request.call_count == SUBMIT_ATTEMPTS
     assert retry_wait.call_args_list == [call(1.0), call(2.0), call(4.0), call(8.0)]
     sleep.assert_not_called()
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
 
 
 def test_factordb_retries_submission_errors(
@@ -975,7 +976,7 @@ def test_factordb_retries_submission_errors(
     assert http_request.call_count == 3
     assert retry_wait.call_args_list == [call(1.0), call(2.0)]
     sleep.assert_not_called()
-    assert not config.pending_submissions_path.exists()
+    assert pending(config) == []
 
 
 def test_factordb_does_not_retry_malformed_submissions(
@@ -1025,7 +1026,11 @@ def submit_signed_in(config: Config, http_request: Mock, reports: Mapping[str, o
         list[str]: The messages logged while submitting and closing.
     """
     http_request.side_effect = make_factor_submission_responder(reports)
-    backend = FactorDB(config.model_copy(update={"factordb_api_token": "secret"}), FactoringStats(config.stats_path))
+    backend = FactorDB(
+        config.model_copy(update={"factordb_api_token": "secret"}),
+        FactoringStats(config.stats_path),
+        state_database(config),
+    )
     stats = FactoringStats(config.stats_path, read_only=True)
     numbers = [Number(n, config, stats, backend) for n in (15, 21, 35)]
 
@@ -1076,13 +1081,13 @@ def make_submission(*prime_factors: int, lifetime: float = 3600.0) -> Submission
     )
 
 
-def journaled(config: Config) -> list[int]:
+def pending(config: Config) -> list[int]:
     """Read the composites whose submissions are still pending on disk.
 
     Returns:
         list[int]: The composites, in the order they were queued.
     """
-    return [x.n for x in SubmissionJournal(config.pending_submissions_path, config.backend).load()]
+    return [x.n for x in SubmissionStore(state_database(config), config.backend).load()]
 
 
 def make_factored(config: Config, backend: BaseBackend, *factorizations: list[int]) -> list[Number]:
@@ -1216,8 +1221,8 @@ def test_base_keeps_a_newer_result_when_an_older_one_is_resolved(config: Config,
 
             return super()._submit_number(submission)
 
-    journal = SubmissionJournal(config.pending_submissions_path, config.backend)
-    assert journal.add(
+    store = SubmissionStore(state_database(config), config.backend)
+    assert store.add(
         [Submission(n=15015, prime_factors=(3, 5), composite_factors=(1001,), expires_at=time.time() + 600.0)]
     )
 
@@ -1228,7 +1233,7 @@ def test_base_keeps_a_newer_result_when_an_older_one_is_resolved(config: Config,
     backend.close()
 
     assert backend.get_successful_submission_count() == 1
-    assert [x.prime_factors for x in journal.load()] == [(3, 5, 7, 11, 13)]
+    assert [x.prime_factors for x in store.load()] == [(3, 5, 7, 11, 13)]
     sleep.assert_not_called()
 
 
@@ -1601,7 +1606,11 @@ def test_parse_rpc_responses_raises_other_errors() -> None:
 def test_factordb_verifies_api_token(config: Config, http_request: Mock) -> None:
     """Test that a configured token is verified, sent with requests and used to claim credit."""
     http_request.return_value = rpc_response({"found": True, "login": "FactorFinder"})
-    backend = FactorDB(config.model_copy(update={"factordb_api_token": "secret"}), FactoringStats(config.stats_path))
+    backend = FactorDB(
+        config.model_copy(update={"factordb_api_token": "secret"}),
+        FactoringStats(config.stats_path),
+        state_database(config),
+    )
 
     try:
         headers = backend._http_client.session.headers
@@ -1618,7 +1627,11 @@ def test_factordb_rejects_unrecognized_api_token(config: Config, http_request: M
     http_request.return_value = rpc_response({"found": False})
 
     with pytest.raises(PermanentHttpError, match="does not recognize"):
-        _ = FactorDB(config.model_copy(update={"factordb_api_token": "bogus"}), FactoringStats(config.stats_path))
+        _ = FactorDB(
+            config.model_copy(update={"factordb_api_token": "bogus"}),
+            FactoringStats(config.stats_path),
+            state_database(config),
+        )
 
 
 @pytest.mark.parametrize(
@@ -1635,7 +1648,11 @@ def test_factordb_retries_until_the_token_is_verified(
 ) -> None:
     """Test that a token FactorDB can't verify for now is tried again with backoff, as a fetch would be."""
     http_request.side_effect = [response, response, rpc_response({"found": True, "login": "FactorFinder"})]
-    backend = FactorDB(config.model_copy(update={"factordb_api_token": "secret"}), FactoringStats(config.stats_path))
+    backend = FactorDB(
+        config.model_copy(update={"factordb_api_token": "secret"}),
+        FactoringStats(config.stats_path),
+        state_database(config),
+    )
 
     try:
         assert backend._signed_in
@@ -1651,7 +1668,11 @@ def test_factordb_stops_verifying_the_token_on_an_interrupt(config: Config, http
     http_request.side_effect = [requests.RequestException("unreachable")]
 
     with pytest.raises(Interrupted):
-        _ = FactorDB(config.model_copy(update={"factordb_api_token": "secret"}), FactoringStats(config.stats_path))
+        _ = FactorDB(
+            config.model_copy(update={"factordb_api_token": "secret"}),
+            FactoringStats(config.stats_path),
+            state_database(config),
+        )
 
     http_request.assert_called_once()
 
@@ -1722,7 +1743,11 @@ def test_factordb_stops_if_token_verification_is_invalid(config: Config, http_re
     http_request.return_value = rpc_error(-32602, "invalid params")
 
     with pytest.raises(PermanentHttpError, match="invalid params"):
-        _ = FactorDB(config.model_copy(update={"factordb_api_token": "secret"}), FactoringStats(config.stats_path))
+        _ = FactorDB(
+            config.model_copy(update={"factordb_api_token": "secret"}),
+            FactoringStats(config.stats_path),
+            state_database(config),
+        )
 
 
 class RecordingBatchesBackend(FakeBackend):
@@ -1819,7 +1844,7 @@ def test_base_close_sends_a_held_batch_at_once(config: Config) -> None:
 
 def test_base_sends_what_a_previous_run_left_unsent_without_holding_it(config: Config) -> None:
     """Test that results carried over from a previous run are sent at once, even as a partial batch."""
-    assert SubmissionJournal(config.pending_submissions_path, config.backend).add([make_submission(3, 5)])
+    assert SubmissionStore(state_database(config), config.backend).add([make_submission(3, 5)])
     backend = RecordingBatchesBackend(config)
 
     try:
@@ -1850,7 +1875,7 @@ def test_base_close_does_not_count_request_spacing_as_a_stall(config: Config, mo
     backend.close()
 
     assert backend.submitted == [15, 21]
-    assert not config.pending_submissions_path.exists()
+    assert pending(config) == []
 
 
 class AssigningBackend(FakeBackend):
@@ -1933,16 +1958,16 @@ def test_progress_on_an_assigned_number_is_recorded_as_it_is_made(config: Config
         backend.close()
 
 
-def test_a_finished_number_is_released_once_its_result_is_journaled(
+def test_a_finished_number_is_released_once_its_result_is_stored(
     monkeypatch: pytest.MonkeyPatch, config: Config
 ) -> None:
-    """Test that a factored number leaves the assignment state only after its result has entered the journal."""
+    """Test that a factored number leaves the assignment state only after its result has been stored."""
     backend = make_assigning_backend(config, ["15\n21\n"])
-    journaled_at_release: list[list[int]] = []
+    pending_at_release: list[list[int]] = []
     release = AssignmentStore.release
 
     def recording_release(store: AssignmentStore, composites: Iterable[int]) -> None:
-        journaled_at_release.append(journaled(config))
+        pending_at_release.append(pending(config))
         release(store, composites)
 
     monkeypatch.setattr(AssignmentStore, "release", recording_release)
@@ -1955,7 +1980,7 @@ def test_a_finished_number_is_released_once_its_result_is_journaled(
     finally:
         backend.close()
 
-    assert journaled_at_release == [[15]]
+    assert pending_at_release == [[15]]
     assert backend.submitted == [15]
 
 
@@ -2101,10 +2126,10 @@ def test_resumed_work_with_inconsistent_factors_is_recorded_as_rebuilt(config: C
 
 
 def test_work_whose_result_is_awaiting_resubmission_is_not_resumed(config: Config) -> None:
-    """Test that a run killed between journaling a result and releasing its assignment doesn't factor it again."""
+    """Test that a run killed between storing a result and releasing its assignment doesn't factor it again."""
     expires_at = time.time() + 1800.0
     retain(config, Assignment(n=15, expires_at=expires_at), Assignment(n=21, expires_at=expires_at))
-    assert SubmissionJournal(config.pending_submissions_path, config.backend).add([make_submission(3, 5)])
+    assert SubmissionStore(state_database(config), config.backend).add([make_submission(3, 5)])
     backend = make_assigning_backend(config)
 
     try:
@@ -2158,10 +2183,10 @@ def test_progress_is_not_recorded_for_a_number_without_an_assignment(config: Con
 
 
 def test_closing_reports_a_failure_to_retain_unfinished_work(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
-    """Test that losing track of unfinished assignments is raised by close, after the journal is compacted."""
+    """Test that losing track of unfinished assignments is raised by close, after the submissions are stored."""
     backend = make_assigning_backend(config)
     compact = Mock()
-    monkeypatch.setattr(backend._journal, "compact", compact)
+    monkeypatch.setattr(backend._submissions, "close", compact)
     monkeypatch.setattr(AssignmentStore, "compact", Mock(side_effect=OSError("disk full")))
 
     with pytest.raises(OSError, match="disk full"):
@@ -2209,9 +2234,16 @@ def close_abandoning_submissions(backend: BaseBackend) -> None:
         timer.cancel()
 
 
-def test_a_result_the_journal_fails_to_record_keeps_its_assignment(config: Config) -> None:
-    """Test that a result that never reaches the journal is retained with its assignment, and submitted when resumed."""
-    config.pending_submissions_path.mkdir()
+def break_submission_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every attempt to store a submission fail, as if the disk were full, until the test undoes it."""
+    monkeypatch.setattr(
+        "factortool.submissions.insert_submission", Mock(side_effect=DatabaseError("disk full")), raising=True
+    )
+
+
+def test_a_result_that_fails_to_be_stored_keeps_its_assignment(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
+    """Test that a result that never reaches the database is kept with its assignment, and submitted when resumed."""
+    break_submission_storage(monkeypatch)
     backend = UnreachableAssigningBackend(config, FactoringStats(config.stats_path, read_only=True), ["15\n"])
 
     try:
@@ -2220,12 +2252,12 @@ def test_a_result_the_journal_fails_to_record_keeps_its_assignment(config: Confi
 
         assert [(x.n, x.factors) for x in retained(config)] == [(15, (3, 5))]
     finally:
-        with pytest.raises((IsADirectoryError, PermissionError)):
+        with pytest.raises(DatabaseError, match="disk full"):
             close_abandoning_submissions(backend)
 
     assert [(x.n, x.factors) for x in retained(config)] == [(15, (3, 5))]
 
-    config.pending_submissions_path.rmdir()
+    monkeypatch.undo()
     resuming = make_assigning_backend(config)
 
     try:
@@ -2237,35 +2269,38 @@ def test_a_result_the_journal_fails_to_record_keeps_its_assignment(config: Confi
     assert retained(config) == []
 
 
-def test_a_result_the_journal_fails_to_record_is_released_once_submitted(config: Config) -> None:
-    """Test that the assignment retained for an unjournaled result is released once the result is resolved."""
-    config.pending_submissions_path.mkdir()
+def test_a_result_that_fails_to_be_stored_is_released_once_submitted(
+    monkeypatch: pytest.MonkeyPatch, config: Config
+) -> None:
+    """Test that the assignment retained for an unstored result is released once the result is resolved."""
+    break_submission_storage(monkeypatch)
     backend = make_assigning_backend(config, ["15\n"])
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
         number.factor_tf()
     finally:
-        with pytest.raises((IsADirectoryError, PermissionError)):
-            backend.close()
+        backend.close()
 
     assert backend.submitted == [15]
     assert retained(config) == []
 
 
-def test_a_result_the_journal_fails_to_record_is_released_once_the_journal_is_compacted(config: Config) -> None:
-    """Test that the assignment retained for an unjournaled result is released once compaction writes the journal."""
-    config.pending_submissions_path.mkdir()
+def test_a_result_that_fails_to_be_stored_is_released_once_stored_at_close(
+    monkeypatch: pytest.MonkeyPatch, config: Config
+) -> None:
+    """Test that the assignment retained for an unstored result is released once closing stores the result."""
+    break_submission_storage(monkeypatch)
     backend = UnreachableAssigningBackend(config, FactoringStats(config.stats_path, read_only=True), ["15\n"])
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
         number.factor_tf()
-        config.pending_submissions_path.rmdir()
+        monkeypatch.undo()
     finally:
         close_abandoning_submissions(backend)
 
-    assert journaled(config) == [15]
+    assert pending(config) == [15]
     assert retained(config) == []
 
 
@@ -2341,7 +2376,9 @@ def test_create_backend_builds_the_configured_backend(
 ) -> None:
     """Test that the factory builds the backend the configuration names."""
     config = make_config(**(config.model_dump() | {"backend": backend_name, "gimps_login": "tester"}))
-    backend = create_backend(config, FactoringStats(config.stats_path, read_only=True), InterruptState())
+    backend = create_backend(
+        config, FactoringStats(config.stats_path, read_only=True), state_database(config), InterruptState()
+    )
 
     try:
         assert type(backend) is backend_class

@@ -12,17 +12,25 @@ from factortool.backends.mersenne_ca import MersenneCA
 if TYPE_CHECKING:
     from factortool.backends.base import Backend
     from factortool.config import Config
+    from factortool.database import StateDatabase
     from factortool.interrupt import InterruptState
     from factortool.stats import FactoringStats
 
 
-def create_backend(config: Config, stats: FactoringStats, interrupts: InterruptState) -> Backend:
+def create_backend(
+    config: Config, stats: FactoringStats, database: StateDatabase, interrupts: InterruptState
+) -> Backend:
     """Build the backend selected in the configuration.
 
     Returns:
         Backend: The configured backend.
+
+    Raises:
+        Interrupted: If an interrupt arrived while FactorDB verified the API token.
+        PermanentHttpError: If FactorDB refused the API token.
+        DatabaseError: If the state left by previous runs cannot be read.
     """
     if config.backend == "mersenne_ca":
-        return MersenneCA(config, stats, interrupts)
+        return MersenneCA(config, stats, database, interrupts)
 
-    return FactorDB(config, stats, interrupts)
+    return FactorDB(config, stats, database, interrupts)

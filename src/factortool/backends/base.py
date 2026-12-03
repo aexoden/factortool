@@ -29,11 +29,12 @@ from factortool.constants import MIN_FACTORABLE
 from factortool.http import MAX_DELAY, RETRY_DELAY, HttpClient, PermanentHttpError, build_user_agent
 from factortool.interrupt import ABORT, POLL_INTERVAL, Interrupted, InterruptState
 from factortool.number import Number
-from factortool.submissions import Submission, SubmissionJournal
+from factortool.submissions import Submission, SubmissionStore
 from factortool.util import format_count, format_number, is_prime, pluralize
 
 if TYPE_CHECKING:
     from factortool.config import Config
+    from factortool.database import StateDatabase
     from factortool.stats import FactoringStats
 
 # The longest a partial batch of submissions is held before submission.
@@ -226,10 +227,11 @@ class BaseBackend(ABC):
     # HTTP status codes, beyond 502, 503 and 504, that the service returns for failures that retrying can fix.
     transient_status_codes: ClassVar[frozenset[int]] = frozenset()
 
-    def __init__(
+    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (State and service details)
         self,
         config: Config,
         stats: FactoringStats,
+        database: StateDatabase,
         request_interval: float,
         identity: str,
         interrupts: InterruptState | None = None,
@@ -239,14 +241,18 @@ class BaseBackend(ABC):
         Args:
             config (Config): Application configuration.
             stats (FactoringStats): Factoring statistics.
+            database (StateDatabase): The state database, which holds the unsent results and rate limits.
             request_interval (float): The minimum time between the starts of consecutive requests, in seconds.
             identity (str): Account name used with the service, included in the User-Agent. May be empty.
             interrupts (InterruptState | None): Interrupt state for interrupt signals, or None for a private one.
+
+        Raises:
+            DatabaseError: If the state left by previous runs cannot be read.
         """
         self._config: Config = config
         self._stats: FactoringStats = stats
         self._interrupts: InterruptState = interrupts if interrupts is not None else InterruptState()
-        self._journal: SubmissionJournal = SubmissionJournal(config.pending_submissions_path, config.backend)
+        self._submissions: SubmissionStore = SubmissionStore(database, config.backend)
         self._submit_queue: queue.Queue[QueuedSubmission] = queue.Queue()
 
         self._assignments: AssignmentStore | None = (
@@ -255,10 +261,10 @@ class BaseBackend(ABC):
         self._assigned: dict[int, Number] = {}
         self._assigned_lock: threading.Lock = threading.Lock()
 
-        # Composites whose results are queued but the journal failed to record.
-        self._unjournaled: set[int] = set()
+        # Composites whose results are queued but could not be stored.
+        self._unrecorded: set[int] = set()
 
-        carried_over = self._journal.load()
+        carried_over = self._submissions.load()
         self._resubmitting: set[int] = {x.n for x in carried_over}
 
         self._carried_assignments: list[Assignment] = []
@@ -277,8 +283,8 @@ class BaseBackend(ABC):
             self.name,
             request_interval,
             build_user_agent(identity, config.user_agent),
-            self._journal.rate_limited_until,
-            self._journal.note_rate_limit,
+            self._submissions.rate_limited_until,
+            self._submissions.note_rate_limit,
             transient_status_codes=self.transient_status_codes,
         )
 
@@ -471,7 +477,7 @@ class BaseBackend(ABC):
 
         A number whose result is already waiting to be resubmitted is not resumed, as the previous run must have been
         stopped between submitting it and releasing its assignment. A number that is already fully factored, because the
-        previous run could not record its result in the journal, is queued for submission instead of being resumed.
+        previous run could not store its result, is queued for submission instead of being resumed.
 
         Returns:
             set[Number]: The resumed numbers, which is empty if the service does not assign work.
@@ -563,12 +569,12 @@ class BaseBackend(ABC):
         if not submissions:
             return
 
-        journaled = self._journal.add(submissions)
+        recorded = self._submissions.add(submissions)
 
         if self._assignments is not None:
             with self._assigned_lock:
-                if journaled:
-                    # The journal now keeps each result, so the assignment no longer needs to be retained.
+                if recorded:
+                    # The database now keeps each result, so the assignment no longer needs to be retained.
                     for submission in submissions:
                         _ = self._assigned.pop(submission.n, None)
 
@@ -576,7 +582,7 @@ class BaseBackend(ABC):
                 else:
                     # Otherwise, the assignment keeps the result so a later run can submit it.
                     held = [x for x in submitted if self._assigned.get(x.n) is x]
-                    self._unjournaled.update(x.n for x in held)
+                    self._unrecorded.update(x.n for x in held)
                     self._assignments.record(x for x in map(snapshot_assignment, held) if x is not None)
 
         with self._submission_lock:
@@ -613,8 +619,8 @@ class BaseBackend(ABC):
             self._await_worker()
 
         try:
-            self._journal.compact()
-            self._release_unjournaled()
+            self._submissions.close()
+            self._release_unrecorded()
         finally:
             if self._assignments is not None:
                 self._assignments.compact()
@@ -626,25 +632,25 @@ class BaseBackend(ABC):
                 self.name,
             )
 
-        if (pending := self._journal.pending_count) > 0:
+        if (pending := self._submissions.pending_count) > 0:
             logger.warning(
                 "{} could not be submitted to {}, and will be resubmitted on the next run",
                 format_count(pending, "result"),
                 self.name,
             )
 
-    def _release_unjournaled(self, composites: Iterable[int] | None = None) -> None:
-        """Release the assignments retained for results the journal failed to record."""
+    def _release_unrecorded(self, composites: Iterable[int] | None = None) -> None:
+        """Release the assignments retained for results that could not be stored."""
         if self._assignments is None:
             return
 
         with self._assigned_lock:
-            released = self._unjournaled.copy() if composites is None else self._unjournaled.intersection(composites)
+            released = self._unrecorded.copy() if composites is None else self._unrecorded.intersection(composites)
 
             if not released:
                 return
 
-            self._unjournaled -= released
+            self._unrecorded -= released
 
             for n in released:
                 _ = self._assigned.pop(n, None)
@@ -862,8 +868,8 @@ class BaseBackend(ABC):
                 format_number(submission.n, truncate=False),
             )
 
-        self._journal.resolve(submissions)
-        self._release_unjournaled(x.n for x in submissions)
+        self._submissions.resolve(submissions)
+        self._release_unrecorded(x.n for x in submissions)
 
     def _submit_batch(self, batch: Sequence[QueuedSubmission]) -> bool:
         """Make an attempt at a batch of submissions.
@@ -902,8 +908,8 @@ class BaseBackend(ABC):
                     queued.attempts,
                 )
 
-        self._journal.resolve(resolved)
-        self._release_unjournaled(x.n for x in resolved)
+        self._submissions.resolve(resolved)
+        self._release_unrecorded(x.n for x in resolved)
         self._discard_expired(expired)
 
         if resolved:

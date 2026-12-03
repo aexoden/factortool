@@ -295,7 +295,7 @@ class Config(BaseModel):
 
     @property
     def pending_submissions_path(self) -> Path:
-        """Path to the pending submissions file within the state directory."""
+        """Path to the pending submissions journal earlier versions kept, which is imported into the state database."""
         return self.state_path / "pending_submissions.jsonl"
 
     @property

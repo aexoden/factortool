@@ -25,6 +25,7 @@ from factortool.util import format_count, format_number
 if TYPE_CHECKING:
     from factortool.backends.base import FetchCriteria
     from factortool.config import Config
+    from factortool.database import StateDatabase
     from factortool.interrupt import InterruptState
     from factortool.stats import FactoringStats
     from factortool.submissions import Submission
@@ -239,14 +240,17 @@ class FactorDB(BaseBackend):
     # FactorDB occasionally answers 405 Method Not Allowed to a request that succeeds when retried.
     transient_status_codes: ClassVar[frozenset[int]] = frozenset({HTTPStatus.METHOD_NOT_ALLOWED})
 
-    def __init__(self, config: Config, stats: FactoringStats, interrupts: InterruptState | None = None) -> None:
+    def __init__(
+        self, config: Config, stats: FactoringStats, database: StateDatabase, interrupts: InterruptState | None = None
+    ) -> None:
         """Initialize the FactorDB interface, verifying any configured API token.
 
         Raises:
             Interrupted: If an interrupt arrived while waiting to verify the configured API token.
             PermanentHttpError: If FactorDB does not recognize the configured API token, or refuses to verify it.
+            DatabaseError: If the state left by previous runs cannot be read.
         """
-        super().__init__(config, stats, config.factordb_request_interval, "", interrupts)
+        super().__init__(config, stats, database, config.factordb_request_interval, "", interrupts)
 
         self._signed_in: bool = False
 

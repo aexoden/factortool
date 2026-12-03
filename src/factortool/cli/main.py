@@ -303,20 +303,25 @@ def acquire_numbers(backend: Backend, criteria: FetchCriteria, *, fetch: bool = 
     return numbers
 
 
-def start_backend(config: Config, stats: FactoringStats, interrupts: InterruptState) -> Backend:
+def start_backend(
+    config: Config, stats: FactoringStats, database: StateDatabase, interrupts: InterruptState
+) -> Backend:
     """Create the configured backend, exiting if it cannot start.
 
     Returns:
         Backend: The configured backend.
     """
     try:
-        return create_backend(config, stats, interrupts)
+        return create_backend(config, stats, database, interrupts)
     except Interrupted:
         logger.warning("Interrupted while starting the {} backend", config.backend)
         sys.exit(ExitStatus.INTERRUPTED)
     except PermanentHttpError as e:
         logger.error("Unable to start the {} backend: {}", config.backend, e)
         sys.exit(ExitStatus.PERMANENT_HTTP_ERROR)
+    except OSError as e:
+        logger.error("Unable to read the {} backend's state: {}", config.backend, e)
+        sys.exit(ExitStatus.INVALID_INPUT)
 
 
 def lock_instance(config: Config) -> contextlib.ExitStack:
@@ -568,7 +573,7 @@ def run_session_with_state(
     Returns:
         ExitStatus: The exit status for the session.
     """
-    session = Session(config, stats, database, start_backend(config, stats, interrupts), interrupts)
+    session = Session(config, stats, database, start_backend(config, stats, database, interrupts), interrupts)
 
     logger.info("Using backend: {}", config.backend)
     logger.info("Using factoring mode: {}", config.factoring_mode)

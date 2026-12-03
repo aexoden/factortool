@@ -87,9 +87,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   setting in `config.json`.
 - **Breaking:** State now lives in the directory set by `state_path`
   (`state/` by default), and `stats_path` and `batch_state_path` are rejected.
-  Statistics stay in `stats.json`, while the batch sizes and tool failure
-  counts are kept in a SQLite database, `factortool.db`, which is updated in
-  transactions so that a run killed at any point leaves it intact. State files
+  Statistics stay in `stats.json`, while the batch sizes, unsent results, rate
+  limits and tool failure counts are kept in a SQLite database,
+  `factortool.db`, which is updated in transactions so that a run killed at
+  any point leaves it intact. State files
   written by development versions since 0.1.0 are moved into the database on
   the first run. NFS statistics are now kept separately for
   CADO-NFS and YAFU NFS, so an existing `stats.json` is reported as

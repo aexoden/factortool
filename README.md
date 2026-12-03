@@ -213,10 +213,9 @@ the configuration file.
   described under [Results Files](#results-files). Default `results`.
 - `state_path`: The directory holding the state kept between runs, along with
   the lock that keeps a second instance out. Statistics are kept in
-  `stats.json`, unsent results and rate limits imposed by the backends in
-  `pending_submissions.jsonl`, mersenne.ca assignments in
-  `assignment_state.json`, and automatic batch sizes and tool failure counts in
-  the SQLite database `factortool.db`. The [thread
+  `stats.json`, mersenne.ca assignments in `assignment_state.json`, and
+  automatic batch sizes, unsent results, rate limits imposed by the backends and
+  tool failure counts in the SQLite database `factortool.db`. The [thread
   benchmark](#thread-benchmark) also keeps its measurements here by default.
   Default `state`.
 - `use_nfs_cado`: Whether CADO-NFS may be used as a final factoring method.

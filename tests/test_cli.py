@@ -53,7 +53,7 @@ from factortool.stats import FactoringStats
 from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuError, tool_failures
 from factortool.util import WORK_DIR_MARKER
 
-from .helpers import NO_STATS_PATH, make_config, make_number
+from .helpers import NO_STATS_PATH, make_config, make_number, state_database
 
 CRITERIA = FetchCriteria(count=3, min_digits=1, max_digits=100)
 
@@ -1053,18 +1053,21 @@ def test_an_interrupt_while_closing_the_backend_is_reported_by_the_exit_status(
     [
         (Interrupted("interrupted"), ExitStatus.INTERRUPTED),
         (PermanentHttpError("forbidden"), ExitStatus.PERMANENT_HTTP_ERROR),
+        (DatabaseError("disk I/O error"), ExitStatus.INVALID_INPUT),
     ],
-    ids=["interrupted", "permanent-error"],
+    ids=["interrupted", "permanent-error", "unreadable-state"],
 )
 def test_a_backend_that_cannot_start_ends_the_run(
-    monkeypatch: pytest.MonkeyPatch, error: Exception, exit_status: int
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception, exit_status: int
 ) -> None:
     """Test that an interrupt while a backend waits to start is reported as one, rather than as a failure."""
-    config = make_config()
+    config = make_config(state_path=tmp_path)
     monkeypatch.setattr("factortool.cli.main.create_backend", Mock(side_effect=error))
 
     with pytest.raises(SystemExit) as raised:
-        _ = start_backend(config, FactoringStats(config.stats_path, read_only=True), InterruptState())
+        _ = start_backend(
+            config, FactoringStats(config.stats_path, read_only=True), state_database(config), InterruptState()
+        )
 
     assert raised.value.code == exit_status
 

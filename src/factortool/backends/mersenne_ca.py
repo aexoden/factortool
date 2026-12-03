@@ -28,6 +28,7 @@ from factortool.util import format_number
 if TYPE_CHECKING:
     from factortool.backends.base import FetchCriteria
     from factortool.config import Config
+    from factortool.database import StateDatabase
     from factortool.interrupt import InterruptState
     from factortool.stats import FactoringStats
     from factortool.submissions import Submission
@@ -59,13 +60,16 @@ class MersenneCA(BaseBackend):
     # The service can technically accept partial results, but it is not preferred.
     accepts_partial_results: bool = False
 
-    def __init__(self, config: Config, stats: FactoringStats, interrupts: InterruptState | None = None) -> None:
+    def __init__(
+        self, config: Config, stats: FactoringStats, database: StateDatabase, interrupts: InterruptState | None = None
+    ) -> None:
         """Initialize the mersenne.ca interface.
 
         Raises:
             ValueError: If no GIMPS login is configured.
+            DatabaseError: If the state left by previous runs cannot be read.
         """
-        super().__init__(config, stats, config.mersenne_ca_request_interval, config.gimps_login, interrupts)
+        super().__init__(config, stats, database, config.mersenne_ca_request_interval, config.gimps_login, interrupts)
 
         # In theory, this should never happen because the configuration would be rejected, but this is provides a
         # fallback in case of a configuration created without validation.

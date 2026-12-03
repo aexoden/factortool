@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 from factortool.config import Config
+from factortool.database import StateDatabase
 from factortool.interrupt import InterruptState
 from factortool.number import Number
 from factortool.stats import FactoringStats
@@ -52,6 +53,32 @@ def make_config(**overrides: object) -> Config:
         Config: The validated configuration.
     """
     return Config.model_validate({"backend": "factordb", "max_threads": 1, "yafu_path": "yafu", **overrides})
+
+
+# The databases opened by state_database, closed after each test.
+_databases: dict[Path, StateDatabase] = {}
+
+
+def state_database(config: Config) -> StateDatabase:
+    """Open the state database of a configuration, sharing one connection for the duration of the test.
+
+    Returns:
+        StateDatabase: The database.
+    """
+    path = config.database_path.absolute()
+
+    if path not in _databases:
+        _databases[path] = StateDatabase(path)
+
+    return _databases[path]
+
+
+def close_state_databases() -> None:
+    """Close the databases opened by state_database."""
+    for database in _databases.values():
+        database.close()
+
+    _databases.clear()
 
 
 def make_number(n: int) -> Number:

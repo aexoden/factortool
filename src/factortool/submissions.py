@@ -7,16 +7,19 @@ from __future__ import annotations
 import threading
 import time
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-    from pathlib import Path
+    from collections.abc import Callable, Iterable
+    from sqlite3 import Connection
+
+    from factortool.database import StateDatabase
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
-from factortool.util import format_count, safe_write
+from factortool.database import decode_factors, encode_factors
+from factortool.util import is_prime
 
 
 class Submission(BaseModel):
@@ -30,168 +33,193 @@ class Submission(BaseModel):
     expires_at: float
 
 
-class JournalRecord(BaseModel):
-    """A single line of the journal, which queues a submission, resolves one or notes a rate limit."""
+def insert_submission(db: Connection, backend: str, submission: Submission) -> None:
+    """Store a submission for a backend, replacing any stored for the same number."""
+    _ = db.execute("DELETE FROM submissions WHERE backend = ? AND n = ?", (backend, str(submission.n)))
+    cursor = db.execute(
+        "INSERT INTO submissions (backend, n, expires_at) VALUES (?, ?, ?)",
+        (backend, str(submission.n), submission.expires_at),
+    )
+    _ = db.executemany(
+        "INSERT INTO submission_factors (submission_id, factor, multiplicity) VALUES (?, ?, ?)",
+        [
+            (cursor.lastrowid, factor, multiplicity)
+            for factor, multiplicity in encode_factors((*submission.prime_factors, *submission.composite_factors))
+        ],
+    )
 
-    backend: str
-    submission: Submission | None = None
-    resolved: Submission | None = None
-    rate_limited_until: float | None = None
+
+def set_rate_limit(db: Connection, backend: str, rate_limited_until: float) -> None:
+    """Store when a backend's rate limit ends."""
+    _ = db.execute("INSERT OR REPLACE INTO rate_limits (backend, until) VALUES (?, ?)", (backend, rate_limited_until))
 
 
-class SubmissionJournal:
-    """An append-only journal of submissions queued for each backend.
+class SubmissionStore:
+    """The submissions queued for a backend, stored as each is queued and removed once resolved.
 
-    Submissions are recorded as they are queued. The journal is rewritten without resolved submissions when it is
-    loaded and when it is compacted, and in place of the next append after a failed write.
+    The submissions are also tracked in memory, so that a run whose writes fail can carry on and store them all once it
+    closes the store. Other backends' submissions are kept but never returned.
     """
 
-    def __init__(self, path: Path, backend_name: str) -> None:
-        """Initialize the journal for the given backend. Other backends' submissions are kept but never returned."""
-        self._path: Path = path
+    def __init__(self, database: StateDatabase, backend_name: str) -> None:
+        """Initialize the store for the given backend."""
+        self._database: StateDatabase = database
         self._backend_name: str = backend_name
         self._lock: threading.Lock = threading.Lock()
-        self._pending: dict[tuple[str, int], Submission] = {}
-        self._rate_limited_until: dict[str, float] = {}
-        self._append_failed: bool = False
+        self._pending: dict[int, Submission] = {}
+        self._rate_limited_until: float = 0.0
+        self._write_failed: bool = False
 
-        # Whether the journal on disk may not match the pending submissions.
+        # Whether the database may not match the pending submissions, after a failed write.
         self._needs_rewrite: bool = False
 
     @property
     def pending_count(self) -> int:
         """The number of pending submissions for this backend."""
         with self._lock:
-            return sum(1 for backend, _ in self._pending if backend == self._backend_name)
+            return len(self._pending)
 
     @property
     def rate_limited_until(self) -> float:
         """When the backend's most recently recorded rate limit ends, as a timestamp."""
         with self._lock:
-            return self._rate_limited_until.get(self._backend_name, 0.0)
+            return self._rate_limited_until
 
     def load(self) -> list[Submission]:
-        """Read the journal left by previous runs.
+        """Read the submissions and rate limit left by previous runs.
 
         Returns:
             list[Submission]: The pending submissions for this backend, in the order they were queued.
+
+        Raises:
+            DatabaseError: If the submissions cannot be read.
         """
+        with self._database.transaction() as db:
+            rows = cast(
+                "list[tuple[int, str, float]]",
+                db.execute(
+                    "SELECT id, n, expires_at FROM submissions WHERE backend = ? ORDER BY id", (self._backend_name,)
+                ).fetchall(),
+            )
+            submissions: list[Submission] = []
+
+            for submission_id, n, expires_at in rows:
+                factors = decode_factors(
+                    cast(
+                        "list[tuple[str, int]]",
+                        db.execute(
+                            "SELECT factor, multiplicity FROM submission_factors WHERE submission_id = ?",
+                            (submission_id,),
+                        ).fetchall(),
+                    )
+                )
+                submissions.append(
+                    Submission(
+                        n=int(n),
+                        prime_factors=tuple(x for x in factors if is_prime(x)),
+                        composite_factors=tuple(x for x in factors if not is_prime(x)),
+                        expires_at=expires_at,
+                    )
+                )
+
+            row = cast(
+                "tuple[float] | None",
+                db.execute("SELECT until FROM rate_limits WHERE backend = ?", (self._backend_name,)).fetchone(),
+            )
+
         with self._lock:
-            try:
-                lines = self._path.read_text(encoding="utf-8").splitlines()
-            except FileNotFoundError:
-                return []
-            except OSError as e:
-                logger.warning("Ignoring unreadable pending submissions at {}: {}", self._path, e)
-                return []
+            self._pending = {x.n: x for x in submissions}
+            self._rate_limited_until = row[0] if row is not None else 0.0
 
-            unreadable = 0
-
-            for line in lines:
-                try:
-                    self._apply(JournalRecord.model_validate_json(line))
-                except ValidationError:
-                    # A run that was killed while writing can leave a partially written line.
-                    unreadable += 1
-
-            if unreadable > 0:
-                logger.warning("Ignoring {} in {}", format_count(unreadable, "unreadable line"), self._path)
-
-            try:
-                self._rewrite()
-            except OSError as e:
-                logger.warning("Failed to compact pending submissions at {}: {}", self._path, e)
-                self._needs_rewrite = True
-
-            return [x for (backend, _), x in self._pending.items() if backend == self._backend_name]
+        return submissions
 
     def add(self, submissions: Iterable[Submission]) -> bool:
         """Record submissions that have been queued.
 
         Returns:
-            bool: True if the submissions were written to the journal, rather than only tracked until compacted.
+            bool: True if the submissions were stored, rather than only tracked until the store is closed.
         """
-        return self._record(JournalRecord(backend=self._backend_name, submission=x) for x in submissions)
+        with self._lock:
+            added = list(submissions)
+
+            # A composite queued again goes to the back of the queue.
+            for submission in added:
+                _ = self._pending.pop(submission.n, None)
+                self._pending[submission.n] = submission
+
+            def write(db: Connection) -> None:
+                for submission in added:
+                    insert_submission(db, self._backend_name, submission)
+
+            return self._write(write)
 
     def resolve(self, submissions: Iterable[Submission]) -> None:
-        """Record that the given submissions are resolved."""
-        _ = self._record(JournalRecord(backend=self._backend_name, resolved=x) for x in submissions)
+        """Record that the given submissions are resolved, unless a newer submission has replaced one."""
+        with self._lock:
+            resolved = [x.n for x in submissions if self._pending.get(x.n) == x]
+
+            for n in resolved:
+                del self._pending[n]
+
+            _ = self._write(
+                lambda db: db.executemany(
+                    "DELETE FROM submissions WHERE backend = ? AND n = ?",
+                    [(self._backend_name, str(n)) for n in resolved],
+                )
+            )
 
     def note_rate_limit(self, rate_limited_until: float) -> None:
         """Record when a rate limit reported by the backend ends."""
-        _ = self._record([JournalRecord(backend=self._backend_name, rate_limited_until=rate_limited_until)])
+        with self._lock:
+            self._rate_limited_until = rate_limited_until
+            _ = self._write(lambda db: set_rate_limit(db, self._backend_name, rate_limited_until))
 
-    def compact(self) -> None:
-        """Rewrite the journal with only its pending submissions and any rate limit still in effect.
+    def close(self) -> None:
+        """Store every pending submission if a write failed during the run, and forget rate limits that have ended.
 
         Raises:
-            OSError: If the journal cannot be written.
+            DatabaseError: If the database cannot be written.
         """
-        with self._lock:
-            self._rewrite()
+        with self._lock, self._database.transaction() as db:
+            if self._needs_rewrite:
+                self._rewrite(db)
+                self._needs_rewrite = False
 
-    def _apply(self, record: JournalRecord) -> None:
-        """Update the state for a single record."""
-        if record.submission is not None:
-            _ = self._pending.pop((record.backend, record.submission.n), None)
-            self._pending[record.backend, record.submission.n] = record.submission
+            _ = db.execute("DELETE FROM rate_limits WHERE until <= ?", (time.time(),))
 
-        if record.resolved is not None and self._pending.get((record.backend, record.resolved.n)) == record.resolved:
-            del self._pending[record.backend, record.resolved.n]
+    def _write(self, write: Callable[[Connection], object]) -> bool:
+        """Apply a write, or rewrite every pending submission if an earlier write failed, logging a failure.
 
-        if record.rate_limited_until is not None:
-            self._rate_limited_until[record.backend] = record.rate_limited_until
-
-    def _record(self, records: Iterable[JournalRecord]) -> bool:
-        """Apply records and append them to the journal, logging a failure to write instead of raising an exception.
-
-        If a previous write failed, the whole journal is rewritten instead.
+        Requires the lock.
 
         Returns:
-            bool: True if the records were written to the journal.
+            bool: True if the write succeeded.
         """
-        with self._lock:
-            lines: list[str] = []
-
-            for record in records:
-                self._apply(record)
-                lines.append(record.model_dump_json(exclude_none=True) + "\n")
-
-            if not lines:
-                return True
-
-            try:
+        try:
+            with self._database.transaction() as db:
                 if self._needs_rewrite:
-                    self._rewrite()
+                    self._rewrite(db)
                 else:
-                    with self._path.open("a", encoding="utf-8") as f:
-                        f.writelines(lines)
-            except OSError as e:
-                # The current run continues without the journal, but the next write will attempt to rewrite it.
-                self._needs_rewrite = True
+                    _ = write(db)
+        except OSError as e:
+            # The run continues without storing its submissions, but the next write attempts to store them all.
+            self._needs_rewrite = True
 
-                if not self._append_failed:
-                    logger.error("Failed to record pending submissions at {}: {}", self._path, e)
-                    self._append_failed = True
+            if not self._write_failed:
+                logger.error("Failed to record pending submissions in {}: {}", self._database.path, e)
+                self._write_failed = True
 
-                return False
-
-            return True
-
-    def _rewrite(self) -> None:
-        """Replace the journal with its live records, removing it if there are none."""
-        now = time.time()
-        records = [JournalRecord(backend=backend, submission=x) for (backend, _), x in self._pending.items()]
-        records.extend(
-            JournalRecord(backend=backend, rate_limited_until=rate_limited_until)
-            for backend, rate_limited_until in self._rate_limited_until.items()
-            if rate_limited_until > now
-        )
-
-        if records:
-            data = "".join(record.model_dump_json(exclude_none=True) + "\n" for record in records)
-            safe_write(self._path, data.encode("utf-8"))
-        else:
-            self._path.unlink(missing_ok=True)
+            return False
 
         self._needs_rewrite = False
+        return True
+
+    def _rewrite(self, db: Connection) -> None:
+        """Replace the stored submissions and rate limit for this backend with the ones tracked. Requires the lock."""
+        _ = db.execute("DELETE FROM submissions WHERE backend = ?", (self._backend_name,))
+
+        for submission in self._pending.values():
+            insert_submission(db, self._backend_name, submission)
+
+        if self._rate_limited_until > 0:
+            set_rate_limit(db, self._backend_name, self._rate_limited_until)

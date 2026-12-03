@@ -23,6 +23,8 @@ from loguru import logger
 from pydantic import BaseModel, NonNegativeInt, ValidationError
 
 from factortool.batch import BatchMeasurement, save_measurements
+from factortool.submissions import Submission, insert_submission, set_rate_limit
+from factortool.util import format_count
 
 
 class ToolState(BaseModel):
@@ -35,6 +37,51 @@ class BatchState(BaseModel):
     """The batch state file."""
 
     measurements: list[BatchMeasurement]
+
+
+class JournalRecord(BaseModel):
+    """A line of the pending submissions journal, which queues a submission, resolves one or notes a rate limit."""
+
+    backend: str
+    submission: Submission | None = None
+    resolved: Submission | None = None
+    rate_limited_until: float | None = None
+
+
+def _import_submissions(db: Connection, data: bytes) -> None:
+    """Import the pending submissions and rate limits, replaying the journal's records in order.
+
+    A line that can't be understood, as a run killed while writing it can leave, is skipped.
+    """
+    pending: dict[tuple[str, int], Submission] = {}
+    rate_limits: dict[str, float] = {}
+    unreadable = 0
+
+    for line in data.splitlines():
+        try:
+            record = JournalRecord.model_validate_json(line)
+        except ValidationError:
+            unreadable += 1
+            continue
+
+        if record.submission is not None:
+            _ = pending.pop((record.backend, record.submission.n), None)
+            pending[record.backend, record.submission.n] = record.submission
+
+        if record.resolved is not None and pending.get((record.backend, record.resolved.n)) == record.resolved:
+            del pending[record.backend, record.resolved.n]
+
+        if record.rate_limited_until is not None:
+            rate_limits[record.backend] = record.rate_limited_until
+
+    if unreadable > 0:
+        logger.warning("Ignoring {} in the pending submissions", format_count(unreadable, "unreadable line"))
+
+    for (backend, _), submission in pending.items():
+        insert_submission(db, backend, submission)
+
+    for backend, rate_limited_until in rate_limits.items():
+        set_rate_limit(db, backend, rate_limited_until)
 
 
 def _import_tool_state(db: Connection, data: bytes) -> None:
@@ -107,5 +154,6 @@ def import_legacy_state(database: StateDatabase, config: Config) -> None:
     Raises:
         OSError: If a file cannot be read or deleted, or the database cannot be written.
     """
+    _import_file(database, config.pending_submissions_path, "pending submissions", _import_submissions)
     _import_file(database, config.tool_state_path, "tool state", _import_tool_state)
     _import_file(database, config.batch_state_path, "batch state", _import_batch_state)

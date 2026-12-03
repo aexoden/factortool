@@ -8,6 +8,7 @@ import json
 import time
 
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -21,6 +22,7 @@ from loguru import logger
 
 from factortool.batch import BatchKey, load_measurements
 from factortool.legacy import import_legacy_state
+from factortool.submissions import Submission, SubmissionStore
 from factortool.tools import ToolFailures, YafuError
 
 from .helpers import make_config
@@ -74,6 +76,49 @@ def test_batch_measurements_are_imported(database: StateDatabase, config: Config
         (imported,) = load_measurements(db)
 
     assert (imported.key, imported.numbers, imported.seconds, imported.largest_batch) == (key, 5.0, 10.0, 3)
+
+
+def journal_line(backend: str, **record: object) -> str:
+    """Format a line of the pending submissions journal.
+
+    Returns:
+        str: The line, with its newline.
+    """
+    return json.dumps({"backend": backend, **record}) + "\n"
+
+
+def test_pending_submissions_are_imported(
+    monkeypatch: pytest.MonkeyPatch, database: StateDatabase, config: Config
+) -> None:
+    """Test that the journal is replayed, so only unresolved submissions and rate limits carry over."""
+    fifteen = Submission(n=15, prime_factors=(3, 5), composite_factors=(), expires_at=1.0).model_dump()
+    partial = Submission(n=15015, prime_factors=(3, 5), composite_factors=(1001,), expires_at=2.0).model_dump()
+    complete = Submission(n=15015, prime_factors=(3, 5, 7, 11, 13), composite_factors=(), expires_at=3.0)
+    rate_limited_until = time.time() + 600.0
+    lines = [
+        journal_line("factordb", submission=fifteen),
+        journal_line("factordb", submission=partial),
+        journal_line("factordb", resolved=fifteen),
+        journal_line("factordb", submission=complete.model_dump()),
+        journal_line("factordb", resolved=partial),
+        journal_line("mersenne_ca", submission=fifteen),
+        journal_line("factordb", rate_limited_until=rate_limited_until),
+        '{"backend":"factordb","submission":{"n":21,"prime_f',
+    ]
+    _ = config.pending_submissions_path.write_text("".join(lines), encoding="utf-8")
+
+    warning = Mock()
+    monkeypatch.setattr("factortool.legacy.logger.warning", warning, raising=True)
+
+    import_legacy_state(database, config)
+
+    assert not config.pending_submissions_path.exists()
+    warning.assert_called_once_with("Ignoring {} in the pending submissions", "1 unreadable line")
+    store = SubmissionStore(database, "factordb")
+
+    assert store.load() == [complete]
+    assert store.rate_limited_until == rate_limited_until
+    assert [x.n for x in SubmissionStore(database, "mersenne_ca").load()] == [15]
 
 
 @pytest.mark.parametrize(
