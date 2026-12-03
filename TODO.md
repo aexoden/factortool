@@ -8,16 +8,6 @@ dropped as findings change the priorities.
 Resolve these questions before designing the SQLite schema; implement changes
 that need richer statistics or different saved progress after the migration.
 
-- Review ECM curve counts and B1 bounds, including the value of the lowest
-  levels and differences with AVX-ECM. Define how saved work and statistics
-  remain meaningful when the schedule changes, and whether levels can map to
-  YAFU's `-work` option. May want to consider taking into account whether YAFU
-  is internally using AVX-ECM or not.
-  - Note: YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up the
-    count it is asked for (16 curves on 4 threads ran 32, on a C80), so at the
-    lowest levels, where `ECM_CURVES` asks for a single curve, factortool runs
-    at least 8 per thread, and the statistics time those rather than the
-    schedule's curves.
 - Evaluate storing repeated factors once with an exponent. Adopt this only if
   the benefits justify the complexity, and decide before the schema is finalized.
 
@@ -27,7 +17,7 @@ that need richer statistics or different saved progress after the migration.
   into a single SQLite database, with migration of existing state. Use
   transactions in place of journal compaction and atomic file rewrites. Design
   the schema around the preceding decisions, including individual run timings,
-  timestamps, factor representation and versioned ECM schedules.
+  timestamps, factor representation and the work done on each composite.
   - Note: Each run is to record the factors it found, from which the model
     derives the size and primality of the composites a split leaves. Once
     runs and their factors are stored, drop the results files written each
@@ -41,6 +31,16 @@ that need richer statistics or different saved progress after the migration.
     (a split, no factor, a tool failure, or abandoned), the tool versions,
     the CPU model and CPU set, the parameters it ran with, and the parameter
     set the tool chose where it reports one.
+  - Note: ECM work is to be recorded as it ran rather than as levels of a
+    schedule: each run's B1, B2, curves run and the engine of each stage,
+    with a composite's ECM progress the list of that work, so that saved
+    progress stays meaningful when the schedule changes. Levels only decide
+    the next run, from the t-level the recorded work amounts to. YAFU prints
+    B1 and B2 on its AVX-ECM path but not for GMP-ECM or the pretests, so B2
+    is derived as GMP-ECM's default and the pretests' parameters are passed
+    explicitly. Saved progress migrates approximately, as its completed
+    pretests and the current schedule's B1 and curves for each ECM level
+    done, with B2 and the engine unknown.
 - Retain unfinished FactorDB work so it can resume across invocations, using
   the same progress storage as assignments.
 
@@ -141,13 +141,10 @@ that need richer statistics or different saved progress after the migration.
     `ecm()` stops after the batch of curves (8 a thread) that finds a factor
     on its AVX-ECM path, which runs every level unless yafu.ini's `ext_ecm` is
     lowered, and the curves it does run go to the cofactor alone, not to a
-    composite factor. Today the composites a split leaves are credited with
-    the whole level. Saved progress is instead to record the curves run at the
-    current level (YAFU reports them; `parse_yafu_ecm_curves` reads them), so
-    that the composites a split leaves resume the level's remaining curves.
-    Every composite, whatever left it, gets the same choice of further ECM or
-    a final method; today one a final method leaves goes straight to another
-    final run, with a warning, as a final method shouldn't leave one at all.
+    composite factor. Every composite, whatever left it, gets the same
+    choice of further ECM or a final method; today one a final method leaves
+    goes straight to another final run, with a warning, as a final method
+    shouldn't leave one at all.
   - Note: The chance of a step finding a factor combines theory with
     observation. Theory gives the chance that a step with given parameters
     (the trial factoring bound, rho's iterations, P-1's and ECM's B1 and B2,
@@ -185,8 +182,15 @@ that need richer statistics or different saved progress after the migration.
     tuning again. Production takes the method with the lowest predicted cost
     of completing the composite. `max_siqs_digits` is to be removed, as the
     fallback's bound replaces it.
-- Apply the revised ECM schedule with migration of saved progress and statistics.
-  Map retained work to YAFU's `-work` option if the levels support it.
+- Review ECM curve counts and B1 bounds with the tuning data, including the
+  value of the lowest levels and differences with AVX-ECM, and apply the revised
+  schedule. Map retained work to YAFU's `-work` option, as the t-level the work
+  recorded on a composite amounts to, omitting a t-level below 1, which YAFU
+  reads as a fraction of the input's size.
+  - Note: YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up the
+    count it is asked for (16 curves on 4 threads ran 32, on a C80), so at the
+    lowest levels, where `ECM_CURVES` asks for a single curve, factortool runs
+    at least 8 per thread, which the revised schedule should allow for.
 - Compare standard and yafu modes before changing the default. Tune once on a
   representative set of random or pretested composites (real inputs, unlike the
   `tune` command's seeded ones), then evaluate across input regimes. Include
