@@ -6,11 +6,11 @@ dropped as findings change the priorities.
 ## Persistent State
 
 - Move assignments, pending submissions, statistics, batch state and tool state
-  into a single SQLite database, with migration of existing state. Use
-  transactions in place of journal compaction and atomic file rewrites. Design
-  the schema around the decisions in the notes below and under the later items,
-  including individual run timings, timestamps, factor representation and the
-  work done on each composite.
+  into a single SQLite database, with migration of existing state other than
+  the statistics file. Use transactions in place of journal compaction and
+  atomic file rewrites. Design the schema around the decisions in the notes
+  below and under the later items, including individual run timings,
+  timestamps, factor representation and the work done on each composite.
   - Note: Each run is to record the factors it found, from which the model
     derives the size and primality of the composites a split leaves. Once
     runs and their factors are stored, drop the results files written each
@@ -24,6 +24,9 @@ dropped as findings change the priorities.
     (a split, no factor, a tool failure, or abandoned), the tool versions,
     the CPU model and CPU set, the parameters it ran with, and the parameter
     set the tool chose where it reports one.
+  - Note: The statistics file isn't migrated, as it holds totals rather than
+    runs. Today's model keeps using it until fitted costs and chances replace
+    that model, after which it is left in place, unread.
   - Note: ECM work is to be recorded as it ran rather than as levels of a
     schedule: each run's B1, B2, curves run and the engine of each stage,
     with a composite's ECM progress the list of that work, so that saved
