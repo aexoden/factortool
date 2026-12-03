@@ -164,7 +164,9 @@ incomplete factorization), the failure is logged and the batch continues. A
 final factoring method that fails is first retried with the other eligible final
 methods. If the same method fails three times in a row, the installation is
 assumed to be broken and `factortool` exits with status 4. The count carries
-over from one run to the next, and only resets once that method succeeds.
+over from one run to the next, and only resets once that method succeeds. A
+final method that leaves a composite factor, rather than only primes, is warned
+about, and the composite is finished with a final method of its own.
 
 If you are using direct YAFU support (by setting `factoring_mode` to `yafu` in
 config.json), I recommend ensuring YAFU's NFS functionality is correctly

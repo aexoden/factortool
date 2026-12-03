@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 import pytest
 
+from loguru import logger
+
 from factortool.constants import ECM_CURVES, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.number import (
     FinalMethodNeeded,
@@ -706,11 +708,56 @@ def test_composite_cofactors_left_by_a_final_method_are_finished(monkeypatch: py
         return {105: [3, 35], 35: [5, 7]}[n]
 
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
 
-    number.factor_final()
+    try:
+        number.factor_final()
+    finally:
+        logger.remove(sink)
 
     assert calls == [105, 35]
     assert sorted(number.prime_factors) == [3, 5, 7]
+    assert [message.rstrip("\n") for message in messages] == ["SIQS left the composite factor 35 <2> of 105 <3>"]
+
+
+def final_warnings(number: Number, results: dict[int, list[int]], monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Finish a number with final methods returning the given factors, capturing the warnings logged.
+
+    Returns:
+        list[str]: The warnings, without their trailing newlines.
+    """
+
+    def run_final(_self: Number, n: int, _method: str) -> list[int]:
+        return results[n]
+
+    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        number.factor_final()
+    finally:
+        logger.remove(sink)
+
+    assert number.factored
+
+    return [message.rstrip("\n") for message in messages]
+
+
+def test_a_composite_left_by_a_final_method_on_a_cofactor_names_the_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the warning about a composite a final method left names the number as well as the cofactor split."""
+    number = make_number(3 * 5 * 7 * 11)
+    number.prime_factors, number.composite_factors = [3], [385]
+
+    assert final_warnings(number, {385: [5, 77], 77: [7, 11]}, monkeypatch) == [
+        "SIQS left the composite factor 77 <2> of 385 <3>, a factor of 1155 <4>"
+    ]
+
+
+def test_a_final_method_splitting_into_primes_logs_no_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that only a composite left by a final method is warned about, not an ordinary split into primes."""
+    assert final_warnings(make_number(3 * 5 * 7), {105: [3, 5, 7]}, monkeypatch) == []
 
 
 def test_an_immediate_final_run_does_not_rename_the_method_for_later_composites(

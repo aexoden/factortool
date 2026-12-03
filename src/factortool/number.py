@@ -632,9 +632,10 @@ class Number:
     def _factor_final(self, n: int, first_method: str | None = None) -> None:
         """Completely factor a composite using the final methods.
 
-        The fastest eligible method is tried first, unless another is given. If a method fails or does not fully factor
-        the number, the remaining eligible methods are tried in turn, and the number is set aside once none are left.
-        Any factors that are themselves composite are then factored in the same way.
+        The fastest eligible method is tried first, unless another is given. If a method fails or does not split the
+        composite, the remaining eligible methods are tried in turn, and the number is set aside once none are left. Any
+        factors that are themselves composite, which a final method isn't expected to leave, are logged with a warning
+        and then factored in the same way, starting again from the fastest method.
         """
         digits = len(str(n))
         methods = list(self._config.final_methods.for_digits(digits))
@@ -655,6 +656,16 @@ class Number:
                     progress = self._progress_of(n)
 
                     for composite in self._replace_composite(n, FINAL_METHOD_NAMES[method], factors, progress):
+                        # A final method is expected to split a composite into primes, so a composite factor may
+                        # point to a problem with the tool or how it is run.
+                        parent = "" if n == self.n else f", a factor of {format_number(self.n)}"
+                        logger.warning(
+                            "{} left the composite factor {} of {}{}",
+                            FINAL_METHOD_NAMES[method],
+                            format_number(composite),
+                            format_number(n),
+                            parent,
+                        )
                         self._factor_final(composite)
 
                     return
