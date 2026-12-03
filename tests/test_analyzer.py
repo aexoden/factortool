@@ -170,6 +170,10 @@ def test_ecm_levels_are_shown_without_data_for_the_first_levels(
     ]
     assert "There is no ECM data below level 20. The From ECM times assume the levels before it are done." in lines
     assert "The Overall times can't be estimated without data for those levels." in lines
+    assert (
+        "The From ECM and Overall times, and the cutoffs, run until the number first splits. They leave out any"
+        in lines
+    )
     assert "Optimal ECM cutoff: 21" in lines
 
 

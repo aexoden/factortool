@@ -365,7 +365,10 @@ uv run analyzer --digits 90
 It shows the time and success rate of trial factoring, rho and P-1, the runs and
 average time of each final factoring method (and of YAFU in `yafu` mode), the
 time and success rate of each ECM level, and the ECM cutoff the data suggests
-alongside the one currently in use. It reads the same configuration file, and
+alongside the one currently in use. Its time estimates, and the cutoffs, run
+until a number first splits and leave out any composite cofactor still to
+factor, so they understate a complete factorization and can't be compared with
+YAFU's times in `yafu` mode. It reads the same configuration file, and
 accepts `--config-path`, `--log-level` and `--max-threads` as `factortool` does.
 `--max-threads` chooses the ECM and final method statistics gathered with that
 thread count; those for trial factoring, rho and P-1 are always single-threaded.

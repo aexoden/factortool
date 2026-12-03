@@ -92,7 +92,10 @@ def _format_time(seconds: float | None) -> str:
 def _print_ecm_table(
     stats: FactoringStats, digits: int, threads: int, final_methods: Sequence[str], cutoffs: ECMCutoffs
 ) -> None:
-    """Print the estimated average times from stopping ECM after each level with data."""
+    """Print the estimated average times from stopping ECM after each level with data.
+
+    The estimates run until a number first splits, so they leave out the work on any composite cofactor.
+    """
     levels = stats.get_ecm_levels(digits, threads)
 
     # A level of zero is doing no ECM at all. The cutoffs are shown even without data, as they may be beyond it.
@@ -135,6 +138,10 @@ def _print_ecm_table(
             ecm_str = f"{ecm_level:4}  {ecm.run_count:8}  {_format_time(ecm.average_time)}  {ecm.p_factor * 100:7.3f}%"
 
         print(f"  {ecm_str}  {_format_time(ecm_average_time)}  {_format_time(average_time)}{marker_str}")
+
+    print()
+    print("The From ECM and Overall times, and the cutoffs, run until the number first splits. They leave out any")
+    print("composite cofactor still to factor, unlike YAFU's times, which are complete factorizations.")
 
     if levels and levels[0] > ECM_MIN_LEVEL:
         print()

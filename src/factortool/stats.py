@@ -75,7 +75,7 @@ class InvalidStatsError(Exception):
 class ECMCutoffs(NamedTuple):
     """The last ECM levels worth doing for a digit count, where zero means no ECM is worthwhile."""
 
-    # Level with the lowest estimated average time, or None if there is insufficient data.
+    # Level with the lowest estimated average time until the number first splits, or None if there is insufficient data.
     optimal: int | None
 
     # Level to actually stop at, which may be higher to collect additional data.
@@ -396,10 +396,12 @@ class FactoringStats:
     def get_average_time(
         self, digits: int, maximum_ecm_level: int, threads: int, methods: Sequence[str]
     ) -> tuple[int, float | None]:
-        """Estimate the average time to factor a number with the given digit count, starting from trial factoring.
+        """Estimate the average time to find a factor of a number with the given digit count, from trial factoring.
+
+        A split is counted as the end of the work, leaving out any composite cofactor it leaves.
 
         Returns:
-            A tuple containing the estimated number of ECM runs and the average time to factor the number,
+            A tuple containing the estimated number of ECM runs and the average time until the number first splits,
             or None if insufficient data is available.
         """
         # A number starting from trial factoring does every ECM level from the first, so the estimate needs them all.
@@ -428,13 +430,14 @@ class FactoringStats:
     def get_ecm_average_time(
         self, digits: int, maximum_ecm_level: int, threads: int, methods: Sequence[str]
     ) -> tuple[int, float | None]:
-        """Estimate the average time to factor a number with the given digit count, starting from ECM.
+        """Estimate the average time to find a factor of a number with the given digit count, starting from ECM.
 
-        The estimate starts from the first ECM level with data, as if the levels before it were already done.
+        The estimate starts from the first ECM level with data, as if the levels before it were already done. A split is
+        counted as the end of the work, leaving out any composite cofactor it leaves.
 
         Returns:
-            tuple[int, float | None]: A tuple containing the estimated number of ECM runs and the average time to factor
-                the number, or None if insufficient data is available.
+            tuple[int, float | None]: A tuple containing the estimated number of ECM runs and the average time until the
+                number first splits, or None if insufficient data is available.
         """
         final_time = self.get_final_time(digits, threads, methods)
 
@@ -450,6 +453,9 @@ class FactoringStats:
 
     def get_ecm_cutoffs(self, digits: int, threads: int, methods: Sequence[str]) -> ECMCutoffs:
         """Determine the ECM levels at which to stop doing ECM factoring.
+
+        Levels are compared by the estimated average time until the number first splits, as get_ecm_average_time
+        estimates it, so the work on any composite cofactor is left out.
 
         Returns:
             ECMCutoffs: The optimal ECM level and the target ECM level to stop at.
@@ -528,6 +534,15 @@ class FactoringStats:
     def _get_average_time_internal(
         self, digits: int, threads: int, final_time: float, next_ecm_level: int, maximum_ecm_level: int
     ) -> tuple[int, float | None]:
+        """Estimate the average time until a number first splits, from the given ECM level up to the maximum level.
+
+        Each level is run unless an earlier one found a factor, and the final method runs if none did. A split is
+        counted as the end of the work, leaving out any composite cofactor it leaves.
+
+        Returns:
+            tuple[int, float | None]: The run count of the maximum level and the estimated average time, or None if a
+                level has no data.
+        """
         ecm = self.get_ecm_stats(digits, next_ecm_level, threads)
 
         # If there is no ECM data at this level, we're stuck.

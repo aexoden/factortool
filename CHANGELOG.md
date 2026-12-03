@@ -140,6 +140,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - Every logged number shows its digit count.
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.
+- The analyzer notes that its time estimates and ECM cutoffs run until a
+  number first splits, leaving out any composite cofactor, so they understate a
+  complete factorization and can't be compared with YAFU's times.
 
 ### Fixed
 
