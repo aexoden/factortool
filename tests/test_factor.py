@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 import pytest
 
-from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.constants import ECM_CURVES, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.number import (
     FinalMethodNeeded,
     Number,
@@ -360,6 +360,10 @@ def test_tools_are_given_the_threads_their_method_can_use(
     # YAFU uses a single thread unless told otherwise.
     assert (int(cmd[cmd.index(option) + 1]) if option in cmd else 1) == threads
     assert run_tool.call_args.args[2] == threads
+
+    if tool == "ecm":
+        assert cmd[1] == f"ecm({C90}, {ECM_CURVES[2][0]})"
+        assert cmd[cmd.index("-B1ecm") + 1] == str(ECM_CURVES[2][1])
 
 
 def failing_tools(tmp_path: Path, stats: FactoringStats) -> dict[str, tuple[Callable[[], object], type[ToolError]]]:

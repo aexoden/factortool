@@ -93,6 +93,15 @@ class FinalMethodNeeded(Exception):
         self.method: str = method
 
 
+def ecm_command(n: int, *, curves: int, b1: int, threads: int) -> tuple[str, list[str]]:
+    """Build the YAFU expression and options for running curves of ECM with the given B1 on a number.
+
+    Returns:
+        tuple[str, list[str]]: The expression, and the options to follow it on YAFU's command line.
+    """
+    return f"ecm({n}, {curves})", ["-threads", str(threads), "-B1ecm", str(b1)]
+
+
 @cache
 def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
     n: int, level: int, final_methods: FinalMethods, max_threads: int, yafu: YafuPaths, stats: FactoringStats
@@ -118,9 +127,8 @@ def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-argument
     curves, b1 = ECM_CURVES[level]
 
     # Perform the ECM using YAFU.
-    factors, execution_time = run_yafu(
-        "ECM", n, f"ecm({n}, {curves})", max_threads, yafu, "-threads", str(max_threads), "-B1ecm", str(b1)
-    )
+    expression, options = ecm_command(n, curves=curves, b1=b1, threads=max_threads)
+    factors, execution_time = run_yafu("ECM", n, expression, max_threads, yafu, *options)
 
     stats.update_ecm(digits, level, max_threads, execution_time, success=len(factors) > 1)
 
