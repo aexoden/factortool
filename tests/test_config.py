@@ -282,6 +282,7 @@ def test_state_files_live_in_the_state_directory() -> None:
     """Test that every state file is found under state_path."""
     config = make_config(state_path="somewhere")
 
+    assert config.database_path == Path("somewhere/factortool.db")
     assert config.assignment_state_path == Path("somewhere/assignment_state.json")
     assert config.batch_state_path == Path("somewhere/batch_state.json")
     assert config.pending_submissions_path == Path("somewhere/pending_submissions.jsonl")

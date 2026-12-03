@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""The SQLite database holding the state kept between runs."""
+
+from __future__ import annotations
+
+import contextlib
+import sqlite3
+import threading
+
+from collections import Counter
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from pathlib import Path
+
+from loguru import logger
+
+# How long a statement waits for another connection's lock before failing, in seconds. Only a reader such as a future
+# dashboard shares the database with the instance that holds the state directory, and WAL mode keeps readers from
+# blocking it, so this only covers checkpoints.
+BUSY_TIMEOUT = 30.0
+
+# The tables of each version of the schema, applied in turn to bring an older database up to date. Numbers and
+# factors, which may exceed SQLite's 64-bit integers, are stored as decimal text. Times are Unix timestamps.
+SCHEMA: tuple[str, ...] = (
+    """
+    -- One invocation of factortool, which its runs belong to. It records what was fetched and on what machine.
+    CREATE TABLE sessions (
+        id INTEGER PRIMARY KEY,
+        started_at REAL NOT NULL,
+        backend TEXT NOT NULL,
+        factoring_mode TEXT NOT NULL,
+        min_digits INTEGER,
+        max_digits INTEGER,
+        skip_count INTEGER,
+        sequential INTEGER,
+        cpu_model TEXT,
+        cpu_set TEXT,
+        yafu_version TEXT,
+        cado_nfs_version TEXT
+    ) STRICT;
+
+    -- One run of a factoring method on one composite. Columns that are NULL were not measured.
+    CREATE TABLE runs (
+        id INTEGER PRIMARY KEY,
+        session_id INTEGER REFERENCES sessions (id) ON DELETE SET NULL,
+        method TEXT NOT NULL,
+        n TEXT NOT NULL,
+        digits INTEGER NOT NULL,
+        started_at REAL NOT NULL,
+        wall_time REAL,
+        cpu_time REAL,
+        threads INTEGER NOT NULL,
+        cpus INTEGER,
+        concurrent_jobs INTEGER,
+        tuning INTEGER NOT NULL DEFAULT 0 CHECK (tuning IN (0, 1)),
+        outcome TEXT NOT NULL CHECK (outcome IN ('split', 'no_factor', 'tool_failure', 'abandoned')),
+        ecm_b1 INTEGER,
+        ecm_b2 INTEGER,
+        ecm_curves INTEGER,
+        ecm_stage1_engine TEXT,
+        ecm_stage2_engine TEXT,
+        parameters TEXT,
+        parameter_set TEXT
+    ) STRICT;
+
+    CREATE INDEX runs_method_digits ON runs (method, digits);
+
+    -- The factors a run found, which multiply back to its composite if it split it.
+    CREATE TABLE run_factors (
+        run_id INTEGER NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
+        factor TEXT NOT NULL,
+        multiplicity INTEGER NOT NULL CHECK (multiplicity > 0),
+        PRIMARY KEY (run_id, factor)
+    ) STRICT;
+
+    -- Factorizations, complete or partial, waiting to be accepted or rejected by a backend, in the order they were
+    -- queued.
+    CREATE TABLE submissions (
+        id INTEGER PRIMARY KEY,
+        backend TEXT NOT NULL,
+        n TEXT NOT NULL,
+        expires_at REAL NOT NULL,
+        UNIQUE (backend, n)
+    ) STRICT;
+
+    CREATE TABLE submission_factors (
+        submission_id INTEGER NOT NULL REFERENCES submissions (id) ON DELETE CASCADE,
+        factor TEXT NOT NULL,
+        multiplicity INTEGER NOT NULL CHECK (multiplicity > 0),
+        PRIMARY KEY (submission_id, factor)
+    ) STRICT;
+
+    -- Composites a backend assigned to this client that are not yet finished.
+    CREATE TABLE assignments (
+        id INTEGER PRIMARY KEY,
+        backend TEXT NOT NULL,
+        n TEXT NOT NULL,
+        expires_at REAL NOT NULL,
+        UNIQUE (backend, n)
+    ) STRICT;
+
+    -- The factors found so far for an assignment, which multiply back to its number.
+    CREATE TABLE assignment_factors (
+        assignment_id INTEGER NOT NULL REFERENCES assignments (id) ON DELETE CASCADE,
+        factor TEXT NOT NULL,
+        multiplicity INTEGER NOT NULL CHECK (multiplicity > 0),
+        PRIMARY KEY (assignment_id, factor)
+    ) STRICT;
+
+    -- The work done on each remaining composite of an assignment.
+    CREATE TABLE composite_progress (
+        id INTEGER PRIMARY KEY,
+        assignment_id INTEGER NOT NULL REFERENCES assignments (id) ON DELETE CASCADE,
+        n TEXT NOT NULL,
+        UNIQUE (assignment_id, n)
+    ) STRICT;
+
+    CREATE TABLE completed_pretests (
+        progress_id INTEGER NOT NULL REFERENCES composite_progress (id) ON DELETE CASCADE,
+        method TEXT NOT NULL CHECK (method IN ('tf', 'rho', 'pm1')),
+        PRIMARY KEY (progress_id, method)
+    ) STRICT;
+
+    -- The ECM work run on a composite, as it ran, in order. B2 and the engines are NULL where they aren't known.
+    CREATE TABLE ecm_work (
+        progress_id INTEGER NOT NULL REFERENCES composite_progress (id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        b1 INTEGER NOT NULL,
+        b2 INTEGER,
+        curves INTEGER NOT NULL CHECK (curves > 0),
+        stage1_engine TEXT,
+        stage2_engine TEXT,
+        PRIMARY KEY (progress_id, position)
+    ) STRICT;
+
+    -- When the latest rate limit a backend imposed ends.
+    CREATE TABLE rate_limits (
+        backend TEXT PRIMARY KEY,
+        until REAL NOT NULL
+    ) STRICT;
+
+    -- The throughput measured for each recently used work selection, which sizes batches. A max_digits of 0 means no
+    -- limit, so that the selection can be a primary key.
+    CREATE TABLE batch_measurements (
+        backend TEXT NOT NULL,
+        factoring_mode TEXT NOT NULL,
+        max_threads INTEGER NOT NULL,
+        min_digits INTEGER NOT NULL,
+        max_digits INTEGER NOT NULL,
+        skip_count INTEGER NOT NULL,
+        sequential INTEGER NOT NULL,
+        last_update REAL NOT NULL,
+        numbers REAL NOT NULL,
+        seconds REAL NOT NULL,
+        largest_batch INTEGER NOT NULL,
+        PRIMARY KEY (backend, factoring_mode, max_threads, min_digits, max_digits, skip_count, sequential)
+    ) STRICT;
+
+    -- How many times in a row each factoring method's tool has failed, for methods that have.
+    CREATE TABLE tool_failure_streaks (
+        method TEXT PRIMARY KEY,
+        streak INTEGER NOT NULL CHECK (streak > 0)
+    ) STRICT;
+    """,
+)
+
+SCHEMA_VERSION = len(SCHEMA)
+
+
+class DatabaseError(OSError):
+    """Raised when the state database cannot be read or written.
+
+    It is an OSError, as a failure to store state is handled like any other failure to write a state file.
+    """
+
+
+class UnusableDatabaseError(Exception):
+    """Raised when the state database cannot be used at all, such as one written by a newer version of factortool."""
+
+
+class StateDatabase:
+    """The state database, shared by every thread of a run.
+
+    A single connection is used, guarded by a lock, so that each transaction sees the effects of the ones before it.
+    """
+
+    def __init__(self, path: Path) -> None:
+        """Open the database, creating it or bringing its schema up to date as needed.
+
+        Raises:
+            UnusableDatabaseError: If the file isn't a usable database, or was written by a newer version.
+        """
+        self.path: Path = path
+        self._lock: threading.RLock = threading.RLock()
+
+        # How many transactions the thread holding the lock has open, the outermost one included.
+        self._depth: int = 0
+
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._connection: sqlite3.Connection = sqlite3.connect(
+                path, timeout=BUSY_TIMEOUT, check_same_thread=False, autocommit=True
+            )
+        except (OSError, sqlite3.Error) as e:
+            msg = f"Unable to open the state database {path}: {e}"
+            raise UnusableDatabaseError(msg) from e
+
+        try:
+            self._configure()
+            self._upgrade()
+        except sqlite3.Error as e:
+            self._connection.close()
+            msg = f"Unable to use the state database {path}: {e}. Move it aside to start with fresh state"
+            raise UnusableDatabaseError(msg) from e
+        except UnusableDatabaseError:
+            self._connection.close()
+            raise
+
+    def _configure(self) -> None:
+        """Set up the connection: foreign keys, the journal mode and how often commits wait for the disk."""
+        _ = self._connection.execute("PRAGMA foreign_keys = ON")
+        (journal_mode,) = cast("tuple[str]", self._connection.execute("PRAGMA journal_mode = WAL").fetchone())
+
+        # A filesystem that can't share memory between processes, such as a network share, can't use WAL.
+        if journal_mode.lower() != "wal":
+            logger.warning(
+                "The state database {} uses the {} journal mode, as its filesystem doesn't support WAL, so a "
+                "reader can hold up factortool",
+                self.path,
+                journal_mode,
+            )
+        else:
+            # In WAL mode, a commit is synced to disk only at the next checkpoint, so that each one doesn't wait
+            # for the disk, which on a batch of small numbers would take longer than factoring them. A killed
+            # process still loses nothing, while a power loss or OS crash can lose the last few commits. Other
+            # journal modes can be corrupted by a power loss without a sync on every commit.
+            _ = self._connection.execute("PRAGMA synchronous = NORMAL")
+
+    def _upgrade(self) -> None:
+        """Apply the schema versions the database doesn't have yet.
+
+        Raises:
+            UnusableDatabaseError: If the database has a newer schema than this version of factortool knows.
+        """
+        # The version is read within the transaction that applies the schema, so that two processes opening the
+        # database at once can't both apply it.
+        _ = self._connection.execute("BEGIN IMMEDIATE")
+
+        try:
+            (version,) = cast("tuple[int]", self._connection.execute("PRAGMA user_version").fetchone())
+
+            if version > SCHEMA_VERSION:
+                msg = (
+                    f"The state database {self.path} was written by a newer version of factortool (schema "
+                    f"{version}, but this version knows up to {SCHEMA_VERSION}). Upgrade factortool to use it"
+                )
+                raise UnusableDatabaseError(msg)
+
+            # executescript runs within the open transaction, as the connection is in autocommit mode.
+            script = "".join(f"{x}\n" for x in SCHEMA[version:])
+            _ = self._connection.executescript(f"{script}PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;")
+        finally:
+            self._rollback()
+
+    @property
+    def user_version(self) -> int:
+        """The schema version of the database."""
+        with self._lock:
+            (version,) = cast("tuple[int]", self._connection.execute("PRAGMA user_version").fetchone())
+
+        return version
+
+    def close(self) -> None:
+        """Close the database."""
+        with self._lock:
+            self._connection.close()
+
+    @contextlib.contextmanager
+    def transaction(self) -> Generator[sqlite3.Connection]:
+        """Run statements in a transaction, which is committed if the block succeeds and rolled back if not.
+
+        Transactions on different threads run one at a time, and a nested one joins the transaction around it.
+
+        Yields:
+            sqlite3.Connection: The connection to run the statements on.
+
+        Raises:
+            DatabaseError: If the database cannot be read or written.
+        """
+        with self._lock:
+            if self._depth > 0:
+                self._depth += 1
+
+                try:
+                    yield self._connection
+                finally:
+                    self._depth -= 1
+
+                return
+
+            try:
+                _ = self._connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as e:
+                raise DatabaseError(str(e)) from e
+
+            self._depth = 1
+
+            # Anything but a successful commit, an interrupt during it included, rolls the transaction back.
+            try:
+                yield self._connection
+                _ = self._connection.execute("COMMIT")
+            except sqlite3.Error as e:
+                raise DatabaseError(str(e)) from e
+            finally:
+                self._depth = 0
+                self._rollback()
+
+    def _rollback(self) -> None:
+        """Roll back the current transaction, if one is still open."""
+        if self._connection.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                _ = self._connection.execute("ROLLBACK")
+
+
+def encode_factors(factors: list[int] | tuple[int, ...]) -> list[tuple[str, int]]:
+    """Group factors into distinct factors with their multiplicity, as they are stored.
+
+    Returns:
+        list[tuple[str, int]]: Each distinct factor as decimal text with its multiplicity, smallest first.
+    """
+    return [(str(factor), count) for factor, count in sorted(Counter(factors).items())]
+
+
+def decode_factors(rows: list[tuple[str, int]]) -> list[int]:
+    """Expand stored factors and their multiplicities back into a list of factors.
+
+    Returns:
+        list[int]: Every factor, repeated as often as it divides, smallest first.
+    """
+    return sorted(int(factor) for factor, multiplicity in rows for _ in range(multiplicity))

@@ -274,6 +274,11 @@ class Config(BaseModel):
         return self.state_path / "assignment_state.json"
 
     @property
+    def database_path(self) -> Path:
+        """Path to the state database within the state directory."""
+        return self.state_path / "factortool.db"
+
+    @property
     def benchmark_work_path(self) -> Path:
         """Path to the benchmarks' own working directory within the working directory."""
         return self.work_path / "benchmark"

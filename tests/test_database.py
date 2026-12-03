@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""Tests for the state database."""
+
+from __future__ import annotations
+
+import contextlib
+import sqlite3
+import threading
+
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from pathlib import Path
+
+import pytest
+
+from factortool.database import (
+    SCHEMA_VERSION,
+    DatabaseError,
+    StateDatabase,
+    UnusableDatabaseError,
+    decode_factors,
+    encode_factors,
+)
+
+
+@pytest.fixture
+def database(tmp_path: Path) -> Generator[StateDatabase]:
+    """Provide a new database, closed once the test ends.
+
+    Yields:
+        StateDatabase: The database.
+    """
+    opened = StateDatabase(tmp_path / "factortool.db")
+
+    try:
+        yield opened
+    finally:
+        opened.close()
+
+
+def test_a_new_database_has_the_current_schema(tmp_path: Path) -> None:
+    """Test that opening a missing database creates it, along with its directory, at the current schema version."""
+    database = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    try:
+        assert database.user_version == SCHEMA_VERSION
+        assert (tmp_path / "state" / "factortool.db").is_file()
+    finally:
+        database.close()
+
+
+def test_commits_wait_for_the_disk_only_at_checkpoints(database: StateDatabase) -> None:
+    """Test that the database uses WAL with the NORMAL sync level, so that a commit doesn't wait for the disk."""
+    with database.transaction() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        # NORMAL is level 1.
+        assert db.execute("PRAGMA synchronous").fetchone() == (1,)
+
+
+def test_reopening_keeps_the_data(tmp_path: Path) -> None:
+    """Test that a committed transaction is still there when the database is opened again."""
+    path = tmp_path / "factortool.db"
+    database = StateDatabase(path)
+
+    with database.transaction() as db:
+        _ = db.execute("INSERT INTO rate_limits (backend, until) VALUES ('factordb', 5.0)")
+
+    database.close()
+
+    reopened = StateDatabase(path)
+
+    try:
+        with reopened.transaction() as db:
+            assert db.execute("SELECT backend, until FROM rate_limits").fetchall() == [("factordb", 5.0)]
+    finally:
+        reopened.close()
+
+
+def test_a_failed_transaction_is_rolled_back(database: StateDatabase) -> None:
+    """Test that an exception in a transaction leaves nothing of it behind."""
+
+    def insert_then_fail() -> None:
+        with database.transaction() as db:
+            _ = db.execute("INSERT INTO rate_limits (backend, until) VALUES ('factordb', 5.0)")
+            raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        insert_then_fail()
+
+    with database.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM rate_limits").fetchone() == (0,)
+
+
+def test_a_failed_statement_raises_a_database_error(database: StateDatabase) -> None:
+    """Test that SQLite's errors surface as DatabaseError, an OSError, so callers treat them as failed writes."""
+    with pytest.raises(DatabaseError), database.transaction() as db:
+        _ = db.execute("INSERT INTO tool_failure_streaks (method, streak) VALUES ('siqs', 0)")
+
+    assert issubclass(DatabaseError, OSError)
+
+
+def test_a_nested_transaction_joins_the_outer_one(database: StateDatabase) -> None:
+    """Test that a transaction started inside another is part of it, and is rolled back with it."""
+
+    def insert_nested_then_fail() -> None:
+        with database.transaction() as outer:
+            with database.transaction() as inner:
+                _ = inner.execute("INSERT INTO rate_limits (backend, until) VALUES ('factordb', 5.0)")
+
+            assert outer.execute("SELECT COUNT(*) FROM rate_limits").fetchone() == (1,)
+            raise RuntimeError
+
+    with pytest.raises(RuntimeError):
+        insert_nested_then_fail()
+
+    with database.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM rate_limits").fetchone() == (0,)
+
+
+def test_transactions_on_several_threads_run_one_at_a_time(database: StateDatabase) -> None:
+    """Test that the shared connection can be used from several threads without losing an update."""
+    with database.transaction() as db:
+        _ = db.execute("INSERT INTO tool_failure_streaks (method, streak) VALUES ('siqs', 1)")
+
+    def increment() -> None:
+        for _ in range(50):
+            with database.transaction() as db:
+                (streak,) = cast("tuple[int]", db.execute("SELECT streak FROM tool_failure_streaks").fetchone())
+                _ = db.execute("UPDATE tool_failure_streaks SET streak = ?", (streak + 1,))
+
+    threads = [threading.Thread(target=increment) for _ in range(4)]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join()
+
+    with database.transaction() as db:
+        assert db.execute("SELECT streak FROM tool_failure_streaks").fetchone() == (201,)
+
+
+def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
+    """Test that a database from a newer version of factortool is left alone rather than misread."""
+    path = tmp_path / "factortool.db"
+    StateDatabase(path).close()
+
+    with contextlib.closing(sqlite3.connect(path, autocommit=True)) as connection:
+        _ = connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+
+    with pytest.raises(UnusableDatabaseError, match="newer version"):
+        _ = StateDatabase(path)
+
+
+def test_a_file_that_is_not_a_database_is_refused(tmp_path: Path) -> None:
+    """Test that a file that isn't a database is reported rather than overwritten."""
+    path = tmp_path / "factortool.db"
+    _ = path.write_bytes(b"not a database, but long enough to have a header that SQLite will read" * 2)
+
+    with pytest.raises(UnusableDatabaseError, match="Move it aside"):
+        _ = StateDatabase(path)
+
+
+def test_factors_are_stored_once_with_their_multiplicity() -> None:
+    """Test that repeated factors are grouped, and expand back to the same list."""
+    factors = [3, 2, 3, 10**30 + 57]
+    encoded = encode_factors(factors)
+
+    assert encoded == [("2", 1), ("3", 2), (str(10**30 + 57), 1)]
+    assert decode_factors(encoded) == sorted(factors)
+
+
+def test_deleting_a_record_deletes_what_belongs_to_it(database: StateDatabase) -> None:
+    """Test that foreign keys are enforced, so an assignment's factors and progress go with it."""
+    with database.transaction() as db:
+        _ = db.execute("INSERT INTO assignments (id, backend, n, expires_at) VALUES (1, 'mersenne_ca', '15015', 1.0)")
+        _ = db.execute("INSERT INTO assignment_factors VALUES (1, '1001', 1)")
+        _ = db.execute("INSERT INTO composite_progress (id, assignment_id, n) VALUES (1, 1, '1001')")
+        _ = db.execute("INSERT INTO completed_pretests VALUES (1, 'tf')")
+        _ = db.execute("INSERT INTO ecm_work (progress_id, position, b1, curves) VALUES (1, 0, 11000, 16)")
+        _ = db.execute("DELETE FROM assignments")
+
+        for table in ("assignment_factors", "composite_progress", "completed_pretests", "ecm_work"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)  # ruff: ignore[hardcoded-sql-expression] (A fixed table name)
+
+
+def test_an_interrupted_transaction_leaves_none_open(database: StateDatabase) -> None:
+    """Test that an interrupt inside a transaction rolls it back, so the next one starts afresh and commits."""
+
+    def interrupted() -> None:
+        with database.transaction() as db:
+            _ = db.execute("INSERT INTO rate_limits (backend, until) VALUES ('factordb', 5.0)")
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        interrupted()
+
+    with database.transaction() as db:
+        _ = db.execute("INSERT INTO rate_limits (backend, until) VALUES ('mersenne_ca', 6.0)")
+
+    database.close()
+    reopened = StateDatabase(database.path)
+
+    try:
+        with reopened.transaction() as db:
+            assert db.execute("SELECT backend FROM rate_limits").fetchall() == [("mersenne_ca",)]
+    finally:
+        reopened.close()
+
+
+def test_a_database_opened_again_keeps_its_schema(database: StateDatabase) -> None:
+    """Test that opening a database already at the current schema leaves it as it is."""
+    with database.transaction() as db:
+        _ = db.execute("INSERT INTO rate_limits (backend, until) VALUES ('factordb', 5.0)")
+
+    again = StateDatabase(database.path)
+
+    try:
+        assert again.user_version == SCHEMA_VERSION
+
+        with again.transaction() as db:
+            assert db.execute("SELECT COUNT(*) FROM rate_limits").fetchone() == (1,)
+    finally:
+        again.close()
