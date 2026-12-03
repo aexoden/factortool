@@ -8,8 +8,6 @@ dropped as findings change the priorities.
 Resolve these questions before designing the SQLite schema; implement changes
 that need richer statistics or different saved progress after the migration.
 
-- Review whether time estimates should cover finding the first factor or
-  completing the factorization, including how cofactors inherit prior work.
 - Design final-method selection around multiple samples and uncertainty rather
   than single timings. Consider a dedicated tuning mode to reduce interference
   from unrelated CPU load, and identify the per-run data needed. Reconsider
@@ -21,6 +19,8 @@ that need richer statistics or different saved progress after the migration.
   rather than wall time, so that ECM and the final methods can be weighed
   against each other whatever their layouts, and so that runs at different
   thread counts can be pooled instead of each count being sampled separately.
+  The costs compared are of completing a composite, as the note under the
+  preprocessing cutoffs item describes.
   - Note: `benchmark-threads` measured on a Ryzen 9 9950X pinned to one CCD
     (December 2026). Throughput relative to one job using every CPU, paired on
     the same composites, as 4 CPUs (cores 12-15) / 8 CPUs (cores 0-7):
@@ -55,6 +55,26 @@ that need richer statistics or different saved progress after the migration.
   Account for prior stages and throughput at different thread counts, and use a
   consistent model in the analyzer. Must be careful to consider the effects of
   multithreading.
+  - Note: Estimates are to cover completing a composite, not finding its
+    first factor as `stats.py` does now, which ignores the work a split leaves
+    and so overstates the lowest ECM levels and the pretests. It also makes
+    them comparable with yafu mode, whose times are complete factorizations.
+    A composite's state is its digit count and the work done on it, and a
+    step's cost from a state is its time plus the expected cost of each
+    composite it leaves, from that composite's own state. A cofactor inherits
+    its parent's work, and its runs pool with those of fresh composites of its
+    size, as ECM's chance depends on the factor's size and the work already
+    done. The work inherited must be what was actually run, though: YAFU's
+    `ecm()` stops after the batch of curves (8 a thread) that finds a factor
+    on its AVX-ECM path, which runs every level unless yafu.ini's `ext_ecm` is
+    lowered, and the curves it does run go to the cofactor alone, not to a
+    composite factor. Today the composites a split leaves are credited with
+    the whole level. Saved progress is instead to record the curves run at the
+    current level (YAFU reports them; `parse_yafu_ecm_curves` reads them), so
+    that the composites a split leaves resume the level's remaining curves.
+    Every composite, whatever left it, gets the same choice of further ECM or
+    a final method; today one a final method leaves goes straight to another
+    final run, with a warning, as a final method shouldn't leave one at all.
   - Note: `benchmark-threads` measured ECM on the same machine and CPU sets as
     the final methods (December 2026), with 8 curves a CPU on each composite
     (one AVX-ECM batch a thread) and three rounds. Throughput of
@@ -102,6 +122,13 @@ that need richer statistics or different saved progress after the migration.
   transactions in place of journal compaction and atomic file rewrites. Design
   the schema around the preceding decisions, including individual run timings,
   timestamps, factor representation and versioned ECM schedules.
+  - Note: Each run is to record the factors it found, from which the model
+    derives the size and primality of the composites a split leaves. Once
+    runs and their factors are stored, drop the results files written each
+    invocation (`result_output_path`), which nobody reads and which reached
+    692 MB on one machine in two years, so the new records cost no extra space
+    overall. Removing the setting is a breaking change, rejected through
+    `Config.reject_removed_settings`.
 - Retain unfinished FactorDB work so it can resume across invocations, using
   the same progress storage as assignments.
 
