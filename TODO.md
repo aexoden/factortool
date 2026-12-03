@@ -5,43 +5,6 @@ dropped as findings change the priorities.
 
 ## Persistent State
 
-- Move assignments, pending submissions, statistics, batch state and tool state
-  into a single SQLite database, with migration of existing state other than
-  the statistics file. Use transactions in place of journal compaction and
-  atomic file rewrites. Design the schema around the decisions in the notes
-  below and under the later items, including individual run timings,
-  timestamps, factor representation and the work done on each composite.
-  - Note: Each run is to record the factors it found, from which the model
-    derives the size and primality of the composites a split leaves. Once
-    runs and their factors are stored, drop the results files written each
-    invocation (`result_output_path`), which nobody reads and which reached
-    692 MB on one machine in two years, so the new records cost no extra space
-    overall. Removing the setting is a breaking change, rejected through
-    `Config.reject_removed_settings`.
-  - Note: Each run is to record its method, the composite, its start time,
-    CPU time and wall time, threads, the CPUs it held, the jobs running
-    alongside it, whether it was a tuning or a production run, its outcome
-    (a split, no factor, a tool failure, or abandoned), the tool versions,
-    the CPU model and CPU set, the parameters it ran with, and the parameter
-    set the tool chose where it reports one.
-  - Note: The statistics file isn't migrated, as it holds totals rather than
-    runs. Today's model keeps using it until fitted costs and chances replace
-    that model, after which it is left in place, unread.
-  - Note: ECM work is to be recorded as it ran rather than as levels of a
-    schedule: each run's B1, B2, curves run and the engine of each stage,
-    with a composite's ECM progress the list of that work, so that saved
-    progress stays meaningful when the schedule changes. Levels only decide
-    the next run, from the t-level the recorded work amounts to. YAFU prints
-    B1 and B2 on its AVX-ECM path but not for GMP-ECM or the pretests, so B2
-    is derived as GMP-ECM's default and the pretests' parameters are passed
-    explicitly. Saved progress migrates approximately, as its completed
-    pretests and the current schedule's B1 and curves for each ECM level
-    done, with B2 and the engine unknown.
-  - Note: Factors are to be stored once with their multiplicity, keyed by
-    the record they belong to (a run, a submission or an assignment) rather
-    than the number, so that runs on the same composite, or the same number
-    pending for two backends, stay apart. The code keeps its lists of
-    factors.
 - Retain unfinished FactorDB work so it can resume across invocations, using
   the same progress storage as assignments.
 
@@ -50,8 +13,9 @@ dropped as findings change the priorities.
 - Run ECM and the final methods as concurrent single-threaded jobs, running
   each ECM level across the batch's numbers as P-1 already is, giving the CPUs
   left idle at the end of a batch or level to the jobs still running, and
-  record each run's layout as the notes on the migration call for. Weigh the
-  memory of concurrent NFS jobs.
+  record each run's layout: the CPUs it held and the jobs running alongside it,
+  for which `runs` has the `cpus` and `concurrent_jobs` columns, empty until
+  then. Weigh the memory of concurrent NFS jobs.
   - Note: `benchmark-threads` measured on a Ryzen 9 9950X pinned to one CCD
     (December 2026). Throughput relative to one job using every CPU, paired on
     the same composites, as 4 CPUs (cores 12-15) / 8 CPUs (cores 0-7):
@@ -115,6 +79,15 @@ dropped as findings change the priorities.
   factortool on other CPUs. For the final methods it samples where their fitted
   costs are close, near their crossovers, until the choice between them is
   clear, and for ECM and the pretests, each step's cost over the sizes in use.
+  - Note: Runs leave `cpu_time`, `parameters` and `parameter_set` empty, and
+    sessions their tool versions, until this records them: the CPU time of each
+    run's process tree (from `wait4` on POSIX and the job's accounting on
+    Windows), the YAFU and CADO-NFS versions, the parameters each run used,
+    passing the pretests' explicitly as YAFU doesn't report them, and the
+    parameter set the tool chose where it reports one. ECM's B2 is recorded only
+    where YAFU prints it, on its AVX-ECM path, along with the stage 1 engine
+    that implies; elsewhere B2 is to be derived as GMP-ECM's default, and the
+    engine of each stage recorded.
   - Note: A run's cost is the CPU time of its process tree, which preemption
     by unrelated tasks doesn't inflate as it does wall time, so costs at
     different thread counts pool, and ECM and the final methods are compared
@@ -129,6 +102,9 @@ dropped as findings change the priorities.
   fitted costs, with the analyzer reporting from the same model, so that trial
   factoring, rho, P-1 and ECM can each be skipped when they offer no measurable
   benefit.
+  - Note: `stats.json` keeps feeding today's model until this replaces it,
+    after which it is left in place, unread, as it holds totals rather than
+    runs.
   - Note: Estimates are to cover completing a composite, not finding its
     first factor as `stats.py` does now, which ignores the work a split leaves
     and so overstates the lowest ECM levels and the pretests. It also makes
@@ -188,6 +164,12 @@ dropped as findings change the priorities.
   schedule. Map retained work to YAFU's `-work` option, as the t-level the work
   recorded on a composite amounts to, omitting a t-level below 1, which YAFU
   reads as a fraction of the input's size.
+  - Note: A composite's ECM progress is the work as it ran, and the level it
+    has reached is for now found by matching that work against the current
+    schedule (`ecm_level_reached` in `progress.py`). Compute the t-level the
+    work amounts to instead, which `-work` needs too, taking work recorded
+    without B2 (all imported progress, and GMP-ECM's runs until B2 is derived
+    for them) at GMP-ECM's default B2.
   - Note: YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up the
     count it is asked for (16 curves on 4 threads ran 32, on a C80), so at the
     lowest levels, where `ECM_CURVES` asks for a single curve, factortool runs
