@@ -8,9 +8,6 @@ dropped as findings change the priorities.
 Resolve these questions before designing the SQLite schema; implement changes
 that need richer statistics or different saved progress after the migration.
 
-- Compare YAFU's GGNFS and hybrid CADO/msieve NFS modes, including their minimum
-  practical digit counts and failure modes. Determine whether to support both
-  and whether the minimum digit count should be configurable.
 - Review whether time estimates should cover finding the first factor or
   completing the factorization, including how cofactors inherit prior work.
 - Design final-method selection around multiple samples and uncertainty rather

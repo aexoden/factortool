@@ -12,8 +12,10 @@ MIN_FACTORABLE = 2
 # Below this, CADO-NFS has gaps in its default parameter files.
 NFS_CADO_MIN_DIGITS = 57
 
-# When overriding the automatic switch to SIQS below the crossover, YAFU's polynomial selection was observed to stall
-# indefinitely at 80 digits and below. That said, there's no good reason to use NFS below the SIQS crossover anyway.
+# When overriding the automatic switch to SIQS below the crossover, older YAFU's polynomial selection was observed to
+# stall indefinitely at 80 digits and below. YAFU built from git since commit 2ab4d17 (after the 3.1.9 release) runs
+# SIQS instead below 81 digits, and its NFS works from there, but SIQS is about 5 times faster at these sizes, so
+# there's no good reason to use NFS below the SIQS crossover anyway.
 NFS_YAFU_MIN_DIGITS = 85
 
 # Display names for the final factoring methods.
