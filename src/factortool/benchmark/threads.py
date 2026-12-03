@@ -48,7 +48,7 @@ from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES, NFS_CADO_MIN_DI
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import DirectoryInUseError, lock_directories
-from factortool.number import ecm_command, yafu_options
+from factortool.number import check_yafu_nfs_output, ecm_command, yafu_options
 from factortool.tools import (
     ToolError,
     ToolFailure,
@@ -627,6 +627,7 @@ def run_job(key: RoundKey, n: int, threads: int, config: Config) -> float:
             config.yafu_paths._replace(work=work_path),
             *yafu_options(yafu_method, threads),
             must_split=True,
+            check_tool=check_yafu_nfs_output if method == "nfs_yafu" else None,
         )
 
     return seconds

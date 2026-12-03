@@ -499,20 +499,23 @@ def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own ex
     yafu: YafuPaths,
     *options: str,
     must_split: bool = False,
+    check_tool: Callable[[str], str | None] | None = None,
     check_output: Callable[[str], str | None] | None = None,
 ) -> tuple[list[int], float]:
     """Evaluate an expression that factors a number using YAFU, allowing it to use the given number of threads.
 
-    The factors are checked before they are returned, and then the output, by check_output if it is given, which
-    returns a message describing what is wrong with it, or None if nothing is. A problem it finds fails only this run,
-    as it says nothing of whether YAFU works, so it isn't counted towards the failures that end factoring.
+    The factors are checked before they are returned, and then the output, by check_tool and check_output if they are
+    given, each of which returns a message describing what is wrong with it, or None if nothing is. A problem
+    check_tool finds says that YAFU isn't set up to run the method, so it counts towards the failures that end
+    factoring, as a failure of YAFU does. A problem check_output finds fails only this run, as it says nothing of
+    whether YAFU works.
 
     Returns:
         tuple[list[int], float]: A tuple containing the sorted list of factors and the execution time in seconds.
 
     Raises:
         ToolFailure: If YAFU cannot be started, exits with an error, doesn't return a usable factorization, or
-            check_output finds a problem with its output.
+            check_tool or check_output finds a problem with its output.
         YafuError: If the method has now failed too many times in a row.
     """
     cmd = [str(yafu.binary), expression, *options]
@@ -531,6 +534,9 @@ def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own ex
     factors = parse_yafu_factors(result.stdout)
 
     if (problem := _check_factors(n, factors, must_split=must_split)) is not None:
+        tool_failures.failed(YafuError, method, f"YAFU failed for {expression}: {problem}")
+
+    if check_tool is not None and (problem := check_tool(result.stdout)) is not None:
         tool_failures.failed(YafuError, method, f"YAFU failed for {expression}: {problem}")
 
     # YAFU itself worked, so a problem with its output is the caller's, and doesn't count towards a broken installation.

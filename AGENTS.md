@@ -104,10 +104,12 @@ ECM, SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs`
 directly, so no statistics are recorded, on seeded balanced semiprimes from
 `composites.py`. ECM runs a fixed number of curves at a level's B1, and its
 `check_output` rejects a run whose curves differ (AVX-ECM rounds them up to
-8 a thread). Each round is one set of composites that every layout
-(threads × jobs using exactly `--cpus`) factors, so layouts are compared
-round by round on the same work. It keeps its measurements apart from real work
-(`Config.thread_benchmark_path`), and works in and locks only
+8 a thread). YAFU NFS uses `run_yafu`'s `check_tool` with
+`number.check_yafu_nfs_output`, as `factor_yafu` does, so YAFU not running its
+own NFS counts as a failure of YAFU. Each round is one set of composites that
+every layout (threads × jobs using exactly `--cpus`) factors, so layouts are
+compared round by round on the same work. It keeps its measurements apart from
+real work (`Config.thread_benchmark_path`), and works in and locks only
 `Config.benchmark_work_path`, so it can run alongside factortool.
 
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a

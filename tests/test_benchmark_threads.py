@@ -89,6 +89,7 @@ class FakeYafu:
         yafu: YafuPaths,
         *options: str,
         must_split: bool = False,
+        check_tool: Callable[[str], str | None] | None = None,
         check_output: Callable[[str], str | None] | None = None,
     ) -> tuple[list[int], float]:
         """Record the call, then fail or report the composite as factored, or for ECM as having run its curves.
@@ -112,6 +113,14 @@ class FakeYafu:
             assert must_split
             assert check_output is None
             assert expression.endswith(f"({n})")
+
+            if expression.startswith("nfs("):
+                assert check_tool is not None
+
+                if (problem := check_tool(f"nfs: commencing nfs on c{len(str(n))}: {n}\n")) is not None:
+                    raise ToolFailure(problem)
+            else:
+                assert check_tool is None
 
         if self.before is not None:
             _ = self.before(threads)

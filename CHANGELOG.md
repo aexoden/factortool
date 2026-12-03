@@ -23,6 +23,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   expected to take longer than the hour is warned about. `--no-new-work` works
   only the retained assignments without fetching more.
 - YAFU's built-in NFS as a final factoring method, enabled with `use_nfs_yafu`.
+  A run in which YAFU doesn't run its own NFS, as when it falls back to SIQS
+  without its GGNFS sievers, counts as a failure of YAFU rather than being
+  recorded as NFS.
 - `--max-digits` limits the size of fetched composites, and `--max-threads`,
   `--backend`, `--factoring-mode` and `--log-level` override the corresponding
   settings for a single run. The analyzer also accepts `--max-threads` and

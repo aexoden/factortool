@@ -237,7 +237,13 @@ composite is finished with one of three methods:
 - SIQS, via YAFU, for composites of up to `max_siqs_digits` digits.
 - YAFU's built-in NFS, if `use_nfs_yafu` is `true`, for composites of at least
   85 digits. Configure YAFU via the `yafu.ini` configuration file, and make sure
-  `nfs()` works in YAFU.
+  `nfs()` works in YAFU, including its GGNFS sievers (`ggnfs_dir`). A run in
+  which YAFU doesn't run its own NFS counts as a failure of YAFU rather than
+  being recorded as NFS, so three in a row end the run with status 4: YAFU
+  runs SIQS instead without the sievers or when built without NFS, and runs
+  CADO-NFS with msieve if `yafu.ini` sets `cadoMsieve`. `yafu.ini` mustn't
+  silence YAFU (`silent`, or a negative `v`), as YAFU then doesn't report
+  whether it ran NFS.
 - CADO-NFS, if `use_nfs_cado` is `true`, for composites of at least 57 digits.
 
 Among the eligible methods, `factortool` picks the one with the lowest average
@@ -382,7 +388,10 @@ multithreading, choosing one logical CPU of each physical core (which `lscpu -e`
 lists) measures the cores alone. By default it times SIQS (`--methods` takes any
 of `siqs`, `nfs_yafu`, `nfs_cado` and `ecm`). `--digits` is required. YAFU NFS
 needs at least 85 digits and CADO-NFS at least 57, and CADO-NFS must be
-configured with `cado_nfs_path` and `use_nfs_cado`.
+configured with `cado_nfs_path` and `use_nfs_cado`. A run of YAFU NFS in which
+YAFU doesn't run its own NFS, as when it can't find its GGNFS sievers, counts
+as a failure of YAFU, as it does for `factortool`, so three in a row end the
+benchmark.
 
 ECM is timed at each t-level in `--ecm-levels` (required with `ecm`, and like
 `--curves` given only with it), running a fixed number of curves on each

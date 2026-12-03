@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from factortool.number import (
     FinalMethodNeeded,
     Number,
     Outcome,
+    check_yafu_nfs_output,
     factor_ecm,
     factor_nfs_cado,
     factor_tf,
@@ -62,13 +64,18 @@ def never_prime(_n: int) -> bool:
     return False
 
 
-def yafu_output(factors: list[int]) -> str:
-    """Build the part of YAFU's output that lists the given factors.
+def yafu_output(factors: list[int], *, nfs: bool = False) -> str:
+    """Build the part of YAFU's output that lists the given factors, after the start of a run of NFS if asked.
 
     Returns:
         str: The list of factors, in YAFU's format.
     """
-    return "\n\n***factors found***\n" + "".join(f"C{len(str(x))} = {x}\n" for x in factors) + "\nans = 1\n"
+    return (
+        (f"nfs: commencing nfs on c{len(str(math.prod(factors)))}: {math.prod(factors)}\n" if nfs else "")
+        + "\n\n***factors found***\n"
+        + "".join(f"C{len(str(x))} = {x}\n" for x in factors)
+        + "\nans = 1\n"
+    )
 
 
 def test_tf() -> None:
@@ -211,7 +218,7 @@ def test_ecm_cutoff_follows_the_latest_statistics() -> None:
 def test_yafu_nfs_forces_nfs_and_records_its_own_statistics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that YAFU NFS is forced below YAFU's QS/NFS crossover and recorded separately from CADO-NFS."""
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT), ""))
+    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT, nfs=True), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
     factors = factor_yafu(C90, "nfs", 4, make_config(work_path=tmp_path).yafu_paths, stats)
@@ -222,6 +229,56 @@ def test_yafu_nfs_forces_nfs_and_records_its_own_statistics(monkeypatch: pytest.
     assert cmd[cmd.index("-xover") + 1] == "1"
     assert stats.get_final_stats("nfs_yafu", 90, 4)[0] == 1
     assert stats.get_final_stats("nfs_cado", 90, 4)[0] == 0
+
+
+STARTED = "nfs: commencing nfs on c90: 1\n"
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (STARTED, None),
+        ("WARNING: could not find ggnfs sievers, reverting to siqs!\n", "GGNFS's sievers"),
+        ("nfs has not been enabled\n", "built without NFS"),
+        ("nfs: input of size 75 is below the GNFS polynomial-search minimum of 81 digits, using siqs\n", "SIQS"),
+        (STARTED + "starting SIQS on c75: 1\n", "SIQS"),
+        (STARTED + "nfs: commencing cado-msieve nfs on c90: 1\n", "sets cadoMsieve"),
+        ("***factors found***\n", "silences it"),
+    ],
+)
+def test_yafu_must_run_its_own_nfs(output: str, expected: str | None) -> None:
+    """Test that YAFU falling back to SIQS, running CADO-NFS with msieve or not reporting its NFS is caught."""
+    problem = check_yafu_nfs_output(output)
+
+    if expected is None:
+        assert problem is None
+    else:
+        assert problem is not None
+        assert expected in problem
+
+
+def test_yafu_nfs_falling_back_to_siqs_counts_as_a_failure_of_yafu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that YAFU running SIQS instead of NFS, as it does without GGNFS's sievers, fails as YAFU failing does.
+
+    Nothing is recorded, and three runs in a row say that YAFU's NFS is broken.
+    """
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    output = f"WARNING: could not find ggnfs sievers, reverting to siqs!\nstarting SIQS on c90: {C90}\n"
+    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, output + yafu_output(C90_SPLIT), ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    yafu = make_config(work_path=tmp_path).yafu_paths
+
+    for _ in range(2):
+        with pytest.raises(ToolFailure, match="couldn't find GGNFS's sievers"):
+            _ = factor_yafu(C90, "nfs", 4, yafu, stats)
+
+    with pytest.raises(YafuError, match="3 times in a row"):
+        _ = factor_yafu(C90, "nfs", 4, yafu, stats)
+
+    assert stats.get_final_stats("nfs_yafu", 90, 4)[0] == 0
+    assert stats.get_final_stats("siqs", 90, 4)[0] == 0
 
 
 @pytest.mark.parametrize("tool", ["nfs_yafu", "nfs_cado"])
@@ -339,7 +396,7 @@ def test_tools_are_given_the_threads_their_method_can_use(
     """
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     stats.update_final("siqs", 90, 4, 1.0)
-    output = " ".join(map(str, C90_SPLIT)) if tool == "nfs_cado" else yafu_output(C90_SPLIT)
+    output = " ".join(map(str, C90_SPLIT)) if tool == "nfs_cado" else yafu_output(C90_SPLIT, nfs=tool == "nfs")
     run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     config = make_config(work_path=tmp_path)

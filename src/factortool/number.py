@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 
 from enum import Enum
@@ -47,6 +48,27 @@ YAFU_METHOD_NAMES: dict[str, str] = {
     "siqs": FINAL_METHOD_NAMES["siqs"],
     "nfs": FINAL_METHOD_NAMES["nfs_yafu"],
 }
+
+
+# YAFU's reports that it ran SIQS instead of NFS, with what they mean. The first two are printed however quiet yafu.ini
+# makes YAFU.
+YAFU_NFS_FALLBACKS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"could not find ggnfs sievers"),
+        "it couldn't find GGNFS's sievers (ggnfs_dir in yafu.ini), and ran SIQS instead of NFS",
+    ),
+    (re.compile(r"^nfs has not been enabled", re.MULTILINE), "it was built without NFS"),
+    (
+        re.compile(r"^(?:nfs: .*using siqs|starting SIQS on)", re.MULTILINE),
+        "it ran SIQS instead of NFS, as it does below the smallest number its NFS takes",
+    ),
+)
+
+# YAFU's report that it started NFS, which it prints only if yafu.ini doesn't silence it.
+YAFU_NFS_STARTED = re.compile(r"^nfs: commencing nfs on", re.MULTILINE)
+
+# YAFU's report that it started CADO-NFS with msieve (-cadoMsieve) instead of its own NFS, which it always prints.
+YAFU_CADO_MSIEVE_NFS = re.compile(r"^nfs: commencing cado-msieve nfs", re.MULTILINE)
 
 
 class Outcome(Enum):
@@ -161,6 +183,28 @@ def yafu_options(method: str, threads: int) -> list[str]:
     return options
 
 
+def check_yafu_nfs_output(output: str) -> str | None:
+    """Check that YAFU ran its own NFS as asked.
+
+    Any problem means YAFU isn't set up to run its NFS: it ran SIQS instead, ran CADO-NFS with msieve instead (yafu.ini
+    can set cadoMsieve), or was silenced, which hides whether it ran SIQS instead.
+
+    Returns:
+        str | None: What is wrong, or None if nothing is.
+    """
+    for pattern, problem in YAFU_NFS_FALLBACKS:
+        if pattern.search(output):
+            return problem
+
+    if YAFU_CADO_MSIEVE_NFS.search(output):
+        return "it ran CADO-NFS with msieve, which factortool doesn't use, as yafu.ini sets cadoMsieve"
+
+    if not YAFU_NFS_STARTED.search(output):
+        return "it reported no run of NFS, which it doesn't if yafu.ini silences it, hiding a fall back to SIQS"
+
+    return None
+
+
 @cache
 def factor_yafu(n: int, method: str, max_threads: int, yafu: YafuPaths, stats: FactoringStats) -> list[int]:
     """Factor a number using YAFU with a specified method.
@@ -170,10 +214,12 @@ def factor_yafu(n: int, method: str, max_threads: int, yafu: YafuPaths, stats: F
 
     Raises:
         ValueError: If the number is too small for YAFU NFS.
+        ToolFailure: If YAFU fails, or for NFS doesn't run its own NFS, as when it falls back to SIQS.
+        YafuError: If the method has now failed too many times in a row.
     """
     digits = len(str(n))
 
-    # YAFU NFS can stall indefinitely on a number this small.
+    # Older YAFU's NFS can stall indefinitely on a number this small, and SIQS is faster (see NFS_YAFU_MIN_DIGITS).
     if method == "nfs" and digits < NFS_YAFU_MIN_DIGITS:
         msg = f"YAFU NFS needs at least {NFS_YAFU_MIN_DIGITS} digits, but {n} has {digits}"
         raise ValueError(msg)
@@ -181,9 +227,17 @@ def factor_yafu(n: int, method: str, max_threads: int, yafu: YafuPaths, stats: F
     threads = 1 if method in SINGLE_THREADED_YAFU_METHODS else max_threads
     options = yafu_options(method, threads)
 
-    # The final methods are expected to find a factor, so failure is considered an error.
+    # The final methods are expected to find a factor, so failure is considered an error. A run of NFS that fell back to
+    # SIQS or otherwise didn't run YAFU's NFS fails as YAFU does, rather than its time being recorded as NFS's.
     factors, execution_time = run_yafu(
-        YAFU_METHOD_NAMES[method], n, f"{method}({n})", threads, yafu, *options, must_split=method in {"siqs", "nfs"}
+        YAFU_METHOD_NAMES[method],
+        n,
+        f"{method}({n})",
+        threads,
+        yafu,
+        *options,
+        must_split=method in {"siqs", "nfs"},
+        check_tool=check_yafu_nfs_output if method == "nfs" else None,
     )
 
     if method == "siqs":
