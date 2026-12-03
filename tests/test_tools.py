@@ -65,6 +65,68 @@ def test_yafu_is_given_its_expression_on_standard_input(monkeypatch: pytest.Monk
     assert run_tool.call_args.kwargs["stdin"] == "rho(15)\n"
 
 
+def test_the_curves_yafu_ran_are_read_from_its_last_progress_report() -> None:
+    """Test that the curves of ECM run are those YAFU last reported, which AVX-ECM may raise above those asked for."""
+    output = (
+        "ecm: 8/16 curves on C80 @ B1=50000, B2=9510269\recm: 32/16 curves on C80 @ B1=50000, B2=9510269\n"
+        "ecm: process took 0.0571 seconds.\n"
+    )
+
+    assert tools.parse_yafu_ecm_curves(output) == 32
+    assert tools.parse_yafu_ecm_curves("***factors found***\nC2 = 15\n") is None
+
+
+@pytest.mark.parametrize(("problem", "expected"), [(None, None), ("it ran 32 curves", "it ran 32 curves")])
+def test_yafu_output_is_checked_as_asked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, problem: str | None, expected: str | None
+) -> None:
+    """Test that a problem check_output finds in YAFU's output fails the run, and is given in the message."""
+    output = "ecm: 32/16 curves\n***factors found***\nC2 = 15\n"
+    monkeypatch.setattr(
+        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
+    )
+    check = Mock(return_value=problem)
+    yafu = make_config(work_path=tmp_path).yafu_paths
+
+    if expected is None:
+        assert run_yafu("ECM", 15, "ecm(15, 16)", 2, yafu, check_output=check)[0] == [15]
+    else:
+        with pytest.raises(ToolFailure, match=f"YAFU failed for ecm\\(15, 16\\): {expected}"):
+            _ = run_yafu("ECM", 15, "ecm(15, 16)", 2, yafu, check_output=check)
+
+    check.assert_called_once_with(output)
+
+
+def test_a_problem_in_yafu_output_is_not_counted_towards_a_broken_installation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that failures check_output finds don't add up to the error that ends factoring, as YAFU itself worked."""
+    monkeypatch.setattr(
+        "factortool.tools.run_tool",
+        Mock(return_value=subprocess.CompletedProcess([], 0, "C2 = 15\n", "")),
+        raising=True,
+    )
+    yafu = make_config(work_path=tmp_path).yafu_paths
+
+    for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES + 1):
+        with pytest.raises(ToolFailure, match="wrong"):
+            _ = run_yafu("ECM", 15, "ecm(15, 16)", 2, yafu, check_output=lambda _output: "wrong")
+
+
+def test_yafu_factors_are_checked_before_its_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that factors that don't multiply back to the number are reported, without checking the output."""
+    output = "***factors found***\nP1 = 7\n"
+    monkeypatch.setattr(
+        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
+    )
+    check = Mock(return_value="wrong")
+
+    with pytest.raises(ToolFailure, match="do not multiply back"):
+        _ = run_yafu("ECM", 15, "ecm(15, 16)", 2, make_config(work_path=tmp_path).yafu_paths, check_output=check)
+
+    check.assert_not_called()
+
+
 def test_cado_nfs_works_in_the_managed_working_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that CADO-NFS is told to use its working directory, as it otherwise creates one of its own elsewhere.
 

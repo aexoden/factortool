@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, NoReturn, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 from loguru import logger
 from pydantic import BaseModel, NonNegativeInt, ValidationError
@@ -476,18 +476,43 @@ def parse_yafu_factors(output: str) -> list[int]:
     return sorted(factors)
 
 
+# YAFU's report of its progress through the curves of ECM, which it rewrites in place as each batch finishes.
+YAFU_ECM_CURVES_PATTERN = re.compile(r"ecm: (?P<curves>[0-9]+)/[0-9]+ curves")
+
+
+def parse_yafu_ecm_curves(output: str) -> int | None:
+    """Read how many curves of ECM YAFU ran, which may be more than it was asked for, as AVX-ECM runs them in batches.
+
+    Returns:
+        int | None: The curves its last progress report gives, or None if it gave none.
+    """
+    curves = [int(match["curves"]) for match in YAFU_ECM_CURVES_PATTERN.finditer(output)]
+
+    return curves[-1] if curves else None
+
+
 def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own expression and options)
-    method: str, n: int, expression: str, threads: int, yafu: YafuPaths, *options: str, must_split: bool = False
+    method: str,
+    n: int,
+    expression: str,
+    threads: int,
+    yafu: YafuPaths,
+    *options: str,
+    must_split: bool = False,
+    check_output: Callable[[str], str | None] | None = None,
 ) -> tuple[list[int], float]:
     """Evaluate an expression that factors a number using YAFU, allowing it to use the given number of threads.
 
-    The factors are checked before they are returned.
+    The factors are checked before they are returned, and then the output, by check_output if it is given, which
+    returns a message describing what is wrong with it, or None if nothing is. A problem it finds fails only this run,
+    as it says nothing of whether YAFU works, so it isn't counted towards the failures that end factoring.
 
     Returns:
         tuple[list[int], float]: A tuple containing the sorted list of factors and the execution time in seconds.
 
     Raises:
-        ToolFailure: If YAFU cannot be started, exits with an error or doesn't return a usable factorization.
+        ToolFailure: If YAFU cannot be started, exits with an error, doesn't return a usable factorization, or
+            check_output finds a problem with its output.
         YafuError: If the method has now failed too many times in a row.
     """
     cmd = [str(yafu.binary), expression, *options]
@@ -508,7 +533,12 @@ def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own ex
     if (problem := _check_factors(n, factors, must_split=must_split)) is not None:
         tool_failures.failed(YafuError, method, f"YAFU failed for {expression}: {problem}")
 
+    # YAFU itself worked, so a problem with its output is the caller's, and doesn't count towards a broken installation.
     tool_failures.succeeded(method)
+
+    if check_output is not None and (problem := check_output(result.stdout)) is not None:
+        msg = f"YAFU failed for {expression}: {problem}"
+        raise ToolFailure(msg)
 
     return factors, execution_time
 
