@@ -894,8 +894,8 @@ def report(
 
     ECM is reported only at the levels given, with a table for each level and number of curves a composite.
     Measurements made with different CPUs available are given separate tables, while those made with different seeds
-    are combined. Only the rounds every layout of a table measured are summarized, so that every row is of the same
-    composites, unless there are none yet.
+    are combined. Only the rounds every layout of its number of CPUs measured are summarized, so that every row is of
+    the same composites, unless there are none yet.
 
     Each layout's throughput is compared with that of a single job given every CPU, round by round, as every layout
     factors the same composites in a round.
@@ -931,7 +931,8 @@ def report(
     for group_key, group in sorted(groups.items()):
         key = keys[group_key]
         rounds = {layout: {(m.seed, m.round): m for m in ms} for layout, ms in group.items()}
-        measured: list[set[tuple[int, int]]] = [set(by_round) for by_round in rounds.values()]
+        # A layout with no measurements at all, as when every round of it failed, leaves no round complete.
+        measured: list[set[tuple[int, int]]] = [set(rounds.get(layout, {})) for layout in layouts(key.cpus)]
         complete = measured[0].intersection(*measured[1:])
         left_out = len(measured[0].union(*measured[1:]) - complete)
 

@@ -695,12 +695,29 @@ def test_the_report_compares_each_layout_with_a_single_job_round_by_round(capsys
 
 def test_the_report_summarizes_only_rounds_every_layout_measured(capsys: pytest.CaptureFixture[str]) -> None:
     """Test that rounds some layouts haven't measured yet are left out, so that every row is of the same composites."""
-    report([measurement(4, 1, 10.0), measurement(4, 1, 30.0, index=1), measurement(1, 4, 10.0)], ["siqs"], [60], [4])
+    report(
+        [measurement(4, 1, 10.0), measurement(4, 1, 30.0, index=1), measurement(2, 2, 10.0), measurement(1, 4, 10.0)],
+        ["siqs"],
+        [60],
+        [4],
+    )
 
     lines = capsys.readouterr().out.splitlines()
 
-    assert lines[3].split()[:4] == ["4", "1", "1", "2.50s"]
-    assert lines[4].strip() == "Left out: 1 round not yet measured with every layout."
+    assert lines[4].split()[:4] == ["4", "1", "1", "2.50s"]
+    assert lines[5].strip() == "Left out: 1 round not yet measured with every layout."
+
+
+def test_a_layout_with_no_measurements_leaves_no_round_complete(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that a layout missing altogether, as when all its rounds failed, isn't overlooked in judging the rounds."""
+    report([measurement(4, 1, 10.0), measurement(1, 4, 10.0)], ["siqs"], [60], [4])
+
+    lines = capsys.readouterr().out.splitlines()
+
+    assert len(lines) == 6
+    assert lines[4].strip() == (
+        "No round has been measured with every layout yet, so the rows are of different composites."
+    )
 
 
 def test_the_report_leaves_out_the_comparison_without_a_single_job(capsys: pytest.CaptureFixture[str]) -> None:
