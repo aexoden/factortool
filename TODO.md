@@ -3,21 +3,14 @@
 Potential improvements, roughly in implementation order. Items may be revised or
 dropped as findings change the priorities.
 
-## Performance and Model Design
-
-Resolve these questions before designing the SQLite schema; implement changes
-that need richer statistics or different saved progress after the migration.
-
-- Evaluate storing repeated factors once with an exponent. Adopt this only if
-  the benefits justify the complexity, and decide before the schema is finalized.
-
 ## Persistent State
 
 - Move assignments, pending submissions, statistics, batch state and tool state
   into a single SQLite database, with migration of existing state. Use
   transactions in place of journal compaction and atomic file rewrites. Design
-  the schema around the preceding decisions, including individual run timings,
-  timestamps, factor representation and the work done on each composite.
+  the schema around the decisions in the notes below and under the later items,
+  including individual run timings, timestamps, factor representation and the
+  work done on each composite.
   - Note: Each run is to record the factors it found, from which the model
     derives the size and primality of the composites a split leaves. Once
     runs and their factors are stored, drop the results files written each
@@ -41,6 +34,11 @@ that need richer statistics or different saved progress after the migration.
     explicitly. Saved progress migrates approximately, as its completed
     pretests and the current schedule's B1 and curves for each ECM level
     done, with B2 and the engine unknown.
+  - Note: Factors are to be stored once with their multiplicity, keyed by
+    the record they belong to (a run, a submission or an assignment) rather
+    than the number, so that runs on the same composite, or the same number
+    pending for two backends, stay apart. The code keeps its lists of
+    factors.
 - Retain unfinished FactorDB work so it can resume across invocations, using
   the same progress storage as assignments.
 
@@ -49,8 +47,8 @@ that need richer statistics or different saved progress after the migration.
 - Run ECM and the final methods as concurrent single-threaded jobs, running
   each ECM level across the batch's numbers as P-1 already is, giving the CPUs
   left idle at the end of a batch or level to the jobs still running, and
-  record each run's layout as the model design calls for. Weigh the memory of
-  concurrent NFS jobs.
+  record each run's layout as the notes on the migration call for. Weigh the
+  memory of concurrent NFS jobs.
   - Note: `benchmark-threads` measured on a Ryzen 9 9950X pinned to one CCD
     (December 2026). Throughput relative to one job using every CPU, paired on
     the same composites, as 4 CPUs (cores 12-15) / 8 CPUs (cores 0-7):
