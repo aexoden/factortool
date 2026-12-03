@@ -8,59 +8,6 @@ dropped as findings change the priorities.
 Resolve these questions before designing the SQLite schema; implement changes
 that need richer statistics or different saved progress after the migration.
 
-- Redesign preprocessing cutoffs so trial factoring, rho, P-1 and ECM can each
-  be skipped when they offer no measurable benefit. Choose between theoretical
-  probabilities and observed results that adapt to changing input distributions.
-  Account for prior stages and throughput at different thread counts, and use a
-  consistent model in the analyzer. Must be careful to consider the effects of
-  multithreading.
-  - Note: Estimates are to cover completing a composite, not finding its
-    first factor as `stats.py` does now, which ignores the work a split leaves
-    and so overstates the lowest ECM levels and the pretests. It also makes
-    them comparable with yafu mode, whose times are complete factorizations.
-    A composite's state is its digit count and the work done on it, and a
-    step's cost from a state is its time plus the expected cost of each
-    composite it leaves, from that composite's own state. A cofactor inherits
-    its parent's work, and its runs pool with those of fresh composites of its
-    size, as ECM's chance depends on the factor's size and the work already
-    done. The work inherited must be what was actually run, though: YAFU's
-    `ecm()` stops after the batch of curves (8 a thread) that finds a factor
-    on its AVX-ECM path, which runs every level unless yafu.ini's `ext_ecm` is
-    lowered, and the curves it does run go to the cofactor alone, not to a
-    composite factor. Today the composites a split leaves are credited with
-    the whole level. Saved progress is instead to record the curves run at the
-    current level (YAFU reports them; `parse_yafu_ecm_curves` reads them), so
-    that the composites a split leaves resume the level's remaining curves.
-    Every composite, whatever left it, gets the same choice of further ECM or
-    a final method; today one a final method leaves goes straight to another
-    final run, with a warning, as a final method shouldn't leave one at all.
-  - Note: `benchmark-threads` measured ECM on the same machine and CPU sets as
-    the final methods (December 2026), with 8 curves a CPU on each composite
-    (one AVX-ECM batch a thread) and three rounds. Throughput of
-    single-threaded jobs relative to one job using every CPU, as 4 CPUs / 8
-    CPUs:
-
-    | Digits | Level | Gain over one job |
-    | -----: | ----: | ----------------- |
-    |     60 |   t15 | 3.3× / 5.2×       |
-    |     60 |   t20 | 2.6× / 4.0×       |
-    |     70 |   t20 | 2.5× / 3.6×       |
-    |     80 |   t25 | 1.9× / 2.5×       |
-    |     90 |   t30 | 1.4× / 1.7×       |
-    |     90 |   t35 | 1.15× / 1.4×      |
-    |    100 |   t35 | 1.2× / 1.3×       |
-
-    Fewer threads a job was faster on average in every case, ordered the same
-    way (1, 2, 4, then 8 threads) in all but 2 of 78 rounds, both at t35,
-    where 2 threads beat 1 by 0.3%, and rounds differed by only a few percent.
-    So one single-threaded job per CPU is best for ECM as for the final
-    methods, and matters more. The gain shrinks as B1 grows and widens
-    with more CPUs. Single-threaded jobs cost the same CPU time a curve on 4
-    and 8 CPUs (about 0.01 CPU-seconds at t25, 0.03 at t30 and 0.10-0.125 at
-    t35, from 90 to 100 digits), so they scale with the CPUs and suit
-    comparisons in CPU time. At the lowest levels a round took under a
-    second, so the cost of starting YAFU is much of the gain, but factortool
-    pays it too, running YAFU once for each level of each number.
 - Review ECM curve counts and B1 bounds, including the value of the lowest
   levels and differences with AVX-ECM. Define how saved work and statistics
   remain meaningful when the schedule changes, and whether levels can map to
@@ -132,6 +79,33 @@ that need richer statistics or different saved progress after the migration.
     jobs shouldn't suffer much from it, unlike one job threaded across both.
     On the same composites, YAFU NFS was about 1.4× as fast as CADO-NFS at 90
     digits and 1.75× at 100, and SIQS about 3× as fast as YAFU NFS at 90.
+  - Note: `benchmark-threads` measured ECM on the same machine and CPU sets as
+    the final methods (December 2026), with 8 curves a CPU on each composite
+    (one AVX-ECM batch a thread) and three rounds. Throughput of
+    single-threaded jobs relative to one job using every CPU, as 4 CPUs / 8
+    CPUs:
+
+    | Digits | Level | Gain over one job |
+    | -----: | ----: | ----------------- |
+    |     60 |   t15 | 3.3× / 5.2×       |
+    |     60 |   t20 | 2.6× / 4.0×       |
+    |     70 |   t20 | 2.5× / 3.6×       |
+    |     80 |   t25 | 1.9× / 2.5×       |
+    |     90 |   t30 | 1.4× / 1.7×       |
+    |     90 |   t35 | 1.15× / 1.4×      |
+    |    100 |   t35 | 1.2× / 1.3×       |
+
+    Fewer threads a job was faster on average in every case, ordered the same
+    way (1, 2, 4, then 8 threads) in all but 2 of 78 rounds, both at t35,
+    where 2 threads beat 1 by 0.3%, and rounds differed by only a few percent.
+    So one single-threaded job per CPU is best for ECM as for the final
+    methods, and matters more. The gain shrinks as B1 grows and widens
+    with more CPUs. Single-threaded jobs cost the same CPU time a curve on 4
+    and 8 CPUs (about 0.01 CPU-seconds at t25, 0.03 at t30 and 0.10-0.125 at
+    t35, from 90 to 100 digits), so they scale with the CPUs and suit
+    comparisons in CPU time. At the lowest levels a round took under a
+    second, so the cost of starting YAFU is much of the gain, but factortool
+    pays it too, running YAFU once for each level of each number.
 - Add a `tune` command that measures each step's cost, as production timings
   are skewed by unrelated load on the CPUs factortool shares. Built like
   `benchmark-threads`, it runs seeded composites of the sizes it chooses in the
@@ -150,8 +124,46 @@ that need richer statistics or different saved progress after the migration.
     time is flagged as contended; runs given spare CPUs at the end of a batch
     can't be checked that way, as their threads idle in single-threaded
     phases.
-- Implement final-method selection and the revised preprocessing cutoffs from
-  fitted costs, with matching analyzer changes.
+- Implement final-method selection and revised preprocessing cutoffs from
+  fitted costs, with the analyzer reporting from the same model, so that trial
+  factoring, rho, P-1 and ECM can each be skipped when they offer no measurable
+  benefit.
+  - Note: Estimates are to cover completing a composite, not finding its
+    first factor as `stats.py` does now, which ignores the work a split leaves
+    and so overstates the lowest ECM levels and the pretests. It also makes
+    them comparable with yafu mode, whose times are complete factorizations.
+    A composite's state is its size and the work done on it, and a step's
+    cost from a state is its time plus the expected cost of each composite
+    it leaves, from that composite's own state. A cofactor inherits
+    its parent's work, and its runs pool with those of fresh composites of its
+    size, as ECM's chance depends on the factor's size and the work already
+    done. The work inherited must be what was actually run, though: YAFU's
+    `ecm()` stops after the batch of curves (8 a thread) that finds a factor
+    on its AVX-ECM path, which runs every level unless yafu.ini's `ext_ecm` is
+    lowered, and the curves it does run go to the cofactor alone, not to a
+    composite factor. Today the composites a split leaves are credited with
+    the whole level. Saved progress is instead to record the curves run at the
+    current level (YAFU reports them; `parse_yafu_ecm_curves` reads them), so
+    that the composites a split leaves resume the level's remaining curves.
+    Every composite, whatever left it, gets the same choice of further ECM or
+    a final method; today one a final method leaves goes straight to another
+    final run, with a warning, as a final method shouldn't leave one at all.
+  - Note: The chance of a step finding a factor combines theory with
+    observation. Theory gives the chance that a step with given parameters
+    (the trial factoring bound, rho's iterations, P-1's and ECM's B1 and B2,
+    the curves run) finds a factor of each size, and a prior on the sizes of
+    a composite's factors given the work done on it. Production outcomes fit
+    the prior's scale to the input regime, as FactorDB numbers have often
+    been pretested elsewhere: each production run records its backend and
+    the fetch options in effect (order, skip count, digit range), and the
+    scale is fitted per backend, weighting recent outcomes more, so that it
+    follows changes in what is fetched. Tuning outcomes stay out of that
+    fit, as tuning's composites are balanced semiprimes, but with their
+    factors' sizes known they measure any efficiency an engine's curves have
+    beyond the theory's, as AVX-ECM's may, which production outcomes can't
+    tell apart from pretesting done elsewhere. A setting, off by default, is
+    to use the theoretical chances alone, without the fit, as the model does
+    anyway before there are outcomes to fit.
   - Note: Costs come from tuning runs. Production runs feed only their
     outcomes (whether a step found a factor, and the sizes of its factors)
     into the model, as contention doesn't skew those. Their timings are kept
