@@ -68,7 +68,7 @@ def balanced_semiprime_factors(digits: int, rng: random.Random) -> tuple[int, in
 
 
 def balanced_semiprime(digits: int, rng: random.Random) -> int:
-    """Generate a balanced semiprime with exactly the given number of digits, as SIQS and NFS would be timed on.
+    """Generate a balanced semiprime with exactly the given number of digits, as ECM, SIQS and NFS are timed on.
 
     Returns:
         int: The semiprime.

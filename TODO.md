@@ -13,6 +13,11 @@ that need richer statistics or different saved progress after the migration.
   fixed number of curves at each level. The ECM cutoffs weigh ECM against the
   final method, so both need to be measured before their costs can be compared
   under the job layouts factortool will use.
+  - Note: `benchmark-threads` now times ECM (`--methods ecm --ecm-levels`),
+    running a fixed number of curves a composite (by default 8 a CPU) at each
+    level's B1, so the measurements remain to be made, for example with
+    `--ecm-levels 20,25,30,35 --digits 90,100` on the same pinned CPU sets as
+    the final methods.
 - Compare YAFU's GGNFS and hybrid CADO/msieve NFS modes, including their minimum
   practical digit counts and failure modes. Determine whether to support both
   and whether the minimum digit count should be configurable.
@@ -68,6 +73,11 @@ that need richer statistics or different saved progress after the migration.
   remain meaningful when the schedule changes, and whether levels can map to
   YAFU's `-work` option. May want to consider taking into account whether YAFU
   is internally using AVX-ECM or not.
+  - Note: YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up the
+    count it is asked for (16 curves on 4 threads ran 32, on a C80), so at the
+    lowest levels, where `ECM_CURVES` asks for a single curve, factortool runs
+    at least 8 per thread, and the statistics time those rather than the
+    schedule's curves.
 - Evaluate storing repeated factors once with an exponent. Adopt this only if
   the benefits justify the complexity, and decide before the schema is finalized.
 

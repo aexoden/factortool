@@ -100,9 +100,11 @@ a method with no data is run first to collect a sample). The `analyzer` CLI
 reports on the same data.
 
 **Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times
-SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs` directly, so
-no statistics are recorded, on seeded balanced semiprimes from
-`composites.py`. Each round is one set of composites that every layout
+ECM, SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs`
+directly, so no statistics are recorded, on seeded balanced semiprimes from
+`composites.py`. ECM runs a fixed number of curves at a level's B1, and its
+`check_output` rejects a run whose curves differ (AVX-ECM rounds them up to
+8 a thread). Each round is one set of composites that every layout
 (threads × jobs using exactly `--cpus`) factors, so layouts are compared
 round by round on the same work. It keeps its measurements apart from real work
 (`Config.thread_benchmark_path`), and works in and locks only

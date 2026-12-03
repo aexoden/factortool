@@ -64,28 +64,54 @@ class FakeYafu:
     """Stands in for run_yafu, recording each call and reporting each composite as factored in a second."""
 
     def __init__(
-        self, failures: Mapping[int, Exception] | None = None, before: Callable[[int], object] | None = None
+        self,
+        failures: Mapping[int, Exception] | None = None,
+        before: Callable[[int], object] | None = None,
+        ecm_curves: Callable[[int, int], int] | None = None,
     ) -> None:
-        """Initialize the stand-in, failing on the composites given, and calling before with each call's threads."""
+        """Initialize the stand-in, failing on the composites given, and calling before with each call's threads.
+
+        ECM reports running the curves asked for, or as many as ecm_curves gives for those and the threads.
+        """
         self.calls: list[tuple[int, int, tuple[str, ...]]] = []
         self.failures: dict[int, Exception] = dict(failures or {})
         self.before: Callable[[int], object] | None = before
+        self.ecm_curves: Callable[[int, int], int] | None = ecm_curves
         self.lock: threading.Lock = threading.Lock()
         self.work_paths: set[Path] = set()
 
     def __call__(
-        self, _method: str, n: int, expression: str, threads: int, yafu: YafuPaths, *options: str, must_split: bool
+        self,
+        _method: str,
+        n: int,
+        expression: str,
+        threads: int,
+        yafu: YafuPaths,
+        *options: str,
+        must_split: bool = False,
+        check_output: Callable[[str], str | None] | None = None,
     ) -> tuple[list[int], float]:
-        """Record the call, then fail or report the composite as factored.
+        """Record the call, then fail or report the composite as factored, or for ECM as having run its curves.
 
         Returns:
             tuple[list[int], float]: The composite as its only factor, and the time taken.
 
         Raises:
             Exception: The failure given for the composite.
+            ToolFailure: If check_output finds a problem with the output.
         """
-        assert must_split
-        assert expression.endswith(f"({n})")
+        if expression.startswith("ecm("):
+            assert not must_split
+            assert check_output is not None
+            curves = int(expression.removeprefix(f"ecm({n}, ").removesuffix(")"))
+            ran = self.ecm_curves(curves, threads) if self.ecm_curves is not None else curves
+
+            if (problem := check_output(f"ecm: {ran}/{curves} curves on C{len(str(n))}\n")) is not None:
+                raise ToolFailure(problem)
+        else:
+            assert must_split
+            assert check_output is None
+            assert expression.endswith(f"({n})")
 
         if self.before is not None:
             _ = self.before(threads)
@@ -147,6 +173,8 @@ def measurement(
     digits: int = 60,
     index: int = 0,
     cpu_set: str = "0-3",
+    level: int | None = None,
+    curves: int | None = None,
 ) -> Measurement:
     """Build a measurement of a round of a layout, its jobs busy for the whole round unless told otherwise.
 
@@ -166,6 +194,8 @@ def measurement(
             "composite_seconds": composite_seconds or [seconds * jobs / composites] * composites,
             "cpu_set": cpu_set,
             "finished": "2026-11-29T00:00:00Z",
+            **({} if level is None else {"level": level}),
+            **({} if curves is None else {"curves": curves}),
         }
     )
 
@@ -191,7 +221,10 @@ def test_lists_are_given_with_commas() -> None:
 @pytest.mark.parametrize(
     "args",
     [
-        ["--methods", "ecm"],
+        ["--methods", "pm1"],
+        ["--ecm-levels", "1"],
+        ["--ecm-levels", "71"],
+        ["--curves", "0"],
         ["--cpus", "0"],
         ["--cpus", "1,,2"],
         ["--composites", "0"],
@@ -230,6 +263,25 @@ def test_the_rounds_are_planned_by_size_method_and_cpus() -> None:
         (d, m, c, 2 * c, r) for d in (60, 90) for m in ("siqs", "nfs_cado") for c in (2, 4) for r in (0, 1)
     ]
     assert {k.composites for k in plan_rounds(arguments("--cpus", "4,2", "--composites", "8"), "0-7")} == {8}
+
+
+def test_ecm_is_planned_at_each_level_with_eight_curves_a_cpu_by_default() -> None:
+    """Test that ECM's rounds come in order of level, after the size and method, each running a batch on every CPU."""
+    args = arguments("--methods", "siqs,ecm", "--ecm-levels", "30,25", "--digits", "90", "--cpus", "4,2")
+
+    assert [(k.method, k.level, k.cpus, k.curves) for k in plan_rounds(args, "0-3") if k.round == 0] == [
+        ("siqs", None, 2, None),
+        ("siqs", None, 4, None),
+        ("ecm", 25, 2, 16),
+        ("ecm", 25, 4, 32),
+        ("ecm", 30, 2, 16),
+        ("ecm", 30, 4, 32),
+    ]
+
+    given = arguments("--methods", "ecm", "--ecm-levels", "25", "--digits", "90", "--cpus", "4,2", "--curves", "8")
+
+    assert {k.curves for k in plan_rounds(given, "0-3")} == {8}
+    assert str(plan_rounds(given, "0-3")[0]) == "ECM t25 at 90 digits on 2 CPUs, round 1"
 
 
 def test_the_composites_are_the_same_for_a_seed_whatever_the_order() -> None:
@@ -327,6 +379,64 @@ def test_each_round_is_timed_with_the_options_factortool_uses(monkeypatch: pytes
     assert yafu.calls[-1] == (composite(0, 90, 3), 1, ("nfs", "-inmem", "200", "-threads", "1", "-xover", "1"))
     assert yafu.work_paths == {tmp_path / "work" / "benchmark"}
     assert load_measurements(tmp_path / "results.json") == measurements
+
+
+def test_ecm_runs_the_curves_of_the_round_with_the_b1_of_its_level(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that ECM runs as factor_ecm would, with the round's curves and its level's B1, and is saved with both."""
+    args = arguments("--methods", "ecm", "--ecm-levels", "20", "--cpus", "2", "--composites", "2", "--rounds", "1")
+
+    status, measurements, yafu = benchmark(monkeypatch, tmp_path, args)
+
+    assert status == ExitStatus.SUCCESS
+    assert sorted(yafu.calls) == sorted(
+        (composite(0, 60, i), t, ("ecm", "-threads", str(t), "-B1ecm", "30200")) for i in (0, 1) for t in (1, 2)
+    )
+    assert {(m.level, m.curves) for m in measurements.measurements} == {(20, 16)}
+    assert load_measurements(tmp_path / "results.json") == measurements
+
+
+def test_ecm_running_other_curves_than_asked_fails_the_round(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a layout whose jobs ran more curves, as AVX-ECM's batches would, is left for the next run."""
+    args = arguments("--methods", "ecm", "--ecm-levels", "20", "--cpus", "2", "--curves", "2", "--rounds", "1")
+
+    def avx_ecm(curves: int, threads: int) -> int:
+        return -(-curves // (8 * threads)) * 8 * threads
+
+    status, measurements, _ = benchmark(monkeypatch, tmp_path, args, yafu=FakeYafu(ecm_curves=avx_ecm))
+
+    assert status == ExitStatus.SUCCESS
+    assert measurements.measurements == []
+
+
+def test_ecm_finding_a_factor_fails_the_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that ECM splitting a composite fails, even with every curve reported, as the last may be cut short."""
+    monkeypatch.setattr(threads, "run_yafu", Mock(return_value=([3, 5], 1.0)), raising=True)
+    key = RoundKey("ecm", 60, 1, 2, 0, 0, "0", 20, 8)
+
+    with pytest.raises(ToolFailure, match="ECM found a factor of 15"):
+        _ = threads.run_job(key, 15, 1, make_config(work_path=tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("ecm: 8/16 curves on C80\recm: 16/16 curves on C80\n", None),
+        ("ecm: 8/16 curves on C80\n", "it stopped after 8 of 16 curves of ECM, which it does on finding a factor"),
+        ("ecm: 32/16 curves on C80\n", "it ran 32 curves of ECM rather than 16, as AVX-ECM runs 8 curves at once"),
+        ("***factors found***\n", "it reported no curves of ECM"),
+    ],
+)
+def test_ecm_must_run_exactly_the_curves_asked_for(output: str, expected: str | None) -> None:
+    """Test that a run of ECM that stopped early, ran extra curves or reported none is caught."""
+    problem = threads.check_ecm_curves(16, output)
+
+    if expected is None:
+        assert problem is None
+    else:
+        assert problem is not None
+        assert problem.startswith(expected)
 
 
 def test_cado_nfs_is_run_with_the_threads_of_the_layout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -539,6 +649,24 @@ def test_a_measurement_needs_a_time_for_each_composite() -> None:
         _ = measurement(1, 1, 5.0, composite_seconds=[5.0])
 
 
+@pytest.mark.parametrize(
+    ("method", "level", "curves", "error"),
+    [
+        ("ecm", None, 8, "ECM needs a level and curves"),
+        ("ecm", 20, None, "ECM needs a level and curves"),
+        ("ecm", 1, 8, "ECM has no level 1"),
+        ("siqs", 20, None, "A level and curves are given only for ECM, not siqs"),
+        ("siqs", None, 8, "A level and curves are given only for ECM, not siqs"),
+    ],
+)
+def test_a_measurement_has_a_level_and_curves_only_for_ecm(
+    method: str, level: int | None, curves: int | None, error: str
+) -> None:
+    """Test that ECM's measurements must say what they ran, and those of other methods mustn't."""
+    with pytest.raises(ValidationError, match=error):
+        _ = measurement(1, 1, 5.0, method=method, level=level, curves=curves)
+
+
 def test_the_report_compares_each_layout_with_a_single_job_round_by_round(capsys: pytest.CaptureFixture[str]) -> None:
     """Test that the report compares each layout's throughput with a single job's, over rounds and over busy time."""
     rounds = [
@@ -612,11 +740,38 @@ def test_the_report_gives_each_kind_of_round_its_own_table(capsys: pytest.Captur
     assert output.count("1.00x") == 8
 
 
+def test_the_report_gives_ecm_a_table_for_each_level_and_number_of_curves(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that ECM is reported at the levels asked for, apart for each level and number of curves."""
+    report(
+        [
+            measurement(4, 1, 10.0, method="ecm", level=20, curves=32),
+            measurement(4, 1, 10.0, method="ecm", level=20, curves=64),
+            measurement(4, 1, 10.0, method="ecm", level=25, curves=32),
+            measurement(4, 1, 10.0, method="ecm", level=30, curves=32),
+            measurement(4, 1, 10.0),
+        ],
+        ["ecm"],
+        [60],
+        [4],
+        [20, 25],
+    )
+
+    headings = [line for line in capsys.readouterr().out.splitlines() if line.endswith(":")]
+
+    assert headings == [
+        "ECM t20 (B1 = 30200), 60 digits, 4 CPUs of 0-3, 4 composites of 32 curves a round:",
+        "ECM t20 (B1 = 30200), 60 digits, 4 CPUs of 0-3, 4 composites of 64 curves a round:",
+        "ECM t25 (B1 = 105000), 60 digits, 4 CPUs of 0-3, 4 composites of 32 curves a round:",
+    ]
+
+
 def test_the_report_says_when_there_is_nothing_to_report(capsys: pytest.CaptureFixture[str]) -> None:
     """Test that the report says so when nothing was measured for the methods, sizes and CPUs asked for."""
     report([measurement(1, 1, 10.0, digits=70)], ["siqs"], [60], [1])
 
-    assert capsys.readouterr().out.strip() == "No measurements for the methods, digit counts and CPUs given."
+    assert (
+        capsys.readouterr().out.strip() == "No measurements for the methods, digit counts, ECM levels and CPUs given."
+    )
 
 
 def test_the_available_cpus_are_described_by_their_numbers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -682,6 +837,18 @@ def run_main(
     return status, capsys.readouterr().out
 
 
+def test_ecm_at_the_largest_level_its_composites_allow_is_timed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that composites exactly as large as a level needs are accepted, their factors 10 digits beyond it."""
+    status, output = run_main(
+        monkeypatch, capsys, tmp_path, "--methods", "ecm", "--ecm-levels", "20", "--digits", "60", "--cpus", "1"
+    )
+
+    assert status == ExitStatus.SUCCESS
+    assert "ECM t20 (B1 = 30200), 60 digits, 1 CPU of 0-3, 2 composites of 8 curves a round:" in output
+
+
 def test_a_run_saves_its_measurements_and_reports_them(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -735,6 +902,11 @@ def test_the_results_path_can_be_given(
         (["--digits", "60", "--cpus", "2,8"], {}),
         (["--digits", "60", "--cpus", "4", "--composites", "3"], {}),
         (["--digits", "60", "--cpus", "2,4", "--composites", "6"], {}),
+        (["--methods", "ecm", "--digits", "60"], {}),
+        (["--digits", "60", "--ecm-levels", "20"], {}),
+        (["--digits", "60", "--curves", "8"], {}),
+        (["--methods", "ecm", "--ecm-levels", "20,21", "--digits", "61"], {}),
+        (["--methods", "ecm", "--ecm-levels", "20", "--digits", "60", "--cpus", "2,4", "--curves", "6"], {}),
     ],
 )
 def test_a_run_that_cannot_be_made_is_refused(

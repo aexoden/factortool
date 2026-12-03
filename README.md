@@ -364,9 +364,9 @@ thread count; those for trial factoring, rho and P-1 are always single-threaded.
 
 ## Thread Benchmark
 
-`benchmark-threads` measures how best to divide a number of CPUs between SIQS,
-YAFU NFS or CADO-NFS jobs: one job given every CPU, or several jobs at once,
-each given a share:
+`benchmark-threads` measures how best to divide a number of CPUs between ECM,
+SIQS, YAFU NFS or CADO-NFS jobs: one job given every CPU, or several jobs at
+once, each given a share:
 
 ```sh
 taskset -c 0-3 uv run benchmark-threads --methods siqs --digits 70,80
@@ -380,9 +380,31 @@ system decides which a job runs on, so pinning the benchmark with `taskset` to
 CPUs kept otherwise idle gives steadier timings. On a machine with simultaneous
 multithreading, choosing one logical CPU of each physical core (which `lscpu -e`
 lists) measures the cores alone. By default it times SIQS (`--methods` takes any
-of `siqs`, `nfs_yafu` and `nfs_cado`). `--digits` is required. YAFU NFS needs at
-least 85 digits and CADO-NFS at least 57, and CADO-NFS must be configured with
-`cado_nfs_path` and `use_nfs_cado`.
+of `siqs`, `nfs_yafu`, `nfs_cado` and `ecm`). `--digits` is required. YAFU NFS
+needs at least 85 digits and CADO-NFS at least 57, and CADO-NFS must be
+configured with `cado_nfs_path` and `use_nfs_cado`.
+
+ECM is timed at each t-level in `--ecm-levels` (required with `ecm`, and like
+`--curves` given only with it), running a fixed number of curves on each
+composite with the B1 `factortool` uses at that level, rather than the level's
+own number of curves:
+
+```sh
+taskset -c 0-3 uv run benchmark-threads --methods ecm --ecm-levels 25,30 --digits 90
+```
+
+`--curves` sets the curves a composite, by default 8 times the number of CPUs,
+and must be a multiple of each number of CPUs, so that every thread runs as
+many. YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up a count
+that isn't a multiple, which would give some layouts more work than others, so
+each run's curves are checked against YAFU's output and a run that differs
+fails, leaving its layout's round for the next run. As YAFU itself worked, such
+failures don't end the benchmark as repeated tool failures do. With AVX-ECM,
+`--curves` must then be a multiple of 8 times each number of CPUs, as the
+default is. The composites' factors must be at least 10 digits larger than the
+level, so that ECM is unlikely to find one and stop early: a t-level of L needs
+composites of at least 2 × (L + 10) digits. Should it find a factor anyway, that
+run fails in the same way.
 
 Each number of CPUs is timed for `--rounds` rounds (3 by default). A round is a
 set of `--composites` balanced semiprimes (twice the CPUs by default, and a
@@ -407,7 +429,8 @@ layout's round on which a tool fails is left for the next run, and the log
 says how many were.
 
 The report has a table for each method, digit count and number of CPUs asked
-for, combining the rounds of every seed, with a row for each layout measured.
+for, and for ECM each t-level and number of curves, combining the rounds of
+every seed, with a row for each layout measured.
 It summarizes only the rounds every layout has measured, so that each row is of
 the same composites, and says how many it left out. Each row gives:
 
