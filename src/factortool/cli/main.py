@@ -36,6 +36,7 @@ from factortool.interrupt import Interrupted, InterruptState
 from factortool.legacy import import_legacy_state
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.number import Number, Outcome, format_results
+from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.stats import FactoringStats, InvalidStatsError
 from factortool.tools import ToolError, tool_failures
 from factortool.util import format_count, format_number, remove_stale_work_dirs, setup_logger
@@ -186,6 +187,7 @@ class Session:
     database: StateDatabase
     backend: Backend
     interrupts: InterruptState
+    runs: RunLog | None = None
     cleanup: Cleanup = field(default_factory=Cleanup)
 
 
@@ -304,7 +306,11 @@ def acquire_numbers(backend: Backend, criteria: FetchCriteria, *, fetch: bool = 
 
 
 def start_backend(
-    config: Config, stats: FactoringStats, database: StateDatabase, interrupts: InterruptState
+    config: Config,
+    stats: FactoringStats,
+    database: StateDatabase,
+    interrupts: InterruptState,
+    runs: RunLog | None = None,
 ) -> Backend:
     """Create the configured backend, exiting if it cannot start.
 
@@ -312,7 +318,7 @@ def start_backend(
         Backend: The configured backend.
     """
     try:
-        return create_backend(config, stats, database, interrupts)
+        return create_backend(config, stats, database, interrupts, runs)
     except Interrupted:
         logger.warning("Interrupted while starting the {} backend", config.backend)
         sys.exit(ExitStatus.INTERRUPTED)
@@ -509,6 +515,9 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
         cleanup.run("save statistics", stats.save_data)
         cleanup.run("save tool state", tool_failures.save, session.database)
 
+        if session.runs is not None:
+            cleanup.run("record the runs", session.runs.raise_if_failed)
+
     if tool_failed:
         return ExitStatus.TOOL_FAILURE
 
@@ -517,6 +526,28 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
     # Reaching the time limit is the expected end of a batch that overran its target, and it's not an error.
     return ExitStatus.SUCCESS
+
+
+def record_session(args: Arguments, config: Config, database: StateDatabase) -> int:
+    """Record the start of the session, with what it fetches, exiting if the state database can't be written.
+
+    Returns:
+        int: The session's id.
+    """
+    info = SessionInfo(
+        backend=config.backend,
+        factoring_mode=config.factoring_mode,
+        min_digits=args.min_digits,
+        max_digits=args.max_digits or None,
+        skip_count=args.skip_count,
+        sequential=args.fetch_sequentially,
+    )
+
+    try:
+        return start_session(database, info)
+    except OSError as e:
+        logger.error("Unable to write the state in {}: {}", config.state_path, e)
+        sys.exit(ExitStatus.INVALID_INPUT)
 
 
 def open_state(config: Config) -> StateDatabase:
@@ -573,7 +604,9 @@ def run_session_with_state(
     Returns:
         ExitStatus: The exit status for the session.
     """
-    session = Session(config, stats, database, start_backend(config, stats, database, interrupts), interrupts)
+    runs = RunLog(database, record_session(args, config, database))
+    backend = start_backend(config, stats, database, interrupts, runs)
+    session = Session(config, stats, database, backend, interrupts, runs)
 
     logger.info("Using backend: {}", config.backend)
     logger.info("Using factoring mode: {}", config.factoring_mode)

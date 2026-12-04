@@ -55,6 +55,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - The analyzer shows the optimal and current ECM cutoffs.
 - A final factoring method that leaves a composite factor is warned about, as
   it may point to a problem with the tool or how it is run.
+- Every run of a factoring method is recorded in the state database: the
+  composite, the method, its threads, when it started and how long it took, how
+  it ended (a split, no factor, a tool failure or abandoned) and the factors it
+  found, along with B1, B2 and the curves run for ECM. Each invocation records
+  its backend, fetch options and the CPU it ran on.
 - A `benchmark-threads` utility, which finds how best to divide a number of
   CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
   division on the same generated balanced semiprimes and comparing its

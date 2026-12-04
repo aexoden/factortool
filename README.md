@@ -214,10 +214,10 @@ the configuration file.
 - `state_path`: The directory holding the state kept between runs, along with
   the lock that keeps a second instance out. Statistics are kept in
   `stats.json`, and the rest (automatic batch sizes, unsent results, rate limits
-  imposed by the backends, mersenne.ca assignments and tool failure counts) in
-  the SQLite database `factortool.db`. The [thread
-  benchmark](#thread-benchmark) also keeps its measurements here by default.
-  Default `state`.
+  imposed by the backends, mersenne.ca assignments, tool failure counts, and a
+  record of every factoring run with the factors it found) in the SQLite
+  database `factortool.db`. The [thread benchmark](#thread-benchmark) also keeps
+  its measurements here by default. Default `state`.
 - `use_nfs_cado`: Whether CADO-NFS may be used as a final factoring method.
   Default `false`.
 - `use_nfs_yafu`: Whether YAFU's built-in NFS may be used as a final factoring

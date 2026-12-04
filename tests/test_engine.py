@@ -46,7 +46,7 @@ COMPOSITES = [100, 102, 104]
 C41_FACTORS = [100000000000000000039, 300000000000000000053]
 
 
-def factor_tf_finding_nothing(n: int, _stats: object) -> list[int]:
+def factor_tf_finding_nothing(n: int, *_args: object) -> list[int]:
     """Stand in for trial factoring that finds no factor.
 
     Returns:

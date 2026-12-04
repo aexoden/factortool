@@ -28,12 +28,14 @@ from factortool.constants import (
     NFS_YAFU_MIN_DIGITS,
 )
 from factortool.progress import CompositeProgress, EcmWork
+from factortool.runs import logged_run
 from factortool.tools import ToolFailure, parse_yafu_ecm_b2, parse_yafu_ecm_curves, run_cado_nfs, run_yafu
 from factortool.util import format_count, format_number, is_prime, log_factor_result, small_primes
 
 if TYPE_CHECKING:
     from factortool.config import Config, FinalMethods, YafuPaths
     from factortool.progress import PretestMethod
+    from factortool.runs import RunLog
     from factortool.stats import ECMCutoffs, FactoringStats
     from factortool.submissions import Submission
 
@@ -137,7 +139,13 @@ class EcmRun(NamedTuple):
 
 @cache
 def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
-    n: int, level: int, final_methods: FinalMethods, max_threads: int, yafu: YafuPaths, stats: FactoringStats
+    n: int,
+    level: int,
+    final_methods: FinalMethods,
+    max_threads: int,
+    yafu: YafuPaths,
+    stats: FactoringStats,
+    runs: RunLog | None = None,
 ) -> EcmRun:
     """Factor a number using ECM via YAFU.
 
@@ -161,18 +169,23 @@ def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-argument
 
     # Perform the ECM using YAFU.
     expression, options = ecm_command(n, curves=curves, b1=b1, threads=max_threads)
-    factors, execution_time, output = run_yafu("ECM", n, expression, max_threads, yafu, *options)
+
+    with logged_run(runs, "ecm", n, max_threads) as run:
+        # A run that fails or is abandoned is recorded with the curves it was asked for.
+        run.ecm_work = EcmWork(b1=b1, curves=curves)
+        factors, execution_time, output = run_yafu("ECM", n, expression, max_threads, yafu, *options)
+
+        # AVX-ECM runs more curves than it is asked for, and YAFU stops early once it finds a factor. Only AVX-ECM,
+        # which YAFU runs stage 1 with when it can, reports B2. Its stage 2 may be its own or GMP-ECM's.
+        b2 = parse_yafu_ecm_b2(output)
+        stage1_engine = "avx-ecm" if b2 is not None else None
+        work = EcmWork(b1=b1, curves=parse_yafu_ecm_curves(output) or curves, b2=b2, stage1_engine=stage1_engine)
+        run.finish(factors, execution_time, work)
 
     stats.update_ecm(digits, level, max_threads, execution_time, success=len(factors) > 1)
 
     if len(factors) > 1:
         log_factor_result(["ECM"], n, factors)
-
-    # AVX-ECM runs more curves than it is asked for, and YAFU stops early once it finds a factor.
-    # Only AVX-ECM, which YAFU runs stage 1 with when it can, reports B2. Its stage 2 may be its own or GMP-ECM's.
-    b2 = parse_yafu_ecm_b2(output)
-    stage1_engine = "avx-ecm" if b2 is not None else None
-    work = EcmWork(b1=b1, curves=parse_yafu_ecm_curves(output) or curves, b2=b2, stage1_engine=stage1_engine)
 
     return EcmRun(factors, work)
 
@@ -223,7 +236,9 @@ def check_yafu_nfs_output(output: str) -> str | None:
 
 
 @cache
-def factor_yafu(n: int, method: str, max_threads: int, yafu: YafuPaths, stats: FactoringStats) -> list[int]:
+def factor_yafu(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
+    n: int, method: str, max_threads: int, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None
+) -> list[int]:
     """Factor a number using YAFU with a specified method.
 
     Returns:
@@ -246,16 +261,18 @@ def factor_yafu(n: int, method: str, max_threads: int, yafu: YafuPaths, stats: F
 
     # The final methods are expected to find a factor, so failure is considered an error. A run of NFS that fell back to
     # SIQS or otherwise didn't run YAFU's NFS fails as YAFU does, rather than its time being recorded as NFS's.
-    factors, execution_time, _ = run_yafu(
-        YAFU_METHOD_NAMES[method],
-        n,
-        f"{method}({n})",
-        threads,
-        yafu,
-        *options,
-        must_split=method in {"siqs", "nfs"},
-        check_tool=check_yafu_nfs_output if method == "nfs" else None,
-    )
+    with logged_run(runs, "nfs_yafu" if method == "nfs" else method, n, threads) as run:
+        factors, execution_time, _ = run_yafu(
+            YAFU_METHOD_NAMES[method],
+            n,
+            f"{method}({n})",
+            threads,
+            yafu,
+            *options,
+            must_split=method in {"siqs", "nfs"},
+            check_tool=check_yafu_nfs_output if method == "nfs" else None,
+        )
+        run.finish(factors, execution_time)
 
     if method == "siqs":
         stats.update_final("siqs", digits, threads, execution_time)
@@ -271,15 +288,19 @@ def factor_yafu(n: int, method: str, max_threads: int, yafu: YafuPaths, stats: F
 
 
 @cache
-def factor_yafu_direct(n: int, max_threads: int, yafu: YafuPaths, stats: FactoringStats) -> list[int]:
+def factor_yafu_direct(
+    n: int, max_threads: int, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None
+) -> list[int]:
     """Factor a number using YAFU's automatic method selection.
 
     Returns:
         list[int]: List of factors found.
     """
-    factors, execution_time, _ = run_yafu(
-        "YAFU", n, f"factor({n})", max_threads, yafu, "-threads", str(max_threads), must_split=True
-    )
+    with logged_run(runs, "yafu", n, max_threads) as run:
+        factors, execution_time, _ = run_yafu(
+            "YAFU", n, f"factor({n})", max_threads, yafu, "-threads", str(max_threads), must_split=True
+        )
+        run.finish(factors, execution_time)
 
     stats.update_probability(len(str(n)), "yafu", max_threads, execution_time, success=True)
     log_factor_result(["YAFU"], n, factors)
@@ -288,7 +309,14 @@ def factor_yafu_direct(n: int, max_threads: int, yafu: YafuPaths, stats: Factori
 
 
 @cache
-def factor_nfs_cado(n: int, max_threads: int, cado_nfs_path: Path, work_path: Path, stats: FactoringStats) -> list[int]:
+def factor_nfs_cado(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
+    n: int,
+    max_threads: int,
+    cado_nfs_path: Path,
+    work_path: Path,
+    stats: FactoringStats,
+    runs: RunLog | None = None,
+) -> list[int]:
     """Factor a number using CADO-NFS.
 
     Returns:
@@ -303,7 +331,11 @@ def factor_nfs_cado(n: int, max_threads: int, cado_nfs_path: Path, work_path: Pa
         msg = f"CADO-NFS needs at least {NFS_CADO_MIN_DIGITS} digits, but {n} has {digits}"
         raise ValueError(msg)
 
-    factors, execution_time, _ = run_cado_nfs(FINAL_METHOD_NAMES["nfs_cado"], n, max_threads, cado_nfs_path, work_path)
+    with logged_run(runs, "nfs_cado", n, max_threads) as run:
+        factors, execution_time, _ = run_cado_nfs(
+            FINAL_METHOD_NAMES["nfs_cado"], n, max_threads, cado_nfs_path, work_path
+        )
+        run.finish(factors, execution_time)
 
     stats.update_final("nfs_cado", digits, max_threads, execution_time)
     log_factor_result([FINAL_METHOD_NAMES["nfs_cado"]], n, factors)
@@ -312,7 +344,7 @@ def factor_nfs_cado(n: int, max_threads: int, cado_nfs_path: Path, work_path: Pa
 
 
 @cache
-def factor_tf(n: int, stats: FactoringStats) -> list[int]:
+def factor_tf(n: int, stats: FactoringStats, runs: RunLog | None = None) -> list[int]:
     """Factor a number using trial factoring.
 
     Returns:
@@ -323,32 +355,35 @@ def factor_tf(n: int, stats: FactoringStats) -> list[int]:
 
     # The primes are generated on first use, so do that before beginning timing.
     primes = small_primes()
-    start_time = time.perf_counter_ns()
 
-    for p in primes:
-        while n % p == 0:
-            factors.append(p)
-            n //= p
-        if n == 1:
-            break
+    with logged_run(runs, "tf", original_n, 1) as run:
+        start_time = time.perf_counter_ns()
 
-    # Check if n is a perfect square.
-    if n > 1:
-        sqrt_n = math.isqrt(n)
-        if sqrt_n * sqrt_n == n:
-            factors.extend([sqrt_n, sqrt_n])
-            n = 1
+        for p in primes:
+            while n % p == 0:
+                factors.append(p)
+                n //= p
+            if n == 1:
+                break
 
-    # Include the remaining n if it's greater than one.
-    if n > 1:
-        factors.append(n)
+        # Check if n is a perfect square.
+        if n > 1:
+            sqrt_n = math.isqrt(n)
+            if sqrt_n * sqrt_n == n:
+                factors.extend([sqrt_n, sqrt_n])
+                n = 1
+
+        # Include the remaining n if it's greater than one.
+        if n > 1:
+            factors.append(n)
+
+        execution_time = (time.perf_counter_ns() - start_time) / 1_000_000_000.0
+        run.finish(factors, execution_time)
 
     # Log the factoring result.
     if len(factors) > 1:
         log_factor_result(["TF"], original_n, factors)
 
-    end_time = time.perf_counter_ns()
-    execution_time = (end_time - start_time) / 1_000_000_000.0
     stats.update_probability(len(str(original_n)), "tf", 1, execution_time, success=len(factors) > 1)
 
     return factors
@@ -375,6 +410,7 @@ class Number:
     _stats: FactoringStats
     _config: Config
     _backend: ResultSink | None
+    _runs: RunLog | None
     _submitted: bool
 
     def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (Resuming needs factors and progress)
@@ -385,10 +421,13 @@ class Number:
         backend: ResultSink | None,
         factors: Sequence[int] = (),
         progress: Iterable[CompositeProgress] = (),
+        *,
+        runs: RunLog | None = None,
     ) -> None:
         """Initialize the number object, optionally resuming from the factors and progress of a previous run.
 
-        Progress is kept only for the composites among the factors, and only if the factors are a factorization.
+        Progress is kept only for the composites among the factors, and only if the factors are a factorization. Each
+        run of a method on it is recorded in the given run log, if any.
 
         Raises:
             ValueError: If the number is below the minimum factorable value.
@@ -401,6 +440,7 @@ class Number:
         self._stats = stats
         self._config = config
         self._backend = backend
+        self._runs = runs
         self._submitted = False
         self.expires_at = None
         self.started = False
@@ -572,17 +612,17 @@ class Number:
         return self._stats.get_final_method(digits, self._config.max_threads, methods)
 
     @property
-    def _yafu_args(self) -> tuple[int, YafuPaths, FactoringStats]:
+    def _yafu_args(self) -> tuple[int, YafuPaths, FactoringStats, RunLog | None]:
         """Trailing arguments shared by every YAFU-backed factoring function."""
-        return (self._config.max_threads, self._config.yafu_paths, self._stats)
+        return (self._config.max_threads, self._config.yafu_paths, self._stats, self._runs)
 
     @property
-    def _nfs_cado_args(self) -> tuple[int, Path, Path, FactoringStats]:
+    def _nfs_cado_args(self) -> tuple[int, Path, Path, FactoringStats, RunLog | None]:
         """Trailing arguments for the CADO-NFS factoring function."""
         # CADO-NFS is only ever eligible if the path is provided in the configuration.
         cado_nfs_path = cast("Path", self._config.cado_nfs_path)
 
-        return (self._config.max_threads, cado_nfs_path, self._config.work_path, self._stats)
+        return (self._config.max_threads, cado_nfs_path, self._config.work_path, self._stats, self._runs)
 
     def _run_final(self, n: int, method: str) -> list[int]:
         """Factor a composite using the final method with the given statistics key.
@@ -753,7 +793,7 @@ class Number:
 
     def factor_tf(self) -> None:
         """Factor using trial factoring."""
-        self._factor_pretest("tf", lambda n: factor_tf(n, self._stats))
+        self._factor_pretest("tf", lambda n: factor_tf(n, self._stats, self._runs))
 
     def factor_rho(self) -> None:
         """Factor using Pollard's Rho algorithm."""

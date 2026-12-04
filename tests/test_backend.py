@@ -50,6 +50,7 @@ from factortool.http import HttpClient, PermanentHttpError, build_user_agent
 from factortool.interrupt import ABORT, Interrupted, InterruptState
 from factortool.number import EcmRun, Number, Outcome
 from factortool.progress import CompositeProgress, schedule_work
+from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.stats import ECMCutoffs, FactoringStats
 from factortool.submissions import Submission, SubmissionStore
 
@@ -2378,13 +2379,39 @@ def test_progress_is_recorded_before_a_composite_factor_is_factored_further(
 def test_create_backend_builds_the_configured_backend(
     config: Config, backend_name: BackendName, backend_class: type[BaseBackend]
 ) -> None:
-    """Test that the factory builds the backend the configuration names."""
+    """Test that the factory builds the backend the configuration names, giving it the run log."""
     config = make_config(**(config.model_dump() | {"backend": backend_name, "gimps_login": "tester"}))
+    database = state_database(config)
+    runs = RunLog(database, start_session(database, SessionInfo(backend=backend_name, factoring_mode="standard")))
     backend = create_backend(
-        config, FactoringStats(config.stats_path, read_only=True), state_database(config), InterruptState()
+        config, FactoringStats(config.stats_path, read_only=True), database, InterruptState(), runs
     )
 
     try:
         assert type(backend) is backend_class
+        assert isinstance(backend, BaseBackend)
+        assert backend._runs is runs
     finally:
         backend.close()
+
+
+def test_fetched_and_resumed_numbers_record_their_runs(config: Config) -> None:
+    """Test that the numbers a backend hands out, whether fetched or resumed, record their runs in its run log."""
+    database = state_database(config)
+    runs = RunLog(database, start_session(database, SessionInfo(backend="factordb", factoring_mode="standard")))
+    retain(config, Assignment(n=21, expires_at=time.time() + 1800.0))
+    backend = make_assigning_backend(config, ["15\n"])
+    backend._runs = runs
+
+    try:
+        numbers = backend.resume() | backend.fetch(FetchCriteria(count=1, min_digits=1))
+
+        for number in numbers:
+            number.factor_tf()
+    finally:
+        backend.close()
+
+    with database.transaction() as db:
+        recorded = db.execute("SELECT method, n, outcome FROM runs WHERE session_id IS NOT NULL ORDER BY n").fetchall()
+
+    assert recorded == [("tf", "15", "split"), ("tf", "21", "split")]

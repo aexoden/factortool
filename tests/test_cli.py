@@ -49,6 +49,7 @@ from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import lock_directories
 from factortool.number import Number, Outcome
+from factortool.runs import RunLog
 from factortool.stats import FactoringStats
 from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuError, tool_failures
 from factortool.util import WORK_DIR_MARKER
@@ -675,6 +676,8 @@ def test_the_fetch_order_reaches_the_backend(
     try:
         with database.transaction() as db:
             assert [m.key.sequential for m in load_measurements(db)] == [sequential]
+            sessions = db.execute("SELECT sequential, skip_count FROM sessions").fetchall()
+            assert sessions == [(int(sequential), skip_count)]
     finally:
         database.close()
 
@@ -1220,4 +1223,45 @@ def test_batch_state_that_cannot_be_read_ends_the_batch_as_a_configuration_error
 
     assert status == ExitStatus.INVALID_INPUT
     run.assert_not_called()
+    close.assert_called_once_with()
+
+
+def test_the_backend_is_given_the_sessions_run_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that the backend is given a run log, so that the numbers it hands out record their runs."""
+    write_config(tmp_path)
+    create_backend = Mock(return_value=FakeBackend(assigns_work=False))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool", "--batch-size", "1"])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", create_backend)
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
+
+    main()
+
+    assert isinstance(create_backend.call_args.args[4], RunLog)
+
+
+def test_a_session_that_cannot_be_recorded_ends_the_run_as_a_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a state database that can't record the session stops the run before any work is fetched."""
+    monkeypatch.setattr("factortool.cli.main.start_session", Mock(side_effect=DatabaseError("database is locked")))
+    run = Mock(return_value=EngineStatus.SUCCESS)
+
+    status, _ = run_main(monkeypatch, tmp_path, run, arguments=["--batch-size", "1"])
+
+    assert status == ExitStatus.INVALID_INPUT
+    run.assert_not_called()
+
+
+def test_runs_that_cannot_be_recorded_end_the_run_as_a_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that losing the record of a run is reported by the exit status, as its factors may be lost with it."""
+    monkeypatch.setattr(RunLog, "raise_if_failed", Mock(side_effect=DatabaseError("disk full")))
+
+    status, close = run_main(monkeypatch, tmp_path, Mock(return_value=EngineStatus.SUCCESS))
+
+    assert status == ExitStatus.CLEANUP_FAILED
     close.assert_called_once_with()

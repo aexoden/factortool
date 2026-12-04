@@ -1,0 +1,314 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""Tests for the record of each factoring run."""
+
+from __future__ import annotations
+
+import subprocess
+import time
+
+from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from factortool.database import StateDatabase
+
+import pytest
+
+from factortool import number as number_module
+from factortool import runs as runs_module
+from factortool.constants import ECM_CURVES
+from factortool.database import DatabaseError
+from factortool.interrupt import Interrupted
+from factortool.number import Number
+from factortool.progress import EcmWork
+from factortool.runs import RunLog, SessionInfo, format_cpu_set, logged_run, start_session
+from factortool.stats import FactoringStats
+from factortool.tools import ToolDeadlineExceeded, ToolFailure, YafuError
+
+from .helpers import make_config
+
+# The columns of a run that the tests compare.
+RUN_COLUMNS = "method, n, digits, threads, outcome, ecm_b1, ecm_b2, ecm_curves"
+
+
+@pytest.fixture
+def run_log(database: StateDatabase) -> RunLog:
+    """Provide a run log for a fresh session.
+
+    Returns:
+        RunLog: The run log.
+    """
+    return RunLog(database, start_session(database, SessionInfo(backend="factordb", factoring_mode="standard")))
+
+
+def stored_runs(database: StateDatabase) -> list[tuple[object, ...]]:
+    """Read the compared columns of every recorded run, in the order they were recorded.
+
+    Returns:
+        list[tuple[object, ...]]: The runs.
+    """
+    with database.transaction() as db:
+        return cast(
+            "list[tuple[object, ...]]",
+            db.execute(f"SELECT {RUN_COLUMNS} FROM runs ORDER BY id").fetchall(),  # ruff: ignore[hardcoded-sql-expression] (A fixed list of columns)
+        )
+
+
+def stored_factors(database: StateDatabase) -> list[tuple[str, int]]:
+    """Read the factors of every recorded run.
+
+    Returns:
+        list[tuple[str, int]]: Each factor with its multiplicity.
+    """
+    with database.transaction() as db:
+        return cast(
+            "list[tuple[str, int]]",
+            db.execute("SELECT factor, multiplicity FROM run_factors ORDER BY factor").fetchall(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("cpus", "expected"), [({0}, "0"), ({0, 1, 2, 3}, "0-3"), ({12, 13, 14, 15, 28, 29, 30, 31, 5}, "5,12-15,28-31")]
+)
+def test_a_cpu_set_is_given_as_ranges(cpus: set[int], expected: str) -> None:
+    """Test that a set of CPUs is written compactly, as ranges in ascending order."""
+    assert format_cpu_set(cpus) == expected
+
+
+def test_a_session_records_what_it_fetches_and_where_it_runs(database: StateDatabase) -> None:
+    """Test that a session records its fetch options and the machine's CPU."""
+    info = SessionInfo(
+        backend="factordb", factoring_mode="standard", min_digits=60, max_digits=70, skip_count=5, sequential=True
+    )
+    session_id = start_session(database, info)
+
+    with database.transaction() as db:
+        row = cast(
+            "tuple[object, ...]",
+            db.execute(
+                "SELECT backend, factoring_mode, min_digits, max_digits, skip_count, sequential, cpu_model "
+                "FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone(),
+        )
+
+    assert row == ("factordb", "standard", 60, 70, 5, 1, runs_module.cpu_model())
+
+
+def test_a_run_that_splits_its_composite_records_its_factors(database: StateDatabase, run_log: RunLog) -> None:
+    """Test that a split is recorded with each distinct factor once, along with its multiplicity."""
+    work = EcmWork(b1=11000, curves=16, b2=1784474)
+
+    with logged_run(run_log, "ecm", 3 * 3 * 1001, 4) as run:
+        run.finish([3, 3, 1001], 1.5, work)
+
+    assert stored_runs(database) == [("ecm", "9009", 4, 4, "split", 11000, 1784474, 16)]
+    assert stored_factors(database) == [("1001", 1), ("3", 2)]
+
+
+def test_a_run_that_finds_nothing_records_no_factors(database: StateDatabase, run_log: RunLog) -> None:
+    """Test that a run that found no factor is recorded as such, without the composite as a factor."""
+    with logged_run(run_log, "rho", 1001, 1) as run:
+        run.finish([1001], 0.1)
+
+    assert stored_runs(database) == [("rho", "1001", 4, 1, "no_factor", None, None, None)]
+    assert stored_factors(database) == []
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (ToolFailure("broken"), "tool_failure"),
+        (YafuError("broken again"), "tool_failure"),
+        (Interrupted(), "abandoned"),
+        (ToolDeadlineExceeded("too slow"), "abandoned"),
+    ],
+)
+def test_a_run_that_does_not_finish_is_recorded_with_its_time(
+    database: StateDatabase, run_log: RunLog, error: Exception, outcome: str
+) -> None:
+    """Test that a failed or abandoned run is recorded as such, with the time it ran for, and the error goes on."""
+
+    def fail() -> None:
+        with logged_run(run_log, "siqs", 1001, 2):
+            raise error
+
+    with pytest.raises(type(error)):
+        fail()
+
+    assert stored_runs(database) == [("siqs", "1001", 4, 2, outcome, None, None, None)]
+
+    with database.transaction() as db:
+        (wall_time,) = cast("tuple[float]", db.execute("SELECT wall_time FROM runs").fetchone())
+
+    assert wall_time >= 0
+
+
+def test_a_bug_in_a_run_leaves_no_record(database: StateDatabase, run_log: RunLog) -> None:
+    """Test that an exception that isn't the outcome of a run, such as a bug, records nothing."""
+
+    def fail() -> None:
+        with logged_run(run_log, "siqs", 1001, 2):
+            message = "a bug"
+            raise ValueError(message)
+
+    with pytest.raises(ValueError, match="a bug"):
+        fail()
+
+    assert stored_runs(database) == []
+
+
+def test_a_run_that_cannot_be_recorded_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that failing to record runs neither stops the factoring nor floods the log."""
+    error = Mock()
+    monkeypatch.setattr("factortool.runs.logger.error", error, raising=True)
+    monkeypatch.setattr(database, "transaction", Mock(side_effect=DatabaseError("disk full")))
+
+    for _ in range(3):
+        with logged_run(run_log, "rho", 1001, 1) as run:
+            run.finish([7, 11, 13], 0.1)
+
+    assert error.call_count == 1
+
+
+def test_a_number_records_each_method_it_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that each method a number runs is recorded, the composite it ran on being the one it was given."""
+    output = "\n\n***factors found***\nP2 = 11\nP2 = 13\n\nans = 1\n"
+    monkeypatch.setattr(
+        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
+    )
+    config = make_config(work_path=tmp_path)
+    number = Number(7 * 11 * 13 * 10007, config, FactoringStats(tmp_path / "stats.json", read_only=True), None)
+    number._runs = run_log
+    number.composite_factors = [11 * 13]
+    number.prime_factors = [7, 10007]
+
+    number.factor_rho()
+
+    assert stored_runs(database) == [("rho", "143", 3, 1, "split", None, None, None)]
+    assert stored_factors(database) == [("11", 1), ("13", 1)]
+
+
+# A composite of 90 digits, large enough for every method, and a split of it.
+C90 = 10**89 + 7 * 13
+C90_SPLIT = [101, C90 // 101]
+
+
+@pytest.mark.parametrize(
+    ("method", "recorded"),
+    [
+        ("rho", "rho"),
+        ("pm1", "pm1"),
+        ("siqs", "siqs"),
+        ("nfs", "nfs_yafu"),
+        ("ecm", "ecm"),
+        ("yafu", "yafu"),
+        ("nfs_cado", "nfs_cado"),
+    ],
+)
+def test_each_method_is_recorded_under_its_statistics_key(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    database: StateDatabase,
+    run_log: RunLog,
+    method: str,
+    recorded: str,
+) -> None:
+    """Test that a run is recorded under the method's statistics key, so that runs and statistics can be compared."""
+    factors = "".join(f"P{len(str(x))} = {x}\n" for x in C90_SPLIT)
+    nfs = f"nfs: commencing nfs on c90: {C90}\n" if method == "nfs" else ""
+    output = " ".join(map(str, C90_SPLIT)) if method == "nfs_cado" else f"{nfs}\n***factors found***\n{factors}"
+    monkeypatch.setattr(
+        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
+    )
+    config = make_config(work_path=tmp_path)
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_final("siqs", 90, 1, 1.0)
+
+    if method == "ecm":
+        _ = number_module.factor_ecm(C90, 2, config.final_methods, 1, config.yafu_paths, stats, run_log)
+    elif method == "yafu":
+        _ = number_module.factor_yafu_direct(C90, 1, config.yafu_paths, stats, run_log)
+    elif method == "nfs_cado":
+        _ = number_module.factor_nfs_cado(C90, 1, tmp_path / "cado-nfs.py", tmp_path, stats, run_log)
+    else:
+        _ = number_module.factor_yafu(C90, method, 1, config.yafu_paths, stats, run_log)
+
+    assert [run[0] for run in stored_runs(database)] == [recorded]
+    assert stored_factors(database) == sorted((str(x), 1) for x in C90_SPLIT)
+
+
+def test_trial_factoring_is_recorded_from_its_start(database: StateDatabase, run_log: RunLog, tmp_path: Path) -> None:
+    """Test that trial factoring records when it started, not when it finished."""
+    before = time.time()
+
+    _ = number_module.factor_tf(
+        2 * 3 * 1000003 * 1000033, FactoringStats(tmp_path / "stats.json", read_only=True), run_log
+    )
+
+    with database.transaction() as db:
+        started_at, wall_time = cast(
+            "tuple[float, float]", db.execute("SELECT started_at, wall_time FROM runs").fetchone()
+        )
+
+    assert before <= started_at <= time.time() - wall_time + 0.01
+
+
+def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that ECM that fails is recorded with its B1 and curves, so that its time can be put down to its level."""
+    monkeypatch.setattr("factortool.tools.run_tool", Mock(side_effect=OSError("no yafu")), raising=True)
+    config = make_config(work_path=tmp_path)
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_final("siqs", 90, 1, 1.0)
+
+    with pytest.raises(ToolFailure):
+        _ = number_module.factor_ecm(C90, 3, config.final_methods, 1, config.yafu_paths, stats, run_log)
+
+    curves, b1 = ECM_CURVES[3]
+    assert stored_runs(database) == [("ecm", str(C90), 90, 1, "tool_failure", b1, None, curves)]
+
+
+def test_a_failure_to_record_runs_is_raised_at_the_end(
+    monkeypatch: pytest.MonkeyPatch, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that losing a run's record is reported once the run ends, as its factors may be recorded nowhere else."""
+    run_log.raise_if_failed()
+    monkeypatch.setattr(database, "transaction", Mock(side_effect=DatabaseError("disk full")))
+
+    with logged_run(run_log, "rho", 1001, 1) as run:
+        run.finish([7, 11, 13], 0.1)
+
+    with pytest.raises(DatabaseError, match="could not be recorded"):
+        run_log.raise_if_failed()
+
+
+@pytest.mark.parametrize(
+    ("sysctl", "expected"),
+    [
+        (Mock(return_value=subprocess.CompletedProcess([], 0, "Apple M4\n", "")), "Apple M4"),
+        (Mock(side_effect=subprocess.TimeoutExpired("sysctl", runs_module.SYSCTL_TIMEOUT)), "arm"),
+    ],
+    ids=["named", "hung"],
+)
+def test_macos_names_the_cpu_with_sysctl(monkeypatch: pytest.MonkeyPatch, sysctl: Mock, expected: str) -> None:
+    """Test that macOS names the CPU through sysctl, falling back to the architecture if sysctl doesn't answer."""
+
+    def unreadable(*_args: object, **_kwargs: object) -> str:
+        raise OSError
+
+    monkeypatch.setattr("pathlib.Path.read_text", unreadable, raising=True)
+    monkeypatch.setattr("factortool.runs.sys.platform", "darwin", raising=True)
+    monkeypatch.setattr("factortool.runs.subprocess.run", sysctl, raising=True)
+    monkeypatch.setattr("factortool.runs.platform.processor", Mock(return_value="arm"), raising=True)
+
+    assert runs_module.cpu_model() == expected
+    assert sysctl.call_args.kwargs["timeout"] == runs_module.SYSCTL_TIMEOUT

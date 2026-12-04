@@ -35,6 +35,7 @@ from factortool.util import format_count, format_number, is_prime, pluralize
 if TYPE_CHECKING:
     from factortool.config import Config
     from factortool.database import StateDatabase
+    from factortool.runs import RunLog
     from factortool.stats import FactoringStats
 
 # The longest a partial batch of submissions is held before submission.
@@ -235,6 +236,7 @@ class BaseBackend(ABC):
         request_interval: float,
         identity: str,
         interrupts: InterruptState | None = None,
+        runs: RunLog | None = None,
     ) -> None:
         """Initialize the backend and queue the submissions a previous run didn't send.
 
@@ -245,6 +247,7 @@ class BaseBackend(ABC):
             request_interval (float): The minimum time between the starts of consecutive requests, in seconds.
             identity (str): Account name used with the service, included in the User-Agent. May be empty.
             interrupts (InterruptState | None): Interrupt state for interrupt signals, or None for a private one.
+            runs (RunLog | None): Where the numbers it hands out record their runs, or None not to record them.
 
         Raises:
             DatabaseError: If the state left by previous runs cannot be read.
@@ -252,6 +255,7 @@ class BaseBackend(ABC):
         self._config: Config = config
         self._stats: FactoringStats = stats
         self._interrupts: InterruptState = interrupts if interrupts is not None else InterruptState()
+        self._runs: RunLog | None = runs
         self._submissions: SubmissionStore = SubmissionStore(database, config.backend)
         self._submit_queue: queue.Queue[QueuedSubmission] = queue.Queue()
 
@@ -460,7 +464,9 @@ class BaseBackend(ABC):
         # Composites out of range are discarded first, sparing a primality test.
         in_range = [n for n in composites if criteria.max_digits is None or len(str(n)) <= criteria.max_digits]
 
-        return {Number(n, self._config, self._stats, self) for n in self._discard_non_composites(in_range)}
+        return {
+            Number(n, self._config, self._stats, self, runs=self._runs) for n in self._discard_non_composites(in_range)
+        }
 
     def _raise_if_refused(self) -> None:
         """Raise an exception if a submission request was previously refused.
@@ -488,7 +494,15 @@ class BaseBackend(ABC):
         resumed: list[Number] = []
 
         for assignment in self._carried_assignments:
-            number = Number(assignment.n, self._config, self._stats, self, assignment.factors, assignment.progress)
+            number = Number(
+                assignment.n,
+                self._config,
+                self._stats,
+                self,
+                assignment.factors,
+                assignment.progress,
+                runs=self._runs,
+            )
             number.expires_at = assignment.expires_at
             resumed.append(number)
 

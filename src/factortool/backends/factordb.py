@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from factortool.config import Config
     from factortool.database import StateDatabase
     from factortool.interrupt import InterruptState
+    from factortool.runs import RunLog
     from factortool.stats import FactoringStats
     from factortool.submissions import Submission
 
@@ -241,7 +242,12 @@ class FactorDB(BaseBackend):
     transient_status_codes: ClassVar[frozenset[int]] = frozenset({HTTPStatus.METHOD_NOT_ALLOWED})
 
     def __init__(
-        self, config: Config, stats: FactoringStats, database: StateDatabase, interrupts: InterruptState | None = None
+        self,
+        config: Config,
+        stats: FactoringStats,
+        database: StateDatabase,
+        interrupts: InterruptState | None = None,
+        runs: RunLog | None = None,
     ) -> None:
         """Initialize the FactorDB interface, verifying any configured API token.
 
@@ -250,7 +256,7 @@ class FactorDB(BaseBackend):
             PermanentHttpError: If FactorDB does not recognize the configured API token, or refuses to verify it.
             DatabaseError: If the state left by previous runs cannot be read.
         """
-        super().__init__(config, stats, database, config.factordb_request_interval, "", interrupts)
+        super().__init__(config, stats, database, config.factordb_request_interval, "", interrupts, runs)
 
         self._signed_in: bool = False
 
