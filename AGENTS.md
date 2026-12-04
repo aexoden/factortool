@@ -82,16 +82,19 @@ reporting runs that couldn't be recorded).
 `backend.close()` runs last, as it flushes pending submissions.
 
 **Engine** (`engine.py`): two modes. `yafu` runs YAFU's `factor()` on each
-number. `standard` works breadth-first across the whole batch: trial factoring
-→ rho → P-1 → ECM level by level → a final method per remaining number (SIQS,
-YAFU NFS or CADO-NFS). Both modes run their numbers as concurrent jobs in a
-`CpuPool` (`jobs.py`) of `max_threads` CPUs, in every stage but trial
-factoring, largest first: each job holds one CPU, and the last jobs of a final stage
-or in `yafu` mode share any spare ones (ECM is always single-threaded, as are
-final-method samples, inside `single_threaded`). A job's tools read their
-thread count from `job_cpus()`, and `logged_run` records each run's layout
-through `watch_run`. Interrupts, time limits and assignment expiry are checked
-before each job starts.
+number. `standard` trial factors each number in turn (pure Python, so not
+concurrently), then takes each through `STEPS`: rho → P-1 → each ECM level → a
+final method (SIQS, YAFU NFS or CADO-NFS), skipping the steps it doesn't need.
+Both modes run their numbers as concurrent jobs in a `CpuPool` (`jobs.py`) of
+`max_threads` CPUs. `standard` is pipelined: each step is a job, which queues
+the number's next step once it ends, and the earliest step queued starts first,
+then the largest number. A step's first job logs its start with how many numbers
+are left. Each job holds one CPU, and a final method or `yafu` mode's job shares
+any spare ones with the numbers yet to reach theirs (ECM is always
+single-threaded, as are final-method samples, inside `single_threaded`). A job's
+tools read their thread count from `job_cpus()`, and `logged_run` records each
+run's layout through `watch_run`. Interrupts, time limits and assignment expiry
+are checked before each job starts.
 
 **Number** (`number.py`): holds `prime_factors` and `composite_factors` for one
 input and runs each method over its remaining composites. It reports progress

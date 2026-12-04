@@ -10,14 +10,14 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
 from loguru import logger
 
-from factortool.constants import ECM_CURVES, ECM_MAX_LEVEL, ECM_MIN_LEVEL
+from factortool.constants import ECM_CURVES
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool
 from factortool.number import Number
@@ -52,6 +52,63 @@ class TimeLimits:
         return min((limit for limit in (self.soft, self.hard) if limit is not None), default=None)
 
 
+@dataclass(frozen=True)
+class Step:
+    """A step of standard mode, run as one job on each number that needs it."""
+
+    # What the log calls the step when its first job starts.
+    description: str
+
+    # Whether a number needs the step, judged from its progress and the latest statistics.
+    needed: Callable[[Number], bool]
+
+    factor: Callable[[Number], None]
+
+
+def _is_active(number: Number) -> bool:
+    """Whether a number is still being factored, and so needs any step that is done once on each of its composites.
+
+    Returns:
+        bool: True if the number is active.
+    """
+    return number.active
+
+
+def _ecm_step(level: int) -> Step:
+    """The step running ECM up to a level on each composite of a number that needs it.
+
+    Returns:
+        Step: The step.
+    """
+    curves, b1 = ECM_CURVES[level]
+
+    return Step(
+        f"ECM at t-level {level} with {format_count(curves, 'curve')} of B1 = {b1}",
+        lambda number: number.ecm_needed(level),
+        lambda number: number.factor_ecm(level),
+    )
+
+
+# The steps of standard mode after trial factoring, which each number goes through in turn, skipping those it doesn't
+# need. Only the last, the final methods, shares the spare CPUs: the earlier steps are single-threaded, and ECM, which
+# gains the most from that, always runs so, as its statistics are those the cutoffs are decided from.
+STEPS: tuple[Step, ...] = (
+    Step("rho factoring", _is_active, lambda number: number.factor_rho()),
+    Step("P-1 factoring", _is_active, lambda number: number.factor_pm1()),
+    *(_ecm_step(level) for level in sorted(ECM_CURVES)),
+    Step("final factoring", _is_active, lambda number: number.factor_final()),
+)
+
+FINAL_STEP = len(STEPS) - 1
+
+
+class PendingStep(NamedTuple):
+    """A number's next step in standard mode, as an index into STEPS."""
+
+    number: Number
+    step: int
+
+
 class FactorEngine:
     """Engine for managing factorization tasks."""
 
@@ -63,6 +120,10 @@ class FactorEngine:
         self._start_time: float = time.monotonic()
         self._expired: set[Number] = set()
         self._expired_lock: threading.Lock = threading.Lock()
+
+        # The steps whose first job has started in the current run, as indexes into STEPS.
+        self._started_steps: set[int] = set()
+        self._started_steps_lock: threading.Lock = threading.Lock()
 
         self._interrupts: InterruptState = interrupts
         self._pool: CpuPool = CpuPool(config.max_threads)
@@ -134,17 +195,40 @@ class FactorEngine:
 
             logger.warning("Abandoned {}, as the assignment for {} has expired", e, format_number(number.n))
 
-    def _stop_status(self, stage: str | None = None) -> EngineStatus | None:
-        """Check if the run should end early, either due to an interrupt or the time limit.
-
-        If a stage is named, an interrupt is logged as leaving that stage's remaining factorizations unfinished.
+    def _is_expired(self, number: Number) -> bool:
+        """Check if a number's assignment is expired, or its tool was abandoned at its expiry, without logging it.
 
         Returns:
-            EngineStatus | None: The status to end the run with, or None if it should continue.
+            bool: True if the number's assignment is expired.
+        """
+        with self._expired_lock:
+            return number in self._expired or number.assignment_expired
+
+    def _count_left(self, numbers: Collection[Number]) -> int:
+        """Count the numbers still being factored, leaving out those whose assignment has expired.
+
+        Returns:
+            int: The count of numbers left.
+        """
+        return sum(1 for number in numbers if number.active and not self._is_expired(number))
+
+    def _skip(self, number: Number) -> bool:
+        """Check if a job on a number should not be started, as factoring is stopping or its assignment has expired.
+
+        Returns:
+            bool: True if the job should not be started.
+        """
+        return self._interrupts.stop_factoring or self._is_time_limit_exceeded() or self._skip_expired(number)
+
+    def _end_status(self, numbers: Collection[Number]) -> EngineStatus:
+        """Decide the status a run ends with, logging why it ended early if it did.
+
+        Returns:
+            EngineStatus: The status to end the run with.
         """
         if self._interrupts.stop_factoring:
-            if stage is not None:
-                logger.info("Not finishing remaining {} factorizations due to interrupt", stage)
+            if left := self._count_left(numbers):
+                logger.info("Leaving {} unfinished due to interrupt", format_count(left, "number"))
 
             return EngineStatus.INTERRUPTED
 
@@ -154,38 +238,13 @@ class FactorEngine:
                 time.monotonic() - self._start_time,
                 self._limits.earliest,
             )
+
+            if left := self._count_left(numbers):
+                logger.info("Leaving {} unfinished due to the time limit", format_count(left, "number"))
+
             return EngineStatus.TIME_LIMIT_EXCEEDED
 
-        return None
-
-    def _factor_concurrently(
-        self, numbers: Collection[Number], factor: Callable[[Number], None], *, one_cpu: bool = False
-    ) -> None:
-        """Apply a factoring method to each unfactored number, running as many at once as the CPUs allow.
-
-        Each number is a job, holding one CPU unless fewer numbers are left to start than CPUs are free, when it is
-        given its share of them, unless one_cpu is set. The numbers with the largest composites start first,
-        leaving the shortest jobs to fill the CPUs at the end.
-
-        An exception in any job ends the stage. The numbers still queued are not started, the tools already running
-        are left to finish, and the exception is then raised here as if it had happened in the calling thread. If the
-        work is abandoned meanwhile, a tool failure is still raised in preference to Interrupted.
-
-        Raises:
-            Interrupted: If a job's tool is killed because the work is being abandoned, and no other job failed.
-        """
-        self._pool.run(
-            sorted(
-                (number for number in numbers if number.active),
-                key=lambda number: max(number.composite_factors),
-                reverse=True,
-            ),
-            partial(self._attempt, factor=factor),
-            skip=lambda number: (
-                self._interrupts.stop_factoring or self._is_time_limit_exceeded() or self._skip_expired(number)
-            ),
-            last=(lambda _number: False) if one_cpu else None,
-        )
+        return EngineStatus.SUCCESS
 
     #
     # Public Methods
@@ -224,8 +283,15 @@ class FactorEngine:
     def _run_yafu(self, numbers: Collection[Number]) -> EngineStatus:
         """Factor numbers using direct YAFU calls, as many at once as the CPUs allow.
 
+        Each number is a job, holding one CPU unless fewer numbers are left to start than CPUs are free, when it is
+        given its share of them. The numbers with the largest composites start first, leaving the shortest jobs to fill
+        the CPUs at the end.
+
         Returns:
             EngineStatus: The ending status of the factorization run.
+
+        Raises:
+            Interrupted: If a job's tool is killed because the work is being abandoned, and no other job failed.
         """
         logger.info("Using direct YAFU factoring mode for {}", format_count(len(numbers), "number"))
 
@@ -233,115 +299,96 @@ class FactorEngine:
             logger.info("Factoring {} using YAFU", format_number(number.n))
             Number.factor_yafu_direct(number)
 
-        self._factor_concurrently(numbers, factor)
+        self._pool.run(
+            [number for number in numbers if number.active],
+            partial(self._attempt, factor=factor),
+            skip=self._skip,
+            priority=lambda number: (-max(number.composite_factors),),
+        )
 
         # Check once more for an interrupt that may have occurred during the final factorizations.
-        return self._stop_status() or EngineStatus.SUCCESS
+        return self._end_status(numbers)
 
     def _run_standard(self, numbers: Collection[Number]) -> EngineStatus:
-        """Factor numbers using the built-in sequence of methods.
+        """Factor numbers using the built-in sequence of methods, pipelined across the batch.
+
+        Trial factoring runs first on each number in turn. It is pure Python, taking milliseconds a number, so running
+        it as concurrent jobs would gain nothing, as they would contend for the GIL, and would only inflate its timings.
+
+        Each later step a number needs is a job, which once it ends queues the number's next step, so that every CPU is
+        kept busy until the batch is ending. The earliest step queued starts first and, among numbers at the same step,
+        the one with the largest composite. A number's final method shares the spare CPUs with the numbers yet to reach
+        theirs, as described in CpuPool.run.
 
         Returns:
             EngineStatus: The ending status of the factorization run.
+
+        Raises:
+            Interrupted: If a job's tool is killed because the work is being abandoned, and no other job failed.
         """
-        for stage in (self._preprocess, self._run_ecm, self._run_final):
-            if (status := stage(numbers)) is not None:
-                return status
+        logger.info("Using standard factoring mode for {}", format_count(len(numbers), "number"))
 
-        return EngineStatus.SUCCESS
+        with self._started_steps_lock:
+            self._started_steps.clear()
 
-    def _preprocess(self, numbers: Collection[Number]) -> EngineStatus | None:
-        """Run trial factoring, rho and P-1 on each number.
-
-        Returns:
-            EngineStatus | None: The status to end the run with, or None if it should continue.
-        """
-        # Attempt to trial factor each number.
-        logger.info("Attempting trial factoring on {}", format_count(len(numbers), "number"))
-
-        for number in numbers:
-            if self._skip_expired(number):
-                continue
-
-            with self._pool.job(1):
-                self._attempt(number, Number.factor_tf)
-
-            if (status := self._stop_status()) is not None:
-                return status
-
-        # Attempt to find factors via the Rho method.
-        logger.info("Attempting rho factoring on {}", format_count(len(numbers), "number"))
-
-        self._factor_concurrently(numbers, Number.factor_rho, one_cpu=True)
-
-        if (status := self._stop_status()) is not None:
-            return status
-
-        # Attempt to find factors via P-1.
-        logger.info("Attempting P-1 factoring on {}", format_count(len(numbers), "number"))
-
-        self._factor_concurrently(numbers, Number.factor_pm1, one_cpu=True)
-
-        return self._stop_status()
-
-    def _run_ecm(self, numbers: Collection[Number]) -> EngineStatus | None:
-        """Run ECM level by level on the numbers that still need it.
-
-        Returns:
-            EngineStatus | None: The status to end the run with, or None if it should continue.
-        """
-        for ecm_level in range(ECM_MIN_LEVEL, ECM_MAX_LEVEL + 1):
-            overall_number_count = len([x for x in numbers if x.active])
-            ecm_numbers = [x for x in numbers if x.ecm_needed(ecm_level) and not self._skip_expired(x)]
-            ecm_number_count = len(ecm_numbers)
-
-            if ecm_number_count == 0:
-                # A composite may already have reached this level, while still needing later ones.
-                if any(x.ecm_needed() and not self._skip_expired(x) for x in numbers):
-                    continue
-
-                break
-
-            curves, b1 = ECM_CURVES[ecm_level]
-
-            logger.info(
-                "Attempting ECM factoring on {} (of {} total remaining) at t-level {} with {} of B1 = {}",
-                format_count(ecm_number_count, "number"),
-                overall_number_count,
-                ecm_level,
-                format_count(curves, "curve"),
-                b1,
-            )
-
-            # ECM always runs single-threaded, which it gains the most from, so that its statistics are those the
-            # cutoffs are decided from.
-            self._factor_concurrently(ecm_numbers, partial(Number.factor_ecm, level=ecm_level), one_cpu=True)
-
-            if (status := self._stop_status("ECM")) is not None:
-                return status
-
-        return None
-
-    def _run_final(self, numbers: Collection[Number]) -> EngineStatus | None:
-        """Finish each remaining number with its final method, as many at once as the CPUs allow.
-
-        Returns:
-            EngineStatus | None: The status to end the run with, or None if it should continue.
-        """
-        overall_number_count = len([x for x in numbers if x.active])
-        final_numbers = [x for x in numbers if x.active and not self._skip_expired(x)]
-
-        if not final_numbers:
-            return None
-
-        # Each number chooses its method as its job starts, so the statistics its predecessors added are taken into
-        # account.
         logger.info(
-            "Attempting final factoring on {} (of {} total remaining)",
-            format_count(len(final_numbers), "number"),
-            overall_number_count,
+            "Starting trial factoring ({} of {} left)", self._count_left(numbers), format_count(len(numbers), "number")
         )
 
-        self._factor_concurrently(final_numbers, Number.factor_final)
+        for number in numbers:
+            if self._interrupts.stop_factoring or self._is_time_limit_exceeded():
+                return self._end_status(numbers)
 
-        return self._stop_status("final")
+            if number.active and not self._skip_expired(number):
+                with self._pool.job(1):
+                    self._attempt(number, Number.factor_tf)
+
+        self._pool.run(
+            [pending for number in numbers if (pending := self._next_step(number, 0)) is not None],
+            partial(self._run_step, numbers=numbers),
+            skip=lambda pending: self._skip(pending.number),
+            priority=lambda pending: (pending.step, -max(pending.number.composite_factors)),
+            last=lambda pending: pending.step == FINAL_STEP,
+        )
+
+        return self._end_status(numbers)
+
+    @staticmethod
+    def _next_step(number: Number, first: int) -> PendingStep | None:
+        """Find the first step from the given one that a number needs.
+
+        Returns:
+            PendingStep | None: The step, or None if the number needs none.
+        """
+        return next(
+            (PendingStep(number, step) for step in range(first, len(STEPS)) if STEPS[step].needed(number)), None
+        )
+
+    def _run_step(self, pending: PendingStep, numbers: Collection[Number]) -> PendingStep | None:
+        """Run a step on a number, unless it no longer needs it, as statistics may have changed since it was queued.
+
+        Returns:
+            PendingStep | None: The number's next step, if it needs any.
+        """
+        number, step = pending
+
+        if STEPS[step].needed(number):
+            self._log_first_start(step, numbers)
+            self._attempt(number, STEPS[step].factor)
+
+        return self._next_step(number, step + 1)
+
+    def _log_first_start(self, step: int, numbers: Collection[Number]) -> None:
+        """Log the start of a step, with how many numbers are left, if no job has started it yet in this run."""
+        with self._started_steps_lock:
+            if step in self._started_steps:
+                return
+
+            self._started_steps.add(step)
+
+        logger.info(
+            "Starting {} ({} of {} left)",
+            STEPS[step].description,
+            self._count_left(numbers),
+            format_count(len(numbers), "number"),
+        )

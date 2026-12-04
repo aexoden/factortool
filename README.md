@@ -9,7 +9,7 @@ FactorDB and mersenne.ca.
   SIQS and NFS (via CADO-NFS or YAFU's built-in NFS).
 - Automatically measures duration and success rate to determine the optimal ECM
   crossover threshold and the final choice of SIQS, YAFU NFS or CADO-NFS.
-- As an alternative to the built-in breadth-first factoring, can also simply
+- As an alternative to the built-in sequence of methods, can also simply
   directly use YAFU for each fetched number.
 - Automatically fetches composite numbers and submits results, either from
   FactorDB or from the mersenne.ca Aliquot composite service.
@@ -195,8 +195,9 @@ the configuration file.
   with status 5.
 - `factordb_request_interval`: The minimum number of seconds between the starts
   of consecutive requests to FactorDB. Must be at least 0. Default 1.0.
-- `factoring_mode`: `standard` (the default) for factortool's own breadth-first
-  factoring, or `yafu` to run YAFU's `factor()` on each number.
+- `factoring_mode`: `standard` (the default) for factortool's own sequence of
+  methods, described under [Concurrent Jobs](#concurrent-jobs), or `yafu` to
+  run YAFU's `factor()` on each number.
 - `gimps_login`: Your GIMPS username, which also identifies you in the
   User-Agent sent to mersenne.ca. Required by the `mersenne_ca` backend. Default
   empty.
@@ -237,6 +238,15 @@ settings of the same names for a single run.
 single-threaded job, which gets through a batch faster than giving one number
 every thread. When fewer numbers are left than CPUs, the final methods and
 `yafu` mode use the spare CPUs as extra threads.
+
+In `standard` mode, trial factoring, which takes milliseconds, runs first on
+each number in turn. Then each number goes through rho, P-1, ECM level by
+level, and a final method, skipping the steps it doesn't need. Each step is a
+job of its own, and a number goes on to its next step as soon as one ends,
+without waiting for the rest of the batch, so CPUs are left idle only near the
+end of a batch. The earliest step waiting starts first, and among
+numbers waiting at the same step, the largest. The log notes when each step
+starts on its first number, with how many numbers are left.
 
 Up to `max_threads` YAFU NFS or CADO-NFS jobs may run at once, each needing its
 own memory, so make sure the machine has enough for that many.

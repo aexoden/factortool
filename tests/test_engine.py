@@ -44,7 +44,7 @@ from .helpers import (
     wait_for_heartbeat,
 )
 
-# Composite, so Number does not treat them as already factored. They are listed largest first, the order each stage
+# Composite, so Number does not treat them as already factored. They are listed largest first, the order each step
 # starts them in.
 COMPOSITES = [104, 102, 100]
 
@@ -365,7 +365,7 @@ def test_tool_failures_carry_over_from_one_run_to_the_next(monkeypatch: pytest.M
         _ = run_yafu_mode_with_15_failing(tmp_path, monkeypatch, [make_number(15)])
 
 
-def test_a_number_set_aside_is_skipped_by_the_later_stages(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_number_set_aside_is_skipped_by_the_later_steps(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a number a tool failed on during rho is not attempted again by P-1, ECM or the final methods."""
     engine = FactorEngine(make_config(), InterruptState())
     failing, other = (make_number(n) for n in COMPOSITES[:2])
@@ -374,11 +374,11 @@ def test_a_number_set_aside_is_skipped_by_the_later_stages(monkeypatch: pytest.M
     def factor_rho(self: Number) -> None:
         self.tool_failed = self.n == failing.n
 
-    def record(stage: str) -> Callable[..., None]:
-        def run_stage(self: Number, *_args: object) -> None:
-            attempted.append((stage, self.n))
+    def record(step: str) -> Callable[..., None]:
+        def run_step(self: Number, *_args: object) -> None:
+            attempted.append((step, self.n))
 
-        return run_stage
+        return run_step
 
     monkeypatch.setattr("factortool.number.Number.factor_tf", Mock(), raising=True)
     monkeypatch.setattr("factortool.number.Number.factor_rho", factor_rho, raising=True)
@@ -391,9 +391,9 @@ def test_a_number_set_aside_is_skipped_by_the_later_stages(monkeypatch: pytest.M
 
 
 def run_acting_during(
-    monkeypatch: pytest.MonkeyPatch, stage: Literal["ecm", "final"], act: Callable[[FactorEngine, Number], None]
+    monkeypatch: pytest.MonkeyPatch, step: Literal["ecm", "final"], act: Callable[[FactorEngine, Number], None]
 ) -> tuple[EngineStatus, list[tuple[str, int]], list[str]]:
-    """Run the standard mode on two numbers, acting on the second while the first is in the given stage.
+    """Run the standard mode on two numbers, acting on the second while the first is in the given step.
 
     Returns:
         tuple[EngineStatus, list[tuple[str, int]], list[str]]: The status the engine reported, the ECM and final
@@ -412,7 +412,7 @@ def run_acting_during(
                     n: CompositeProgress(n=n, ecm_work=schedule_work(level)) for n in self.composite_factors
                 }
 
-            if method == stage and self is first:
+            if method == step and self is first:
                 act(engine, second)
 
         return run_method
@@ -448,17 +448,17 @@ def interrupt(engine: FactorEngine, _number: Number) -> None:
 
 
 @pytest.mark.parametrize(
-    ("stage", "expected"),
+    ("step", "expected"),
     [
         ("ecm", [("ecm", COMPOSITES[0]), ("final", COMPOSITES[0])]),
         ("final", [("ecm", COMPOSITES[0]), ("ecm", COMPOSITES[1]), ("final", COMPOSITES[0])]),
     ],
 )
-def test_a_number_whose_assignment_expires_during_a_stage_is_skipped_for_the_rest_of_it(
-    monkeypatch: pytest.MonkeyPatch, stage: Literal["ecm", "final"], expected: list[tuple[str, int]]
+def test_a_number_whose_assignment_expires_during_a_step_is_skipped_for_the_rest_of_it(
+    monkeypatch: pytest.MonkeyPatch, step: Literal["ecm", "final"], expected: list[tuple[str, int]]
 ) -> None:
     """Test that a number whose assignment expires while another is being factored is not started afterward."""
-    status, attempted, messages = run_acting_during(monkeypatch, stage, expire)
+    status, attempted, messages = run_acting_during(monkeypatch, step, expire)
 
     assert status == EngineStatus.SUCCESS
     assert attempted == expected
@@ -466,21 +466,21 @@ def test_a_number_whose_assignment_expires_during_a_stage_is_skipped_for_the_res
 
 
 @pytest.mark.parametrize(
-    ("stage", "name", "expected"),
+    ("step", "expected"),
     [
-        ("ecm", "ECM", [("ecm", COMPOSITES[0])]),
-        ("final", "final", [("ecm", COMPOSITES[0]), ("ecm", COMPOSITES[1]), ("final", COMPOSITES[0])]),
+        ("ecm", [("ecm", COMPOSITES[0])]),
+        ("final", [("ecm", COMPOSITES[0]), ("ecm", COMPOSITES[1]), ("final", COMPOSITES[0])]),
     ],
 )
-def test_an_interrupt_during_a_stage_leaves_its_remaining_factorizations(
-    monkeypatch: pytest.MonkeyPatch, stage: Literal["ecm", "final"], name: str, expected: list[tuple[str, int]]
+def test_an_interrupt_during_a_step_leaves_the_numbers_unfinished(
+    monkeypatch: pytest.MonkeyPatch, step: Literal["ecm", "final"], expected: list[tuple[str, int]]
 ) -> None:
     """Test that an interrupt while a number is in ECM or its final method starts nothing else and says so."""
-    status, attempted, messages = run_acting_during(monkeypatch, stage, interrupt)
+    status, attempted, messages = run_acting_during(monkeypatch, step, interrupt)
 
     assert status == EngineStatus.INTERRUPTED
     assert attempted == expected
-    assert f"Not finishing remaining {name} factorizations due to interrupt" in messages
+    assert "Leaving 2 numbers unfinished due to interrupt" in messages
 
 
 @pytest.mark.parametrize("error", [YafuError("YAFU failed"), RuntimeError("bug"), SystemExit(5)])
@@ -518,7 +518,7 @@ def test_worker_thread_failure_keeps_results_already_in_progress(monkeypatch: py
             message = "YAFU failed"
             raise YafuError(message)
 
-        # Outlast the failure, so this result arrives while the stage is already ending.
+        # Outlast the failure, so this result arrives while the run is already ending.
         _ = failure_raised.wait(TOOL_STOP_TIMEOUT)
         time.sleep(0.1)
         return [2, 3, 17]
@@ -534,7 +534,7 @@ def test_worker_thread_failure_keeps_results_already_in_progress(monkeypatch: py
 
 
 def test_an_abort_kills_a_worker_outlasting_a_failed_one(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that an abort arriving while a failed stage waits for its other worker kills that worker's tool."""
+    """Test that an abort arriving while a failed run waits for its other worker kills that worker's tool."""
     failing, outlasting = (make_number(n) for n in COMPOSITES[:2])
     heartbeat = tmp_path / "heartbeat"
     finished = threading.Event()
@@ -542,7 +542,7 @@ def test_an_abort_kills_a_worker_outlasting_a_failed_one(monkeypatch: pytest.Mon
 
     def factor_yafu(n: int, *_args: object) -> list[int]:
         if n == failing.n:
-            # Fail only once the other worker's tool is running, so the stage has something to wait for. The abort
+            # Fail only once the other worker's tool is running, so the run has something to wait for. The abort
             # is requested alongside the failure, and may arrive just before or after it.
             wait_for_heartbeat(heartbeat)
             threads.append(abort_once_started(heartbeat, signal.SIGTERM))
@@ -636,6 +636,22 @@ def test_time_before_the_run_does_not_count_toward_the_time_limit(
 
 
 @pytest.mark.parametrize("mode", ["yafu", "standard"])
+def test_the_time_limit_says_how_many_numbers_it_leaves_unfinished(
+    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"]
+) -> None:
+    """Test that a run ended by the time limit logs how many numbers it leaves unfinished."""
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}")
+
+    try:
+        _ = run_with_clock(monkeypatch, mode, TimeLimits(soft=1200.0), seconds_per_factorization=1000.0)
+    finally:
+        logger.remove(sink)
+
+    assert "Leaving 1 number unfinished due to the time limit\n" in messages
+
+
+@pytest.mark.parametrize("mode", ["yafu", "standard"])
 def test_exceeding_the_time_limit_ends_the_run(
     monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"]
 ) -> None:
@@ -646,9 +662,9 @@ def test_exceeding_the_time_limit_ends_the_run(
     assert [x.factored for x in numbers] == [True, True, False]
 
 
-@pytest.mark.parametrize("stage", ["factor_rho", "factor_pm1"])
-def test_exceeding_the_time_limit_stops_queued_concurrent_work(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
-    """Test that a concurrent stage starts no more of its queued numbers once the time limit has passed."""
+@pytest.mark.parametrize("step", ["factor_rho", "factor_pm1"])
+def test_exceeding_the_time_limit_stops_queued_concurrent_work(monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    """Test that no more queued numbers are started once the time limit has passed."""
     clock = FakeClock()
     monkeypatch.setattr("factortool.engine.time", clock, raising=True)
     engine = FactorEngine(make_config(), InterruptState())
@@ -661,7 +677,7 @@ def test_exceeding_the_time_limit_stops_queued_concurrent_work(monkeypatch: pyte
     for method in ("factor_tf", "factor_rho", "factor_pm1"):
         monkeypatch.setattr(f"factortool.number.Number.{method}", Mock(), raising=True)
 
-    monkeypatch.setattr(f"factortool.number.Number.{stage}", factor, raising=True)
+    monkeypatch.setattr(f"factortool.number.Number.{step}", factor, raising=True)
 
     assert engine.run([make_number(n) for n in COMPOSITES], TimeLimits(soft=1200.0)) == EngineStatus.TIME_LIMIT_EXCEEDED
     assert attempted == COMPOSITES[:2]
@@ -891,9 +907,9 @@ def test_ecm_skips_levels_a_number_has_already_done(monkeypatch: pytest.MonkeyPa
     assert ecm_calls == [(100, 2), (1001, 4)]
 
 
-@pytest.mark.parametrize(("mode", "stages"), [("yafu", ["yafu"]), ("standard", ["ecm", "final"])])
+@pytest.mark.parametrize(("mode", "steps"), [("yafu", ["yafu"]), ("standard", ["ecm", "final"])])
 def test_numbers_are_factored_at_once_sharing_the_cpus(
-    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"], stages: list[str]
+    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"], steps: list[str]
 ) -> None:
     """Test that ECM, the final methods and yafu mode run every number at once, all but ECM sharing the spare CPUs."""
     engine = FactorEngine(make_config(factoring_mode=mode, max_threads=6), InterruptState())
@@ -901,9 +917,9 @@ def test_numbers_are_factored_at_once_sharing_the_cpus(
     all_started = threading.Barrier(len(numbers), timeout=TOOL_STOP_TIMEOUT)
     held: dict[tuple[str, int], int] = {}
 
-    def record(stage: str) -> Callable[..., None]:
+    def record(step: str) -> Callable[..., None]:
         def run(self: Number, level: int | None = None) -> None:
-            held[stage, self.n] = job_cpus()
+            held[step, self.n] = job_cpus()
             _ = all_started.wait()
 
             if level is not None:
@@ -926,15 +942,116 @@ def test_numbers_are_factored_at_once_sharing_the_cpus(
     assert engine.run(numbers) == EngineStatus.SUCCESS
 
     # Six CPUs among three numbers give each two, except in ECM, which always runs single-threaded.
-    assert held == {(stage, n): 1 if stage == "ecm" else 2 for stage in stages for n in COMPOSITES}
+    assert held == {(step, n): 1 if step == "ecm" else 2 for step in steps for n in COMPOSITES}
 
 
-def test_the_final_stage_says_how_many_numbers_it_has(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that the final stage logs how many numbers it has."""
-    status, _, messages = run_acting_during(monkeypatch, "final", lambda _engine, _number: None)
+def test_each_step_says_how_many_numbers_are_left_when_it_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the first job of each step logs the step and how many numbers are left, once only."""
+
+    def factor_during_ecm(_engine: FactorEngine, number: Number) -> None:
+        number.prime_factors = [2, 3, 17]
+        number.composite_factors = []
+
+    status, attempted, messages = run_acting_during(monkeypatch, "ecm", factor_during_ecm)
 
     assert status == EngineStatus.SUCCESS
-    assert "Attempting final factoring on 2 numbers (of 2 total remaining)" in messages
+    assert attempted == [("ecm", COMPOSITES[0]), ("final", COMPOSITES[0])]
+    assert [message for message in messages if message.startswith(("Using", "Starting"))] == [
+        "Using standard factoring mode for 2 numbers",
+        "Starting trial factoring (2 of 2 numbers left)",
+        "Starting rho factoring (2 of 2 numbers left)",
+        "Starting P-1 factoring (2 of 2 numbers left)",
+        f"Starting ECM at t-level {ECM_MIN_LEVEL} with 5 curves of B1 = 340 (2 of 2 numbers left)",
+        "Starting final factoring (1 of 2 numbers left)",
+    ]
+
+
+def test_a_number_starts_its_next_step_without_waiting_for_the_others(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a number goes on to its final method while another is still in ECM, which waits for it to start."""
+    engine = FactorEngine(make_config(max_threads=2), InterruptState())
+    fast, slow = (make_number(n) for n in COMPOSITES[:2])
+    fast_final_started = threading.Event()
+    attempted: list[tuple[str, int]] = []
+
+    def factor_ecm(self: Number, level: int) -> None:
+        attempted.append(("ecm", self.n))
+
+        if self is slow:
+            assert fast_final_started.wait(TOOL_STOP_TIMEOUT)
+
+        self._progress = {n: CompositeProgress(n=n, ecm_work=schedule_work(level)) for n in self.composite_factors}
+
+    def factor_final(self: Number) -> None:
+        attempted.append(("final", self.n))
+
+        if self is fast:
+            fast_final_started.set()
+
+    for method in ("factor_tf", "factor_rho", "factor_pm1"):
+        monkeypatch.setattr(f"factortool.number.Number.{method}", Mock(), raising=True)
+
+    monkeypatch.setattr("factortool.number.Number.factor_ecm", factor_ecm, raising=True)
+    monkeypatch.setattr("factortool.number.Number.factor_final", factor_final, raising=True)
+    monkeypatch.setattr(
+        "factortool.number.Number._ecm_cutoffs", Mock(return_value=ECMCutoffs(None, ECM_MIN_LEVEL)), raising=True
+    )
+
+    assert engine.run([fast, slow]) == EngineStatus.SUCCESS
+    assert attempted.index(("final", fast.n)) < attempted.index(("final", slow.n))
+    assert sorted(attempted) == sorted([("ecm", fast.n), ("ecm", slow.n), ("final", fast.n), ("final", slow.n)])
+
+
+def test_the_earliest_step_queued_starts_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a number's later step waits for every earlier step queued, and then the larger number goes first."""
+    engine = FactorEngine(make_config(), InterruptState())
+    numbers = [make_number(n) for n in sorted(COMPOSITES)]
+    attempted: list[tuple[str, int]] = []
+
+    def record(method: str) -> Callable[..., None]:
+        def run_method(self: Number, *_args: object) -> None:
+            attempted.append((method, self.n))
+
+        return run_method
+
+    for method in ("tf", "rho", "pm1", "final"):
+        monkeypatch.setattr(f"factortool.number.Number.factor_{method}", record(method), raising=True)
+
+    monkeypatch.setattr("factortool.number.Number._ecm_cutoffs", Mock(return_value=ECMCutoffs(0, 0)), raising=True)
+
+    assert engine.run(numbers) == EngineStatus.SUCCESS
+    # Trial factoring runs on each number in turn, in the order given, before the steps run as jobs.
+    assert attempted == [
+        *(("tf", n) for n in sorted(COMPOSITES)),
+        *((method, n) for method in ("rho", "pm1", "final") for n in COMPOSITES),
+    ]
+
+
+def test_a_step_no_longer_needed_when_its_job_starts_is_passed_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a step queued for a number isn't run if the statistics have since made it unneeded."""
+    engine = FactorEngine(make_config(), InterruptState())
+    first, second = (make_number(n) for n in COMPOSITES[:2])
+    cutoffs = Mock(return_value=ECMCutoffs(None, ECM_MIN_LEVEL))
+    attempted: list[tuple[str, int]] = []
+
+    def factor_ecm(self: Number, level: int) -> None:
+        attempted.append(("ecm", self.n))
+        self._progress = {n: CompositeProgress(n=n, ecm_work=schedule_work(level)) for n in self.composite_factors}
+
+        # Both numbers were queued for ECM, but the second no longer needs it.
+        cutoffs.return_value = ECMCutoffs(None, 0)
+
+    def factor_final(self: Number) -> None:
+        attempted.append(("final", self.n))
+
+    for method in ("factor_tf", "factor_rho", "factor_pm1"):
+        monkeypatch.setattr(f"factortool.number.Number.{method}", Mock(), raising=True)
+
+    monkeypatch.setattr("factortool.number.Number.factor_ecm", factor_ecm, raising=True)
+    monkeypatch.setattr("factortool.number.Number.factor_final", factor_final, raising=True)
+    monkeypatch.setattr("factortool.number.Number._ecm_cutoffs", cutoffs, raising=True)
+
+    assert engine.run([first, second]) == EngineStatus.SUCCESS
+    assert attempted == [("ecm", first.n), ("final", first.n), ("final", second.n)]
 
 
 def test_runs_record_the_layout_their_jobs_had(monkeypatch: pytest.MonkeyPatch, database: StateDatabase) -> None:

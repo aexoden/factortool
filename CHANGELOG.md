@@ -155,17 +155,21 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   on every number at once as single-threaded jobs, up to `max_threads` at a
   time, as rho and P-1 already did, rather than on one number at a time with
   `max_threads` threads, which gets through a batch up to several times faster.
-  Each stage starts its largest numbers first, and the last numbers of a final
-  stage or in `yafu` mode share any CPUs that would otherwise be left idle. The
-  ECM cutoffs and the choice of final method are decided from single-threaded
-  runs, which ECM and a final method's first sample at a size always are, so
-  statistics gathered with `max_threads` above 1 are no longer used, and are
-  learned afresh. The analyzer reports the single-threaded statistics too,
-  unless `--threads` says otherwise. A final method's first sample at a size is
-  collected on one composite at a time. Up to `max_threads` NFS jobs may now
-  run at once, so make sure there is memory enough for them. A tool that fails
-  three times in a row ends the run once the other numbers being factored have
-  finished.
+  In `standard` mode, a number goes on to its next step as soon as one ends,
+  rather than waiting for the batch to finish that step, so CPUs are left idle
+  only near the end of a batch. The earliest step waiting starts first, then the
+  largest number, and the last numbers' final methods, or in `yafu` mode their
+  `factor()`, share any CPUs that would otherwise be left idle. The log notes
+  when each step starts on its first number, with how many numbers are left, in
+  place of a message for each stage. The ECM cutoffs and the choice of final
+  method are decided from single-threaded runs, which ECM and a final method's
+  first sample at a size always are, so statistics gathered with `max_threads`
+  above 1 are no longer used, and are learned afresh. The analyzer reports the
+  single-threaded statistics too, unless `--threads` says otherwise. A final
+  method's first sample at a size is collected on one composite at a time. Up to
+  `max_threads` NFS jobs may now run at once, so make sure there is memory
+  enough for them. A tool that fails three times in a row ends the run once the
+  other numbers being factored have finished.
 - Every logged number shows its digit count.
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.
