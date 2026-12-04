@@ -127,6 +127,28 @@ def test_cado_nfs_records_its_revision_with_the_session(
         assert db.execute("SELECT cado_nfs_version FROM sessions").fetchall() == [("381dd22fd+",)]
 
 
+def test_cado_nfs_records_its_revision_before_its_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that the revision is on the session by the time the run is recorded, so no run is ever seen without it."""
+    result = ToolResult([3, 5], 1.0, "3 5\n", 2.0, "381dd22fd+")
+    monkeypatch.setattr("factortool.number.run_cado_nfs", Mock(return_value=result), raising=True)
+    record = run_log.record
+    seen: list[object] = []
+
+    def check_and_record(entry: RunEntry) -> None:
+        with database.transaction() as db:
+            seen.append(cast("tuple[str | None]", db.execute("SELECT cado_nfs_version FROM sessions").fetchone()))
+
+        record(entry)
+
+    monkeypatch.setattr(run_log, "record", check_and_record)
+
+    _ = number_module.run_nfs_cado(10**56 + 1, tmp_path / "cado-nfs.py", tmp_path, run_log)
+
+    assert seen == [("381dd22fd+",)]
+
+
 def test_a_run_that_splits_its_composite_records_its_factors(database: StateDatabase, run_log: RunLog) -> None:
     """Test that a split is recorded with each distinct factor once, along with its multiplicity."""
     work = EcmWork(b1=11000, curves=16, b2=1784474)
@@ -464,3 +486,50 @@ def test_macos_names_the_cpu_with_sysctl(monkeypatch: pytest.MonkeyPatch, sysctl
 
     assert runs_module.cpu_model() == expected
     assert sysctl.call_args.kwargs["timeout"] == runs_module.SYSCTL_TIMEOUT
+
+
+def test_each_run_function_records_its_run_without_statistics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that the run functions, which take no statistics, record each run with what it found and ran."""
+    yafu = (
+        "ecm: 8/8 curves on C90 @ B1=11000, B2=1784474\n"
+        f"\n\n***factors found***\nP3 = {C90_SPLIT[0]}\nP88 = {C90_SPLIT[1]}\n"
+    )
+
+    def run_tool(_cmd: list[str], work_dir: Path, _threads: int, **_kwargs: object) -> CompletedTool:
+        if "--workdir" not in _cmd:
+            return CompletedTool([], 0, yafu, "", 1.5)
+
+        _ = (work_dir / "c90.purge.stdout.1").write_text("# (abc123) purge\n", encoding="utf-8")
+        log = "Using default parameter file /cado/params.c90\n"
+
+        return CompletedTool([], 0, " ".join(map(str, C90_SPLIT)), log, 2.5)
+
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    config = make_config(work_path=tmp_path)
+
+    tf = number_module.run_tf(2 * 1000003, run_log)
+    rho = number_module.run_yafu_method(C90, "rho", config.yafu_paths, run_log)
+    ecm, work = number_module.run_ecm(C90, 16, config.yafu_paths, run_log)
+    cado = number_module.run_nfs_cado(C90, tmp_path / "cado-nfs.py", tmp_path, run_log)
+
+    assert tf.factors == [2, 1000003]
+    assert rho.factors == ecm.factors == cado.factors == C90_SPLIT
+    assert (rho.threads, ecm.threads, cado.threads) == (1, 1, 1)
+    assert work == EcmWork(b1=11100, curves=8, b2=1784474, stage1_engine="avx-ecm", stage2_engine="avx-ecm")
+
+    with database.transaction() as db:
+        rows = cast(
+            "list[tuple[object, ...]]",
+            db.execute("SELECT method, cpu_time, outcome, ecm_b1, parameter_set FROM runs ORDER BY id").fetchall(),
+        )
+        version = cast("tuple[str]", db.execute("SELECT cado_nfs_version FROM sessions").fetchone())
+
+    assert [row[0] for row in rows] == ["tf", "rho", "ecm", "nfs_cado"]
+    assert rows[1:] == [
+        ("rho", 1.5, "split", None, None),
+        ("ecm", 1.5, "split", 11100, None),
+        ("nfs_cado", 2.5, "split", None, "c90"),
+    ]
+    assert version == ("abc123",)

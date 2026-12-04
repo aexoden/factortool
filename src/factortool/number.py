@@ -188,27 +188,53 @@ def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-argument
         if stats.claim_sample(method, digits, JOB_THREADS):
             raise FinalMethodNeeded(method)
 
-    # Determine the number of curves and B1.
-    curves, b1 = ECM_CURVES[level]
-    threads = job_cpus()
-
-    # Perform the ECM using YAFU.
-    expression, options = ecm_command(n, curves=curves, b1=b1, threads=threads)
-
-    with logged_run(runs, "ecm", n, threads) as run:
-        # A run that fails or is abandoned is recorded with the curves it was asked for.
-        run.ecm_work = EcmWork(b1=b1, curves=curves)
-        result = run_yafu("ECM", n, expression, threads, yafu, *options)
-        factors, execution_time = result.factors, result.execution_time
-        work = ecm_work_run(result.output, b1, curves)
-        run.finish(factors, execution_time, result.cpu_time, work)
-
+    (factors, execution_time, threads), work = run_ecm(n, level, yafu, runs)
     stats.update_ecm(digits, level, threads, execution_time, success=len(factors) > 1)
 
     if len(factors) > 1:
         log_factor_result(["ECM"], n, factors)
 
     return EcmRun(factors, work)
+
+
+class MethodRun(NamedTuple):
+    """A finished run of a factoring method on a composite, as recorded."""
+
+    # The sorted factors found, which is the composite alone if none were.
+    factors: list[int]
+
+    # How long it took, in seconds.
+    execution_time: float
+
+    # The threads it ran with.
+    threads: int
+
+
+def run_ecm(n: int, level: int, yafu: YafuPaths, runs: RunLog | None) -> tuple[MethodRun, EcmWork]:
+    """Run a level's curves of ECM on a number via YAFU, with as many threads as the current job's CPUs.
+
+    The run is recorded in the run log, if any, but not in the statistics.
+
+    Returns:
+        tuple[MethodRun, EcmWork]: The factors found, the time taken and the threads used, and the curves run, as they
+            ran.
+
+    Raises:
+        ToolFailure: If YAFU fails.
+        YafuError: If ECM has now failed too many times in a row.
+    """
+    curves, b1 = ECM_CURVES[level]
+    threads = job_cpus()
+    expression, options = ecm_command(n, curves=curves, b1=b1, threads=threads)
+
+    with logged_run(runs, "ecm", n, threads) as run:
+        # A run that fails or is abandoned is recorded with the curves it was asked for.
+        run.ecm_work = EcmWork(b1=b1, curves=curves)
+        result = run_yafu("ECM", n, expression, threads, yafu, *options)
+        work = ecm_work_run(result.output, b1, curves)
+        run.finish(result.factors, result.execution_time, result.cpu_time, work)
+
+    return MethodRun(result.factors, result.execution_time, threads), work
 
 
 # YAFU methods that use a single thread, so the engine runs several of them at once instead.
@@ -300,6 +326,36 @@ def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, run
         YafuError: If the method has now failed too many times in a row.
     """
     digits = len(str(n))
+    factors, execution_time, threads = run_yafu_method(n, method, yafu, runs)
+
+    if method == "siqs":
+        stats.update_final("siqs", digits, threads, execution_time)
+    elif method == "nfs":
+        stats.update_final("nfs_yafu", digits, threads, execution_time)
+    else:
+        stats.update_probability(digits, method, threads, execution_time, success=len(factors) > 1)
+
+    if len(factors) > 1:
+        log_factor_result([YAFU_METHOD_NAMES[method]], n, factors)
+
+    return factors
+
+
+def run_yafu_method(n: int, method: str, yafu: YafuPaths, runs: RunLog | None) -> MethodRun:
+    """Run a method on a number using YAFU, with as many threads as the current job's CPUs.
+
+    Rho and P-1 are single-threaded, so they always run with one. The run is recorded in the run log, if any, but not in
+    the statistics.
+
+    Returns:
+        MethodRun: The factors found, the time taken and the threads used.
+
+    Raises:
+        ValueError: If the number is too small for YAFU NFS.
+        ToolFailure: If YAFU fails, or for NFS doesn't run its own NFS, as when it falls back to SIQS.
+        YafuError: If the method has now failed too many times in a row.
+    """
+    digits = len(str(n))
 
     # Older YAFU's NFS can stall indefinitely on a number this small, and SIQS is faster (see NFS_YAFU_MIN_DIGITS).
     if method == "nfs" and digits < NFS_YAFU_MIN_DIGITS:
@@ -323,21 +379,10 @@ def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, run
             must_split=method in {"siqs", "nfs"},
             check_tool=check_yafu_nfs_output if method == "nfs" else None,
         )
-        factors, execution_time = result.factors, result.execution_time
-        run.finish(factors, execution_time, result.cpu_time)
+        run.finish(result.factors, result.execution_time, result.cpu_time)
         run.parameter_set = parse_yafu_nfs_parameter_set(result.output) if method == "nfs" else None
 
-    if method == "siqs":
-        stats.update_final("siqs", digits, threads, execution_time)
-    elif method == "nfs":
-        stats.update_final("nfs_yafu", digits, threads, execution_time)
-    else:
-        stats.update_probability(digits, method, threads, execution_time, success=len(factors) > 1)
-
-    if len(factors) > 1:
-        log_factor_result([YAFU_METHOD_NAMES[method]], n, factors)
-
-    return factors
+    return MethodRun(result.factors, result.execution_time, threads)
 
 
 @cache
@@ -372,6 +417,26 @@ def factor_nfs_cado(
     Raises:
         ValueError: If the number is too small for CADO-NFS.
     """
+    factors, execution_time, threads = run_nfs_cado(n, cado_nfs_path, work_path, runs)
+    stats.update_final("nfs_cado", len(str(n)), threads, execution_time)
+    log_factor_result([FINAL_METHOD_NAMES["nfs_cado"]], n, factors)
+
+    return factors
+
+
+def run_nfs_cado(n: int, cado_nfs_path: Path, work_path: Path, runs: RunLog | None) -> MethodRun:
+    """Run CADO-NFS on a number, with as many threads as the current job's CPUs.
+
+    The run is recorded in the run log, if any, along with the CADO-NFS revision, but not in the statistics.
+
+    Returns:
+        MethodRun: The factors found, the time taken and the threads used.
+
+    Raises:
+        ValueError: If the number is too small for CADO-NFS.
+        ToolFailure: If CADO-NFS fails.
+        CadoNfsError: If CADO-NFS has now failed too many times in a row.
+    """
     digits = len(str(n))
 
     if digits < NFS_CADO_MIN_DIGITS:
@@ -382,17 +447,16 @@ def factor_nfs_cado(
 
     with logged_run(runs, "nfs_cado", n, threads) as run:
         result = run_cado_nfs(FINAL_METHOD_NAMES["nfs_cado"], n, threads, cado_nfs_path, work_path)
-        factors, execution_time = result.factors, result.execution_time
-        run.finish(factors, execution_time, result.cpu_time)
+
+        # The version is recorded before the run, which is recorded as the block ends, so that the run is never
+        # without it, as tuning, which watches for that, could otherwise see.
+        if runs is not None and result.version is not None:
+            runs.record_cado_nfs_version(result.version)
+
+        run.finish(result.factors, result.execution_time, result.cpu_time)
         run.parameter_set = result.parameter_set
 
-    if runs is not None and result.version is not None:
-        runs.record_cado_nfs_version(result.version)
-
-    stats.update_final("nfs_cado", digits, threads, execution_time)
-    log_factor_result([FINAL_METHOD_NAMES["nfs_cado"]], n, factors)
-
-    return factors
+    return MethodRun(result.factors, result.execution_time, threads)
 
 
 @cache
@@ -401,6 +465,24 @@ def factor_tf(n: int, stats: FactoringStats, runs: RunLog | None = None) -> list
 
     Returns:
         list[int]: List of factors found.
+    """
+    factors, execution_time, _ = run_tf(n, runs)
+
+    if len(factors) > 1:
+        log_factor_result(["TF"], n, factors)
+
+    stats.update_probability(len(str(n)), "tf", 1, execution_time, success=len(factors) > 1)
+
+    return factors
+
+
+def run_tf(n: int, runs: RunLog | None) -> MethodRun:
+    """Run trial factoring on a number, dividing it by every small prime.
+
+    The run is recorded in the run log, if any, but not in the statistics.
+
+    Returns:
+        MethodRun: The factors found, the time taken and the threads used, always one.
     """
     original_n = n
     factors: list[int] = []
@@ -437,13 +519,7 @@ def factor_tf(n: int, stats: FactoringStats, runs: RunLog | None = None) -> list
         cpu_time = (time.thread_time_ns() - start_cpu_time) / 1_000_000_000.0
         run.finish(factors, execution_time, cpu_time)
 
-    # Log the factoring result.
-    if len(factors) > 1:
-        log_factor_result(["TF"], original_n, factors)
-
-    stats.update_probability(len(str(original_n)), "tf", 1, execution_time, success=len(factors) > 1)
-
-    return factors
+    return MethodRun(factors, execution_time, 1)
 
 
 class Number:
