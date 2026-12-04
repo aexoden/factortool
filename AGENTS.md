@@ -71,11 +71,14 @@ factortool runs **one batch per invocation**; its exit status
 **Run flow** (`cli/main.py`): parse args (click, with the shared options and
 `parse_command` in `arguments.py`) → `load_config` with CLI overrides →
 validate args and tools → `lock_instance` (filelock on state and work dirs) →
-`run_session` → `run_batch`. A batch: `BatchController` picks a size (adapted
+`run_session` (`open_state` opens the database, imports old state files and
+loads the tool failure streaks; `record_session` starts the session the runs
+belong to) → `run_batch`. A batch: `BatchController` picks a size (adapted
 toward `--target-duration`, persisted per backend/mode/threads/digit
 range/skip count/fetch order) → `acquire_numbers` (retained work, then a
 fetch) → `FactorEngine.run` → cleanup steps through `Cleanup.run`, each
-attempted even if another fails (batch measurement, stats, tool state).
+attempted even if another fails (batch measurement, stats, tool state, and
+reporting runs that couldn't be recorded).
 `backend.close()` runs last, as it flushes pending submissions.
 
 **Engine** (`engine.py`): two modes. `yafu` runs YAFU's `factor()` on each
@@ -130,12 +133,25 @@ class attributes such as `assigns_work`, `accepts_partial_results`,
 picks one. All HTTP goes through `http.HttpClient` (rate limits persisted
 across runs, retry with backoff, `PermanentHttpError` for refusals → exit 5).
 
-**Persistent state** (under `state_path`; paths are `Config` properties):
-pending submissions as an append-only journal with compaction
-(`submissions.py`), mersenne.ca assignments (`assignments.py`), statistics,
-batch-size state, and tool failure streaks. Files are rewritten atomically via
-`util.safe_write`. A result is recorded as soon as it's ready and removed only
-once the backend accepts or rejects it, so nothing is lost if a run dies.
+**Persistent state** (under `state_path`): statistics stay in `stats.json`,
+rewritten atomically via `util.safe_write`, and everything else is in the SQLite
+database `factortool.db` (`database.py`). `StateDatabase` shares one connection
+between threads and runs `transaction()`s one at a time, and the schema is a
+list of versions applied in turn (`SCHEMA`, `PRAGMA user_version`), so a change
+to it is a new version. It uses WAL with `synchronous = NORMAL`, so a commit
+waits for the disk only at checkpoints: a killed run loses nothing, but a power
+loss or OS crash can lose the last few commits. Numbers and factors are stored
+as decimal text, and factors once each with their multiplicity, in a table for
+the record they belong to. The database holds pending submissions
+(`submissions.py`), assignments with the work done on each composite, ECM as the
+list of work run (`assignments.py`, `progress.py`), rate limits, batch
+measurements, tool failure streaks, and every run with its factors, grouped by
+session (`runs.py`: `logged_run` records a run however it ends). A result is
+recorded as soon as it's ready and removed only once the backend accepts or
+rejects it, so nothing is lost if a run dies. The stores keep what they hold in
+memory too, so that after a failed write the next write, or closing the store,
+writes it all. `legacy.py` imports and then deletes the state files of earlier
+versions; their paths are the remaining `Config` properties.
 
 **Interrupts** (`interrupt.py`): `InterruptState` escalates with each signal.
 Level 1 stops fetching, level 2 stops starting factorizations, level 3 abandons
@@ -146,8 +162,10 @@ at once. SIGTERM and SIGHUP act as level 3. Code checks `stop_fetching` and
 ## Testing Notes
 
 - `tests/helpers.py` provides `make_config` (a real validated `Config`),
-  `make_number`, and `fake_time`. Tests replace a module's `time` binding with
-  `fake_time(...)` instead of patching the `time` module, which would affect
-  every thread, pytest's included.
+  `make_number`, `ecm_run` (what a stand-in for `factor_ecm` returns),
+  `state_database` (a configuration's database, closed after the test) and
+  `fake_time`. `tests/conftest.py` provides a `database` fixture. Tests replace
+  a module's `time` binding with `fake_time(...)` instead of patching the `time`
+  module, which would affect every thread, pytest's included.
 - Tests may access private members (allowed by the Ruff and basedpyright
   settings for `tests/`).
