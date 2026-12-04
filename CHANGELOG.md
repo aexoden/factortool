@@ -56,8 +56,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - A final factoring method that leaves a composite factor is warned about, as
   it may point to a problem with the tool or how it is run.
 - Every run of a factoring method is recorded in the state database: the
-  composite, the method, its threads, when it started and how long it took, how
-  it ended (a split, no factor, a tool failure or abandoned) and the factors it
+  composite, the method, its threads, the CPUs its job held and the most jobs
+  running at once while it ran, when it started and how long it took, how it
+  ended (a split, no factor, a tool failure or abandoned) and the factors it
   found, along with B1, B2 and the curves run for ECM. Each invocation records
   its backend, fetch options and the CPU it ran on.
 - A `benchmark-threads` utility, which finds how best to divide a number of

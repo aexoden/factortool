@@ -5,19 +5,42 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import contextvars
 import math
+import threading
 
 from collections import deque
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Generator, Iterable
 
 from factortool.interrupt import Interrupted
 
-# The number of CPUs held by the job the current thread is running, if any.
-_job_cpus: contextvars.ContextVar[int | None] = contextvars.ContextVar("job_cpus", default=None)
+
+@dataclass(eq=False)
+class RunLayout:
+    """How a run was laid out: its job's CPUs and the most jobs running at once while it ran, its own included.
+
+    Layouts compare by identity, as each is followed apart from any other with the same values.
+    """
+
+    cpus: int
+    concurrent_jobs: int
+
+
+@dataclass(frozen=True)
+class _Job:
+    """A job: the pool it runs in and the CPUs it holds."""
+
+    pool: CpuPool
+    cpus: int
+
+
+# The job the current thread is running, if any.
+_current_job: contextvars.ContextVar[_Job | None] = contextvars.ContextVar("job", default=None)
 
 
 def job_cpus() -> int:
@@ -26,7 +49,29 @@ def job_cpus() -> int:
     Returns:
         int: The job's CPUs, or one outside of a job.
     """
-    return _job_cpus.get() or 1
+    job = _current_job.get()
+
+    return 1 if job is None else job.cpus
+
+
+@contextlib.contextmanager
+def watch_run() -> Generator[RunLayout | None]:
+    """Follow the layout of a run made inside the block by the job the current thread is running.
+
+    The layout's count of concurrent jobs keeps growing for as long as the block runs, so it is complete only once the
+    block ends.
+
+    Yields:
+        RunLayout | None: The run's layout, or None outside of a job, where it isn't known.
+    """
+    job = _current_job.get()
+
+    if job is None:
+        yield None
+        return
+
+    with job.pool.watch(job.cpus) as layout:
+        yield layout
 
 
 class CpuPool:
@@ -36,15 +81,56 @@ class CpuPool:
         """Initialize a pool of the given number of CPUs."""
         self.cpus: int = cpus
 
-    @staticmethod
-    def _run_job[T](work: Callable[[T], None], item: T, cpus: int) -> None:
-        """Run work on an item as a job holding the given number of CPUs."""
-        token = _job_cpus.set(cpus)
+        self._lock: threading.Lock = threading.Lock()
+        self._running: int = 0
+        self._watched: list[RunLayout] = []
+
+    @contextlib.contextmanager
+    def job(self, cpus: int) -> Generator[None]:
+        """Run the block as a job of this pool holding the given number of CPUs, alongside any others running.
+
+        The CPUs aren't taken from those run shares out, so this is for work done while no run is underway.
+
+        Yields:
+            None: Control, for the duration of the job.
+        """
+        with self._lock:
+            self._running += 1
+
+            for layout in self._watched:
+                layout.concurrent_jobs = max(layout.concurrent_jobs, self._running)
+
+        token = _current_job.set(_Job(self, cpus))
 
         try:
-            work(item)
+            yield
         finally:
-            _job_cpus.reset(token)
+            _current_job.reset(token)
+
+            with self._lock:
+                self._running -= 1
+
+    @contextlib.contextmanager
+    def watch(self, cpus: int) -> Generator[RunLayout]:
+        """Follow the layout of a run made inside the block by a job holding the given number of CPUs.
+
+        Yields:
+            RunLayout: The run's layout.
+        """
+        with self._lock:
+            layout = RunLayout(cpus=cpus, concurrent_jobs=self._running)
+            self._watched.append(layout)
+
+        try:
+            yield layout
+        finally:
+            with self._lock:
+                self._watched.remove(layout)
+
+    def _run_job[T](self, work: Callable[[T], None], item: T, cpus: int) -> None:
+        """Run work on an item as a job holding the given number of CPUs."""
+        with self.job(cpus):
+            work(item)
 
     def run[T](
         self,

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 import platform
 import subprocess  # ruff: ignore[suspicious-subprocess-import] (It runs sysctl, a fixed system tool)
@@ -20,12 +21,14 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Generator
 
     from factortool.database import StateDatabase
+    from factortool.jobs import RunLayout
     from factortool.progress import EcmWork
 
 from loguru import logger
 
 from factortool.database import DatabaseError, encode_factors
 from factortool.interrupt import Interrupted
+from factortool.jobs import watch_run
 from factortool.tools import ToolDeadlineExceeded, ToolError, ToolFailure
 
 # How a run ended: it split the composite, found no factor, failed, or was abandoned before it finished.
@@ -160,6 +163,7 @@ class RunEntry:
     outcome: RunOutcome | None = None
     factors: list[int] = field(default_factory=list[int])
     ecm_work: EcmWork | None = None
+    layout: RunLayout | None = None
 
     def finish(self, factors: list[int], wall_time: float, ecm_work: EcmWork | None = None) -> None:
         """Record what a run that finished found and how long it took."""
@@ -196,13 +200,14 @@ class RunLog:
     def record(self, entry: RunEntry) -> None:
         """Record a run, along with the factors it found if it split its composite."""
         work = entry.ecm_work
+        layout = entry.layout
 
         try:
             with self._database.transaction() as db:
                 run_id = db.execute(
-                    "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, outcome, "
-                    "ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, "
+                    "concurrent_jobs, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         self._session_id,
                         entry.method,
@@ -211,6 +216,8 @@ class RunLog:
                         entry.started_at,
                         entry.wall_time,
                         entry.threads,
+                        None if layout is None else layout.cpus,
+                        None if layout is None else layout.concurrent_jobs,
                         entry.outcome,
                         None if work is None else work.b1,
                         None if work is None else work.b2,
@@ -236,7 +243,8 @@ def logged_run(runs: RunLog | None, method: str, n: int, threads: int) -> Genera
 
     The block calls finish on the entry once the run has finished. A run that raises a tool failure is recorded as
     one, and a run that is interrupted or reaches its deadline as abandoned, with the time it ran for. Any other
-    exception, which is a bug rather than a run, leaves no record.
+    exception, which is a bug rather than a run, leaves no record. A run made by a job is recorded with its layout: the
+    CPUs the job held and the most jobs running at once while it ran.
 
     Yields:
         RunEntry: The run, to finish.
@@ -249,17 +257,21 @@ def logged_run(runs: RunLog | None, method: str, n: int, threads: int) -> Genera
     """
     entry = RunEntry(method=method, n=n, threads=threads)
 
-    try:
-        yield entry
-    except ToolFailure, ToolError:
-        entry.outcome = "tool_failure"
-        raise
-    except Interrupted, ToolDeadlineExceeded:
-        entry.outcome = "abandoned"
-        raise
-    finally:
-        if runs is not None and entry.outcome is not None:
-            if entry.wall_time is None:
-                entry.wall_time = time.monotonic() - entry.start
+    with watch_run() as layout:
+        try:
+            yield entry
+        except ToolFailure, ToolError:
+            entry.outcome = "tool_failure"
+            raise
+        except Interrupted, ToolDeadlineExceeded:
+            entry.outcome = "abandoned"
+            raise
+        finally:
+            if runs is not None and entry.outcome is not None:
+                if entry.wall_time is None:
+                    entry.wall_time = time.monotonic() - entry.start
 
-            runs.record(entry)
+                # The layout is taken as the run ends, as jobs started while the record waits for the database
+                # didn't run alongside it.
+                entry.layout = None if layout is None else dataclasses.replace(layout)
+                runs.record(entry)

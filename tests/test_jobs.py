@@ -10,7 +10,7 @@ import time
 import pytest
 
 from factortool.interrupt import Interrupted
-from factortool.jobs import CpuPool, job_cpus
+from factortool.jobs import CpuPool, RunLayout, job_cpus, watch_run
 
 from .helpers import TOOL_STOP_TIMEOUT
 
@@ -196,3 +196,64 @@ def test_jobs_running_alongside_a_failed_one_finish() -> None:
         CpuPool(2).run([1, 2, 3], work, skip=never_skip)
 
     assert finished == [2]
+
+
+def described(layout: RunLayout | None) -> tuple[int, int] | None:
+    """Describe a layout by its values, as layouts are compared by identity.
+
+    Returns:
+        tuple[int, int] | None: The layout's CPUs and concurrent jobs, or None if there is no layout.
+    """
+    return None if layout is None else (layout.cpus, layout.concurrent_jobs)
+
+
+def test_a_run_outside_a_job_has_no_layout() -> None:
+    """Test that the layout of a run made outside of any job isn't known."""
+    with watch_run() as layout:
+        assert layout is None
+
+
+def test_a_run_counts_the_jobs_running_alongside_it() -> None:
+    """Test that a run's layout gives its job's CPUs and every job running at once with it, its own included."""
+    pool = CpuPool(4)
+    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+    layouts: list[RunLayout | None] = []
+
+    def work(_item: int) -> None:
+        with watch_run() as layout:
+            _ = both_started.wait()
+
+        layouts.append(layout)
+
+    pool.run([1, 2], work, skip=never_skip, max_job_cpus=1)
+
+    assert [described(layout) for layout in layouts] == [(1, 2), (1, 2)]
+
+
+def test_a_run_keeps_the_most_jobs_that_ran_alongside_it() -> None:
+    """Test that a run's count of concurrent jobs keeps its peak after the other jobs end, and counts later ones."""
+    pool = CpuPool(4)
+
+    with pool.job(2), watch_run() as layout:
+        assert described(layout) == (2, 1)
+
+        with pool.job(1), pool.job(1):
+            pass
+
+        with pool.job(1):
+            pass
+
+    assert described(layout) == (2, 3)
+
+
+def test_a_run_started_after_others_ended_counts_only_those_still_running() -> None:
+    """Test that jobs that ended before a run started aren't counted as running alongside it."""
+    pool = CpuPool(4)
+
+    with pool.job(1):
+        pass
+
+    with pool.job(1), watch_run() as layout:
+        pass
+
+    assert described(layout) == (1, 1)

@@ -230,7 +230,8 @@ class FactorEngine:
                 continue
 
             logger.info("Factoring {} using YAFU", format_number(number.n))
-            self._attempt(number, Number.factor_yafu_direct)
+            with self._pool.job(self._config.max_threads):
+                self._attempt(number, Number.factor_yafu_direct)
 
         # Check once more for an interrupt that may have occurred during the final factorization.
         if (status := self._stop_status()) is not None:
@@ -263,7 +264,8 @@ class FactorEngine:
             if self._skip_expired(number):
                 continue
 
-            self._attempt(number, Number.factor_tf)
+            with self._pool.job(1):
+                self._attempt(number, Number.factor_tf)
 
             if (status := self._stop_status()) is not None:
                 return status
@@ -316,7 +318,8 @@ class FactorEngine:
                 if self._skip_expired(number):
                     continue
 
-                self._attempt(number, partial(Number.factor_ecm, level=ecm_level))
+                with self._pool.job(self._config.max_threads):
+                    self._attempt(number, partial(Number.factor_ecm, level=ecm_level))
 
                 if (status := self._stop_status("ECM")) is not None:
                     return status
@@ -357,7 +360,8 @@ class FactorEngine:
                 if not number.active or self._skip_expired(number):
                     continue
 
-                self._attempt(number, Number.factor_final)
+                with self._pool.job(self._config.max_threads):
+                    self._attempt(number, Number.factor_final)
 
                 if (status := self._stop_status("final")) is not None:
                     return status
