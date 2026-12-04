@@ -37,7 +37,7 @@ from factortool.benchmark.composites import balanced_semiprime
 from factortool.cli.main import validate_tools
 from factortool.config import load_config
 from factortool.constants import ECM_CURVES
-from factortool.costs import Step, Versions, fit_costs, latest_cado_nfs_version, load_tuning_runs
+from factortool.costs import ECM_STARTUP_B1, Step, Versions, fit_costs, latest_cado_nfs_version, load_tuning_runs
 from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
@@ -54,6 +54,8 @@ from factortool.tune.planner import (
     Planner,
     Sample,
     TuneMethod,
+    ecm_batch,
+    ecm_level_estimate,
     ecm_step,
 )
 from factortool.util import format_count, remove_stale_work_dirs, setup_logger
@@ -352,12 +354,14 @@ class Tuner:
         with self._pool.job(1):
             if method == "tf":
                 _ = run_tf(n, self._runs)
+            elif method == "ecm_startup":
+                _ = run_ecm(n, 1, ECM_STARTUP_B1, yafu, self._runs)
             elif method == "ecm":
                 if sample.level is None:  # pragma: no cover (the planner gives ECM's samples a level)
                     msg = f"{sample} has no level of ECM to run"
                     raise ToolFailure(msg)
 
-                _ = run_ecm(n, sample.level, yafu, self._runs)
+                _ = run_ecm(n, ecm_batch(sample.level), ECM_CURVES[sample.level][1], yafu, self._runs)
             elif method == "nfs_cado":
                 if self._config.cado_nfs_path is None:  # pragma: no cover (validate_arguments requires it)
                     msg = "CADO-NFS is not configured"
@@ -559,13 +563,28 @@ def step_name(step: Step) -> str:
     return f"ECM t{level}" if level is not None else f"ECM B1={step.b1}"
 
 
+def step_estimate(fits: Mapping[Step, CostFit], step: Step, digits: int) -> CostEstimate:
+    """Estimate a fitted step's cost at a size for the report: for a level of ECM, of running it in full.
+
+    Returns:
+        CostEstimate: The estimate.
+    """
+    if step.b1 is not None and (level := ECM_LEVELS.get(step.b1)) is not None:
+        estimate = ecm_level_estimate(fits, level, digits)
+
+        if estimate is not None:  # pragma: no branch (levels are given only where the start-up is fitted)
+            return estimate
+
+    return fits[step].estimate(digits)
+
+
 def step_order(step: Step) -> tuple[int, int]:
     """Order the steps of the report as factortool runs them.
 
     Returns:
         tuple[int, int]: The sort key.
     """
-    methods = [*PRETESTS, "ecm", "siqs", "nfs_yafu", "nfs_cado"]
+    methods = [*PRETESTS, "ecm_startup", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
 
     return methods.index(step.method) if step.method in methods else len(methods), step.b1 or 0
 
@@ -583,13 +602,13 @@ def report_sizes(min_digits: int, max_digits: int) -> list[int]:
 REPORT_MAX_WIDTH = 9.99
 
 
-def format_cost(estimate: CostEstimate, units: int) -> str:
+def format_cost(estimate: CostEstimate) -> str:
     """Format a cost and how closely it is known for the report.
 
     An estimate beyond the sizes the step has runs at is given as "?", as the fit's shape may not hold there.
 
     Returns:
-        str: The cost in seconds of a CPU of the given units, with the interval as a percentage.
+        str: The cost in seconds of a CPU, with the interval as a percentage.
     """
     if estimate.extrapolated:
         return "?"
@@ -597,7 +616,7 @@ def format_cost(estimate: CostEstimate, units: int) -> str:
     width = estimate.relative_width
     percentage = f">{REPORT_MAX_WIDTH * 100:.0f}" if width > REPORT_MAX_WIDTH else f"{width * 100:.0f}"
 
-    return f"{estimate.cost * units:.3g}s ±{percentage}%"
+    return f"{estimate.cost:.3g}s ±{percentage}%"
 
 
 def format_table(rows: Sequence[Sequence[str]]) -> list[str]:
@@ -617,6 +636,8 @@ def format_table(rows: Sequence[Sequence[str]]) -> list[str]:
 def cost_table(tuner: Tuner, sizes: Sequence[int]) -> list[list[str]]:
     """Build the table of each step's fitted cost at the given sizes, giving ECM's levels only where they're in use.
 
+    A level of ECM's cost is of running it in full, YAFU's start-up included.
+
     Returns:
         list[list[str]]: The table's rows, the first of them its headings.
     """
@@ -631,13 +652,12 @@ def cost_table(tuner: Tuner, sizes: Sequence[int]) -> list[list[str]]:
     rows = [["Step", "Runs", *(f"{d} digits" for d in sizes)]]
 
     for step in sorted(fits, key=step_order):
-        fit = fits[step]
         shown = ecm_sizes.get(step, set()) if step.method == "ecm" else set(sizes)
 
         if not shown.intersection(sizes):
             continue
 
-        cells = [format_cost(fit.estimate(d), fit.units) if d in shown else "-" for d in sizes]
+        cells = [format_cost(step_estimate(fits, step, d)) if d in shown else "-" for d in sizes]
         rows.append([step_name(step), str(counts[step]), *cells])
 
     return rows

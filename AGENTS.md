@@ -125,19 +125,23 @@ real work (`Config.thread_benchmark_path`), and works in and locks only
 `Config.benchmark_work_path`, so it can run alongside factortool.
 
 **Tuning** (`tune/`, `costs.py`): `tune` (`tune/main.py`) runs the steps on
-generated balanced semiprimes through the `run_*` functions of `number.py`, which
-record a run without updating the statistics, as one-CPU jobs of a `CpuPool`,
-recording them in the database as tuning runs (`RunLog(tuning=True)`). After
-each run it refits every step's cost (`costs.py`: wall time × CPUs held of
-tuning runs on the same CPU model and tool versions, least squares in the log
-against a feature of ln N, quadratic once runs cover three sizes, with an
-intercept per parameter set) and asks the `Planner` (`tune/planner.py`) for
-the run needed next, until every 95% interval of the mean is within the
-precision (`--precision`, 10% by default) from a fit with `MIN_SETTLED_DOF`
-degrees of freedom. A fitted step may run on several CPUs at once, up to the
-runs it is estimated to need. Final-method selection is to use the same fits.
-The refit runs in a process of its own (`refit`), as holding the GIL here would
-delay the threads timing the runs.
+generated balanced semiprimes through the `run_*` functions of `number.py`,
+which record a run without updating the statistics, as one-CPU jobs of a
+`CpuPool`, recording them in the database as tuning runs
+(`RunLog(tuning=True)`). A level of ECM runs in batches of up to
+`ECM_BATCH_CURVES` curves, each B1 fitted by a batch's cost, and YAFU's start-up
+is its own step (`ECM_STARTUP`, runs at `ECM_STARTUP_B1`): a level costs its
+batches less the start-ups they don't pay again (`EcmParts`). After each run it
+refits every step's cost (`costs.py`: wall time × CPUs held of tuning runs on
+the same CPU model and tool versions, least squares in the log against a feature
+of ln N, quadratic once runs cover three sizes, with an intercept per parameter
+set) and asks the `Planner` (`tune/planner.py`) for the run needed next, until
+every 95% interval of the mean is within the precision (`--precision`, 10% by
+default) from a fit with `MIN_SETTLED_DOF` degrees of freedom. A fitted step may
+run on several CPUs at once, up to the runs it is estimated to need.
+Final-method selection is to use the same fits. The refit runs in a process of
+its own (`refit`), as holding the GIL here would delay the threads timing the
+runs.
 
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a
 temporary directory under `work_path` (`util.get_work_dir`, which copies and

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import random
 import signal
@@ -25,7 +26,19 @@ import pytest
 
 from factortool.config import FinalMethods
 from factortool.constants import ECM_CURVES
-from factortool.costs import COST_FEATURES, CostEstimate, CostFit, CostRun, Step, Versions, fit_costs
+from factortool.costs import (
+    COST_FEATURES,
+    ECM_BATCH_CURVES,
+    ECM_STARTUP,
+    ECM_STARTUP_B1,
+    CostEstimate,
+    CostFit,
+    CostRun,
+    Step,
+    Versions,
+    ecm_parts,
+    fit_costs,
+)
 from factortool.database import DatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import FINISH_BATCH, InterruptState
@@ -38,13 +51,23 @@ from factortool.tune import main as tune_main
 from factortool.tune.main import (
     Arguments,
     Tuner,
+    cost_table,
     format_cost,
     format_table,
     report,
     report_sizes,
     validate_arguments,
 )
-from factortool.tune.planner import DEFAULT_PRECISION, MIN_SETTLED_DOF, Planner, Sample, TuneMethod, ecm_step
+from factortool.tune.planner import (
+    DEFAULT_PRECISION,
+    MIN_SETTLED_DOF,
+    Need,
+    Planner,
+    Sample,
+    TuneMethod,
+    ecm_level_estimate,
+    ecm_step,
+)
 
 from .helpers import make_config
 
@@ -92,6 +115,33 @@ def make_runs(step: Step, sizes: list[int], noise: float = 0.0, seed: int = 0) -
     rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
 
     return [CostRun(step, d, log_n(d), None, true_cost(step, d) * math.exp(rng.gauss(0, noise))) for d in sizes]
+
+
+# YAFU's start-up for ECM in the tests, in seconds of a CPU.
+ECM_STARTUP_COST = 0.02
+
+
+def ecm_startup_runs(sizes: list[int]) -> list[CostRun]:
+    """Make runs of ECM's start-up, each running a batch of curves for the one asked for, as AVX-ECM does.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    return [CostRun(ECM_STARTUP, d, log_n(d), None, ECM_STARTUP_COST, ECM_BATCH_CURVES) for d in sizes]
+
+
+def ecm_batch_runs(level: int, sizes: list[int]) -> list[CostRun]:
+    """Make runs of a batch of a level's curves, each costing the start-up and its curves.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    step = ecm_step(level)
+
+    return [
+        CostRun(step, d, log_n(d), None, ECM_STARTUP_COST + ECM_BATCH_CURVES * true_cost(step, d), ECM_BATCH_CURVES)
+        for d in sizes
+    ]
 
 
 def fitted(*runs: list[CostRun]) -> dict[Step, CostFit]:
@@ -251,6 +301,10 @@ def test_ecm_waits_until_the_final_methods_are_known_closely() -> None:
 
     assert planner.ecm_sizes(few) == {}
     assert {x.sample.step for x in planner.needs(few, {})} == {siqs}
+    assert planner._ecm_walk(many) == ({}, [60, 61, 62, 63, 64])
+
+    many = fitted(make_runs(siqs, [60, 62, 64] * 20, noise=0.01), ecm_startup_runs([60, 64, 62]))
+
     assert planner.ecm_sizes(many) == {min(ECM_CURVES): [60, 61, 62, 63, 64]}
 
 
@@ -259,27 +313,69 @@ def test_ecm_levels_are_needed_up_to_the_first_costing_more_than_finishing_outri
     siqs = Step("siqs")
     planner = Planner(60, 61, ["ecm"], SIQS_ONLY)
     final = make_runs(siqs, [60, 61] * 20, noise=0.001)
-    ecm_runs = [
-        CostRun(ecm_step(level), d, log_n(d), None, true_cost(ecm_step(level), d), units=8)
-        for level in range(min(ECM_CURVES), 40)
-        for d in (60, 61, 60)
-    ]
-    fits = fitted(final, ecm_runs)
+    ecm_runs = [run for level in range(min(ECM_CURVES), 40) for run in ecm_batch_runs(level, [60, 61, 60])]
+    fits = fitted(final, ecm_startup_runs([60, 61, 60]), ecm_runs)
     limit = 1.25 * fits[siqs].estimate(60).high
     levels = planner.ecm_sizes(fits)
 
     in_use = [level for level in levels if 60 in levels[level]]
     last = max(in_use)
+    below, beyond = ecm_level_estimate(fits, last, 60), ecm_level_estimate(fits, last + 1, 60)
+    assert below is not None
+    assert beyond is not None
     assert in_use == list(range(min(ECM_CURVES), last + 1))
-    assert fits[ecm_step(last)].estimate(60).low * 8 <= limit < fits[ecm_step(last + 1)].estimate(60).low * 8
+    assert below.low <= limit < beyond.low
 
 
 def test_the_first_level_of_ecm_not_yet_fitted_is_needed_and_the_rest_wait() -> None:
     """Test that a level not yet fitted is the last needed at a size, as the cost of those above it can't be judged."""
     planner = Planner(60, 61, ["ecm"], SIQS_ONLY)
-    fits = fitted(make_runs(Step("siqs"), [60, 61] * 20, noise=0.001))
+    fits = fitted(make_runs(Step("siqs"), [60, 61] * 20, noise=0.001), ecm_startup_runs([60, 61, 60]))
 
     assert sorted(planner.ecm_sizes(fits)) == [min(ECM_CURVES)]
+
+
+def test_the_levels_of_ecm_wait_for_the_start_up_and_run_in_batches() -> None:
+    """Test that no level is needed until YAFU's start-up is fitted, and that a level runs in batches of its curves."""
+    planner = Planner(60, 61, ["ecm"], SIQS_ONLY)
+    final = make_runs(Step("siqs"), [60, 61] * 20, noise=0.001)
+    batched = next(level for level in sorted(ECM_CURVES) if ECM_CURVES[level][0] > ECM_BATCH_CURVES)
+    levels = [run for level in range(min(ECM_CURVES), batched) for run in ecm_batch_runs(level, [60, 61, 60])]
+
+    assert {x.sample.step for x in planner.needs(fitted(final, levels), {})} == {ECM_STARTUP}
+
+    needs = {x.sample.step: x.sample for x in planner.needs(fitted(final, levels, ecm_startup_runs([60, 61, 60])), {})}
+    curves, b1 = ECM_CURVES[batched]
+
+    assert str(needs[ecm_step(batched)]) == f"ECM t{batched} ({ECM_BATCH_CURVES} curves of B1 = {b1}) at 60 digits"
+    assert (
+        str(Sample(ecm_step(2), 60, 2)) == f"ECM t2 ({ECM_CURVES[2][0]} curves of B1 = {ECM_CURVES[2][1]}) at 60 digits"
+    )
+    assert curves > ECM_BATCH_CURVES
+
+
+def test_a_level_whose_interval_is_mostly_the_start_ups_runs_the_start_up() -> None:
+    """Test that a level whose start-up error outweighs its batches' needs a run of the start-up, which narrows it."""
+    planner = Planner(60, 61, ["ecm"], SIQS_ONLY)
+    final = make_runs(Step("siqs"), [60, 61] * 20, noise=0.001)
+    level = next(level for level in sorted(ECM_CURVES) if ECM_CURVES[level][0] > 4 * ECM_BATCH_CURVES)
+    # The level's curves cost little, so its batches cost little more than the start-up, which varies widely.
+    batches = [
+        CostRun(ecm_step(level), d, log_n(d), None, ECM_STARTUP_COST * 1.5, ECM_BATCH_CURVES) for d in [60, 61] * 30
+    ]
+    startup = [
+        dataclasses.replace(run, cost=run.cost * (1.5 if i % 2 else 0.6))
+        for i, run in enumerate(ecm_startup_runs([60, 60, 61, 61]))
+    ]
+    fits = fitted(final, batches, startup)
+    curves, b1 = ECM_CURVES[level]
+    parts = ecm_parts(fits, b1, curves, 60)
+
+    assert parts is not None
+    assert parts.startup_dominates
+    assert planner._step_need(ecm_step(level), [60], [60, 61], fits, {}, level=level) == [
+        Need(Sample(ECM_STARTUP, 60), parts.startup.cost)
+    ]
 
 
 def test_a_step_whose_first_sizes_each_use_a_set_of_their_own_is_fitted() -> None:
@@ -309,20 +405,17 @@ def test_methods_not_being_run_that_others_depend_on_are_named() -> None:
 
 
 @pytest.mark.parametrize(
-    ("estimate", "units", "expected"),
+    ("estimate", "expected"),
     [
-        (CostEstimate(math.log(0.5), math.log(1.05), 10), 1, "0.5s ±5%"),
-        (CostEstimate(math.log(0.5), math.log(1.05), 10), 4, "2s ±5%"),
-        (CostEstimate(math.log(0.5), math.log(10.98), 10), 1, "0.5s ±998%"),
-        (CostEstimate(math.log(0.5), 50.0, 10), 1, "0.5s ±>999%"),
-        (CostEstimate(math.log(0.5), math.log(1.05), 10, extrapolated=True), 1, "?"),
+        (CostEstimate(math.log(0.5), math.log(1.05), 10), "0.5s ±5%"),
+        (CostEstimate(math.log(0.5), math.log(10.98), 10), "0.5s ±998%"),
+        (CostEstimate(math.log(0.5), 50.0, 10), "0.5s ±>999%"),
+        (CostEstimate(math.log(0.5), math.log(1.05), 10, extrapolated=True), "?"),
     ],
 )
-def test_a_cost_is_given_with_its_interval_unless_extrapolated(
-    estimate: CostEstimate, units: int, expected: str
-) -> None:
+def test_a_cost_is_given_with_its_interval_unless_extrapolated(estimate: CostEstimate, expected: str) -> None:
     """Test that a cost is formatted with its interval, capped where it is too wide to say much, or as unknown."""
-    assert format_cost(estimate, units) == expected
+    assert format_cost(estimate) == expected
 
 
 def test_a_tables_columns_are_as_wide_as_their_contents() -> None:
@@ -334,6 +427,25 @@ def test_a_tables_columns_are_as_wide_as_their_contents() -> None:
         "  ECM t21     4  0.0333s ±>999%",
         "  SIQS      190               -",
     ]
+
+
+def test_the_report_gives_each_level_of_ecm_run_in_full_where_it_is_in_use(
+    tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that the report gives a level of ECM's cost as factortool runs it, with YAFU's start-up, and its own row."""
+    tuner = make_tuner(tmp_path, database, arguments(min_digits=60, max_digits=61))
+    costs = [
+        *make_runs(Step("siqs"), [60, 61] * 20, noise=0.001),
+        *ecm_startup_runs([60, 61, 60]),
+        *ecm_batch_runs(min(ECM_CURVES), [60, 61, 60]),
+    ]
+    tuner.fits = fit_costs(costs)
+    tuner.sizes = {step: [run.digits for run in costs if run.step == step] for step in tuner.fits}
+    rows = {row[0]: row[1:] for row in cost_table(tuner, [60, 61])}
+    levels = [ecm_level_estimate(tuner.fits, min(ECM_CURVES), d) for d in (60, 61)]
+
+    assert rows["ECM start-up"][0] == "3"
+    assert rows[f"ECM t{min(ECM_CURVES)}"] == ["3", *(format_cost(x) for x in levels if x is not None)]
 
 
 def test_report_sizes_are_the_ends_and_the_tens_between() -> None:
@@ -643,10 +755,15 @@ def test_each_method_is_run_with_one_cpu(
 ) -> None:
     """Test that each method is run through its own run function, as a job holding one CPU."""
     calls: list[tuple[str, int]] = []
+    ecm_calls: list[tuple[object, ...]] = []
 
     def record(name: str) -> Callable[..., object]:
-        def run(*_args: object) -> object:
+        def run(*args: object) -> object:
             calls.append((name, job_cpus()))
+
+            if name == "ecm":
+                ecm_calls.append(args[1:3])
+
             return (MethodRun([1], 0.0, 1), EcmWork(b1=11000, curves=8)) if name == "ecm" else MethodRun([1], 0.0, 1)
 
         return run
@@ -661,13 +778,16 @@ def test_each_method_is_run_with_one_cpu(
 
     for sample in (
         Sample(Step("tf"), 30),
+        Sample(ECM_STARTUP, 30),
         Sample(ecm_step(15), 30, 15),
+        Sample(ecm_step(19), 30, 19),
         Sample(Step("nfs_cado"), 60),
         Sample(Step("siqs"), 30),
     ):
         tuner._run(sample, 15)
 
-    assert calls == [("tf", 1), ("ecm", 1), ("nfs_cado", 1), ("yafu_method", 1)]
+    assert calls == [("tf", 1), ("ecm", 1), ("ecm", 1), ("ecm", 1), ("nfs_cado", 1), ("yafu_method", 1)]
+    assert ecm_calls == [(1, ECM_STARTUP_B1), (ECM_CURVES[15][0], ECM_CURVES[15][1]), (ECM_BATCH_CURVES, 23500)]
 
 
 def test_tuning_stops_if_the_refitting_process_cant_be_used(tmp_path: Path, database: StateDatabase) -> None:

@@ -75,9 +75,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   function of size, and keeps choosing the most informative run until every
   cost that decides how numbers are factored is known to within 10%, or a
   precision given with `--precision`: the pretests across the range, the final
-  methods wherever each may be the cheapest, and each ECM level up to the
-  first costing more than finishing the composite outright. It can run
-  alongside `factortool` on other CPUs.
+  methods wherever each may be the cheapest, and then each ECM level up to the
+  first costing more than finishing the composite outright. ECM runs in
+  batches of a few curves, with YAFU's start-up measured apart, so that few
+  runs find the factor. It can run alongside `factortool` on other CPUs.
 - A `benchmark-threads` utility, which finds how best to divide a number of
   CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
   division on the same generated balanced semiprimes and comparing its

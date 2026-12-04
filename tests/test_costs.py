@@ -14,13 +14,20 @@ if TYPE_CHECKING:
 
 import pytest
 
+from factortool.constants import ECM_CURVES
 from factortool.costs import (
     COST_FEATURES,
+    ECM_BATCH_CURVES,
+    ECM_STARTUP,
+    ECM_STARTUP_B1,
     CostEstimate,
     CostFit,
     CostRun,
+    EcmParts,
     Step,
     Versions,
+    ecm_estimate,
+    ecm_run_curves,
     fit_costs,
     latest_cado_nfs_version,
     load_tuning_runs,
@@ -228,7 +235,8 @@ def test_only_finished_tuning_runs_on_this_machine_and_these_tools_are_costed(da
     """Test that the costs come from tuning runs alone, made on the same CPU with the same tools, that finished.
 
     A run's cost is its wall time times the CPUs its job held, or its threads where those weren't recorded. ECM's
-    runs count only if they found no factor, as one that stopped early still paid YAFU's start-up.
+    runs count only if they found no factor, as one that stopped early ran its curves only in part, and those at
+    ECM_STARTUP_B1 measure YAFU's start-up.
     """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs="abc")
     current = add_session(database, "CPU", "3.1.9", None)
@@ -245,6 +253,7 @@ def test_only_finished_tuning_runs_on_this_machine_and_these_tools_are_costed(da
     add_run(database, current, "siqs", None)
     add_run(database, current, "ecm", 8.0, b1=11000, curves=16)
     add_run(database, current, "ecm", 2.0, outcome="split", b1=11000, curves=2)
+    add_run(database, current, "ecm", 0.25, b1=ECM_STARTUP_B1, curves=8)
     add_run(database, current, "nfs_cado", 5.0)
     add_run(database, earlier_cado, "nfs_cado", 6.0)
     add_run(database, earlier_cado, "tf", 0.5)
@@ -254,16 +263,17 @@ def test_only_finished_tuning_runs_on_this_machine_and_these_tools_are_costed(da
     add_run(database, unknown, "siqs", 9.0)
     add_run(database, unknown, "nfs_cado", 9.0)
 
-    costs = [(run.step, run.cost) for run in load_tuning_runs(database, versions)]
+    costs = [(run.step, run.cost, run.units) for run in load_tuning_runs(database, versions)]
 
     assert costs == [
-        (SIQS, 2.0),
-        (SIQS, 3.0),
-        (SIQS, 1.25),
-        (Step("ecm", 11000), 0.5),
-        (CADO, 6.0),
-        (Step("tf"), 0.5),
-        (Step("tf"), 0.25),
+        (SIQS, 2.0, 1),
+        (SIQS, 3.0, 1),
+        (SIQS, 1.25, 1),
+        (Step("ecm", 11000), 8.0, 16),
+        (ECM_STARTUP, 0.25, 8),
+        (CADO, 6.0, 1),
+        (Step("tf"), 0.5, 1),
+        (Step("tf"), 0.25, 1),
     ]
 
 
@@ -327,3 +337,83 @@ def test_the_estimate_is_of_the_mean_cost_rather_than_the_median() -> None:
 
     assert fit is not None
     assert fit.estimate(60).cost == pytest.approx(siqs_cost(60) * math.exp(0.5**2 / 2), rel=0.05)
+
+
+def ecm_runs(startup: float, curve: float, at_once: int, sizes: list[int], b1: int = 11100) -> list[CostRun]:
+    """Make runs of ECM's start-up, and of a batch of a B1's curves, as YAFU runs them some number at once.
+
+    Each costs exactly its true cost.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    level_curves = next(curves for curves, level_b1 in ECM_CURVES.values() if level_b1 == b1)
+    batch = ecm_run_curves(min(level_curves, ECM_BATCH_CURVES), at_once)
+
+    return [
+        *(CostRun(ECM_STARTUP, d, log_n(d), None, startup, at_once) for d in sizes),
+        *(CostRun(Step("ecm", b1), d, log_n(d), None, startup + batch * curve, batch) for d in sizes),
+    ]
+
+
+def test_a_b1_of_ecm_is_fitted_by_the_cost_of_a_batch_once_the_start_up_has_runs() -> None:
+    """Test that a B1 is fitted by its runs' whole cost, once a run of the start-up shows how YAFU runs curves."""
+    sizes = [60, 65, 70] * 2
+    runs = ecm_runs(0.02, 0.01, 8, sizes)
+
+    assert fit_costs(runs)[Step("ecm", 11100)].estimate(65).cost == pytest.approx(0.02 + 8 * 0.01)
+    assert Step("ecm", 11100) not in fit_costs(runs[len(sizes) :])
+
+
+def test_runs_of_a_batch_the_schedule_no_longer_gives_are_left_out() -> None:
+    """Test that a run of a B1 with other curves than its batch now runs, as under an earlier schedule, isn't fitted."""
+    runs = ecm_runs(0.02, 0.01, 8, [60, 65, 70] * 2)
+    earlier = CostRun(Step("ecm", 11100), 65, log_n(65), None, 0.5, 16)
+
+    assert fit_costs([*runs, earlier])[Step("ecm", 11100)].dof == fit_costs(runs)[Step("ecm", 11100)].dof
+
+
+@pytest.mark.parametrize(("at_once", "curves", "expected"), [(8, 10, 0.02 + 16 * 0.01), (1, 10, 0.02 + 10 * 0.01)])
+def test_a_level_costs_its_batches_paying_the_start_up_once(at_once: int, curves: int, expected: float) -> None:
+    """Test that curves run as batches, rounded up to those YAFU runs at once, less the start-up paid by all but one."""
+    fits = fit_costs(ecm_runs(0.02, 0.01, at_once, [60, 65, 70] * 2, b1=23500))
+    estimate = ecm_estimate(fits, 23500, curves, 65)
+
+    assert ECM_CURVES[19] == (curves, 23500)
+    assert estimate is not None
+    assert estimate.cost == pytest.approx(expected)
+    assert ecm_estimate(fits, 30200, curves, 65) is None
+
+
+def test_a_level_of_no_more_curves_than_a_batch_costs_a_run_of_it() -> None:
+    """Test that a level of no more curves than a batch, which runs in full, costs what its runs do."""
+    curves, b1 = ECM_CURVES[2]
+    fits = fit_costs(ecm_runs(0.02, 0.001, 8, [60, 65, 70] * 2, b1=b1))
+    estimate = ecm_estimate(fits, b1, curves, 65)
+
+    assert curves <= ECM_BATCH_CURVES
+    assert estimate is not None
+    assert estimate.cost == pytest.approx(0.02 + 8 * 0.001)
+
+
+def test_a_levels_interval_comes_from_its_batches_and_the_start_up() -> None:
+    """Test that each part's error adds in quadrature, weighted by the times it is paid, the start-up's negatively."""
+    batch = CostEstimate(math.log(1.0), 0.1, 20)
+    parts = EcmParts(batch, CostEstimate(math.log(0.5), 0.2, 5, extrapolated=True), 3)
+    total = parts.total()
+
+    assert total.cost == pytest.approx(3 * 1.0 - 2 * 0.5)
+    assert total.half_width == pytest.approx(math.hypot(3 * 1.0 * 0.1, 2 * 0.5 * 0.2) / 2)
+    assert total.dof == 5
+    assert total.extrapolated
+    assert not parts.startup_dominates
+    assert EcmParts(batch, CostEstimate(math.log(0.5), 0.4, 5), 3).startup_dominates
+
+
+def test_a_level_costs_no_less_than_a_batch_where_the_start_up_is_estimated_dearer() -> None:
+    """Test that where the start-up's estimate is a batch's or more, its curves are taken to cost nothing more."""
+    batch = CostEstimate(math.log(1.0), 0.1, 20)
+
+    assert EcmParts(batch, CostEstimate(math.log(1.5), 0.1, 20), 3).total() == batch
+    assert EcmParts(batch, CostEstimate(math.log(0.5), 0.1, 20), 1).total() == batch
+    assert math.isinf(EcmParts(CostEstimate(math.inf, 0.1, 5), batch, 3).total().cost)

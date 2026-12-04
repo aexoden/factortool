@@ -188,7 +188,8 @@ def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-argument
         if stats.claim_sample(method, digits, JOB_THREADS):
             raise FinalMethodNeeded(method)
 
-    (factors, execution_time, threads), work = run_ecm(n, level, yafu, runs)
+    curves, b1 = ECM_CURVES[level]
+    (factors, execution_time, threads), work = run_ecm(n, curves, b1, yafu, runs)
     stats.update_ecm(digits, level, threads, execution_time, success=len(factors) > 1)
 
     if len(factors) > 1:
@@ -210,8 +211,8 @@ class MethodRun(NamedTuple):
     threads: int
 
 
-def run_ecm(n: int, level: int, yafu: YafuPaths, runs: RunLog | None) -> tuple[MethodRun, EcmWork]:
-    """Run a level's curves of ECM on a number via YAFU, with as many threads as the current job's CPUs.
+def run_ecm(n: int, curves: int, b1: int, yafu: YafuPaths, runs: RunLog | None) -> tuple[MethodRun, EcmWork]:
+    """Run curves of ECM with a B1 on a number via YAFU, with as many threads as the current job's CPUs.
 
     The run is recorded in the run log, if any, but not in the statistics.
 
@@ -223,7 +224,6 @@ def run_ecm(n: int, level: int, yafu: YafuPaths, runs: RunLog | None) -> tuple[M
         ToolFailure: If YAFU fails.
         YafuError: If ECM has now failed too many times in a row.
     """
-    curves, b1 = ECM_CURVES[level]
     threads = job_cpus()
     expression, options = ecm_command(n, curves=curves, b1=b1, threads=threads)
 

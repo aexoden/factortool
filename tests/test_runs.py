@@ -526,7 +526,7 @@ def test_each_run_function_records_its_run_without_statistics(
 
     tf = number_module.run_tf(2 * 1000003, run_log)
     rho = number_module.run_yafu_method(C90, "rho", config.yafu_paths, run_log)
-    ecm, work = number_module.run_ecm(C90, 16, config.yafu_paths, run_log)
+    ecm, work = number_module.run_ecm(C90, *ECM_CURVES[16], config.yafu_paths, run_log)
     cado = number_module.run_nfs_cado(C90, tmp_path / "cado-nfs.py", tmp_path, run_log)
 
     assert tf.factors == [2, 1000003]

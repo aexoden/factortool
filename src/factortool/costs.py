@@ -16,8 +16,10 @@ import numpy.typing as npt
 
 from scipy import stats as scipy_stats
 
+from factortool.constants import ECM_CURVES
+
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from factortool.database import StateDatabase
 
@@ -62,13 +64,35 @@ COST_FEATURES: dict[str, Callable[[float], float]] = {
     "rho": _polynomial,
     "pm1": _polynomial,
     "ecm": _polynomial,
+    "ecm_startup": _polynomial,
     "siqs": _quadratic_sieve,
     "nfs_yafu": _number_field_sieve,
     "nfs_cado": _number_field_sieve,
 }
 
 # The methods YAFU runs, whose runs are only comparable with others made with the same YAFU.
-YAFU_METHODS = frozenset({"rho", "pm1", "ecm", "siqs", "nfs_yafu"})
+YAFU_METHODS = frozenset({"rho", "pm1", "ecm", "ecm_startup", "siqs", "nfs_yafu"})
+
+# The B1 of the runs of ECM that measure YAFU's start-up, the lowest it runs ECM with, so that the curves cost next to
+# nothing. Each asks for one curve, and runs as many as YAFU runs at once.
+ECM_STARTUP_B1 = 50
+
+# The most curves a tuning run of ECM asks for, fewer than most levels run, so that a run seldom finds the composite's
+# factor and stops early, which leaves it out of the costs. AVX-ECM runs no fewer.
+ECM_BATCH_CURVES = 8
+
+_ECM_LEVEL_CURVES: dict[int, int] = {b1: curves for curves, b1 in ECM_CURVES.values()}
+
+
+def ecm_run_curves(curves: int, at_once: int) -> int:
+    """Give the curves YAFU runs when asked for some, rounding up to a multiple of those it runs at once.
+
+    AVX-ECM runs its curves in batches, as many at once as its vectors hold, and GMP-ECM one at a time.
+
+    Returns:
+        int: The curves.
+    """
+    return -(-curves // at_once) * at_once
 
 
 @dataclass(frozen=True)
@@ -79,9 +103,13 @@ class Step:
     b1: int | None = None
 
 
+# The step whose cost is YAFU's start-up for ECM, which each run of ECM pays once, however many curves it runs.
+ECM_STARTUP = Step("ecm_startup")
+
+
 @dataclass(frozen=True)
 class CostRun:
-    """A tuning run's cost in seconds of a CPU, its wall time times the CPUs its job held, or for ECM, a curve's."""
+    """A tuning run's cost in seconds of a CPU, its wall time times the CPUs its job held."""
 
     step: Step
     digits: int
@@ -89,7 +117,7 @@ class CostRun:
     parameter_set: str | None
     cost: float
 
-    # The units the cost is of that the run ran: for ECM, the curves it ran, and otherwise one.
+    # The units the run ran: for ECM and its start-up, the curves it ran, and otherwise one.
     units: int = 1
 
 
@@ -127,9 +155,8 @@ def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRu
 
     A run's cost is the CPUs its job held for its wall time, as no other work can use them meanwhile, so time a tool
     spends idle, such as CADO-NFS's polling, counts. Failed and abandoned runs are left out, as their time says nothing
-    of the method's cost. A run of ECM's cost is per curve, as AVX-ECM may run more curves than it was asked for, and
-    only runs that found no factor count, as a run that stops early on finding one still pays YAFU's start-up, which
-    inflates its cost per curve.
+    of the method's cost. Runs of ECM count only if they found no factor, as one that stops early runs its curves only
+    in part, and those measuring YAFU's start-up, at ECM_STARTUP_B1, are of ECM_STARTUP.
 
     Returns:
         list[CostRun]: The costs.
@@ -168,7 +195,8 @@ def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRu
             if b1 is None or not curves:
                 continue
 
-            costs.append(CostRun(Step("ecm", b1), digits, math.log(int(n)), parameter_set, cost / curves, curves))
+            step = ECM_STARTUP if b1 == ECM_STARTUP_B1 else Step("ecm", b1)
+            costs.append(CostRun(step, digits, math.log(int(n)), parameter_set, cost, curves))
         else:
             costs.append(CostRun(Step(method), digits, math.log(int(n)), parameter_set, cost))
 
@@ -307,8 +335,8 @@ class CostFit:
     # The digit counts the runs were made at, each with the set it used, in order of size.
     observed: tuple[SetRange, ...]
 
-    # The units of cost a run of the step runs in full: for ECM, the most curves a run ran, as AVX-ECM rounds the
-    # curves up, and otherwise one.
+    # The most units a run of the step ran: for ECM's start-up, whose runs each ask for one curve, the curves YAFU runs
+    # at once, as AVX-ECM runs them in batches.
     units: int
 
     @classmethod
@@ -440,9 +468,16 @@ class CostFit:
 def fit_costs(runs: Sequence[CostRun]) -> dict[Step, CostFit]:
     """Fit the cost of every step with enough runs.
 
+    A B1 of ECM is fitted by the cost of its tuning runs, each a batch of the curves of its level with YAFU's start-up.
+    Only the runs of the batch that the current schedule gives the B1 are fitted, as YAFU runs it, so that runs made
+    under an earlier schedule don't mix with them. Those are known only once a run of the start-up shows how many curves
+    YAFU runs at once.
+
     Returns:
         dict[Step, CostFit]: The fits, by step.
     """
+    at_once = max((run.units for run in runs if run.step == ECM_STARTUP), default=None)
+    runs = [run for run in runs if _is_current_batch(run, at_once)]
     fits: dict[Step, CostFit] = {}
 
     for step in dict.fromkeys(run.step for run in runs):
@@ -450,3 +485,99 @@ def fit_costs(runs: Sequence[CostRun]) -> dict[Step, CostFit]:
             fits[step] = fit
 
     return fits
+
+
+def _is_current_batch(run: CostRun, at_once: int | None) -> bool:
+    """Whether a run is of a step other than a B1 of ECM, or of the batch the current schedule gives its B1.
+
+    Returns:
+        bool: True if it is.
+    """
+    if run.step.method != "ecm" or run.step.b1 is None:
+        return True
+
+    if at_once is None or (curves := _ECM_LEVEL_CURVES.get(run.step.b1)) is None:
+        return False
+
+    return run.units == ecm_run_curves(min(curves, ECM_BATCH_CURVES), at_once)
+
+
+@dataclass(frozen=True)
+class EcmParts:
+    """The estimates the cost of running curves of ECM is made from: a batch of them, and YAFU's start-up.
+
+    The curves run as some number of batches, each costing the batch's curves and the start-up, but pay the start-up
+    once, so they cost that many batches less one start-up fewer.
+    """
+
+    batch: CostEstimate
+    startup: CostEstimate
+    batches: float
+
+    def total(self) -> CostEstimate:
+        """Estimate the cost of the curves, with the interval from both parts', taking their errors as independent.
+
+        Where the start-up is estimated to cost as much as a batch, as can happen where its curves cost next to
+        nothing, or the batch's estimate is too large to represent, the curves are taken to cost a batch.
+
+        Returns:
+            CostEstimate: The estimate.
+        """
+        batch, startup, batches = self.batch, self.startup, self.batches
+        cost = batches * batch.cost - (batches - 1) * startup.cost
+
+        if batches == 1 or not cost > batch.cost:
+            return batch
+
+        return CostEstimate(
+            math.log(cost),
+            math.hypot(*self._errors()) / cost,
+            min(batch.dof, startup.dof),
+            batch.extrapolated or startup.extrapolated,
+        )
+
+    @property
+    def startup_dominates(self) -> bool:
+        """Whether the start-up's error adds more to the interval of the total than the batch's."""
+        batch_error, startup_error = self._errors()
+
+        return startup_error > batch_error
+
+    def _errors(self) -> tuple[float, float]:
+        """Give each part's error in the total, in seconds of a CPU: the batch's, then the start-up's.
+
+        Returns:
+            tuple[float, float]: The errors.
+        """
+        batch, startup, batches = self.batch, self.startup, self.batches
+
+        return batches * batch.cost * batch.half_width, (batches - 1) * startup.cost * startup.half_width
+
+
+def ecm_parts(fits: Mapping[Step, CostFit], b1: int, curves: int, digits: int) -> EcmParts | None:
+    """Give the parts of the estimate of running curves of ECM with a B1 in full: a tuning run, and the start-up.
+
+    A tuning run is a batch of up to ECM_BATCH_CURVES of the curves, and YAFU runs as many at once as a run of the
+    start-up does, given one, as AVX-ECM runs them in batches, so the curves run as the batch that many times over.
+
+    Returns:
+        EcmParts | None: The parts, or None if the start-up or the B1 isn't fitted.
+    """
+    if (batch := fits.get(Step("ecm", b1))) is None or (startup := fits.get(ECM_STARTUP)) is None:
+        return None
+
+    at_once = startup.units
+    batches = ecm_run_curves(curves, at_once) / ecm_run_curves(min(curves, ECM_BATCH_CURVES), at_once)
+
+    return EcmParts(batch.estimate(digits), startup.estimate(digits), batches)
+
+
+def ecm_estimate(fits: Mapping[Step, CostFit], b1: int, curves: int, digits: int) -> CostEstimate | None:
+    """Estimate the cost of running curves of ECM with a B1 in full, YAFU's start-up included.
+
+    Returns:
+        CostEstimate | None: The estimate, or None if the start-up or the B1 isn't fitted.
+    """
+    parts = ecm_parts(fits, b1, curves, digits)
+
+    return None if parts is None else parts.total()
