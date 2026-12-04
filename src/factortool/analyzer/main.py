@@ -12,32 +12,37 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
 import click
 
 from loguru import logger
 
-from factortool.arguments import CONTEXT_SETTINGS, ConfigArguments, config_options, parse_command
+from factortool.arguments import CONTEXT_SETTINGS, config_options, parse_command
 from factortool.config import Config, load_config
 from factortool.constants import (
     ECM_MIN_LEVEL,
     FINAL_METHOD_NAMES,
+    JOB_THREADS,
     NFS_CADO_MIN_DIGITS,
     NFS_YAFU_MIN_DIGITS,
 )
 from factortool.exit_status import ExitStatus
 from factortool.stats import ECMCutoffs, FactoringStats, InvalidStatsError
-from factortool.util import setup_logger
+from factortool.util import LogLevel, setup_logger
 
 # Like grep finding no match, there being no data to analyze is reported apart from an error.
 NO_DATA_EXIT_STATUS = 1
 
 
 @dataclass(frozen=True, kw_only=True)
-class Arguments(ConfigArguments):
+class Arguments:
     """Arguments of the analyzer."""
 
+    config_path: Path
+    log_level: LogLevel | None
     digits: int
+    threads: int
 
 
 COMMAND = click.Command(
@@ -46,7 +51,13 @@ COMMAND = click.Command(
     context_settings=CONTEXT_SETTINGS,
     params=[
         click.Option(["--digits"], type=click.IntRange(min=1), required=True, help="Digits to analyze"),
-        *config_options("Analyze statistics gathered with this many threads (overrides max_threads in config)"),
+        click.Option(
+            ["--threads"],
+            type=click.IntRange(min=1),
+            default=JOB_THREADS,
+            help="Analyze statistics gathered with this many threads, which factortool decides from by default",
+        ),
+        *config_options(None),
     ],
 )
 
@@ -161,15 +172,17 @@ def _print_probability_stats(stats: FactoringStats, digits: int) -> None:
             )
 
 
-def _print_final_methods(stats: FactoringStats, digits: int, config: Config, final_methods: Sequence[str]) -> None:
+def _print_final_methods(
+    stats: FactoringStats, digits: int, threads: int, config: Config, final_methods: Sequence[str]
+) -> None:
     """Print each final factoring method's statistics and whether it is used."""
-    selected_method = stats.get_final_method(digits, config.max_threads, final_methods)
+    selected_method = stats.get_final_method(digits, threads, final_methods)
 
     print("Final factoring methods:")
     print(f"  {'Method':<8}  {'Runs':>8}  {'Avg time':>9}  Status")
 
     for method, method_name in FINAL_METHOD_NAMES.items():
-        final_count, final_time = stats.get_final_stats(method, digits, config.max_threads)
+        final_count, final_time = stats.get_final_stats(method, digits, threads)
         final_time_str = f"{final_time:8.3f}s" if final_time is not None else f"{'N/A':>9}"
 
         if method == selected_method:
@@ -207,7 +220,7 @@ def main() -> None:
 
     setup_logger(args.log_level)
 
-    config = load_config(args.config_path, log_level=args.log_level, max_threads=args.max_threads)
+    config = load_config(args.config_path, log_level=args.log_level)
 
     setup_logger(config.log_level)
 
@@ -222,10 +235,10 @@ def main() -> None:
     print()
 
     final_methods = config.final_methods.for_digits(args.digits)
-    yafu_count, yafu_time = stats.get_yafu_stats(args.digits, config.max_threads)
+    yafu_count, yafu_time = stats.get_yafu_stats(args.digits, args.threads)
 
     if yafu_count == 0 and all(
-        stats.get_final_stats(method, args.digits, config.max_threads)[0] == 0 for method in FINAL_METHOD_NAMES
+        stats.get_final_stats(method, args.digits, args.threads)[0] == 0 for method in FINAL_METHOD_NAMES
     ):
         logger.error("No YAFU, SIQS or NFS data present for this digit count.")
         sys.exit(NO_DATA_EXIT_STATUS)
@@ -233,7 +246,7 @@ def main() -> None:
     print(f"ECM Crossover Analysis for {args.digits} digits:")
     print()
 
-    _print_final_methods(stats, args.digits, config, final_methods)
+    _print_final_methods(stats, args.digits, args.threads, config, final_methods)
 
     print()
 
@@ -241,9 +254,9 @@ def main() -> None:
         print(f"Average time for YAFU (direct) is {yafu_time:0.3f}s")
         print()
 
-    cutoffs = stats.get_ecm_cutoffs(args.digits, config.max_threads, final_methods)
+    cutoffs = stats.get_ecm_cutoffs(args.digits, args.threads, final_methods)
 
-    _print_ecm_table(stats, args.digits, config.max_threads, final_methods, cutoffs)
+    _print_ecm_table(stats, args.digits, args.threads, final_methods, cutoffs)
 
     print()
 

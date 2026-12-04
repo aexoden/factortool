@@ -424,3 +424,51 @@ def test_average_times_need_final_method_data(tmp_path: Path) -> None:
     assert stats.get_ecm_average_time(DIGITS, ECM_LEVEL, 1, ["siqs"]) == (0, None)
     assert stats.get_average_time(DIGITS, 0, 1, ["siqs"]) == (0, None)
     assert stats.get_average_time(DIGITS, ECM_LEVEL, 1, ["siqs"]) == (0, None)
+
+
+def test_a_sample_is_claimed_once_until_released(tmp_path: Path) -> None:
+    """Test that only one job at a time collects a final method's first sample, and another may once it has run."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+
+    assert stats.claim_sample("siqs", DIGITS, 1)
+    assert not stats.claim_sample("siqs", DIGITS, 1)
+    assert stats.claim_sample("siqs", DIGITS + 1, 1)
+    assert stats.claim_sample("nfs_cado", DIGITS, 1)
+
+    stats.release_sample("siqs", DIGITS, 1)
+
+    assert stats.claim_sample("siqs", DIGITS, 1)
+
+
+def test_a_method_with_data_needs_no_sample(tmp_path: Path) -> None:
+    """Test that a final method with data at a size can't have a sample claimed for it."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_final("siqs", DIGITS, 1, 10.0)
+
+    assert not stats.claim_sample("siqs", DIGITS, 1)
+    assert stats.claim_sample("siqs", DIGITS, 2)
+
+
+def test_choosing_a_method_without_data_claims_its_sample(tmp_path: Path) -> None:
+    """Test that a method without data is chosen first and claimed, and isn't chosen again while its sample runs."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_final("siqs", DIGITS, 1, 10.0)
+    stats.update_final("nfs_yafu", DIGITS, 1, 5.0)
+    methods = ["siqs", "nfs_cado", "nfs_yafu"]
+
+    assert stats.choose_final_method(DIGITS, 1, methods) == ("nfs_cado", True)
+    assert stats.choose_final_method(DIGITS, 1, methods) == ("nfs_yafu", False)
+
+    stats.release_sample("nfs_cado", DIGITS, 1)
+
+    assert stats.choose_final_method(DIGITS, 1, methods) == ("nfs_cado", True)
+
+
+def test_a_method_is_still_chosen_while_every_sample_is_underway(tmp_path: Path) -> None:
+    """Test that a composite is still given a method when no method has data and each one's sample is running."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    methods = ["siqs", "nfs_cado"]
+
+    assert stats.choose_final_method(DIGITS, 1, methods) == ("siqs", True)
+    assert stats.choose_final_method(DIGITS, 1, methods) == ("nfs_cado", True)
+    assert stats.choose_final_method(DIGITS, 1, methods) == ("siqs", False)

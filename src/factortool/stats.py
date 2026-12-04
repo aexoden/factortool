@@ -153,6 +153,9 @@ class FactoringStats:
     _read_only: bool
     _lock: threading.Lock
 
+    # The final methods, digit counts and thread counts whose first sample is being collected.
+    _samples: set[tuple[str, int, int]]
+
     def __init__(self, path: Path, *, min_write_interval: float = 5.0, read_only: bool = False) -> None:
         """Initialize the factoring statistics manager."""
         self._path = path
@@ -160,6 +163,7 @@ class FactoringStats:
         self._last_write_time = 0
         self._read_only = read_only
         self._lock = threading.Lock()
+        self._samples = set()
 
         self._load_data()
 
@@ -283,6 +287,17 @@ class FactoringStats:
 
             self._save_data()
 
+    def _final_run_count(self, method: str, digits: int, threads: int) -> int:
+        """Count the runs of a final method, with the lock held.
+
+        Returns:
+            int: The number of runs recorded.
+        """
+        digit_data = self._final_data(method).get(digits)
+        run_data = digit_data.thread_data.get(threads) if digit_data is not None else None
+
+        return 0 if run_data is None else run_data.run_count
+
     def get_final_stats(self, method: str, digits: int, threads: int) -> tuple[int, float | None]:
         """Get final factorization statistics for the method with the given statistics key.
 
@@ -322,6 +337,51 @@ class FactoringStats:
             times[method] = final_time
 
         return min(times, key=lambda method: times[method])
+
+    def claim_sample(self, method: str, digits: int, threads: int) -> bool:
+        """Claim the collection of a final method's first sample, if it has no data and no other sample is underway.
+
+        A claim is released with release_sample once the method has run.
+
+        Returns:
+            bool: True if the sample was claimed, False if the method has data or its sample is already underway.
+        """
+        with self._lock:
+            key = (method, digits, threads)
+
+            if key in self._samples or self._final_run_count(method, digits, threads) > 0:
+                return False
+
+            self._samples.add(key)
+
+            return True
+
+    def release_sample(self, method: str, digits: int, threads: int) -> None:
+        """Release the claim on a final method's first sample, once it has run whether or not it succeeded."""
+        with self._lock:
+            self._samples.discard((method, digits, threads))
+
+    def choose_final_method(self, digits: int, threads: int, methods: Sequence[str]) -> tuple[str, bool]:
+        """Choose the final factoring method to run on a composite with the given digit count.
+
+        A method with no data is chosen first, claiming its sample as claim_sample does, unless its sample is already
+        underway. Otherwise, the fastest method with data is chosen, or failing that, the first method.
+
+        Returns:
+            tuple[str, bool]: The statistics key of the chosen method, and whether its sample was claimed, to be
+                released with release_sample once it has run.
+        """
+        for method in methods:
+            if self.claim_sample(method, digits, threads):
+                return method, True
+
+        times = {
+            method: final_time
+            for method in methods
+            if (final_time := self.get_final_stats(method, digits, threads)[1]) is not None
+        }
+
+        return min(times, key=lambda method: times[method], default=methods[0]), False
 
     def get_final_time(self, digits: int, threads: int, methods: Sequence[str]) -> float | None:
         """Get the average time of the fastest final factoring method with data.

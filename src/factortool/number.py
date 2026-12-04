@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import time
@@ -23,10 +24,12 @@ from factortool.constants import (
     ECM_CURVES,
     ECM_MIN_LEVEL,
     FINAL_METHOD_NAMES,
+    JOB_THREADS,
     MIN_FACTORABLE,
     NFS_CADO_MIN_DIGITS,
     NFS_YAFU_MIN_DIGITS,
 )
+from factortool.jobs import job_cpus, single_threaded
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import logged_run
 from factortool.tools import ToolFailure, parse_yafu_ecm_b2, parse_yafu_ecm_curves, run_cado_nfs, run_yafu
@@ -110,7 +113,10 @@ class ResultSink(Protocol):
 
 
 class FinalMethodNeeded(Exception):
-    """Exception indicating that a final factoring method (SIQS or NFS) is needed for statistics."""
+    """Exception indicating that a final factoring method (SIQS or NFS) is needed for statistics.
+
+    The method's sample has been claimed, and is to be released once it has run.
+    """
 
     def __init__(self, method: str) -> None:
         """Initialize the exception with the statistics key of the needed method."""
@@ -139,41 +145,35 @@ class EcmRun(NamedTuple):
 
 @cache
 def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
-    n: int,
-    level: int,
-    final_methods: FinalMethods,
-    max_threads: int,
-    yafu: YafuPaths,
-    stats: FactoringStats,
-    runs: RunLog | None = None,
+    n: int, level: int, final_methods: FinalMethods, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None
 ) -> EcmRun:
-    """Factor a number using ECM via YAFU.
+    """Factor a number using ECM via YAFU, with as many threads as the current job's CPUs.
 
     Returns:
         EcmRun: The factors found and the curves run.
 
     Raises:
-        FinalMethodNeeded: If a final factoring method (SIQS or NFS) is needed for statistics.
+        FinalMethodNeeded: If a final factoring method (SIQS or NFS) is needed for statistics, claiming its sample.
     """
-    # If any eligible final method has no statistics data, signal doing an immediate run of it.
+    # If any eligible final method has no statistics data, and no other job is collecting it, signal doing an immediate
+    # run of it.
     digits = len(str(n))
 
     for method in final_methods.for_digits(digits):
-        run_count, _ = stats.get_final_stats(method, digits, max_threads)
-
-        if run_count == 0:
+        if stats.claim_sample(method, digits, JOB_THREADS):
             raise FinalMethodNeeded(method)
 
     # Determine the number of curves and B1.
     curves, b1 = ECM_CURVES[level]
+    threads = job_cpus()
 
     # Perform the ECM using YAFU.
-    expression, options = ecm_command(n, curves=curves, b1=b1, threads=max_threads)
+    expression, options = ecm_command(n, curves=curves, b1=b1, threads=threads)
 
-    with logged_run(runs, "ecm", n, max_threads) as run:
+    with logged_run(runs, "ecm", n, threads) as run:
         # A run that fails or is abandoned is recorded with the curves it was asked for.
         run.ecm_work = EcmWork(b1=b1, curves=curves)
-        factors, execution_time, output = run_yafu("ECM", n, expression, max_threads, yafu, *options)
+        factors, execution_time, output = run_yafu("ECM", n, expression, threads, yafu, *options)
 
         # AVX-ECM runs more curves than it is asked for, and YAFU stops early once it finds a factor. Only AVX-ECM,
         # which YAFU runs stage 1 with when it can, reports B2. Its stage 2 may be its own or GMP-ECM's.
@@ -182,7 +182,7 @@ def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-argument
         work = EcmWork(b1=b1, curves=parse_yafu_ecm_curves(output) or curves, b2=b2, stage1_engine=stage1_engine)
         run.finish(factors, execution_time, work)
 
-    stats.update_ecm(digits, level, max_threads, execution_time, success=len(factors) > 1)
+    stats.update_ecm(digits, level, threads, execution_time, success=len(factors) > 1)
 
     if len(factors) > 1:
         log_factor_result(["ECM"], n, factors)
@@ -236,10 +236,10 @@ def check_yafu_nfs_output(output: str) -> str | None:
 
 
 @cache
-def factor_yafu(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
-    n: int, method: str, max_threads: int, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None
-) -> list[int]:
-    """Factor a number using YAFU with a specified method.
+def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None) -> list[int]:
+    """Factor a number using YAFU with a specified method, with as many threads as the current job's CPUs.
+
+    Rho and P-1 are single-threaded, so they always run with one.
 
     Returns:
         list[int]: List of factors found.
@@ -256,7 +256,7 @@ def factor_yafu(  # ruff: ignore[too-many-arguments, too-many-positional-argumen
         msg = f"YAFU NFS needs at least {NFS_YAFU_MIN_DIGITS} digits, but {n} has {digits}"
         raise ValueError(msg)
 
-    threads = 1 if method in SINGLE_THREADED_YAFU_METHODS else max_threads
+    threads = 1 if method in SINGLE_THREADED_YAFU_METHODS else job_cpus()
     options = yafu_options(method, threads)
 
     # The final methods are expected to find a factor, so failure is considered an error. A run of NFS that fell back to
@@ -288,36 +288,31 @@ def factor_yafu(  # ruff: ignore[too-many-arguments, too-many-positional-argumen
 
 
 @cache
-def factor_yafu_direct(
-    n: int, max_threads: int, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None
-) -> list[int]:
-    """Factor a number using YAFU's automatic method selection.
+def factor_yafu_direct(n: int, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None) -> list[int]:
+    """Factor a number using YAFU's automatic method selection, with as many threads as the current job's CPUs.
 
     Returns:
         list[int]: List of factors found.
     """
-    with logged_run(runs, "yafu", n, max_threads) as run:
+    threads = job_cpus()
+
+    with logged_run(runs, "yafu", n, threads) as run:
         factors, execution_time, _ = run_yafu(
-            "YAFU", n, f"factor({n})", max_threads, yafu, "-threads", str(max_threads), must_split=True
+            "YAFU", n, f"factor({n})", threads, yafu, "-threads", str(threads), must_split=True
         )
         run.finish(factors, execution_time)
 
-    stats.update_probability(len(str(n)), "yafu", max_threads, execution_time, success=True)
+    stats.update_probability(len(str(n)), "yafu", threads, execution_time, success=True)
     log_factor_result(["YAFU"], n, factors)
 
     return factors
 
 
 @cache
-def factor_nfs_cado(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
-    n: int,
-    max_threads: int,
-    cado_nfs_path: Path,
-    work_path: Path,
-    stats: FactoringStats,
-    runs: RunLog | None = None,
+def factor_nfs_cado(
+    n: int, cado_nfs_path: Path, work_path: Path, stats: FactoringStats, runs: RunLog | None = None
 ) -> list[int]:
-    """Factor a number using CADO-NFS.
+    """Factor a number using CADO-NFS, with as many threads as the current job's CPUs.
 
     Returns:
         list[int]: List of factors found.
@@ -331,13 +326,13 @@ def factor_nfs_cado(  # ruff: ignore[too-many-arguments, too-many-positional-arg
         msg = f"CADO-NFS needs at least {NFS_CADO_MIN_DIGITS} digits, but {n} has {digits}"
         raise ValueError(msg)
 
-    with logged_run(runs, "nfs_cado", n, max_threads) as run:
-        factors, execution_time, _ = run_cado_nfs(
-            FINAL_METHOD_NAMES["nfs_cado"], n, max_threads, cado_nfs_path, work_path
-        )
+    threads = job_cpus()
+
+    with logged_run(runs, "nfs_cado", n, threads) as run:
+        factors, execution_time, _ = run_cado_nfs(FINAL_METHOD_NAMES["nfs_cado"], n, threads, cado_nfs_path, work_path)
         run.finish(factors, execution_time)
 
-    stats.update_final("nfs_cado", digits, max_threads, execution_time)
+    stats.update_final("nfs_cado", digits, threads, execution_time)
     log_factor_result([FINAL_METHOD_NAMES["nfs_cado"]], n, factors)
 
     return factors
@@ -578,7 +573,7 @@ class Number:
         digits = len(str(n))
         methods = self._config.final_methods.for_digits(digits)
 
-        return self._stats.get_ecm_cutoffs(digits, self._config.max_threads, methods)
+        return self._stats.get_ecm_cutoffs(digits, JOB_THREADS, methods)
 
     @property
     def progress(self) -> tuple[CompositeProgress, ...]:
@@ -596,47 +591,44 @@ class Number:
         return self._progress.get(n) or CompositeProgress(n=n)
 
     @property
-    def final_method(self) -> str:
-        """The statistics key of the final factoring method for the largest remaining composite."""
-        return self._choose_final_method(max(self.composite_factors, default=1))
-
-    @property
     def factored(self) -> bool:
         """Determine if the number has been fully factored."""
         return len(self.composite_factors) == 0
 
-    def _choose_final_method(self, n: int) -> str:
-        digits = len(str(n))
-        methods = self._config.final_methods.for_digits(digits)
-
-        return self._stats.get_final_method(digits, self._config.max_threads, methods)
-
     @property
-    def _yafu_args(self) -> tuple[int, YafuPaths, FactoringStats, RunLog | None]:
+    def _yafu_args(self) -> tuple[YafuPaths, FactoringStats, RunLog | None]:
         """Trailing arguments shared by every YAFU-backed factoring function."""
-        return (self._config.max_threads, self._config.yafu_paths, self._stats, self._runs)
+        return (self._config.yafu_paths, self._stats, self._runs)
 
     @property
-    def _nfs_cado_args(self) -> tuple[int, Path, Path, FactoringStats, RunLog | None]:
+    def _nfs_cado_args(self) -> tuple[Path, Path, FactoringStats, RunLog | None]:
         """Trailing arguments for the CADO-NFS factoring function."""
         # CADO-NFS is only ever eligible if the path is provided in the configuration.
         cado_nfs_path = cast("Path", self._config.cado_nfs_path)
 
-        return (self._config.max_threads, cado_nfs_path, self._config.work_path, self._stats, self._runs)
+        return (cado_nfs_path, self._config.work_path, self._stats, self._runs)
 
-    def _run_final(self, n: int, method: str) -> list[int]:
+    def _run_final(self, n: int, method: str, *, sample: bool) -> list[int]:
         """Factor a composite using the final method with the given statistics key.
+
+        If the method's sample was claimed for statistics, it runs single-threaded, as the statistics decisions are made
+        from are, and the claim is released once it has run, however it ends.
 
         Returns:
             list[int]: List of factors found.
         """
-        if method == "siqs":
-            return factor_yafu(n, "siqs", *self._yafu_args)
+        try:
+            with single_threaded() if sample else contextlib.nullcontext():
+                if method == "siqs":
+                    return factor_yafu(n, "siqs", *self._yafu_args)
 
-        if method == "nfs_yafu":
-            return factor_yafu(n, "nfs", *self._yafu_args)
+                if method == "nfs_yafu":
+                    return factor_yafu(n, "nfs", *self._yafu_args)
 
-        return factor_nfs_cado(n, *self._nfs_cado_args)
+                return factor_nfs_cado(n, *self._nfs_cado_args)
+        finally:
+            if sample:
+                self._stats.release_sample(method, len(str(n)), JOB_THREADS)
 
     def _set_aside(self, failure: ToolFailure) -> None:
         """Give up on this number for the rest of the run, after a tool failed on it."""
@@ -694,23 +686,25 @@ class Number:
     def _factor_final(self, n: int, first_method: str | None = None) -> None:
         """Completely factor a composite using the final methods.
 
-        The fastest eligible method is tried first, unless another is given. If a method fails or does not split the
-        composite, the remaining eligible methods are tried in turn, and the number is set aside once none are left. Any
-        factors that are themselves composite, which a final method isn't expected to leave, are logged with a warning
-        and then factored in the same way, starting again from the fastest method.
+        The fastest eligible method is tried first, unless another is given, whose sample has been claimed for
+        statistics. If a method fails or does not split the composite, the remaining eligible methods are tried in turn,
+        and the number is set aside once none are left. Any factors that are themselves composite, which a final method
+        isn't expected to leave, are logged with a warning and then factored in the same way, starting again from the
+        fastest method.
         """
         digits = len(str(n))
         methods = list(self._config.final_methods.for_digits(digits))
         method = first_method
+        sample = first_method is not None
 
         while self.active and methods:
             if method is None:
-                method = self._stats.get_final_method(digits, self._config.max_threads, methods)
+                method, sample = self._stats.choose_final_method(digits, JOB_THREADS, methods)
 
             methods.remove(method)
 
             try:
-                factors = self._run_final(n, method)
+                factors = self._run_final(n, method, sample=sample)
             except ToolFailure as e:
                 failure = e
             else:

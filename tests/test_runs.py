@@ -286,13 +286,13 @@ def test_each_method_is_recorded_under_its_statistics_key(
     stats.update_final("siqs", 90, 1, 1.0)
 
     if method == "ecm":
-        _ = number_module.factor_ecm(C90, 2, config.final_methods, 1, config.yafu_paths, stats, run_log)
+        _ = number_module.factor_ecm(C90, 2, config.final_methods, config.yafu_paths, stats, run_log)
     elif method == "yafu":
-        _ = number_module.factor_yafu_direct(C90, 1, config.yafu_paths, stats, run_log)
+        _ = number_module.factor_yafu_direct(C90, config.yafu_paths, stats, run_log)
     elif method == "nfs_cado":
-        _ = number_module.factor_nfs_cado(C90, 1, tmp_path / "cado-nfs.py", tmp_path, stats, run_log)
+        _ = number_module.factor_nfs_cado(C90, tmp_path / "cado-nfs.py", tmp_path, stats, run_log)
     else:
-        _ = number_module.factor_yafu(C90, method, 1, config.yafu_paths, stats, run_log)
+        _ = number_module.factor_yafu(C90, method, config.yafu_paths, stats, run_log)
 
     assert [run[0] for run in stored_runs(database)] == [recorded]
     assert stored_factors(database) == sorted((str(x), 1) for x in C90_SPLIT)
@@ -324,7 +324,7 @@ def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
     stats.update_final("siqs", 90, 1, 1.0)
 
     with pytest.raises(ToolFailure):
-        _ = number_module.factor_ecm(C90, 3, config.final_methods, 1, config.yafu_paths, stats, run_log)
+        _ = number_module.factor_ecm(C90, 3, config.final_methods, config.yafu_paths, stats, run_log)
 
     curves, b1 = ECM_CURVES[3]
     assert stored_runs(database) == [("ecm", str(C90), 90, 1, "tool_failure", b1, None, curves)]

@@ -20,7 +20,9 @@ import pytest
 
 from loguru import logger
 
-from factortool.constants import ECM_CURVES, MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.constants import ECM_CURVES, JOB_THREADS, MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.interrupt import Interrupted
+from factortool.jobs import CpuPool
 from factortool.number import (
     EcmRun,
     FinalMethodNeeded,
@@ -187,7 +189,7 @@ def test_small_cofactors_use_statistical_ecm_cutoffs() -> None:
 
     assert number.ecm_needed()
 
-    get_ecm_cutoffs.assert_called_once_with(41, number._config.max_threads, ("siqs",))
+    get_ecm_cutoffs.assert_called_once_with(41, JOB_THREADS, ("siqs",))
 
     number._progress = {10**40 + 1: CompositeProgress(n=10**40 + 1, ecm_work=schedule_work(5))}
     assert not number.ecm_needed()
@@ -224,14 +226,14 @@ def test_yafu_nfs_forces_nfs_and_records_its_own_statistics(monkeypatch: pytest.
     run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT, nfs=True), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
-    factors = factor_yafu(C90, "nfs", 4, make_config(work_path=tmp_path).yafu_paths, stats)
+    factors = factor_yafu(C90, "nfs", make_config(work_path=tmp_path).yafu_paths, stats)
 
     cmd = cast("list[str]", run_tool.call_args.args[0])
     assert factors == C90_SPLIT
     assert cmd[1] == f"nfs({C90})"
     assert cmd[cmd.index("-xover") + 1] == "1"
-    assert stats.get_final_stats("nfs_yafu", 90, 4)[0] == 1
-    assert stats.get_final_stats("nfs_cado", 90, 4)[0] == 0
+    assert stats.get_final_stats("nfs_yafu", 90, 1)[0] == 1
+    assert stats.get_final_stats("nfs_cado", 90, 1)[0] == 0
 
 
 STARTED = "nfs: commencing nfs on c90: 1\n"
@@ -275,13 +277,13 @@ def test_yafu_nfs_falling_back_to_siqs_counts_as_a_failure_of_yafu(
 
     for _ in range(2):
         with pytest.raises(ToolFailure, match="couldn't find GGNFS's sievers"):
-            _ = factor_yafu(C90, "nfs", 4, yafu, stats)
+            _ = factor_yafu(C90, "nfs", yafu, stats)
 
     with pytest.raises(YafuError, match="3 times in a row"):
-        _ = factor_yafu(C90, "nfs", 4, yafu, stats)
+        _ = factor_yafu(C90, "nfs", yafu, stats)
 
-    assert stats.get_final_stats("nfs_yafu", 90, 4)[0] == 0
-    assert stats.get_final_stats("siqs", 90, 4)[0] == 0
+    assert stats.get_final_stats("nfs_yafu", 90, 1)[0] == 0
+    assert stats.get_final_stats("siqs", 90, 1)[0] == 0
 
 
 @pytest.mark.parametrize("tool", ["nfs_yafu", "nfs_cado"])
@@ -293,8 +295,8 @@ def test_nfs_is_not_run_below_its_minimum(monkeypatch: pytest.MonkeyPatch, tmp_p
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
 
     calls: dict[str, Callable[[], object]] = {
-        "nfs_yafu": lambda: factor_yafu(C84, "nfs", 4, make_config().yafu_paths, stats),
-        "nfs_cado": lambda: factor_nfs_cado(C56, 4, Path("cado-nfs.py"), tmp_path, stats),
+        "nfs_yafu": lambda: factor_yafu(C84, "nfs", make_config().yafu_paths, stats),
+        "nfs_cado": lambda: factor_nfs_cado(C56, Path("cado-nfs.py"), tmp_path, stats),
     }
 
     with pytest.raises(ValueError, match="needs at least"):
@@ -334,8 +336,6 @@ def test_final_factoring_chooses_a_method_for_each_composite(monkeypatch: pytest
         return n not in splits
 
     monkeypatch.setattr("factortool.number.is_prime", is_prime, raising=True)
-
-    assert number.final_method == "nfs_yafu"
 
     number.factor_final()
 
@@ -393,26 +393,27 @@ def test_tools_do_not_see_the_virtual_environment(monkeypatch: pytest.MonkeyPatc
 def test_tools_are_given_the_threads_their_method_can_use(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str, threads: int
 ) -> None:
-    """Test that the single-threaded methods are limited to one thread, and every other method to max_threads.
+    """Test that the single-threaded methods are limited to one thread, and every other method to its job's CPUs.
 
     The tool's own thread option has to agree with the budget, as OMP_NUM_THREADS only limits what uses OpenMP.
     """
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, 4, 1.0)
+    stats.update_final("siqs", 90, JOB_THREADS, 1.0)
     output = " ".join(map(str, C90_SPLIT)) if tool == "nfs_cado" else yafu_output(C90_SPLIT, nfs=tool == "nfs")
     run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     config = make_config(work_path=tmp_path)
     yafu = config.yafu_paths
 
-    if tool == "ecm":
-        _ = factor_ecm(C90, 2, config.final_methods, 4, yafu, stats)
-    elif tool == "yafu_direct":
-        _ = factor_yafu_direct(C90, 4, yafu, stats)
-    elif tool == "nfs_cado":
-        _ = factor_nfs_cado(C90, 4, Path("cado-nfs.py"), tmp_path, stats)
-    else:
-        _ = factor_yafu(C90, tool, 4, yafu, stats)
+    with CpuPool(4).job(4):
+        if tool == "ecm":
+            _ = factor_ecm(C90, 2, config.final_methods, yafu, stats)
+        elif tool == "yafu_direct":
+            _ = factor_yafu_direct(C90, yafu, stats)
+        elif tool == "nfs_cado":
+            _ = factor_nfs_cado(C90, Path("cado-nfs.py"), tmp_path, stats)
+        else:
+            _ = factor_yafu(C90, tool, yafu, stats)
 
     cmd = cast("list[str]", run_tool.call_args.args[0])
     option = "-t" if tool == "nfs_cado" else "-threads"
@@ -436,11 +437,11 @@ def failing_tools(tmp_path: Path, stats: FactoringStats) -> dict[str, tuple[Call
     yafu = config.yafu_paths
 
     return {
-        "ecm": (lambda: factor_ecm(C90, 2, config.final_methods, 1, yafu, stats), YafuError),
-        "rho": (lambda: factor_yafu(C90, "rho", 1, yafu, stats), YafuError),
-        "siqs": (lambda: factor_yafu(C90, "siqs", 1, yafu, stats), YafuError),
-        "yafu_direct": (lambda: factor_yafu_direct(C90, 1, yafu, stats), YafuError),
-        "nfs_cado": (lambda: factor_nfs_cado(C90, 1, tmp_path / "missing", tmp_path, stats), CadoNfsError),
+        "ecm": (lambda: factor_ecm(C90, 2, config.final_methods, yafu, stats), YafuError),
+        "rho": (lambda: factor_yafu(C90, "rho", yafu, stats), YafuError),
+        "siqs": (lambda: factor_yafu(C90, "siqs", yafu, stats), YafuError),
+        "yafu_direct": (lambda: factor_yafu_direct(C90, yafu, stats), YafuError),
+        "nfs_cado": (lambda: factor_nfs_cado(C90, tmp_path / "missing", tmp_path, stats), CadoNfsError),
     }
 
 
@@ -630,7 +631,7 @@ def final_number(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, results: dict[
     for execution_time, method in enumerate(sorted(results, reverse=True)):
         stats.update_final(method, 90, 1, float(execution_time + 1))
 
-    def run_final(_self: Number, _n: int, method: str) -> list[int]:
+    def run_final(_self: Number, _n: int, method: str, **_kwargs: object) -> list[int]:
         if isinstance(result := results[method], Exception):
             raise result
 
@@ -650,8 +651,6 @@ def test_a_failed_final_method_falls_back_to_the_next_fastest(monkeypatch: pytes
         "nfs_cado": C90_SPLIT,
     }
     number = final_number(monkeypatch, tmp_path, results)
-
-    assert number.final_method == "siqs"
 
     number.factor_final()
 
@@ -673,9 +672,9 @@ def test_a_number_is_set_aside_once_every_final_method_has_failed(
     number = final_number(monkeypatch, tmp_path, {x: fail(x) for x in ("siqs", "nfs_yafu", "nfs_cado")})
     run_final = Number._run_final
 
-    def record(self: Number, n: int, method: str) -> list[int]:
+    def record(self: Number, n: int, method: str, *, sample: bool) -> list[int]:
         attempted.append(method)
-        return run_final(self, n, method)
+        return run_final(self, n, method, sample=sample)
 
     monkeypatch.setattr("factortool.number.Number._run_final", record, raising=True)
 
@@ -704,7 +703,7 @@ def test_composite_cofactors_left_by_a_final_method_are_finished(monkeypatch: py
     number = make_number(3 * 5 * 7)
     calls: list[int] = []
 
-    def run_final(_self: Number, n: int, _method: str) -> list[int]:
+    def run_final(_self: Number, n: int, _method: str, **_kwargs: object) -> list[int]:
         calls.append(n)
         return {105: [3, 35], 35: [5, 7]}[n]
 
@@ -729,7 +728,7 @@ def final_warnings(number: Number, results: dict[int, list[int]], monkeypatch: p
         list[str]: The warnings, without their trailing newlines.
     """
 
-    def run_final(_self: Number, n: int, _method: str) -> list[int]:
+    def run_final(_self: Number, n: int, _method: str, **_kwargs: object) -> list[int]:
         return results[n]
 
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
@@ -778,7 +777,7 @@ def test_an_immediate_final_run_does_not_rename_the_method_for_later_composites(
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
-    def run_final(*_args: object) -> list[int]:
+    def run_final(*_args: object, **_kwargs: object) -> list[int]:
         return [3, 5]
 
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
@@ -941,7 +940,7 @@ def test_ecm_records_the_work_as_it_ran(
     )
     config = make_config(work_path=tmp_path)
 
-    run = factor_ecm(C90, 2, config.final_methods, 1, config.yafu_paths, stats)
+    run = factor_ecm(C90, 2, config.final_methods, config.yafu_paths, stats)
 
     assert run == EcmRun([C90], expected)
 
@@ -1012,3 +1011,133 @@ def test_a_level_that_ran_short_without_a_factor_is_not_repeated(monkeypatch: py
 
     factor_ecm.assert_called_once()
     assert number._progress_of(number.n).ecm_work == (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))
+
+
+def test_decisions_use_single_threaded_statistics_whatever_max_threads_is(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that the final method and ECM cutoffs come from single-threaded runs, the layout jobs run in."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_final("siqs", 90, JOB_THREADS, 10.0)
+    stats.update_final("nfs_yafu", 90, JOB_THREADS, 50.0)
+    stats.update_final("siqs", 90, 4, 50.0)
+    stats.update_final("nfs_yafu", 90, 4, 10.0)
+    number = Number(C90, make_config(max_threads=4, use_nfs_yafu=True), stats, None)
+    methods: list[str] = []
+
+    def run_final(_self: Number, _n: int, method: str, **_kwargs: object) -> list[int]:
+        methods.append(method)
+        return C90_SPLIT
+
+    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
+
+    number.factor_final()
+
+    assert methods == ["siqs"]
+    assert number._ecm_cutoffs(C90) == stats.get_ecm_cutoffs(90, JOB_THREADS, ("siqs", "nfs_yafu"))
+
+
+def test_statistics_are_kept_under_the_threads_a_run_had(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a run given spare CPUs is recorded apart from the single-threaded runs decisions are made from."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT), ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+
+    with CpuPool(4).job(3):
+        _ = factor_yafu(C90, "siqs", make_config(work_path=tmp_path).yafu_paths, stats)
+
+    assert stats.get_final_stats("siqs", 90, 3)[0] == 1
+    assert stats.get_final_stats("siqs", 90, JOB_THREADS)[0] == 0
+
+
+def test_ecm_runs_while_another_job_collects_the_sample(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that ECM goes ahead, rather than running a final method too, while another job collects its sample."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    number = Number(C90, make_config(work_path=tmp_path), stats, None)
+    factor_yafu = Mock(return_value=C90_SPLIT)
+    run_yafu = Mock(return_value=([C90], 1.0, ""))
+    monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
+    monkeypatch.setattr("factortool.number.run_yafu", run_yafu, raising=True)
+
+    assert stats.claim_sample("siqs", 90, JOB_THREADS)
+
+    number.factor_ecm(2)
+
+    factor_yafu.assert_not_called()
+    run_yafu.assert_called_once()
+    assert number.composite_factors == [C90]
+
+
+@pytest.mark.parametrize("result", [C90_SPLIT, ToolFailure("SIQS failed")])
+def test_an_immediate_final_run_releases_its_sample(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, result: list[int] | ToolFailure
+) -> None:
+    """Test that the sample ECM claimed is released once its final method has run, whether or not it succeeded."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    number = Number(C90, make_config(), stats, None)
+    monkeypatch.setattr("factortool.number.factor_yafu", Mock(side_effect=[result]), raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
+
+    number.factor_ecm(2)
+
+    assert number.factored == isinstance(result, list)
+    assert stats.claim_sample("siqs", 90, JOB_THREADS)
+
+
+@pytest.mark.parametrize("error", [ToolFailure("CADO-NFS failed"), Interrupted()])
+def test_a_final_method_chosen_for_its_sample_releases_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
+) -> None:
+    """Test that a final method chosen for its first sample releases the claim once it has run, however it ends."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_final("siqs", 90, JOB_THREADS, 10.0)
+    number = Number(C90, make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True), stats, None)
+    factor_nfs_cado = Mock(side_effect=error)
+    monkeypatch.setattr("factortool.number.factor_nfs_cado", factor_nfs_cado, raising=True)
+    monkeypatch.setattr("factortool.number.factor_yafu", Mock(return_value=C90_SPLIT), raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
+
+    if isinstance(error, Interrupted):
+        with pytest.raises(Interrupted):
+            number.factor_final()
+    else:
+        number.factor_final()
+        assert number.factored
+
+    factor_nfs_cado.assert_called_once()
+    assert stats.claim_sample("nfs_cado", 90, JOB_THREADS)
+
+
+def test_a_sample_runs_single_threaded_in_a_job_given_spare_cpus(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a final method's first sample is single-threaded, so it adds the statistics decisions are made from."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    number = Number(C90, make_config(work_path=tmp_path), stats, None)
+    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT), ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
+
+    with CpuPool(4).job(3):
+        number.factor_final()
+
+    assert number.factored
+    assert run_tool.call_args.args[2] == 1
+    assert stats.get_final_stats("siqs", 90, JOB_THREADS)[0] == 1
+
+
+def test_a_final_method_with_data_uses_every_cpu_its_job_holds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a final method that needs no sample is given all of its job's CPUs."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_final("siqs", 90, JOB_THREADS, 10.0)
+    number = Number(C90, make_config(work_path=tmp_path), stats, None)
+    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT), ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
+
+    with CpuPool(4).job(3):
+        number.factor_final()
+
+    assert run_tool.call_args.args[2] == 3
+    assert stats.get_final_stats("siqs", 90, 3)[0] == 1

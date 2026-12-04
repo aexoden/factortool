@@ -180,12 +180,12 @@ def test_ecm_levels_are_shown_without_data_for_the_first_levels(
 def test_the_thread_count_option_selects_the_statistics_analyzed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """Test that the statistics gathered with the given thread count are analyzed, rather than the configured one."""
+    """Test that the statistics gathered with the given thread count are analyzed, rather than single-threaded ones."""
     stats = FactoringStats(tmp_path / "stats.json")
     stats.update_final("siqs", DIGITS, 4, 10.0)
     add_ecm_runs(stats, ECM_MIN_LEVEL, threads=4)
 
-    rows = [line.split() for line in run_analyzer(monkeypatch, capsys, tmp_path, stats, "--max-threads", "4")]
+    rows = [line.split() for line in run_analyzer(monkeypatch, capsys, tmp_path, stats, "--threads", "4")]
 
     assert rows[:2] == [
         ["none", "-", "-", "-", "10.000s", "N/A"],
@@ -193,10 +193,22 @@ def test_the_thread_count_option_selects_the_statistics_analyzed(
     ]
 
 
-@pytest.mark.parametrize("max_threads", ["0", "-3", "many"])
-def test_an_unusable_thread_count_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, max_threads: str
+def test_single_threaded_statistics_are_analyzed_whatever_max_threads_is(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
+    """Test that the analyzer reports the statistics factortool decides from, rather than those of max_threads."""
+    stats = FactoringStats(tmp_path / "stats.json")
+    stats.update_final("siqs", DIGITS, 1, 10.0)
+    stats.update_final("siqs", DIGITS, 4, 99.0)
+    stats.save_data()
+
+    lines = analyze(monkeypatch, capsys, tmp_path, settings={"max_threads": 4})
+
+    assert any(line.split()[:3] == ["SIQS", "1", "10.000s"] for line in lines)
+
+
+@pytest.mark.parametrize("threads", ["0", "-3", "many"])
+def test_an_unusable_thread_count_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, threads: str) -> None:
     """Test that a thread count no run could use is refused before the statistics are opened."""
     config = {"backend": "factordb", "max_threads": 1, "state_path": str(tmp_path), "yafu_path": "yafu"}
     config_path = tmp_path / "config.json"
@@ -205,7 +217,7 @@ def test_an_unusable_thread_count_is_rejected(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["analyzer", "--config-path", str(config_path), "--digits", str(DIGITS), "--max-threads", max_threads],
+        ["analyzer", "--config-path", str(config_path), "--digits", str(DIGITS), "--threads", threads],
     )
     monkeypatch.setattr("factortool.analyzer.main.setup_logger", Mock(), raising=True)
     monkeypatch.setattr("factortool.analyzer.main.FactoringStats", factoring_stats, raising=True)

@@ -83,10 +83,15 @@ reporting runs that couldn't be recorded).
 
 **Engine** (`engine.py`): two modes. `yafu` runs YAFU's `factor()` on each
 number. `standard` works breadth-first across the whole batch: trial factoring
-→ rho → P-1 (concurrent across numbers) → ECM level by level → a final method
-per remaining number (SIQS, YAFU NFS or CADO-NFS), grouped by the method chosen
-up front. Interrupts, time limits and assignment expiry are checked between
-steps.
+→ rho → P-1 → ECM level by level → a final method per remaining number (SIQS,
+YAFU NFS or CADO-NFS). Both modes run their numbers as concurrent jobs in a
+`CpuPool` (`jobs.py`) of `max_threads` CPUs, in every stage but trial
+factoring, largest first: each job holds one CPU, and the last jobs of a final stage
+or in `yafu` mode share any spare ones (ECM is always single-threaded, as are
+final-method samples, inside `single_threaded`). A job's tools read their
+thread count from `job_cpus()`, and `logged_run` records each run's layout
+through `watch_run`. Interrupts, time limits and assignment expiry are checked
+before each job starts.
 
 **Number** (`number.py`): holds `prime_factors` and `composite_factors` for one
 input and runs each method over its remaining composites. It reports progress
@@ -97,10 +102,11 @@ gather statistics, and a failed final method falls back to the other eligible
 ones.
 
 **Statistics** (`stats.py`): `FactoringStats` records time and success per
-method, keyed by digit count and thread count, and from them decides the ECM
-cutoffs (`get_ecm_cutoffs`) and the fastest final method (`get_final_method`;
-a method with no data is run first to collect a sample). The `analyzer` CLI
-reports on the same data.
+method, keyed by digit count and the thread count each run had, and from the
+single-threaded runs (`JOB_THREADS`) decides the ECM cutoffs (`get_ecm_cutoffs`)
+and the fastest final method (`choose_final_method`; a method with no data is
+run first to collect a sample, claimed so that only one job at a time collects
+it). The `analyzer` CLI reports on the same data.
 
 **Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times
 ECM, SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs`

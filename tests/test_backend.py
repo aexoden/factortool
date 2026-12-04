@@ -2358,7 +2358,7 @@ def test_progress_is_recorded_before_a_composite_factor_is_factored_further(
         HARD_COMPOSITES[1]: [1000037, 1000039],
     }
 
-    def run_final(_number: Number, composite: int, _method: str) -> list[int]:
+    def run_final(_number: Number, composite: int, _method: str, **_kwargs: object) -> list[int]:
         seen.append(sorted(x for assignment in retained(config) for x in assignment.factors))
         return splits[composite]
 

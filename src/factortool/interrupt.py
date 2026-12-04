@@ -30,10 +30,10 @@ POLL_INTERVAL = 0.25
 # One interrupt asks for the current batch to be finished and no more work to be fetched.
 FINISH_BATCH = 1
 
-# A second interrupt finishes only the current factorization.
+# A second interrupt finishes only the factorizations running.
 STOP_SOON = 2
 
-# A third abandons the current factorization and any remaining work.
+# A third abandons the factorizations running and any remaining work.
 ABORT = 3
 
 # How long an immediate exit waits for its message to be logged.
@@ -214,7 +214,7 @@ class InterruptState:
                 try:
                     abandon()
                 except OSError as e:
-                    logger.error("Failed to abandon the current factorization: {}", e)
+                    logger.error("Failed to abandon the running factorizations: {}", e)
 
     @staticmethod
     def _announce(signum: int, level: int, *, abortable: bool) -> None:
@@ -223,7 +223,7 @@ class InterruptState:
             name = signal.Signals(signum).name
 
             if abortable:
-                logger.critical("{} received. Abandoning the current factorization", name)
+                logger.critical("{} received. Abandoning the running factorizations", name)
             else:
                 logger.critical("{} received. Shutting down. Signal again to exit immediately", name)
         elif level == FINISH_BATCH:
@@ -235,10 +235,10 @@ class InterruptState:
                 logger.critical("Interrupt received. Not fetching any more work")
         elif level == STOP_SOON:
             if abortable:
-                logger.critical("Second interrupt received. Stopping after the current factorization")
+                logger.critical("Second interrupt received. Stopping after the running factorizations")
             else:
                 logger.critical("Second interrupt received. Not starting any more factorizations")
         elif abortable:
-            logger.critical("Third interrupt received. Abandoning the current factorization")
+            logger.critical("Third interrupt received. Abandoning the running factorizations")
         else:
             logger.critical("Third interrupt received. Finishing the shutdown. Interrupt again to exit immediately")

@@ -39,8 +39,8 @@ def config_options(max_threads_help: str | None) -> list[click.Parameter]:
     """Create the options that set ConfigArguments.
 
     Args:
-        max_threads_help: The help for --max-threads, or None to leave the option out, for a utility that chooses its
-            own thread counts.
+        max_threads_help: The help for --max-threads, or None to leave the option out, for a utility that doesn't use
+            max_threads.
 
     Returns:
         list[click.Parameter]: The options, in the order the help lists them.

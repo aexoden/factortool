@@ -53,8 +53,8 @@ You may then run the program. It accepts the following options:
 - `--log-level`: The minimum level of log messages to show, overriding the
   `log_level` setting for this run. One of `TRACE`, `DEBUG`, `INFO`, `SUCCESS`,
   `WARNING`, `ERROR` or `CRITICAL`, in any case.
-- `--max-threads`: The maximum number of threads to use, overriding the
-  `max_threads` setting for this run. Must be at least 1.
+- `--max-threads`: The number of CPUs to use, overriding the `max_threads`
+  setting for this run. Must be at least 1.
 - `--min-digits`: The minimium number of digits fetched composite numbers should
   have. Must be at least 1.
 - `--max-digits`: The maximum number of digits fetched composite numbers should
@@ -72,7 +72,7 @@ You may then run the program. It accepts the following options:
   expected. Retained assignments resumed into a batch have less time left, and
   may still expire.
 - `--time-limit`: The number of seconds after which no more factorizations are
-  started. The run ends once the current one finishes. A value of 0 means no
+  started. The run ends once those running finish. A value of 0 means no
   limit. By default, a `factordb` run with an automatic batch size is limited to
   twice the target duration, and any other run has no limit.
 - `--hard-time-limit`: The number of seconds after which the factorizations
@@ -163,7 +163,9 @@ If YAFU or CADO-NFS fail on a number (by exiting with an error or returning an
 incomplete factorization), the failure is logged and the batch continues. A
 final factoring method that fails is first retried with the other eligible final
 methods. If the same method fails three times in a row, the installation is
-assumed to be broken and `factortool` exits with status 4. The count carries
+assumed to be broken and `factortool` exits with status 4, once the other
+numbers being factored at the time have finished (a third Ctrl-C abandons them
+instead). The count carries
 over from one run to the next, and only resets once that method succeeds. A
 final method that leaves a composite factor, rather than only primes, is warned
 about, and the composite is finished with a final method of its own.
@@ -180,11 +182,9 @@ the configuration file.
 
 - `backend` (required): Where composite numbers come from and results go. One
   of `factordb` or `mersenne_ca`, as described under [Backends](#backends).
-- `max_threads` (required): The number of threads each YAFU or CADO-NFS run is
-  given, except for rho and P-1, which are single-threaded; instead, up to this
-  many of them run at once in `standard` mode. Must be at least 1. Automatic
-  batch sizes and the statistics for ECM and the final methods are kept
-  separately for each thread count.
+- `max_threads` (required): The number of CPUs `factortool` uses, as described
+  under [Concurrent Jobs](#concurrent-jobs). Must be at least 1. Automatic
+  batch sizes are kept separately for each value.
 - `yafu_path` (required): The YAFU executable. Must be an executable file.
 - `cado_nfs_path`: The CADO-NFS script, `cado-nfs.py`. Required, and must be an
   executable file, if `use_nfs_cado` is enabled. If it is set, `use_nfs_cado`
@@ -230,6 +230,19 @@ the configuration file.
 
 `--backend`, `--factoring-mode`, `--log-level` and `--max-threads` override the
 settings of the same names for a single run.
+
+## Concurrent Jobs
+
+`factortool` works on up to `max_threads` numbers at once, each as a
+single-threaded job, which gets through a batch faster than giving one number
+every thread. When fewer numbers are left than CPUs, the final methods and
+`yafu` mode use the spare CPUs as extra threads.
+
+Up to `max_threads` YAFU NFS or CADO-NFS jobs may run at once, each needing its
+own memory, so make sure the machine has enough for that many.
+
+The ECM cutoffs and the choice of final method are learned from single-threaded
+runs, so they carry over when `max_threads` changes.
 
 ## Final Factoring Methods
 
@@ -361,9 +374,10 @@ alongside the one currently in use. Its time estimates, and the cutoffs, run
 until a number first splits and leave out any composite cofactor still to
 factor, so they understate a complete factorization and can't be compared with
 YAFU's times in `yafu` mode. It reads the same configuration file, and
-accepts `--config-path`, `--log-level` and `--max-threads` as `factortool` does.
-`--max-threads` chooses the ECM and final method statistics gathered with that
-thread count; those for trial factoring, rho and P-1 are always single-threaded.
+accepts `--config-path` and `--log-level` as `factortool` does. `--threads`
+chooses which thread count's ECM, final method and YAFU statistics are shown.
+The default, 1, is what `factortool` decides from; trial factoring, rho and P-1
+are always single-threaded.
 
 ## Thread Benchmark
 

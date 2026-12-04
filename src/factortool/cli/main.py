@@ -78,7 +78,7 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
         help="Utility for factoring numbers using various methods.",
         context_settings=CONTEXT_SETTINGS,
         params=[
-            *config_options("Maximum number of threads to use (overrides max_threads in config)"),
+            *config_options("Number of CPUs to use, shared among concurrent jobs (overrides max_threads in config)"),
             click.Option(
                 ["--backend"],
                 type=click.Choice(get_args(BackendName)),
@@ -582,7 +582,7 @@ def run_session_with_state(
 
     logger.info("Using backend: {}", config.backend)
     logger.info("Using factoring mode: {}", config.factoring_mode)
-    logger.info("Using up to {}", format_count(config.max_threads, "thread"))
+    logger.info("Using up to {}", format_count(config.max_threads, "CPU"))
 
     # The backend is closed last, as flushing its pending submissions can take some time.
     try:

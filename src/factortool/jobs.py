@@ -43,15 +43,34 @@ class _Job:
 _current_job: contextvars.ContextVar[_Job | None] = contextvars.ContextVar("job", default=None)
 
 
+# Whether the tools the current thread runs are limited to one thread, whatever its job holds.
+_single_threaded: contextvars.ContextVar[bool] = contextvars.ContextVar("single_threaded", default=False)
+
+
 def job_cpus() -> int:
     """The number of CPUs held by the job the current thread is running, and so the threads its tools may use.
 
     Returns:
-        int: The job's CPUs, or one outside of a job.
+        int: The job's CPUs, or one outside of a job or inside single_threaded.
     """
     job = _current_job.get()
 
-    return 1 if job is None else job.cpus
+    return 1 if job is None or _single_threaded.get() else job.cpus
+
+
+@contextlib.contextmanager
+def single_threaded() -> Generator[None]:
+    """Limit the tools run inside the block to one thread, while their job goes on holding its CPUs.
+
+    Yields:
+        None: Control, for the duration of the single-threaded work.
+    """
+    token = _single_threaded.set(True)
+
+    try:
+        yield
+    finally:
+        _single_threaded.reset(token)
 
 
 @contextlib.contextmanager

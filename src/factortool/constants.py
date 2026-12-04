@@ -25,6 +25,10 @@ FINAL_METHOD_NAMES: dict[str, str] = {
     "nfs_yafu": "YAFU NFS",
 }
 
+# The threads of a job, unless it is given CPUs that would otherwise be left idle, and so the thread count whose
+# statistics decide how numbers are factored.
+JOB_THREADS = 1
+
 # Maximum number of consecutive failures allowed for a tool before it is considered broken.
 MAX_CONSECUTIVE_TOOL_FAILURES = 3
 

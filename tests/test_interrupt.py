@@ -374,11 +374,11 @@ def test_interrupted_is_not_mistaken_for_a_transport_error() -> None:
     [
         (1, signal.SIGINT, True, "Finishing the current batch"),
         (1, signal.SIGINT, False, "Not fetching any more work"),
-        (2, signal.SIGINT, True, "Stopping after the current factorization"),
+        (2, signal.SIGINT, True, "Stopping after the running factorizations"),
         (2, signal.SIGINT, False, "Not starting any more factorizations"),
-        (3, signal.SIGINT, True, "Third interrupt received. Abandoning the current factorization"),
+        (3, signal.SIGINT, True, "Third interrupt received. Abandoning the running factorizations"),
         (3, signal.SIGINT, False, "Finishing the shutdown"),
-        (3, signal.SIGTERM, True, "SIGTERM received. Abandoning the current factorization"),
+        (3, signal.SIGTERM, True, "SIGTERM received. Abandoning the running factorizations"),
         (3, signal.SIGTERM, False, "SIGTERM received. Shutting down"),
     ],
 )

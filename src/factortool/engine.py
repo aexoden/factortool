@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
-from factortool.constants import ECM_CURVES, ECM_MAX_LEVEL, ECM_MIN_LEVEL, FINAL_METHOD_NAMES
+from factortool.constants import ECM_CURVES, ECM_MAX_LEVEL, ECM_MIN_LEVEL
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool
 from factortool.number import Number
@@ -163,6 +163,10 @@ class FactorEngine:
     ) -> None:
         """Apply a factoring method to each unfactored number, running as many at once as the CPUs allow.
 
+        Each number is a job, holding one CPU unless fewer numbers are left to start than CPUs are free, when it is
+        given its share of them, but no more than max_job_cpus. The numbers with the largest composites start first,
+        leaving the shortest jobs to fill the CPUs at the end.
+
         An exception in any job ends the stage. The numbers still queued are not started, the tools already running
         are left to finish, and the exception is then raised here as if it had happened in the calling thread. If the
         work is abandoned meanwhile, a tool failure is still raised in preference to Interrupted.
@@ -171,7 +175,11 @@ class FactorEngine:
             Interrupted: If a job's tool is killed because the work is being abandoned, and no other job failed.
         """
         self._pool.run(
-            [number for number in numbers if number.active],
+            sorted(
+                (number for number in numbers if number.active),
+                key=lambda number: max(number.composite_factors),
+                reverse=True,
+            ),
             partial(self._attempt, factor=factor),
             skip=lambda number: (
                 self._interrupts.stop_factoring or self._is_time_limit_exceeded() or self._skip_expired(number)
@@ -208,36 +216,27 @@ class FactorEngine:
                 else:
                     status = self._run_standard(numbers)
         except Interrupted:
-            logger.warning("Abandoned the factorization in progress")
+            logger.warning("Abandoned the factorizations in progress")
             status = EngineStatus.INTERRUPTED
 
         return status
 
     def _run_yafu(self, numbers: Collection[Number]) -> EngineStatus:
-        """Factor numbers using direct YAFU calls.
+        """Factor numbers using direct YAFU calls, as many at once as the CPUs allow.
 
         Returns:
             EngineStatus: The ending status of the factorization run.
         """
         logger.info("Using direct YAFU factoring mode for {}", format_count(len(numbers), "number"))
 
-        for number in sorted(numbers):
-            # Check before each factorization, so a factorization isn't started if an interrupt has been received.
-            if (status := self._stop_status()) is not None:
-                return status
-
-            if self._skip_expired(number):
-                continue
-
+        def factor(number: Number) -> None:
             logger.info("Factoring {} using YAFU", format_number(number.n))
-            with self._pool.job(self._config.max_threads):
-                self._attempt(number, Number.factor_yafu_direct)
+            Number.factor_yafu_direct(number)
 
-        # Check once more for an interrupt that may have occurred during the final factorization.
-        if (status := self._stop_status()) is not None:
-            return status
+        self._factor_concurrently(numbers, factor)
 
-        return EngineStatus.SUCCESS
+        # Check once more for an interrupt that may have occurred during the final factorizations.
+        return self._stop_status() or EngineStatus.SUCCESS
 
     def _run_standard(self, numbers: Collection[Number]) -> EngineStatus:
         """Factor numbers using the built-in sequence of methods.
@@ -314,56 +313,35 @@ class FactorEngine:
                 b1,
             )
 
-            for number in ecm_numbers:
-                if self._skip_expired(number):
-                    continue
+            # ECM always runs single-threaded, which it gains the most from, so that its statistics are those the
+            # cutoffs are decided from.
+            self._factor_concurrently(ecm_numbers, partial(Number.factor_ecm, level=ecm_level), max_job_cpus=1)
 
-                with self._pool.job(self._config.max_threads):
-                    self._attempt(number, partial(Number.factor_ecm, level=ecm_level))
-
-                if (status := self._stop_status("ECM")) is not None:
-                    return status
+            if (status := self._stop_status("ECM")) is not None:
+                return status
 
         return None
 
     def _run_final(self, numbers: Collection[Number]) -> EngineStatus | None:
-        """Finish each remaining number with its final method.
+        """Finish each remaining number with its final method, as many at once as the CPUs allow.
 
         Returns:
             EngineStatus | None: The status to end the run with, or None if it should continue.
         """
-        # Finish the remaining numbers with their preferred final method, grouped by method. We generate the groups
-        # first, as the runs could conceivably change the statistics enough for a number's preferred final method to
-        # change. If its new preferred method has already run its group, it would be silently dropped.
-        final_groups: dict[str, list[Number]] = {method: [] for method in FINAL_METHOD_NAMES}
+        overall_number_count = len([x for x in numbers if x.active])
+        final_numbers = [x for x in numbers if x.active and not self._skip_expired(x)]
 
-        for number in numbers:
-            if number.active and not self._skip_expired(number):
-                final_groups[number.final_method].append(number)
+        if not final_numbers:
+            return None
 
-        for method, method_name in FINAL_METHOD_NAMES.items():
-            final_numbers = final_groups[method]
-            number_count = len(final_numbers)
-            overall_number_count = len([x for x in numbers if x.active])
+        # Each number chooses its method as its job starts, so the statistics its predecessors added are taken into
+        # account.
+        logger.info(
+            "Attempting final factoring on {} (of {} total remaining)",
+            format_count(len(final_numbers), "number"),
+            overall_number_count,
+        )
 
-            if number_count == 0:
-                continue
+        self._factor_concurrently(final_numbers, Number.factor_final)
 
-            logger.info(
-                "Attempting final factoring on {} (of {} total remaining) (initially grouped under {})",
-                format_count(number_count, "number"),
-                overall_number_count,
-                method_name,
-            )
-
-            for number in final_numbers:
-                if not number.active or self._skip_expired(number):
-                    continue
-
-                with self._pool.job(self._config.max_threads):
-                    self._attempt(number, Number.factor_final)
-
-                if (status := self._stop_status("final")) is not None:
-                    return status
-
-        return None
+        return self._stop_status("final")
