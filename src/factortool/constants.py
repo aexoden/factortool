@@ -29,6 +29,17 @@ FINAL_METHOD_NAMES: dict[str, str] = {
 # statistics decide how numbers are factored.
 JOB_THREADS = 1
 
+# The parameters of the pretests run through YAFU, passed explicitly so that they are known whatever yafu.ini says:
+# rho's iterations for each of the up to three polynomials it tries, which are YAFU's default, and P-1's bounds, whose
+# B1 is YAFU's default. P-1's B2 is otherwise GMP-ECM's default, which isn't reported.
+RHO_ITERATIONS = 1000
+PM1_B1 = 100_000
+PM1_B2 = 10_000_000
+
+# The B2 P-1 actually runs to with those bounds, as GMP-ECM 7 rounds B2 up to the end of its stage 2's last block,
+# whatever the number.
+PM1_EFFECTIVE_B2 = 14_897_226
+
 # Maximum number of consecutive failures allowed for a tool before it is considered broken.
 MAX_CONSECUTIVE_TOOL_FAILURES = 3
 

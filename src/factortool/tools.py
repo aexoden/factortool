@@ -78,6 +78,9 @@ class ToolResult(NamedTuple):
     # The version the tool reported, or None if it reported none.
     version: str | None = None
 
+    # The parameter set the tool chose for the number, or None if it reported none.
+    parameter_set: str | None = None
+
 
 class CompletedTool(subprocess.CompletedProcess[str]):
     """A finished run of an external tool, with the CPU time its process tree used."""
@@ -606,19 +609,70 @@ def parse_yafu_factors(output: str) -> list[int]:
 YAFU_ECM_CURVES_PATTERN = re.compile(r"ecm: (?P<curves>[0-9]+)/[0-9]+ curves")
 
 
-# YAFU's report of the bounds of its ECM, which its AVX-ECM path prints with its progress.
-YAFU_ECM_B2_PATTERN = re.compile(r"curves on C[0-9]+ @ B1=[0-9]+, B2=(?P<b2>[0-9]+)")
+# YAFU's progress on its AVX-ECM path, which runs stage 1 and, unless it leaves stage 2 to GMP-ECM, stage 2, giving a
+# B2 of B1 if it does.
+YAFU_AVX_ECM_PATTERN = re.compile(r"curves on C[0-9]+ @ B1=(?P<b1>[0-9]+), B2=(?P<b2>[0-9]+)")
+
+# YAFU's progress on its GMP-ECM path, which gives B2 as GMP-ECM's default or as a number, abbreviated with a suffix.
+YAFU_GMP_ECM_PATTERN = re.compile(r"curves on C[0-9]+, B1=[0-9]+[kMB]?, B2=(?P<b2>gmp-ecm default|[0-9]+[kMB]?)")
+
+# The engines YAFU runs ECM's stages with.
+AVX_ECM = "avx-ecm"
+GMP_ECM = "gmp-ecm"
+
+# The multiples YAFU abbreviates the bounds of GMP-ECM's runs by.
+YAFU_BOUND_SUFFIXES: dict[str, int] = {"k": 10**3, "M": 10**6, "B": 10**9}
 
 
-def parse_yafu_ecm_b2(output: str) -> int | None:
-    """Read the B2 YAFU ran ECM with, which it reports only on its AVX-ECM path.
+class EcmStages(NamedTuple):
+    """How YAFU ran the stages of ECM, as its output reports them."""
+
+    # The B2 of stage 2, or None if it is GMP-ECM's default or wasn't reported.
+    b2: int | None
+
+    # Whether stage 2 ran to GMP-ECM's default B2.
+    default_b2: bool
+
+    # The engine of each stage, or None if it wasn't reported.
+    stage1_engine: str | None
+    stage2_engine: str | None
+
+
+def parse_yafu_ecm_stages(output: str) -> EcmStages:
+    """Read the engine each stage of ECM ran with, and the B2 of stage 2, from YAFU's output.
+
+    YAFU runs stage 1 with AVX-ECM where it can and with GMP-ECM otherwise. AVX-ECM runs stage 2 too, reporting the B2
+    it chose, unless it leaves stage 2 to GMP-ECM, which reports its B2 only as its default where none was asked for.
 
     Returns:
-        int | None: The B2 of its last progress report, or None if it reported none.
+        EcmStages: The engines and B2, None where YAFU didn't report them, as when yafu.ini silences it.
     """
-    b2 = [int(match["b2"]) for match in YAFU_ECM_B2_PATTERN.finditer(output)]
+    avx = list(YAFU_AVX_ECM_PATTERN.finditer(output))
+    gmp = list(YAFU_GMP_ECM_PATTERN.finditer(output))
 
-    return b2[-1] if b2 else None
+    if gmp:
+        b2 = gmp[-1]["b2"]
+        stage1_engine = AVX_ECM if avx else GMP_ECM
+
+        if b2 == "gmp-ecm default":
+            return EcmStages(b2=None, default_b2=True, stage1_engine=stage1_engine, stage2_engine=GMP_ECM)
+
+        multiple = YAFU_BOUND_SUFFIXES.get(b2[-1], 1)
+
+        return EcmStages(
+            b2=int(b2.rstrip("kMB")) * multiple, default_b2=False, stage1_engine=stage1_engine, stage2_engine=GMP_ECM
+        )
+
+    if avx:
+        b1, b2 = int(avx[-1]["b1"]), int(avx[-1]["b2"])
+
+        if b2 > b1:
+            return EcmStages(b2=b2, default_b2=False, stage1_engine=AVX_ECM, stage2_engine=AVX_ECM)
+
+        # A B2 of B1 is a stage 2 left to GMP-ECM, which didn't report the B2 it ran to.
+        return EcmStages(b2=None, default_b2=False, stage1_engine=AVX_ECM, stage2_engine=GMP_ECM)
+
+    return EcmStages(b2=None, default_b2=False, stage1_engine=None, stage2_engine=None)
 
 
 def parse_yafu_ecm_curves(output: str) -> int | None:
@@ -702,6 +756,22 @@ def read_cado_nfs_revision(work_dir: Path) -> str | None:
     return None
 
 
+# CADO-NFS's log of the parameter file it chose for the number, which it names for the size it suits, such as
+# params.c60. It is written to standard error.
+CADO_NFS_PARAMETERS_PATTERN = re.compile(r"Using default parameter file .*?params\.(?P<set>c[0-9]+)\b")
+
+
+def parse_cado_nfs_parameter_set(log: str) -> str | None:
+    """Read the parameter set CADO-NFS chose for a number from its log.
+
+    Returns:
+        str | None: The parameter set, such as "c60", or None if it reported none.
+    """
+    match = CADO_NFS_PARAMETERS_PATTERN.search(log)
+
+    return None if match is None else match["set"]
+
+
 def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own expression and options)
     method: str,
     n: int,
@@ -766,8 +836,8 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
     The factors are checked before they are returned.
 
     Returns:
-        ToolResult: The sorted factors, the execution time in seconds, CADO-NFS's output, the CPU time it used and its
-            revision.
+        ToolResult: The sorted factors, the execution time in seconds, CADO-NFS's output, the CPU time it used, its
+            revision and the parameter file it chose.
 
     Raises:
         ToolFailure: If CADO-NFS cannot be started, exits with an error or doesn't return a usable factorization.
@@ -791,6 +861,7 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
             ]
             result = run_tool(cmd, work_dir, threads, description=f"{method} on {format_number(n)}")
             version = read_cado_nfs_revision(work_dir)
+            parameter_set = parse_cado_nfs_parameter_set(result.stderr)
     except (OSError, subprocess.CalledProcessError) as e:
         tool_failures.failed(
             CadoNfsError, method, f"CADO-NFS failed for {format_number(n, truncate=False)}: {_describe_tool_failure(e)}"
@@ -812,4 +883,4 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
 
     tool_failures.succeeded(method)
 
-    return ToolResult(factors, execution_time, result.stdout, result.cpu_time, version)
+    return ToolResult(factors, execution_time, result.stdout, result.cpu_time, version, parameter_set)

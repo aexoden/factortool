@@ -241,7 +241,8 @@ every thread. When fewer numbers are left than CPUs, the final methods and
 
 In `standard` mode, trial factoring, which takes milliseconds, runs first on
 each number in turn. Then each number goes through rho, P-1, ECM level by
-level, and a final method, skipping the steps it doesn't need. Each step is a
+level, and a final method, skipping the steps it doesn't need. Rho and P-1 run
+with fixed parameters, whatever `yafu.ini` sets. Each step is a
 job of its own, and a number goes on to its next step as soon as one ends,
 without waiting for the rest of the batch, so CPUs are left idle only near the
 end of a batch. The earliest step waiting starts first, and among

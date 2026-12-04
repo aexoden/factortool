@@ -28,12 +28,17 @@ from factortool.constants import (
     MIN_FACTORABLE,
     NFS_CADO_MIN_DIGITS,
     NFS_YAFU_MIN_DIGITS,
+    PM1_B1,
+    PM1_B2,
+    PM1_EFFECTIVE_B2,
+    RHO_ITERATIONS,
 )
+from factortool.ecm import gmp_ecm_default_b2
 from factortool.jobs import job_cpus, single_threaded
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import logged_run
-from factortool.tools import ToolFailure, parse_yafu_ecm_b2, parse_yafu_ecm_curves, run_cado_nfs, run_yafu
-from factortool.util import format_count, format_number, is_prime, log_factor_result, small_primes
+from factortool.tools import ToolFailure, parse_yafu_ecm_curves, parse_yafu_ecm_stages, run_cado_nfs, run_yafu
+from factortool.util import SMALL_PRIME_LIMIT, format_count, format_number, is_prime, log_factor_result, small_primes
 
 if TYPE_CHECKING:
     from factortool.config import Config, FinalMethods, YafuPaths
@@ -133,6 +138,26 @@ def ecm_command(n: int, *, curves: int, b1: int, threads: int) -> tuple[str, lis
     return f"ecm({n}, {curves})", ["-threads", str(threads), "-B1ecm", str(b1)]
 
 
+def ecm_work_run(output: str, b1: int, curves: int) -> EcmWork:
+    """Describe the curves of ECM a run of YAFU ran, from its output.
+
+    AVX-ECM runs more curves than it is asked for, and YAFU stops early once it finds a factor. A stage 2 run to
+    GMP-ECM's default B2, which YAFU doesn't report, is recorded with the B2 GMP-ECM chooses.
+
+    Returns:
+        EcmWork: The curves, with their B1 and, where known, their B2 and the engine of each stage.
+    """
+    stages = parse_yafu_ecm_stages(output)
+
+    return EcmWork(
+        b1=b1,
+        curves=parse_yafu_ecm_curves(output) or curves,
+        b2=gmp_ecm_default_b2(b1) if stages.default_b2 else stages.b2,
+        stage1_engine=stages.stage1_engine,
+        stage2_engine=stages.stage2_engine,
+    )
+
+
 class EcmRun(NamedTuple):
     """The outcome of a run of ECM on a composite."""
 
@@ -174,13 +199,8 @@ def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-argument
         # A run that fails or is abandoned is recorded with the curves it was asked for.
         run.ecm_work = EcmWork(b1=b1, curves=curves)
         result = run_yafu("ECM", n, expression, threads, yafu, *options)
-        factors, execution_time, output = result.factors, result.execution_time, result.output
-
-        # AVX-ECM runs more curves than it is asked for, and YAFU stops early once it finds a factor. Only AVX-ECM,
-        # which YAFU runs stage 1 with when it can, reports B2. Its stage 2 may be its own or GMP-ECM's.
-        b2 = parse_yafu_ecm_b2(output)
-        stage1_engine = "avx-ecm" if b2 is not None else None
-        work = EcmWork(b1=b1, curves=parse_yafu_ecm_curves(output) or curves, b2=b2, stage1_engine=stage1_engine)
+        factors, execution_time = result.factors, result.execution_time
+        work = ecm_work_run(result.output, b1, curves)
         run.finish(factors, execution_time, result.cpu_time, work)
 
     stats.update_ecm(digits, level, threads, execution_time, success=len(factors) > 1)
@@ -207,11 +227,40 @@ def yafu_options(method: str, threads: int) -> list[str]:
     if method not in SINGLE_THREADED_YAFU_METHODS:
         options.extend(["-threads", str(threads)])
 
+    if method == "rho":
+        options.extend(["-rhomax", str(RHO_ITERATIONS)])
+    elif method == "pm1":
+        options.extend(["-B1pm1", str(PM1_B1), "-B2pm1", str(PM1_B2)])
+
     if method == "nfs":
         # YAFU silently runs SIQS instead of NFS below its QS/NFS crossover.
         options.extend(["-xover", "1"])
 
     return options
+
+
+# The parameters of each pretest, recorded with its runs.
+PRETEST_PARAMETERS: dict[str, dict[str, int]] = {
+    "tf": {"bound": SMALL_PRIME_LIMIT},
+    "rho": {"iterations": RHO_ITERATIONS},
+    "pm1": {"b1": PM1_B1, "b2": PM1_EFFECTIVE_B2},
+}
+
+# YAFU's report of the large prime bounds of its NFS, which change in steps with the size of the number, and so are
+# taken as the parameter set it chose.
+YAFU_NFS_LARGE_PRIMES = re.compile(r"^nfs: lpbr = (?P<lpbr>[0-9]+), lpba = (?P<lpba>[0-9]+)", re.MULTILINE)
+
+
+def parse_yafu_nfs_parameter_set(output: str) -> str | None:
+    """Read the parameter set YAFU's NFS chose, as the large prime bounds it reports.
+
+    Returns:
+        str | None: The parameter set, such as "lpbr=26,lpba=27", or None if YAFU didn't report one.
+    """
+    if (match := YAFU_NFS_LARGE_PRIMES.search(output)) is None:
+        return None
+
+    return f"lpbr={match['lpbr']},lpba={match['lpba']}"
 
 
 def check_yafu_nfs_output(output: str) -> str | None:
@@ -263,6 +312,7 @@ def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, run
     # The final methods are expected to find a factor, so failure is considered an error. A run of NFS that fell back to
     # SIQS or otherwise didn't run YAFU's NFS fails as YAFU does, rather than its time being recorded as NFS's.
     with logged_run(runs, "nfs_yafu" if method == "nfs" else method, n, threads) as run:
+        run.parameters = PRETEST_PARAMETERS.get(method)
         result = run_yafu(
             YAFU_METHOD_NAMES[method],
             n,
@@ -275,6 +325,7 @@ def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, run
         )
         factors, execution_time = result.factors, result.execution_time
         run.finish(factors, execution_time, result.cpu_time)
+        run.parameter_set = parse_yafu_nfs_parameter_set(result.output) if method == "nfs" else None
 
     if method == "siqs":
         stats.update_final("siqs", digits, threads, execution_time)
@@ -333,6 +384,7 @@ def factor_nfs_cado(
         result = run_cado_nfs(FINAL_METHOD_NAMES["nfs_cado"], n, threads, cado_nfs_path, work_path)
         factors, execution_time = result.factors, result.execution_time
         run.finish(factors, execution_time, result.cpu_time)
+        run.parameter_set = result.parameter_set
 
     if runs is not None and result.version is not None:
         runs.record_cado_nfs_version(result.version)
@@ -357,6 +409,7 @@ def factor_tf(n: int, stats: FactoringStats, runs: RunLog | None = None) -> list
     primes = small_primes()
 
     with logged_run(runs, "tf", original_n, 1) as run:
+        run.parameters = PRETEST_PARAMETERS["tf"]
         start_time = time.perf_counter_ns()
 
         # Trial factoring runs in this thread, so the CPU time it uses is the thread's.

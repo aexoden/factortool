@@ -922,16 +922,29 @@ def test_progress_without_a_new_factor_is_checkpointed(monkeypatch: pytest.Monke
 @pytest.mark.parametrize(
     ("report", "expected"),
     [
-        ("ecm: 32/5 curves on C90 @ B1=340, B2=34000\n", EcmWork(b1=340, curves=32, b2=34000, stage1_engine="avx-ecm")),
-        ("ecm: 3/5 curves on C90 @ B1=340, B2=34000\n", EcmWork(b1=340, curves=3, b2=34000, stage1_engine="avx-ecm")),
+        (
+            "ecm: 32/5 curves on C90 @ B1=340, B2=34000\n",
+            EcmWork(b1=340, curves=32, b2=34000, stage1_engine="avx-ecm", stage2_engine="avx-ecm"),
+        ),
+        (
+            "ecm: 3/5 curves on C90 @ B1=340, B2=34000\n",
+            EcmWork(b1=340, curves=3, b2=34000, stage1_engine="avx-ecm", stage2_engine="avx-ecm"),
+        ),
+        (
+            "ecm: 5/5 curves on C90, B1=340, B2=gmp-ecm default\n",
+            EcmWork(b1=340, curves=5, b2=12126, stage1_engine="gmp-ecm", stage2_engine="gmp-ecm"),
+        ),
         ("", EcmWork(b1=340, curves=5)),
     ],
-    ids=["avx-ecm", "stopped-early", "unreported"],
+    ids=["avx-ecm", "stopped-early", "gmp-ecm-default-b2", "unreported"],
 )
 def test_ecm_records_the_work_as_it_ran(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, report: str, expected: EcmWork
 ) -> None:
-    """Test that a run of ECM records the curves and B2 YAFU reports, or the curves asked for if it reports none."""
+    """Test that ECM records the curves, B2 and engines YAFU reports, or the curves asked for if it reports none.
+
+    GMP-ECM's default B2, which YAFU doesn't report, is the one GMP-ECM chooses for the B1.
+    """
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     stats.update_final("siqs", 90, 1, 1.0)
     output = report + yafu_output([C90])

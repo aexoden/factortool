@@ -60,10 +60,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   running at once while it ran, when it started, how long it took and the CPU
   time it used (including that of the helper processes a tool waited for, such
   as CADO-NFS's), how it ended (a split, no factor, a tool failure or
-  abandoned) and the factors it found, along with B1, B2 and the curves run for
-  ECM. Each invocation records its backend, fetch options, the CPU it ran on,
-  and the versions of YAFU (with the GMP-ECM and GMP it was built with) and
-  CADO-NFS, the latter as the revision its programs report once it has run.
+  abandoned) and the factors it found. ECM records B1, B2, the curves run and
+  the engine of each stage (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM
+  chooses it where it runs stage 2 to its default, which YAFU doesn't report.
+  The pretests record the parameters they're given, YAFU's NFS the large prime
+  bounds it chose, and CADO-NFS its parameter file. Each invocation records its
+  backend, fetch options, the CPU it ran on, and the versions of YAFU (with the
+  GMP-ECM and GMP it was built with) and CADO-NFS, the latter as the revision
+  its programs report once it has run.
 - A `benchmark-threads` utility, which finds how best to divide a number of
   CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
   division on the same generated balanced semiprimes and comparing its
@@ -173,6 +177,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `max_threads` NFS jobs may now run at once, so make sure there is memory
   enough for them. A tool that fails three times in a row ends the run once the
   other numbers being factored have finished.
+- Rho runs 1,000 iterations and P-1 runs with B1 = 100,000 and B2 = 10^7,
+  given to YAFU explicitly so that `yafu.ini` no longer changes them. Rho and
+  P-1's B1 are YAFU's defaults, but P-1's B2 was GMP-ECM's default of
+  39,772,318, which YAFU doesn't report, and is now 14,897,226 once GMP-ECM
+  has rounded it up, so P-1 is a little quicker and finds a little less.
 - Every logged number shows its digit count.
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.

@@ -354,6 +354,65 @@ def test_trial_factoring_records_the_cpu_time_of_its_thread(
     assert cpu_time == pytest.approx(2.5)
 
 
+def stored_parameters(database: StateDatabase) -> list[tuple[object, ...]]:
+    """Read the method, parameters and parameter set of every recorded run, in the order they were recorded.
+
+    Returns:
+        list[tuple[object, ...]]: The runs.
+    """
+    with database.transaction() as db:
+        return cast(
+            "list[tuple[object, ...]]",
+            db.execute("SELECT method, parameters, parameter_set FROM runs ORDER BY id").fetchall(),
+        )
+
+
+def test_the_pretests_record_the_parameters_they_are_given(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that the pretests are given their parameters explicitly, and record them, as YAFU doesn't report them."""
+    run_tool = Mock(return_value=CompletedTool([], 0, "\n\n***factors found***\nC4 = 1001\n", ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    config = make_config(work_path=tmp_path)
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+
+    _ = number_module.factor_tf(1009 * 1013, stats, run_log)
+    _ = number_module.factor_yafu(1001, "rho", config.yafu_paths, stats, run_log)
+    rho_command = cast("list[str]", run_tool.call_args.args[0])
+    _ = number_module.factor_yafu(1001, "pm1", config.yafu_paths, stats, run_log)
+    pm1_command = cast("list[str]", run_tool.call_args.args[0])
+
+    assert stored_parameters(database) == [
+        ("tf", '{"bound": 1000000}', None),
+        ("rho", '{"iterations": 1000}', None),
+        ("pm1", '{"b1": 100000, "b2": 14897226}', None),
+    ]
+    assert rho_command[-2:] == ["-rhomax", "1000"]
+    assert pm1_command[-4:] == ["-B1pm1", "100000", "-B2pm1", "10000000"]
+
+
+def test_the_nfs_methods_record_the_parameter_sets_they_chose(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that YAFU's NFS records its large prime bounds, and CADO-NFS its parameter file, as their parameter sets."""
+    yafu = (
+        f"nfs: commencing nfs on c90: {C90}\nnfs: lpbr = 26, lpba = 27, min_rels is set to 1360000\n"
+        f"\n\n***factors found***\nP3 = {C90_SPLIT[0]}\nP88 = {C90_SPLIT[1]}\n"
+    )
+    cado_log = "\x1b[32;1mInfo\x1b[0m:root: Using default parameter file /My Tools/cado/parameters/factor/params.c90\n"
+    run_tool = Mock(
+        side_effect=[CompletedTool([], 0, yafu, ""), CompletedTool([], 0, " ".join(map(str, C90_SPLIT)), cado_log)]
+    )
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    config = make_config(work_path=tmp_path)
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+
+    _ = number_module.factor_yafu(C90, "nfs", config.yafu_paths, stats, run_log)
+    _ = number_module.factor_nfs_cado(C90, tmp_path / "cado-nfs.py", tmp_path, stats, run_log)
+
+    assert stored_parameters(database) == [("nfs_yafu", None, "lpbr=26,lpba=27"), ("nfs_cado", None, "c90")]
+
+
 def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
 ) -> None:

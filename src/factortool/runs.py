@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import os
 import platform
 import subprocess  # ruff: ignore[suspicious-subprocess-import] (It runs sysctl, a fixed system tool)
@@ -168,6 +169,11 @@ class RunEntry:
     ecm_work: EcmWork | None = None
     layout: RunLayout | None = None
 
+    # The parameters the run was given, where factortool chooses them, and the parameter set the tool chose for itself,
+    # where it reports one.
+    parameters: dict[str, int] | None = None
+    parameter_set: str | None = None
+
     def finish(
         self, factors: list[int], wall_time: float, cpu_time: float | None, ecm_work: EcmWork | None = None
     ) -> None:
@@ -227,8 +233,8 @@ class RunLog:
             with self._database.transaction() as db:
                 run_id = db.execute(
                     "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, "
-                    "concurrent_jobs, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "concurrent_jobs, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine, "
+                    "parameters, parameter_set) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         self._session_id,
                         entry.method,
@@ -246,6 +252,8 @@ class RunLog:
                         None if work is None else work.curves,
                         None if work is None else work.stage1_engine,
                         None if work is None else work.stage2_engine,
+                        None if entry.parameters is None else json.dumps(entry.parameters, sort_keys=True),
+                        entry.parameter_set,
                     ),
                 ).lastrowid
                 _ = db.executemany(

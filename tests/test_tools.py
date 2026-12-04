@@ -82,12 +82,47 @@ def test_the_curves_yafu_ran_are_read_from_its_last_progress_report() -> None:
     assert tools.parse_yafu_ecm_curves("***factors found***\nC2 = 15\n") is None
 
 
-def test_the_b2_yafu_ran_ecm_with_is_read_from_its_progress_report() -> None:
-    """Test that the B2 of AVX-ECM is read, and that output without one, as from GMP-ECM, gives none."""
-    output = "ecm: 16/16 curves on C100 @ B1=11000, B2=1784474ecm: 16/16 curves on C100 @ B1=11000, B2=1784474\n"
+# YAFU's progress through ECM on each of its paths, as yafu.ini's terse setting leaves it.
+AVX_ECM_REPORT = "ecm: 16/16 curves on C100 @ B1=11000, B2=1784474ecm: 16/16 curves on C100 @ B1=11000, B2=1784474\n"
+GMP_ECM_STAGE2_REPORT = (
+    "ecm: prefer_gmpecm_stg2 specified... stage 2 curves will run after all stage 1 curves have completed\n"
+    "ecm: 8/8 curves on C60 @ B1=11000, B2=11000\necm: using internal single threaded ECM\n"
+    "ecm: 1/8 curves on C60, B1=11k, B2=gmp-ecm default\recm: 8/8 curves on C60, B1=11k, B2=gmp-ecm default\n"
+)
+GMP_ECM_REPORT = "ecm: using internal single threaded ECM\necm: 8/8 curves on C60, B1=3M, B2=gmp-ecm default\n"
+GMP_ECM_B2_REPORT = "ecm: 8/8 curves on C60, B1=3M, B2=300M\n"
 
-    assert tools.parse_yafu_ecm_b2(output) == 1784474
-    assert tools.parse_yafu_ecm_b2("ecm: 16/16 curves on C100\n") is None
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (
+            AVX_ECM_REPORT,
+            tools.EcmStages(b2=1784474, default_b2=False, stage1_engine="avx-ecm", stage2_engine="avx-ecm"),
+        ),
+        (
+            GMP_ECM_STAGE2_REPORT,
+            tools.EcmStages(b2=None, default_b2=True, stage1_engine="avx-ecm", stage2_engine="gmp-ecm"),
+        ),
+        (GMP_ECM_REPORT, tools.EcmStages(b2=None, default_b2=True, stage1_engine="gmp-ecm", stage2_engine="gmp-ecm")),
+        (
+            GMP_ECM_B2_REPORT,
+            tools.EcmStages(b2=300_000_000, default_b2=False, stage1_engine="gmp-ecm", stage2_engine="gmp-ecm"),
+        ),
+        (
+            "ecm: 8/8 curves on C60 @ B1=11000, B2=11000\n",
+            tools.EcmStages(b2=None, default_b2=False, stage1_engine="avx-ecm", stage2_engine="gmp-ecm"),
+        ),
+        (
+            "ecm: process took 0.1 seconds.\n",
+            tools.EcmStages(b2=None, default_b2=False, stage1_engine=None, stage2_engine=None),
+        ),
+    ],
+    ids=["avx-ecm", "gmp-ecm-stage-2", "gmp-ecm", "gmp-ecm-given-b2", "stage-2-left-to-gmp-ecm", "silent"],
+)
+def test_the_engines_and_b2_of_ecm_are_read_from_yafus_progress(output: str, expected: tools.EcmStages) -> None:
+    """Test that the engine of each stage of ECM is told from YAFU's progress, along with B2 where YAFU reports it."""
+    assert tools.parse_yafu_ecm_stages(output) == expected
 
 
 @pytest.mark.parametrize(("problem", "expected"), [(None, None), ("it ran 32 curves", "it ran 32 curves")])
