@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import threading
 import time
 
@@ -20,6 +19,7 @@ from loguru import logger
 
 from factortool.constants import ECM_CURVES, ECM_MAX_LEVEL, ECM_MIN_LEVEL, FINAL_METHOD_NAMES
 from factortool.interrupt import Interrupted, InterruptState
+from factortool.jobs import CpuPool
 from factortool.number import Number
 from factortool.tools import ToolDeadlineExceeded, abandon_tools, tool_deadline
 from factortool.util import format_count, format_number
@@ -65,6 +65,7 @@ class FactorEngine:
         self._expired_lock: threading.Lock = threading.Lock()
 
         self._interrupts: InterruptState = interrupts
+        self._pool: CpuPool = CpuPool(config.max_threads)
 
     def _skip_expired(self, number: Number) -> bool:
         """Check if a number's assignment is expired, logging the first time it is skipped.
@@ -157,45 +158,26 @@ class FactorEngine:
 
         return None
 
-    def _factor_concurrently(self, numbers: Collection[Number], factor: Callable[[Number], None]) -> None:
-        """Apply a factoring method to each unfactored number using a pool of worker threads.
+    def _factor_concurrently(
+        self, numbers: Collection[Number], factor: Callable[[Number], None], *, max_job_cpus: int | None = None
+    ) -> None:
+        """Apply a factoring method to each unfactored number, running as many at once as the CPUs allow.
 
-        An exception in any worker ends the stage. The numbers still queued are not started, the tools already running
+        An exception in any job ends the stage. The numbers still queued are not started, the tools already running
         are left to finish, and the exception is then raised here as if it had happened in the calling thread. If the
         work is abandoned meanwhile, a tool failure is still raised in preference to Interrupted.
 
         Raises:
-            Interrupted: If a worker's tool is killed because the work is being abandoned, and no other worker failed.
+            Interrupted: If a job's tool is killed because the work is being abandoned, and no other job failed.
         """
-        failed = threading.Event()
-
-        def run(number: Number) -> None:
-            if (
-                failed.is_set()
-                or self._interrupts.stop_factoring
-                or self._is_time_limit_exceeded()
-                or self._skip_expired(number)
-            ):
-                return
-
-            try:
-                self._attempt(number, factor)
-            except BaseException:
-                failed.set()
-                raise
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self._config.max_threads) as executor:
-            futures = [executor.submit(run, number) for number in numbers if number.active]
-            done, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_EXCEPTION)
-
-            if any(future.exception() is not None for future in done):
-                executor.shutdown(cancel_futures=True)
-
-                # Every worker has now finished, so collect all their errors. A tool failure is preferred over the
-                # Interrupted of a tool killed by an abort, however the two happened to be ordered.
-                errors = [e for future in futures if not future.cancelled() and (e := future.exception()) is not None]
-                error = next((e for e in errors if not isinstance(e, Interrupted)), errors[0])
-                raise error
+        self._pool.run(
+            [number for number in numbers if number.active],
+            partial(self._attempt, factor=factor),
+            skip=lambda number: (
+                self._interrupts.stop_factoring or self._is_time_limit_exceeded() or self._skip_expired(number)
+            ),
+            max_job_cpus=max_job_cpus,
+        )
 
     #
     # Public Methods
@@ -289,7 +271,7 @@ class FactorEngine:
         # Attempt to find factors via the Rho method.
         logger.info("Attempting rho factoring on {}", format_count(len(numbers), "number"))
 
-        self._factor_concurrently(numbers, Number.factor_rho)
+        self._factor_concurrently(numbers, Number.factor_rho, max_job_cpus=1)
 
         if (status := self._stop_status()) is not None:
             return status
@@ -297,7 +279,7 @@ class FactorEngine:
         # Attempt to find factors via P-1.
         logger.info("Attempting P-1 factoring on {}", format_count(len(numbers), "number"))
 
-        self._factor_concurrently(numbers, Number.factor_pm1)
+        self._factor_concurrently(numbers, Number.factor_pm1, max_job_cpus=1)
 
         return self._stop_status()
 
