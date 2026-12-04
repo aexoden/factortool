@@ -191,12 +191,18 @@ class RunLog:
     A run that cannot be recorded is logged rather than raised, as losing the record doesn't affect the factoring.
     """
 
-    def __init__(self, database: StateDatabase, session_id: int) -> None:
-        """Initialize the log for a session."""
+    def __init__(self, database: StateDatabase, session_id: int, *, tuning: bool = False) -> None:
+        """Initialize the log for a session, whose runs are tuning runs if it is tuning."""
         self._database: StateDatabase = database
         self._session_id: int = session_id
+        self._tuning: bool = tuning
         self._lock: threading.Lock = threading.Lock()
         self._failed: bool = False
+
+    @property
+    def session_id(self) -> int:
+        """The id of the session the runs belong to."""
+        return self._session_id
 
     def raise_if_failed(self) -> None:
         """Report a failure to record any run, as the factors it found may be recorded nowhere else.
@@ -233,8 +239,9 @@ class RunLog:
             with self._database.transaction() as db:
                 run_id = db.execute(
                     "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, "
-                    "concurrent_jobs, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine, "
-                    "parameters, parameter_set) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "concurrent_jobs, tuning, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, "
+                    "ecm_stage2_engine, parameters, parameter_set) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         self._session_id,
                         entry.method,
@@ -246,6 +253,7 @@ class RunLog:
                         entry.threads,
                         None if layout is None else layout.cpus,
                         None if layout is None else layout.concurrent_jobs,
+                        int(self._tuning),
                         entry.outcome,
                         None if work is None else work.b1,
                         None if work is None else work.b2,

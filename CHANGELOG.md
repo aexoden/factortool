@@ -58,8 +58,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - Every run of a factoring method is recorded in the state database: the
   composite, the method, its threads, the CPUs its job held and the most jobs
   running at once while it ran, when it started, how long it took and the CPU
-  time it used (including that of the helper processes a tool waited for, such
-  as CADO-NFS's), how it ended (a split, no factor, a tool failure or
+  time it used (including that of helper processes a tool waited for, but not
+  CADO-NFS's workers), how it ended (a split, no factor, a tool failure or
   abandoned) and the factors it found. ECM records B1, B2, the curves run and
   the engine of each stage (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM
   chooses it where it runs stage 2 to its default, which YAFU doesn't report.
@@ -68,6 +68,16 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   backend, fetch options, the CPU it ran on, and the versions of YAFU (with the
   GMP-ECM and GMP it was built with) and CADO-NFS, the latter as the revision
   its programs report once it has run.
+- A `tune` utility, which measures how long each step of `standard` mode takes
+  over a range of sizes on generated balanced semiprimes, running one
+  single-threaded job on each CPU as `factortool` does, and records the runs in
+  the state database as tuning runs. It fits each step's cost as a smooth
+  function of size, and keeps choosing the most informative run until every
+  cost that decides how numbers are factored is known to within 10%, or a
+  precision given with `--precision`: the pretests across the range, the final
+  methods wherever each may be the cheapest, and each ECM level up to the
+  first costing more than finishing the composite outright. It can run
+  alongside `factortool` on other CPUs.
 - A `benchmark-threads` utility, which finds how best to divide a number of
   CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
   division on the same generated balanced semiprimes and comparing its

@@ -517,7 +517,10 @@ def run_tf(n: int, runs: RunLog | None) -> MethodRun:
 
         execution_time = (time.perf_counter_ns() - start_time) / 1_000_000_000.0
         cpu_time = (time.thread_time_ns() - start_cpu_time) / 1_000_000_000.0
-        run.finish(factors, execution_time, cpu_time)
+
+        # Windows counts a thread's CPU time in ticks of about 16 ms, longer than trial factoring often takes, so a time
+        # too short to measure is left unknown.
+        run.finish(factors, execution_time, cpu_time or None)
 
     return MethodRun(factors, execution_time, 1)
 

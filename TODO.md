@@ -5,24 +5,6 @@ dropped as findings change the priorities.
 
 ## Factoring Changes After the Migration
 
-- Add a `tune` command that measures each step's cost, as production timings
-  are skewed by unrelated load on the CPUs factortool shares. Built like
-  `benchmark-threads`, it runs seeded composites of the sizes it chooses in the
-  production layout, on CPUs nothing else uses, SMT siblings included, and
-  records its runs in the database as tuning runs. It can run alongside
-  factortool on other CPUs. For the final methods it samples where their fitted
-  costs are close, near their crossovers, until the choice between them is
-  clear, and for ECM and the pretests, each step's cost over the sizes in use.
-  - Note: A run's cost is the CPU time of its process tree, which preemption
-    by unrelated tasks doesn't inflate as it does wall time, so costs at
-    different thread counts pool, and ECM and the final methods are compared
-    whatever their layouts. Sharing cores does inflate it: SMT siblings gave
-    only 25-30% more SIQS throughput, so a task on a run's sibling CPUs can
-    add half to its CPU time unseen, which is why tuning needs its CPUs to
-    itself. A single-threaded run whose CPU time falls well below its wall
-    time is flagged as contended; runs given spare CPUs at the end of a batch
-    can't be checked that way, as their threads idle in single-threaded
-    phases.
 - Implement final-method selection and revised preprocessing cutoffs from
   fitted costs, with the analyzer reporting from the same model, so that trial
   factoring, rho, P-1 and ECM can each be skipped when they offer no measurable
@@ -74,16 +56,32 @@ dropped as findings change the priorities.
     anywhere, below a built-in starting size for the method (for SIQS, YAFU
     NFS's minimum of 85 digits when an NFS method is eligible), and never
     where its extrapolated cost is far beyond the best.
-  - Note: Each method's cost is fitted as a smooth function of the
-    composite's size, taken as its log rather than its digit count, with
-    prediction intervals, pooling nearby sizes rather than sampling each
-    digit count apart. The tools switch parameter sets at fixed sizes, which
-    may step the cost, so fits are made within each set, with neighbouring
-    sets as a prior for one with few runs. Fits use only runs on the current
-    CPU model and tool versions, so an upgrade or another machine means
-    tuning again. Production takes the method with the lowest predicted cost
-    of completing the composite. `max_siqs_digits` is to be removed, as the
-    fallback's bound replaces it.
+  - Note: Each step's cost is fitted by `costs.py`, as `tune` uses it: wall
+    time times CPUs held of tuning runs on the current CPU model and tool
+    versions, fitted over the log of the size with an intercept per parameter
+    set, with intervals for the mean and for a single run. Production takes
+    the method with the lowest predicted cost of completing the composite.
+    `max_siqs_digits` is to be removed, as the fallback's bound replaces it.
+  - Note: A run's cost is its wall time times the CPUs its job held, as the
+    pool keeps them from other work for that long, so a tool's idle time
+    (CADO-NFS's polling, a multi-threaded run's single-threaded phases) counts
+    and costs at different thread counts compare. Preemption by unrelated
+    tasks inflates it, and so does sharing cores: SMT siblings gave only
+    25-30% more SIQS throughput, so a task on a run's sibling CPUs can add
+    half to its time unseen. A single-threaded production run whose CPU time
+    falls well below its wall time is to be counted as contended and left out
+    of the fallback; runs given spare CPUs at the end of a batch can't be
+    checked that way, as their threads idle in single-threaded phases, nor can
+    CADO-NFS until its workers' CPU time is counted.
+- Count the CPU time of CADO-NFS's workers, and kill them when a run is
+  abandoned. `cado-nfs-client.py` daemonizes and calls `setsid()`, so its
+  `las` and polynomial selection leave CADO-NFS's process tree: `wait4` misses
+  them (a 65-digit run recorded 6.9 s of 32.1 s), and killing the tool's
+  process group at the third interrupt probably leaves them running.
+  CADO-NFS logs each worker's PID. On Linux factortool could become a child
+  subreaper and wait for those PIDs; CADO-NFS's own "Total cpu" line is a
+  portable fallback that leaves out its Python overhead. Windows's job object
+  should already hold them.
 - Measure the memory YAFU NFS and CADO-NFS need at the sizes factortool runs
   them, alone and alongside each other, and decide how to keep concurrent NFS
   jobs within the machine's memory: a setting capping them, a cap worked out

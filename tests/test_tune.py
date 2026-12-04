@@ -1,0 +1,668 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""Tests for the tune command and how it plans its runs."""
+
+from __future__ import annotations
+
+import math
+import random
+import threading
+import time
+
+from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from factortool.database import StateDatabase
+
+from pathlib import Path
+
+import pytest
+
+from factortool.config import FinalMethods
+from factortool.constants import ECM_CURVES
+from factortool.costs import COST_FEATURES, CostEstimate, CostFit, CostRun, Step, Versions, fit_costs
+from factortool.database import DatabaseError
+from factortool.exit_status import ExitStatus
+from factortool.interrupt import FINISH_BATCH, InterruptState
+from factortool.jobs import job_cpus
+from factortool.number import MethodRun
+from factortool.progress import EcmWork
+from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
+from factortool.tools import ToolFailure, YafuError
+from factortool.tune import main as tune_main
+from factortool.tune.main import (
+    Arguments,
+    Tuner,
+    format_cost,
+    format_table,
+    report,
+    report_sizes,
+    validate_arguments,
+)
+from factortool.tune.planner import DEFAULT_PRECISION, MIN_SETTLED_DOF, Planner, Sample, TuneMethod, ecm_step
+
+from .helpers import make_config
+
+SIQS_ONLY = FinalMethods(max_siqs_digits=100, use_nfs_cado=False, use_nfs_yafu=False)
+WITH_CADO = FinalMethods(max_siqs_digits=100, use_nfs_cado=True, use_nfs_yafu=False)
+
+# The true cost of each method in the tests, as the log of its cost against the feature of ln N it is fitted in.
+TRUE_COSTS: dict[str, tuple[float, float]] = {
+    "tf": (-9.0, 0.5),
+    "rho": (-4.0, 0.8),
+    "pm1": (-5.0, 0.8),
+    "ecm": (-8.0, 1.0),
+    "siqs": (-22.0, 1.0),
+    "nfs_cado": (-6.0, 0.6),
+}
+
+
+def log_n(digits: int) -> float:
+    """Give the log of a number in the middle of a size.
+
+    Returns:
+        float: The log.
+    """
+    return (digits - 0.5) * math.log(10)
+
+
+def true_cost(step: Step, digits: int) -> float:
+    """Give a step's true cost at a size, for ECM per curve, scaled up with B1.
+
+    Returns:
+        float: The cost, in seconds of a CPU.
+    """
+    intercept, slope = TRUE_COSTS[step.method]
+    scale = 1.0 if step.b1 is None else step.b1 / 1000
+
+    return scale * math.exp(intercept + slope * COST_FEATURES[step.method](log_n(digits)))
+
+
+def make_runs(step: Step, sizes: list[int], noise: float = 0.0, seed: int = 0) -> list[CostRun]:
+    """Make runs of a step whose costs scatter around its true cost by the given share.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+
+    return [CostRun(step, d, log_n(d), None, true_cost(step, d) * math.exp(rng.gauss(0, noise))) for d in sizes]
+
+
+def fitted(*runs: list[CostRun]) -> dict[Step, CostFit]:
+    """Fit the costs of the given runs.
+
+    Returns:
+        dict[Step, CostFit]: The fits.
+    """
+    return fit_costs([run for group in runs for run in group])
+
+
+def test_a_step_not_yet_fitted_is_first_run_at_spread_sizes_from_the_smallest() -> None:
+    """Test that a new step is run at three sizes a tenth of the range apart, then at those nearest the smallest."""
+    planner = Planner(60, 80, ["rho"], SIQS_ONLY)
+    rho = Step("rho")
+    chosen: list[int] = []
+
+    for _ in range(5):
+        sample = planner.next_sample({}, {rho: chosen}, [])
+        assert sample is not None
+        chosen.append(sample.digits)
+
+    assert chosen == [60, 62, 64, 61, 63]
+
+
+def test_a_step_needed_at_one_size_is_run_at_the_nearest_other() -> None:
+    """Test that a step needed at a single size is also run at the nearest size it can run at, so it can be fitted."""
+    planner = Planner(60, 61, ["rho"], SIQS_ONLY)
+
+    assert planner.next_sample({}, {Step("rho"): [60, 60, 60]}, []) == Sample(Step("rho"), 61)
+
+
+def test_a_step_that_can_run_at_one_size_is_not_run() -> None:
+    """Test that a final method eligible at only one size of the range isn't run, as it couldn't be fitted."""
+    planner = Planner(56, 57, ["nfs_cado"], WITH_CADO)
+
+    assert planner.needs({}, {Step("nfs_cado"): [57]}) == []
+
+
+def test_a_fitted_step_is_run_where_its_estimate_is_widest_until_it_is_close_enough() -> None:
+    """Test that a fitted step is run at the size with the widest interval, and no more once every size is close."""
+    rho = Step("rho")
+    planner = Planner(60, 80, ["rho"], SIQS_ONLY)
+    few = fitted(make_runs(rho, [60, 70, 70, 80], noise=0.05))
+    many = fitted(make_runs(rho, [60, 70, 80] * 30, noise=0.02))
+
+    widest = max(range(60, 81), key=lambda d: few[rho].estimate(d).relative_width)
+
+    assert planner.next_sample(few, {}, []) == Sample(rho, widest)
+    assert planner.needs(many, {}) == []
+
+
+def test_a_run_already_being_made_is_not_started_again() -> None:
+    """Test that a run already being made is passed over for the next needed, leaving a CPU idle if none is left."""
+    planner = Planner(60, 80, ["tf", "rho"], SIQS_ONLY)
+    first = planner.next_sample({}, {}, [])
+
+    assert first is not None
+    assert planner.next_sample({}, {}, [first]) not in {first, None}
+    assert planner.next_sample({}, {}, [x.sample for x in planner.needs({}, {})]) is None
+
+
+def test_a_close_fit_from_few_runs_is_not_settled() -> None:
+    """Test that a fit too few runs leave few degrees of freedom isn't settled, however narrow its interval."""
+    rho = Step("rho")
+    planner = Planner(60, 80, ["rho"], SIQS_ONLY)
+    fits = fitted(make_runs(rho, [60, 70, 80, 60, 70], noise=0.001))
+
+    assert fits[rho].estimate(70).relative_width < DEFAULT_PRECISION
+    assert [(x.sample.step, x.count) for x in planner.needs(fits, {})] == [(rho, MIN_SETTLED_DOF - fits[rho].dof)]
+
+
+def test_a_looser_precision_settles_with_fewer_runs() -> None:
+    """Test that the precision asked for decides how closely a cost must be known."""
+    rho = Step("rho")
+    fits = fitted(make_runs(rho, [60, 70, 80] * 10, noise=0.1))
+
+    assert Planner(60, 80, ["rho"], SIQS_ONLY, precision=0.02).needs(fits, {}) != []
+    assert Planner(60, 80, ["rho"], SIQS_ONLY, precision=0.5).needs(fits, {}) == []
+
+
+def test_a_step_needing_many_more_runs_makes_them_at_once() -> None:
+    """Test that a fitted step is run on as many CPUs at once as it is estimated to need more runs, and no more."""
+    rho = Step("rho")
+    planner = Planner(60, 80, ["rho"], SIQS_ONLY)
+    fits = fitted(make_runs(rho, [60, 70, 80] * 5, noise=0.3))
+    (need,) = planner.needs(fits, {})
+
+    assert need.count > 1
+    assert planner.next_sample(fits, {}, [need.sample] * (need.count - 1)) == need.sample
+    assert planner.next_sample(fits, {}, [need.sample] * need.count) is None
+
+
+def test_the_cheapest_runs_come_first_once_every_step_is_fitted() -> None:
+    """Test that among fitted steps, the one whose next run costs least is made first."""
+    tf, rho = Step("tf"), Step("rho")
+    planner = Planner(60, 80, ["tf", "rho"], SIQS_ONLY)
+    fits = fitted(make_runs(tf, [60, 70, 80], noise=0.2), make_runs(rho, [60, 70, 80], noise=0.2, seed=1))
+    sample = planner.next_sample(fits, {}, [])
+
+    assert sample is not None
+    assert sample.step == tf
+
+
+def test_a_size_with_a_clearly_cheapest_final_method_is_settled() -> None:
+    """Test that a final method clearly more expensive than another isn't run there, however wide its estimate."""
+    siqs, cado = Step("siqs"), Step("nfs_cado")
+    planner = Planner(60, 70, ["siqs", "nfs_cado"], WITH_CADO)
+    fits = fitted(
+        make_runs(siqs, [60, 65, 70] * 20, noise=0.01),
+        [
+            CostRun(cado, d, log_n(d), None, 1000 * true_cost(siqs, d) * f)
+            for d, f in [(60, 1), (65, 2), (70, 0.5), (60, 0.5), (65, 1), (70, 2)]
+        ],
+    )
+
+    assert fits[cado].estimate(65).relative_width > DEFAULT_PRECISION
+    assert planner.needs(fits, {}) == []
+
+
+def test_final_methods_that_may_be_cheapest_are_run_until_close_enough() -> None:
+    """Test that where the final methods' estimates overlap, the wide ones are run, until all are close enough."""
+    siqs, cado = Step("siqs"), Step("nfs_cado")
+    planner = Planner(60, 70, ["siqs", "nfs_cado"], WITH_CADO)
+    siqs_runs = make_runs(siqs, [60, 65, 70] * 20, noise=0.01)
+    close = [CostRun(cado, run.digits, run.log_n, None, run.cost * 1.01) for run in siqs_runs]
+    wide = [
+        CostRun(cado, d, log_n(d), None, true_cost(siqs, d) * f)
+        for d, f in [(60, 0.7), (65, 1.4), (70, 1.0), (60, 1.4), (65, 0.7), (70, 1.2)]
+    ]
+
+    assert {x.sample.step for x in planner.needs(fitted(siqs_runs, wide), {})} == {cado}
+    assert planner.needs(fitted(siqs_runs, close), {}) == []
+
+
+def test_a_final_method_alone_at_a_size_is_run_until_close_enough() -> None:
+    """Test that the only final method eligible at a size is run until its cost there is known closely."""
+    siqs = Step("siqs")
+    planner = Planner(60, 70, ["siqs"], SIQS_ONLY)
+
+    assert [x.sample.step for x in planner.needs(fitted(make_runs(siqs, [60, 65, 70], noise=0.2)), {})] == [siqs]
+
+
+def test_ecm_waits_for_the_final_methods() -> None:
+    """Test that ECM isn't run at a size until every final method eligible there has been fitted."""
+    planner = Planner(60, 70, ["ecm"], SIQS_ONLY)
+
+    assert planner.needs({}, {}) == []
+
+
+def test_ecm_waits_until_the_final_methods_are_known_closely() -> None:
+    """Test that ECM isn't run at a size whose cheapest final method has a wide estimate, only where it is close."""
+    siqs = Step("siqs")
+    planner = Planner(60, 70, ["siqs", "ecm"], SIQS_ONLY)
+    few = fitted(make_runs(siqs, [60, 65, 68], noise=0.2))
+    many = fitted(make_runs(siqs, [60, 62, 64] * 20, noise=0.01))
+
+    assert planner.ecm_sizes(few) == {}
+    assert {x.sample.step for x in planner.needs(few, {})} == {siqs}
+    assert planner.ecm_sizes(many) == {min(ECM_CURVES): [60, 61, 62, 63, 64]}
+
+
+def test_ecm_levels_are_needed_up_to_the_first_costing_more_than_finishing_outright() -> None:
+    """Test that the levels of ECM run at a size stop at the first whose full run costs more than the final method."""
+    siqs = Step("siqs")
+    planner = Planner(60, 61, ["ecm"], SIQS_ONLY)
+    final = make_runs(siqs, [60, 61] * 20, noise=0.001)
+    ecm_runs = [
+        CostRun(ecm_step(level), d, log_n(d), None, true_cost(ecm_step(level), d), units=8)
+        for level in range(min(ECM_CURVES), 40)
+        for d in (60, 61, 60)
+    ]
+    fits = fitted(final, ecm_runs)
+    limit = 1.25 * fits[siqs].estimate(60).high
+    levels = planner.ecm_sizes(fits)
+
+    in_use = [level for level in levels if 60 in levels[level]]
+    last = max(in_use)
+    assert in_use == list(range(min(ECM_CURVES), last + 1))
+    assert fits[ecm_step(last)].estimate(60).low * 8 <= limit < fits[ecm_step(last + 1)].estimate(60).low * 8
+
+
+def test_the_first_level_of_ecm_not_yet_fitted_is_needed_and_the_rest_wait() -> None:
+    """Test that a level not yet fitted is the last needed at a size, as the cost of those above it can't be judged."""
+    planner = Planner(60, 61, ["ecm"], SIQS_ONLY)
+    fits = fitted(make_runs(Step("siqs"), [60, 61] * 20, noise=0.001))
+
+    assert sorted(planner.ecm_sizes(fits)) == [min(ECM_CURVES)]
+
+
+def test_a_step_whose_first_sizes_each_use_a_set_of_their_own_is_fitted() -> None:
+    """Test that a step whose parameter set changes every five digits, as CADO-NFS's does, is fitted in the end."""
+    cado = Step("nfs_cado")
+    planner = Planner(60, 100, ["nfs_cado"], FinalMethods(max_siqs_digits=1, use_nfs_cado=True, use_nfs_yafu=False))
+    runs: list[CostRun] = []
+
+    for _ in range(12):
+        if (fits := fitted(runs)).get(cado) is not None:
+            break
+
+        sample = planner.next_sample(fits, {cado: [run.digits for run in runs]}, [])
+        assert sample is not None
+        digits = sample.digits
+        runs.append(CostRun(cado, digits, log_n(digits), f"c{5 * round(digits / 5)}", true_cost(cado, digits)))
+
+    assert fitted(runs).get(cado) is not None
+
+
+def test_methods_not_being_run_that_others_depend_on_are_named() -> None:
+    """Test that a final method with no fit that isn't being run is named, as the choice depends on its cost."""
+    planner = Planner(60, 70, ["siqs"], WITH_CADO)
+
+    assert planner.unrun_dependencies({}) == ["nfs_cado"]
+    assert Planner(60, 70, ["siqs", "nfs_cado"], WITH_CADO).unrun_dependencies({}) == []
+
+
+@pytest.mark.parametrize(
+    ("estimate", "units", "expected"),
+    [
+        (CostEstimate(math.log(0.5), math.log(1.05), 10), 1, "0.5s ±5%"),
+        (CostEstimate(math.log(0.5), math.log(1.05), 10), 4, "2s ±5%"),
+        (CostEstimate(math.log(0.5), math.log(10.98), 10), 1, "0.5s ±998%"),
+        (CostEstimate(math.log(0.5), 50.0, 10), 1, "0.5s ±>999%"),
+        (CostEstimate(math.log(0.5), math.log(1.05), 10, extrapolated=True), 1, "?"),
+    ],
+)
+def test_a_cost_is_given_with_its_interval_unless_extrapolated(
+    estimate: CostEstimate, units: int, expected: str
+) -> None:
+    """Test that a cost is formatted with its interval, capped where it is too wide to say much, or as unknown."""
+    assert format_cost(estimate, units) == expected
+
+
+def test_a_tables_columns_are_as_wide_as_their_contents() -> None:
+    """Test that a table's columns fit their widest cell and stay apart, however wide a cell is."""
+    lines = format_table([["Step", "Runs", "50 digits"], ["ECM t21", "4", "0.0333s ±>999%"], ["SIQS", "190", "-"]])
+
+    assert lines == [
+        "  Step     Runs       50 digits",
+        "  ECM t21     4  0.0333s ±>999%",
+        "  SIQS      190               -",
+    ]
+
+
+def test_report_sizes_are_the_ends_and_the_tens_between() -> None:
+    """Test that the report gives costs at the ends of the range and each multiple of ten within it."""
+    assert report_sizes(55, 82) == [55, 60, 70, 80, 82]
+    assert report_sizes(60, 70) == [60, 70]
+
+
+def arguments(
+    *,
+    min_digits: int = 30,
+    max_digits: int = 32,
+    methods: tuple[TuneMethod, ...] = ("tf", "siqs"),
+    time_limit: float | None = None,
+    precision: float = DEFAULT_PRECISION * 100,
+) -> Arguments:
+    """Build the tune command's arguments.
+
+    Returns:
+        Arguments: The arguments.
+    """
+    return Arguments(
+        config_path=Path("config.json"),
+        log_level=None,
+        max_threads=None,
+        min_digits=min_digits,
+        max_digits=max_digits,
+        methods=methods,
+        time_limit=time_limit,
+        precision=precision,
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (arguments(min_digits=40, max_digits=40), "must be above"),
+        (arguments(methods=("nfs_cado",)), "must be enabled"),
+    ],
+    ids=["one-size", "disabled-method"],
+)
+def test_invalid_arguments_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, args: Arguments, message: str
+) -> None:
+    """Test that a range of one size, or a method the configuration doesn't enable, is refused."""
+    error = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.error", error, raising=True)
+
+    with pytest.raises(SystemExit) as raised:
+        validate_arguments(args, make_config(work_path=tmp_path))
+
+    assert raised.value.code == ExitStatus.INVALID_INPUT
+    assert message in cast("str", error.call_args.args[0])
+
+
+def fake_method(method: str, failures: list[Exception] | None = None) -> Callable[..., MethodRun]:
+    """Build a stand-in for a run function that records a run of the method taking its true cost in wall time.
+
+    Returns:
+        Callable[..., MethodRun]: The stand-in, which raises the given failures first, one a call.
+    """
+    pending = list(failures or [])
+
+    def run(n: int, *args: object) -> MethodRun:
+        runs = cast("RunLog", args[-1])
+
+        with logged_run(runs, method, n, job_cpus()) as entry:
+            if pending:
+                raise pending.pop(0)
+
+            factors = [n] if method == "tf" else [3, n // 3]
+            cost = true_cost(Step(method), len(str(n))) * random.uniform(0.99, 1.01)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Test noise)
+            entry.finish(factors, cost, cost)
+
+        return MethodRun(factors, cost, 1)
+
+    return run
+
+
+def make_tuner(
+    tmp_path: Path, database: StateDatabase, args: Arguments, interrupts: InterruptState | None = None
+) -> Tuner:
+    """Build a tuner for a session in the database, on two CPUs.
+
+    Returns:
+        Tuner: The tuner.
+    """
+    config = make_config(work_path=tmp_path, max_threads=2)
+    session_id = start_session(database, SessionInfo(backend="tune", factoring_mode="standard", yafu_version="1"))
+    runs = RunLog(database, session_id, tuning=True)
+
+    return Tuner(
+        args,
+        config,
+        database=database,
+        runs=runs,
+        versions=Versions(cpu_model=cpu_model(), yafu="1", cado_nfs=None),
+        interrupts=interrupts or InterruptState(),
+    )
+
+
+def test_tuning_runs_until_every_cost_is_known_closely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Test that tuning makes runs, recorded as tuning runs of single-threaded jobs, until none is needed."""
+    monkeypatch.setattr("factortool.tune.main.run_tf", fake_method("tf"), raising=True)
+    siqs = fake_method("siqs")
+
+    def run_yafu_method(n: int, _method: str, *args: object) -> MethodRun:
+        return siqs(n, *args)
+
+    monkeypatch.setattr("factortool.tune.main.run_yafu_method", run_yafu_method, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+
+    assert tuner.run() == ExitStatus.SUCCESS
+    assert tuner.planner.needs(tuner.fits, tuner.sampled([])) == []
+
+    with database.transaction() as db:
+        rows = cast(
+            "list[tuple[str, int, int, int]]", db.execute("SELECT method, tuning, threads, cpus FROM runs").fetchall()
+        )
+
+    assert {method for method, *_ in rows} == {"tf", "siqs"}
+    assert {(tuning, threads, cpus) for _, tuning, threads, cpus in rows} == {(1, 1, 1)}
+
+    report(tuner, 30, 32)
+    output = capsys.readouterr().out
+
+    assert "SIQS" in output
+    assert "30-32 digits: SIQS" in output
+    assert "Every cost is known closely enough." in output
+
+
+def test_a_failed_run_is_made_again_on_another_composite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a run whose tool fails once is logged, and tuning carries on with other composites."""
+    monkeypatch.setattr("factortool.tune.main.run_tf", fake_method("tf", [ToolFailure("broken")]), raising=True)
+    tuner = make_tuner(tmp_path, database, arguments(methods=("tf",)))
+
+    assert tuner.run() == ExitStatus.SUCCESS
+
+    with database.transaction() as db:
+        outcomes = [row[0] for row in db.execute("SELECT outcome FROM runs ORDER BY id").fetchall()]  # pyright: ignore[reportAny]
+
+    assert outcomes.count("tool_failure") == 1
+    assert "no_factor" in outcomes
+
+
+def test_a_tool_failing_repeatedly_ends_tuning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a tool failing too many times in a row ends tuning once the runs started have ended."""
+    failures: list[Exception] = [YafuError("broken")] * 100
+    monkeypatch.setattr("factortool.tune.main.run_tf", fake_method("tf", failures), raising=True)
+    tuner = make_tuner(tmp_path, database, arguments(methods=("tf",)))
+
+    with pytest.raises(YafuError):
+        _ = tuner.run()
+
+
+def test_an_error_abandons_the_runs_still_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that an error ending tuning kills the tools still running rather than waiting for them to end."""
+    abandoned = threading.Event()
+    started: list[int] = []
+    run_tf = fake_method("tf")
+
+    def run(n: int, *args: object) -> MethodRun:
+        started.append(n)
+
+        if len(started) > 1:
+            _ = abandoned.wait(10)
+
+        return run_tf(n, *args)
+
+    monkeypatch.setattr("factortool.tune.main.run_tf", run, raising=True)
+    monkeypatch.setattr("factortool.tune.main.abandon_tools", abandoned.set, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments(methods=("tf",)))
+    refreshes = 0
+
+    def refresh() -> None:
+        nonlocal refreshes
+        refreshes += 1
+
+        if refreshes > 1:
+            msg = "unreadable"
+            raise DatabaseError(msg)
+
+    monkeypatch.setattr(tuner, "refresh", refresh, raising=True)
+
+    with pytest.raises(DatabaseError):
+        _ = tuner.run()
+
+    assert abandoned.is_set()
+
+
+def test_an_interrupt_stops_new_runs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase) -> None:
+    """Test that once interrupted, tuning starts no runs and ends as interrupted."""
+    run_tf = Mock()
+    monkeypatch.setattr("factortool.tune.main.run_tf", run_tf, raising=True)
+    interrupts = InterruptState()
+    interrupts._level = FINISH_BATCH
+    tuner = make_tuner(tmp_path, database, arguments(methods=("tf",)), interrupts)
+
+    assert tuner.run() == ExitStatus.INTERRUPTED
+    run_tf.assert_not_called()
+
+
+def test_the_time_limit_stops_new_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that once the time limit has passed, no more runs are started, and tuning ends normally."""
+    run_tf = Mock()
+    monkeypatch.setattr("factortool.tune.main.run_tf", run_tf, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments(methods=("tf",), time_limit=1.0))
+    tuner._start = time.monotonic() - 2.0
+
+    assert tuner.run() == ExitStatus.SUCCESS
+    run_tf.assert_not_called()
+
+
+def test_runs_without_their_cpu_time_are_costed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that runs whose CPU time is unknown are costed by their wall time, so tuning finishes."""
+
+    def run_tf(n: int, runs: RunLog) -> MethodRun:
+        cost = true_cost(Step("tf"), len(str(n))) * random.uniform(0.99, 1.01)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Test noise)
+
+        with logged_run(runs, "tf", n, 1) as entry:
+            entry.finish([n], cost, None)
+
+        return MethodRun([n], cost, 1)
+
+    monkeypatch.setattr("factortool.tune.main.run_tf", run_tf, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments(methods=("tf",)))
+
+    assert tuner.run() == ExitStatus.SUCCESS
+
+
+def test_a_run_that_cannot_be_recorded_ends_tuning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that tuning stops once a run can't be recorded, rather than making runs whose costs are lost."""
+    monkeypatch.setattr("factortool.tune.main.run_tf", fake_method("tf"), raising=True)
+    tuner = make_tuner(tmp_path, database, arguments(methods=("tf",)))
+    tuner._runs._failed = True
+
+    with pytest.raises(DatabaseError):
+        _ = tuner.run()
+
+
+def test_a_contended_run_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a single-threaded run that spent much of its time off the CPU is warned about.
+
+    Short runs aren't, nor is CADO-NFS, whose workers' CPU time isn't counted.
+    """
+    warning = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.warning", warning, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+
+    with logged_run(tuner._runs, "siqs", 10**29 + 1, 1) as entry:
+        entry.finish([3, 10**29 + 1], 10.0, 5.0)
+
+    with logged_run(tuner._runs, "ecm", 10**29 + 1, 1) as entry:
+        entry.finish([10**29 + 1], 0.05, 0.01)
+
+    with logged_run(tuner._runs, "nfs_cado", 10**29 + 1, 1) as entry:
+        entry.finish([3, 10**29 + 1], 10.0, 2.0)
+
+    tuner._check_runs()
+    tuner._check_runs()
+
+    warning.assert_called_once()
+    assert warning.call_args.args[1:] == ("SIQS", 30, 0.5)
+
+
+def test_tuning_needs_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase) -> None:
+    """Test that tuning refuses to start without YAFU's version, as its runs couldn't be told apart by it."""
+    monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value=None), raising=True)
+    config = make_config(work_path=tmp_path)
+
+    assert tune_main.tune(arguments(), config, database, InterruptState()) == ExitStatus.INVALID_INPUT
+
+    with database.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (0,)
+
+
+def test_composites_carry_on_from_those_already_run(tmp_path: Path, database: StateDatabase) -> None:
+    """Test that a new session runs composites of a size no earlier tuning run has used."""
+    tuner = make_tuner(tmp_path, database, arguments())
+
+    with logged_run(tuner._runs, "tf", 10**29 + 1, 1) as entry:
+        entry.finish([10**29 + 1], 0.1, 0.1)
+
+    assert tuner._composite(30) == tune_main.composite(30, 1)
+    assert tuner._composite(30) == tune_main.composite(30, 2)
+    assert tuner._composite(31) == tune_main.composite(31, 0)
+
+
+def test_each_method_is_run_with_one_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that each method is run through its own run function, as a job holding one CPU."""
+    calls: list[tuple[str, int]] = []
+
+    def record(name: str) -> Callable[..., object]:
+        def run(*_args: object) -> object:
+            calls.append((name, job_cpus()))
+            return (MethodRun([1], 0.0, 1), EcmWork(b1=11000, curves=8)) if name == "ecm" else MethodRun([1], 0.0, 1)
+
+        return run
+
+    for name in ("tf", "ecm", "nfs_cado", "yafu_method"):
+        monkeypatch.setattr(f"factortool.tune.main.run_{name}", record(name), raising=True)
+
+    tuner = make_tuner(tmp_path, database, arguments())
+    tuner._config = make_config(
+        work_path=tmp_path, max_threads=2, cado_nfs_path=tmp_path / "cado-nfs.py", use_nfs_cado=True
+    )
+
+    for sample in (
+        Sample(Step("tf"), 30),
+        Sample(ecm_step(15), 30, 15),
+        Sample(Step("nfs_cado"), 60),
+        Sample(Step("siqs"), 30),
+    ):
+        tuner._run(sample, 15)
+
+    assert calls == [("tf", 1), ("ecm", 1), ("nfs_cado", 1), ("yafu_method", 1)]

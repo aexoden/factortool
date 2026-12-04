@@ -1,0 +1,410 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""Deciding which run tuning makes next, from the costs fitted so far."""
+
+from __future__ import annotations
+
+import math
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, get_args, override
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping
+
+    from factortool.config import FinalMethods
+    from factortool.costs import CostEstimate, CostFit
+
+from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES
+from factortool.costs import Step
+from factortool.util import format_count
+
+TuneMethod = Literal["tf", "rho", "pm1", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
+
+TUNE_METHODS: tuple[TuneMethod, ...] = get_args(TuneMethod)
+
+PRETESTS: tuple[TuneMethod, ...] = ("tf", "rho", "pm1")
+
+METHOD_NAMES: dict[str, str] = {"tf": "TF", "rho": "Rho", "pm1": "P-1", "ecm": "ECM", **FINAL_METHOD_NAMES}
+
+# How close an estimate must be to the cost it is for, as a share of it, for its interval to be narrow enough, unless
+# tuning is asked for another precision. SIQS and NFS take 10-20% more or less on one number than on another of
+# the same size, as their time depends on the number, so knowing their means more closely chooses little better.
+DEFAULT_PRECISION = 0.1
+
+# The fewest degrees of freedom a fit may have for its estimates to count as known closely. With fewer, a few runs that
+# happen to agree give a residual variance too small, and so an interval too narrow, to rely on.
+MIN_SETTLED_DOF = 10
+
+# A level of ECM costing more than this multiple of the cheapest final method at a size is never worth running there,
+# as finishing the composite outright costs less, so it isn't tuned there.
+ECM_FINAL_MARGIN = 1.25
+
+# The sizes a step is first run at, spread across the sizes it is needed at, before it can be fitted.
+FIRST_SIZES = 3
+
+# The share of the sizes a step is needed at between the sizes it is first run at.
+FIRST_SIZE_SPACING = 0.1
+
+
+def ecm_max_level(digits: int) -> int:
+    """Give the highest level of ECM worth considering at a size.
+
+    A composite's smallest factor has at most half its digits, and a few levels beyond that are allowed, as ECM may
+    miss a factor.
+
+    Returns:
+        int: The level.
+    """
+    return min(digits // 2 + 10, max(ECM_CURVES))
+
+
+@dataclass(frozen=True)
+class Sample:
+    """A run for tuning to make: a step at a size, and for ECM, the level whose curves it runs."""
+
+    step: Step
+    digits: int
+    level: int | None = None
+
+    @override
+    def __str__(self) -> str:
+        """Describe the sample for the log.
+
+        Returns:
+            str: The description.
+        """
+        name = METHOD_NAMES[self.step.method]
+
+        if self.level is not None:
+            curves, b1 = ECM_CURVES[self.level]
+            name = f"{name} t{self.level} ({format_count(curves, 'curve')} of B1 = {b1})"
+
+        return f"{name} at {self.digits} digits"
+
+
+@dataclass(frozen=True)
+class Need:
+    """A run tuning still needs, and how soon: the cheapest first, and before them, those of steps not yet fitted.
+
+    A fitted step may need several more runs, which can be made at once, on different composites.
+    """
+
+    sample: Sample
+    priority: float
+
+    # How many runs of the step may be made at once: about as many as it still needs.
+    count: int = 1
+
+
+def ecm_step(level: int) -> Step:
+    """Give the step of a level of ECM, whose curves' cost depends only on their B1.
+
+    Returns:
+        Step: The step.
+    """
+    return Step("ecm", ECM_CURVES[level][1])
+
+
+class Planner:
+    """Decides which runs tuning still needs, until every cost that decides how numbers are factored is known.
+
+    The pretests are needed across the sizes tuned. A size is settled for the final methods once every one that may be
+    the cheapest there is known closely, the cheapest included, as its cost also decides ECM's levels: a method
+    clearly dearer than the cheapest needn't be. ECM's levels are needed at each size from the lowest
+    up to the first that costs more than the cheapest final method there, once the size is settled for the final
+    methods, so they come first. A cost is
+    known closely once the interval for its mean is within the precision asked for, from a fit with at least
+    MIN_SETTLED_DOF degrees of freedom.
+    """
+
+    def __init__(
+        self,
+        min_digits: int,
+        max_digits: int,
+        methods: Collection[str],
+        final_methods: FinalMethods,
+        precision: float = DEFAULT_PRECISION,
+    ) -> None:
+        """Initialize the planner for the sizes and methods to tune.
+
+        Args:
+            min_digits: The smallest size to tune.
+            max_digits: The largest size to tune.
+            methods: The methods to run, which may be fewer than those whose costs decide the others' sizes.
+            final_methods: The final methods eligible at each size.
+            precision: How close each estimate must be to its cost, as a share of it.
+        """
+        self._precision: float = precision
+        self._sizes: range = range(min_digits, max_digits + 1)
+        self._methods: frozenset[str] = frozenset(methods)
+        self._final_methods: FinalMethods = final_methods
+
+    def needs(self, fits: Mapping[Step, CostFit], sampled: Mapping[Step, Collection[int]]) -> list[Need]:
+        """List the runs still needed, one for each step that needs any, soonest first.
+
+        Args:
+            fits: The fit of each step that has one.
+            sampled: The sizes each step has been run at, or is being run at, with repeats.
+
+        Returns:
+            list[Need]: The runs.
+        """
+        needs: list[Need] = []
+
+        every_size = list(self._sizes)
+
+        for pretest in PRETESTS:
+            if pretest in self._methods:
+                needs.extend(self._step_need(Step(pretest), every_size, every_size, fits, sampled))
+
+        for final, sizes in self._final_sizes(fits).items():
+            if final in self._methods:
+                usable = [d for d in self._sizes if final in self.eligible_final_methods(d)]
+                needs.extend(self._step_need(Step(final), sizes, usable, fits, sampled))
+
+        if "ecm" in self._methods:
+            for level, sizes in self.ecm_sizes(fits).items():
+                usable = [d for d in self._sizes if ecm_max_level(d) >= level]
+                needs.extend(self._step_need(ecm_step(level), sizes, usable, fits, sampled, level=level))
+
+        return sorted(needs, key=lambda need: (need.priority, need.sample.digits, str(need.sample)))
+
+    def next_sample(
+        self, fits: Mapping[Step, CostFit], sampled: Mapping[Step, Collection[int]], running: Collection[Sample]
+    ) -> Sample | None:
+        """Choose the next run to make: the soonest needed that isn't already running as often as it is needed.
+
+        A step's runs aren't started beyond the number it still needs, so a CPU is left idle rather than making a run
+        that the runs already being made may make unneeded, such as one of NFS that takes hours.
+
+        Returns:
+            Sample | None: The run, or None if none is needed that isn't already running.
+        """
+        return next(
+            (
+                x.sample
+                for x in self.needs(fits, sampled)
+                if x.sample not in running or sum(r.step == x.sample.step for r in running) < x.count
+            ),
+            None,
+        )
+
+    def unrun_dependencies(self, fits: Mapping[Step, CostFit]) -> list[str]:
+        """Find the final methods with no fit that aren't being run, which leave the steps depending on them unknown.
+
+        Returns:
+            list[str]: The methods, which the final methods' choice and ECM's levels need at some size tuned.
+        """
+        return sorted(
+            {
+                method
+                for digits in self._sizes
+                for method in self.eligible_final_methods(digits)
+                if Step(method) not in fits and method not in self._methods
+            }
+        )
+
+    def eligible_final_methods(self, digits: int) -> tuple[str, ...]:
+        """Give the final methods eligible at a size.
+
+        Returns:
+            tuple[str, ...]: The methods.
+        """
+        return self._final_methods.for_digits(digits)
+
+    def cheapest_final(self, fits: Mapping[Step, CostFit], digits: int) -> tuple[str, CostEstimate] | None:
+        """Find the final method estimated to be cheapest at a size.
+
+        Returns:
+            tuple[str, CostEstimate] | None: The method and its estimate, or None if an eligible method has no fit.
+        """
+        estimates = self._final_estimates(fits, digits)
+
+        return None if estimates is None else min(estimates.items(), key=lambda x: x[1].log_cost)
+
+    def _final_estimates(self, fits: Mapping[Step, CostFit], digits: int) -> dict[str, CostEstimate] | None:
+        """Estimate each eligible final method's cost at a size.
+
+        Returns:
+            dict[str, CostEstimate] | None: The estimates, or None if an eligible method has no fit.
+        """
+        estimates: dict[str, CostEstimate] = {}
+
+        for method in self.eligible_final_methods(digits):
+            if (fit := fits.get(Step(method))) is None:
+                return None
+
+            estimates[method] = fit.estimate(digits)
+
+        return estimates
+
+    def _final_sizes(self, fits: Mapping[Step, CostFit]) -> dict[str, list[int]]:
+        """Find the sizes each final method is needed at.
+
+        A method not yet fitted is needed wherever it is eligible. Otherwise, it is needed where it may be the
+        cheapest, as the only eligible method, the cheapest, or one whose estimate overlaps the cheapest's, and isn't
+        yet known closely.
+
+        Returns:
+            dict[str, list[int]]: The sizes of each method needed at any.
+        """
+        needed: dict[str, list[int]] = {}
+
+        for digits in self._sizes:
+            eligible = self.eligible_final_methods(digits)
+
+            for method in eligible:
+                if Step(method) not in fits:
+                    needed.setdefault(method, []).append(digits)
+
+            if (estimates := self._final_estimates(fits, digits)) is None:
+                continue
+
+            for method in self._unsettled_final_methods(estimates):
+                needed.setdefault(method, []).append(digits)
+
+        return needed
+
+    def _unsettled_final_methods(self, estimates: Mapping[str, CostEstimate]) -> list[str]:
+        """Give the final methods at a size that may be the cheapest but aren't yet known closely.
+
+        Returns:
+            list[str]: The methods, none if the size is settled.
+        """
+        cheapest = min(estimates.values(), key=lambda x: x.log_cost)
+        contenders = [method for method, estimate in estimates.items() if estimate.low <= cheapest.high]
+
+        return [method for method in contenders if not self._settled(estimates[method])]
+
+    def ecm_sizes(self, fits: Mapping[Step, CostFit]) -> dict[int, list[int]]:
+        """Find the sizes each level of ECM is needed at.
+
+        At each size whose final methods are settled, every one that may be the cheapest known closely, the levels
+        are needed in turn from the lowest, up to and including the first not yet fitted, and otherwise until one costs
+        more than the cheapest final method by ECM_FINAL_MARGIN even at the low end of its estimate, running as many
+        curves as its runs have in full. Until then, the cheapest's interval may be so wide that its high end calls
+        for levels costing far more than the method does.
+
+        Returns:
+            dict[int, list[int]]: The sizes of each level needed at any.
+        """
+        needed: dict[int, list[int]] = {}
+
+        for digits in self._sizes:
+            estimates = self._final_estimates(fits, digits)
+
+            if estimates is None or self._unsettled_final_methods(estimates):
+                continue
+
+            limit = ECM_FINAL_MARGIN * min(estimates.values(), key=lambda x: x.log_cost).high
+
+            for level in range(min(ECM_CURVES), ecm_max_level(digits) + 1):
+                if (fit := fits.get(ecm_step(level))) is None:
+                    needed.setdefault(level, []).append(digits)
+                    break
+
+                if fit.estimate(digits).low * fit.units > limit:
+                    break
+
+                needed.setdefault(level, []).append(digits)
+
+        return needed
+
+    def _step_need(  # ruff: ignore[too-many-arguments] (The step, where it is needed, and what is known of it)
+        self,
+        step: Step,
+        sizes: list[int],
+        usable: list[int],
+        fits: Mapping[Step, CostFit],
+        sampled: Mapping[Step, Collection[int]],
+        *,
+        level: int | None = None,
+    ) -> list[Need]:
+        """Find the run a step needs next, if any, at the sizes it is needed at.
+
+        A step not yet fitted is first run at FIRST_SIZES sizes from the smallest it is needed at, spread apart, and
+        then at the sizes it can be run at nearest the smallest it has run at, and once there are none, again at that
+        smallest, until it has runs enough to be fitted. A step that can be run at only one size isn't run. A fitted
+        step is run where its estimate is widest among the sizes whose estimates are too wide, sizes beyond those it
+        has runs at first, as many times at once as it is estimated to need.
+
+        Args:
+            step: The step.
+            sizes: The sizes it is needed at.
+            usable: The sizes it can be run at, which include those it is needed at.
+            fits: The fit of each step that has one.
+            sampled: The sizes each step has been run at, or is being run at, with repeats.
+            level: The level of ECM the step runs, for ECM.
+
+        Returns:
+            list[Need]: The run needed, or none.
+        """
+        if not sizes:
+            return []
+
+        if (fit := fits.get(step)) is None:
+            span = sorted(sizes)
+            spacing = max(1, round((span[-1] - span[0]) * FIRST_SIZE_SPACING))
+            done = set(sampled.get(step, ()))
+            first_sizes = [next((d for d in span if d >= span[0] + i * spacing), span[-1]) for i in range(FIRST_SIZES)]
+            digits = next((d for d in first_sizes if d not in done), None)
+
+            if digits is None and (others := [d for d in usable if d not in done]):
+                # The sizes run so far may each have used a parameter set of its own, which leaves the shape of the cost
+                # within a set unknown, so the step goes on to the sizes nearest the smallest it has run at.
+                digits = min(others, key=lambda d: (abs(d - min(done)), d))
+
+            if digits is None:
+                if len(done) < 2:  # ruff: ignore[magic-value-comparison] (A fit needs two sizes)
+                    # The step can be run at only one size here, so it can't be fitted.
+                    return []
+
+                digits = min(done)
+
+            return [Need(Sample(step, digits, level), 0.0)]
+
+        estimates = {digits: fit.estimate(digits) for digits in sizes}
+        unsettled = {digits: estimate for digits, estimate in estimates.items() if not self._settled(estimate)}
+
+        if not unsettled:
+            return []
+
+        digits = max(unsettled, key=lambda d: (unsettled[d].extrapolated, unsettled[d].relative_width, -d))
+        estimate = unsettled[digits]
+
+        return [Need(Sample(step, digits, level), estimate.cost * fit.units, self._runs_needed(fit, estimate))]
+
+    def _runs_needed(self, fit: CostFit, estimate: CostEstimate) -> int:
+        """Estimate how many more runs a fitted step needs for an estimate to be known closely.
+
+        An interval narrows with the square root of the runs, and a fit needs MIN_SETTLED_DOF degrees of freedom. An
+        estimate beyond the sizes the step has runs at needs one run there first, which changes what is known.
+
+        Returns:
+            int: The runs, at least one.
+        """
+        if estimate.extrapolated:
+            return 1
+
+        runs = fit.dof + len(fit.coefficients)
+        target = math.log1p(self._precision)
+        narrowing = runs * ((estimate.half_width / target) ** 2 - 1)
+
+        if not math.isfinite(narrowing):
+            return 1
+
+        return max(1, math.ceil(narrowing), MIN_SETTLED_DOF - fit.dof)
+
+    def _settled(self, estimate: CostEstimate) -> bool:
+        """Whether an estimate is known closely.
+
+        It is once its interval is within the precision, from a fit with MIN_SETTLED_DOF degrees of freedom or more,
+        at a size within those the step has runs at.
+
+        Returns:
+            bool: True if it is.
+        """
+        return (
+            not estimate.extrapolated and estimate.dof >= MIN_SETTLED_DOF and estimate.relative_width <= self._precision
+        )

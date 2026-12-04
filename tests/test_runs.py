@@ -435,6 +435,21 @@ def test_the_nfs_methods_record_the_parameter_sets_they_chose(
     assert stored_parameters(database) == [("nfs_yafu", None, "lpbr=26,lpba=27"), ("nfs_cado", None, "c90")]
 
 
+def test_trial_factoring_too_quick_for_the_thread_clock_leaves_its_cpu_time_unknown(
+    monkeypatch: pytest.MonkeyPatch, database: StateDatabase, run_log: RunLog, tmp_path: Path
+) -> None:
+    """Test that a CPU time the thread's clock is too coarse to measure is left unknown, not recorded as zero."""
+    wall = iter([1_000_000_000, 1_004_000_000])
+    monkeypatch.setattr(
+        "factortool.number.time", fake_time(thread_time_ns=lambda: 7, perf_counter_ns=lambda: next(wall))
+    )
+
+    _ = number_module.factor_tf(2 * 1000003, FactoringStats(tmp_path / "stats.json", read_only=True), run_log)
+
+    with database.transaction() as db:
+        assert db.execute("SELECT wall_time, cpu_time FROM runs").fetchone() == (pytest.approx(0.004), None)
+
+
 def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
 ) -> None:

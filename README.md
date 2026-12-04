@@ -488,6 +488,50 @@ the CPUs and distort the timings. Interrupts work much as they do for
 lets it finish only the composites it has started, leaving its round for the
 next run, and the third abandons those too.
 
+## Tuning
+
+`tune` measures how long each step of `standard` mode takes over a range of
+sizes, which the choice of final method and the ECM cutoffs are to be
+decided from:
+
+```sh
+taskset -c 12-15 uv run tune --min-digits 60 --max-digits 100
+```
+
+It factors generated balanced semiprimes with the tools and options
+`factortool` uses, one single-threaded job on each of `max_threads` CPUs (or
+`--max-threads`), until each step's cost is known to within 10% (or
+`--precision`, a percentage) at 95% confidence. It ends with a table of each
+step's cost across the range and the cheapest final method. `--methods` limits
+the methods run (by default every one the configuration enables), and
+`--time-limit` stops it starting runs after that many seconds. A step that the
+range lets run at only one size, such as YAFU NFS at 85 digits with
+`--max-digits 85`, isn't measured.
+
+Time lost to other work counts towards a step's cost, so tune on the CPUs
+`factortool` uses, with as little else running as you can manage. On a CPU
+whose cores differ, such as one with performance and efficiency cores or with
+cache on only some, tune on the cores `factortool` uses. A warning that a run
+spent less than 80% of its time on a CPU means other work may be competing for
+the CPUs.
+
+The runs are recorded in the state database, without touching `stats.json`, so
+running `tune` again carries on where it left off. They count only on the same
+CPU model with the same versions of YAFU and CADO-NFS, so tuning starts afresh
+after an upgrade or on another machine. `tune` therefore needs YAFU's version,
+which it can't get if `yafu.ini` silences YAFU.
+
+Tuning sizes that NFS factors takes a long time: each step needs a dozen or
+more runs, many of them at the largest sizes. A `--precision` of 5 needs about
+four times as many, and chooses between SIQS and NFS little better, as their
+time varies by 10–20% between numbers of the same size.
+
+`tune` works in `tune` under `work_path`, and locks only that directory, so it
+can run alongside `factortool` on other CPUs. Interrupts work as for the thread
+benchmark: the first stops new runs from starting, and the third abandons those
+running. Up to `max_threads` NFS jobs may run at once, each needing its own
+memory.
+
 ## Exit Statuses
 
 `factortool` exits with one of the following statuses:
@@ -509,6 +553,11 @@ requested digit count.
 The thread benchmark uses the same statuses as `factortool` where they apply: 0,
 1, 2 (including a results file it can't read), 3 (another benchmark is running),
 4, 6 (a measurement could not be saved) and 130.
+
+`tune` does too: 0 (including stopping at its time limit), 1, 2 (including a
+YAFU whose version is unknown), 3 (another `tune` is running), 4 (including a
+CADO-NFS whose revision can't be read), 6 (the state database couldn't be
+read or written) and 130.
 
 ## Development
 
