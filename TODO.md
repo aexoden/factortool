@@ -5,12 +5,17 @@ dropped as findings change the priorities.
 
 ## Factoring Changes After the Migration
 
-- Run ECM and the final methods as concurrent single-threaded jobs, running
-  each ECM level across the batch's numbers as P-1 already is, giving the CPUs
-  left idle at the end of a batch or level to the jobs still running, and
-  record each run's layout: the CPUs it held and the jobs running alongside it,
-  for which `runs` has the `cpus` and `concurrent_jobs` columns, empty until
-  then. Weigh the memory of concurrent NFS jobs.
+- Pipeline `standard` mode: run each number's next step (trial factoring, rho,
+  P-1, each ECM level, its final method) as a job as soon as its previous one
+  ends, in one pool for the whole batch, starting the earliest pending step
+  first and, within a step, the largest number, so that CPUs are left idle
+  only at the end of a batch rather than at the end of every stage. Rework the
+  progress logging, which reports stages, and how an interrupt or time limit
+  ending the work is reported without them. `CpuPool` takes a fixed list of
+  items, so it needs a queue that finished jobs can add to, and a new rule for
+  sharing spare CPUs, which now counts the items left to tell when a stage is
+  ending: once finished jobs add their successors, that count no longer says
+  when the batch is.
   - Note: `benchmark-threads` measured on a Ryzen 9 9950X pinned to one CCD
     (December 2026). Throughput relative to one job using every CPU, paired on
     the same composites, as 4 CPUs (cores 12-15) / 8 CPUs (cores 0-7):
@@ -154,6 +159,13 @@ dropped as findings change the priorities.
     tuning again. Production takes the method with the lowest predicted cost
     of completing the composite. `max_siqs_digits` is to be removed, as the
     fallback's bound replaces it.
+- Measure the memory YAFU NFS and CADO-NFS need at the sizes factortool runs
+  them, alone and alongside each other, and decide how to keep concurrent NFS
+  jobs within the machine's memory: a setting capping them, a cap worked out
+  from the free memory, or none, covering YAFU's own NFS in `yafu` mode too. Up
+  to `max_threads` of them can run at once, which `README.md` warns about, and
+  jobs that run out of memory would fail three times in a row quickly enough to
+  end the run with status 4, as if the tool were broken.
 - Review ECM curve counts and B1 bounds with the tuning data, including the
   value of the lowest levels and differences with AVX-ECM, and apply the revised
   schedule. Map retained work to YAFU's `-work` option, as the t-level the work
