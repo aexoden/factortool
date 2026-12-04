@@ -30,7 +30,7 @@ from factortool.number import EcmRun, Number
 from factortool.progress import CompositeProgress, schedule_work
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.stats import ECMCutoffs, FactoringStats
-from factortool.tools import YafuError, run_tool, tool_failures
+from factortool.tools import CompletedTool, ToolResult, YafuError, run_tool, tool_failures
 
 from .helpers import (
     NO_STATS_PATH,
@@ -309,7 +309,7 @@ def run_yafu_mode_with_15_failing(
         if cmd[1] == "factor(15)":
             raise subprocess.CalledProcessError(1, cmd, "", "it broke")
 
-        return subprocess.CompletedProcess(cmd, 0, "***factors found***\nP1 = 3\nP1 = 7\n", "")
+        return CompletedTool(cmd, 0, "***factors found***\nP1 = 3\nP1 = 7\n", "")
 
     monkeypatch.setattr("factortool.tools.run_tool", yafu, raising=True)
     config = make_config(work_path=tmp_path, factoring_mode="yafu")
@@ -338,7 +338,7 @@ def test_direct_yafu_returning_a_composite_unsplit_is_a_failure(
     config = make_config(work_path=tmp_path, factoring_mode="yafu")
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     number = Number(15, config, stats, None)
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, "***factors found***\nC2 = 15\n", ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, "***factors found***\nC2 = 15\n", ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
     assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
@@ -868,7 +868,7 @@ def test_composites_too_small_for_nfs_are_finished_with_siqs(monkeypatch: pytest
         method = cmd[1].split("(", maxsplit=1)[0]
         methods.append(method)
         output = "".join(f"P21 = {p}\n" for p in C41_FACTORS) if method == "siqs" else f"C41 = {n}\n"
-        return subprocess.CompletedProcess(cmd, 0, output, "")
+        return CompletedTool(cmd, 0, output, "")
 
     monkeypatch.setattr("factortool.tools.run_tool", yafu, raising=True)
 
@@ -1063,9 +1063,9 @@ def test_runs_record_the_layout_their_jobs_had(monkeypatch: pytest.MonkeyPatch, 
     both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
     splits = {104: [2, 2, 2, 13], 102: [2, 3, 17]}
 
-    def run_yafu(_name: str, n: int, *_args: object, **_kwargs: object) -> tuple[list[int], float, str]:
+    def run_yafu(_name: str, n: int, *_args: object, **_kwargs: object) -> ToolResult:
         _ = both_started.wait()
-        return splits[n], 1.0, ""
+        return ToolResult(splits[n], 1.0, "")
 
     monkeypatch.setattr("factortool.number.run_yafu", run_yafu, raising=True)
 

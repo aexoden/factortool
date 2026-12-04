@@ -160,15 +160,19 @@ class RunEntry:
     started_at: float = field(default_factory=time.time)
     start: float = field(default_factory=time.monotonic)
     wall_time: float | None = None
+    cpu_time: float | None = None
     outcome: RunOutcome | None = None
     factors: list[int] = field(default_factory=list[int])
     ecm_work: EcmWork | None = None
     layout: RunLayout | None = None
 
-    def finish(self, factors: list[int], wall_time: float, ecm_work: EcmWork | None = None) -> None:
-        """Record what a run that finished found and how long it took."""
+    def finish(
+        self, factors: list[int], wall_time: float, cpu_time: float | None, ecm_work: EcmWork | None = None
+    ) -> None:
+        """Record what a run that finished found, how long it took and the CPU time it used, if known."""
         self.factors = factors
         self.wall_time = wall_time
+        self.cpu_time = cpu_time
         self.ecm_work = ecm_work
         self.outcome = "split" if len(factors) > 1 else "no_factor"
 
@@ -205,9 +209,9 @@ class RunLog:
         try:
             with self._database.transaction() as db:
                 run_id = db.execute(
-                    "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, "
+                    "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, "
                     "concurrent_jobs, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         self._session_id,
                         entry.method,
@@ -215,6 +219,7 @@ class RunLog:
                         len(str(entry.n)),
                         entry.started_at,
                         entry.wall_time,
+                        entry.cpu_time,
                         entry.threads,
                         None if layout is None else layout.cpus,
                         None if layout is None else layout.concurrent_jobs,

@@ -18,6 +18,7 @@ from factortool import tools
 from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.tools import (
     CadoNfsError,
+    CompletedTool,
     ToolDeadlineExceeded,
     ToolFailure,
     ToolFailures,
@@ -57,10 +58,10 @@ def test_yafu_output_without_factors_has_none() -> None:
 
 def test_yafu_is_given_its_expression_on_standard_input(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that the expression is also passed on standard input, where YAFU looks when not run from a terminal."""
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, "***factors found***\nP1 = 3\nP1 = 5\n", ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, "***factors found***\nP1 = 3\nP1 = 5\n", ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
-    factors, _, _ = run_yafu("Rho", 15, "rho(15)", 1, make_config(work_path=tmp_path).yafu_paths)
+    factors = run_yafu("Rho", 15, "rho(15)", 1, make_config(work_path=tmp_path).yafu_paths).factors
 
     assert factors == [3, 5]
     assert run_tool.call_args.args[0][1] == "rho(15)"
@@ -92,9 +93,7 @@ def test_yafu_output_is_checked_as_asked(
 ) -> None:
     """Test that a problem check_output finds in YAFU's output fails the run, and is given in the message."""
     output = "ecm: 32/16 curves\n***factors found***\nC2 = 15\n"
-    monkeypatch.setattr(
-        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
-    )
+    monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "")), raising=True)
     check = Mock(return_value=problem)
     yafu = make_config(work_path=tmp_path).yafu_paths
 
@@ -113,7 +112,7 @@ def test_a_problem_in_yafu_output_is_not_counted_towards_a_broken_installation(
     """Test that failures check_output finds don't add up to the error that ends factoring, as YAFU itself worked."""
     monkeypatch.setattr(
         "factortool.tools.run_tool",
-        Mock(return_value=subprocess.CompletedProcess([], 0, "C2 = 15\n", "")),
+        Mock(return_value=CompletedTool([], 0, "C2 = 15\n", "")),
         raising=True,
     )
     yafu = make_config(work_path=tmp_path).yafu_paths
@@ -126,9 +125,7 @@ def test_a_problem_in_yafu_output_is_not_counted_towards_a_broken_installation(
 def test_yafu_factors_are_checked_before_its_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that factors that don't multiply back to the number are reported, without checking the output."""
     output = "***factors found***\nP1 = 7\n"
-    monkeypatch.setattr(
-        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
-    )
+    monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "")), raising=True)
     check = Mock(return_value="wrong")
 
     with pytest.raises(ToolFailure, match="do not multiply back"):
@@ -142,11 +139,11 @@ def test_cado_nfs_works_in_the_managed_working_directory(monkeypatch: pytest.Mon
 
     CADO-NFS refuses a relative path, so the directory is given as an absolute one even when work_path is relative.
     """
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, "3 5\n", ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, "3 5\n", ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     monkeypatch.chdir(tmp_path)
 
-    factors, _, _ = run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), Path("work"))
+    factors = run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), Path("work")).factors
 
     cmd = cast("list[str]", run_tool.call_args.args[0])
     work_dir = Path(cmd[cmd.index("--workdir") + 1])
@@ -163,7 +160,7 @@ def test_cado_nfs_picks_a_free_port(monkeypatch: pytest.MonkeyPatch, tmp_path: P
 
     CADO-NFS accepts a parameter only next to the number, as it parses them together as one list of arguments.
     """
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, "3 5\n", ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, "3 5\n", ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
     _ = run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), tmp_path)
@@ -173,8 +170,8 @@ def test_cado_nfs_picks_a_free_port(monkeypatch: pytest.MonkeyPatch, tmp_path: P
 
 def test_a_tool_given_no_input_reads_from_the_null_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a tool given no input doesn't inherit the terminal, which it would be stopped for reading."""
-    popen = Mock(wraps=subprocess.Popen)
-    monkeypatch.setattr("factortool.tools.subprocess.Popen", popen, raising=True)
+    popen = Mock(wraps=tools._ToolProcess)
+    monkeypatch.setattr("factortool.tools._ToolProcess", popen, raising=True)
 
     result = run_tool([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"], tmp_path, 1)
 
@@ -314,6 +311,37 @@ def test_a_deadline_only_applies_inside_its_block(tmp_path: Path) -> None:
         pass
 
     assert run_tool([sys.executable, "-c", "print(1)"], tmp_path, 1).stdout.strip() == "1"
+
+
+# Code that keeps a CPU busy for the given seconds of its own CPU time.
+BURN_CPU = "import time\nstart = time.process_time()\nwhile time.process_time() - start < {seconds}:\n    pass\n"
+
+
+def test_a_tool_reports_the_cpu_time_of_itself_and_the_helpers_it_waited_for(tmp_path: Path) -> None:
+    """Test that a tool's CPU time includes that of a helper process it started and waited for, as CADO-NFS does."""
+    helper = BURN_CPU.format(seconds=0.3)
+    script = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {helper!r}], check=True)\n"
+    script += BURN_CPU.format(seconds=0.3)
+
+    result = run_tool([sys.executable, "-c", script], tmp_path, 1)
+
+    assert result.cpu_time is not None
+    assert result.cpu_time >= 0.55
+
+
+def test_the_cpu_time_of_a_run_of_yafu_or_cado_nfs_is_returned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that the CPU time of a tool's run is passed on with its factors."""
+    monkeypatch.setattr(
+        "factortool.tools.run_tool",
+        Mock(return_value=CompletedTool([], 0, "***factors found***\nP1 = 3\nP1 = 5\n", "", 2.5)),
+        raising=True,
+    )
+
+    assert run_yafu("Rho", 15, "rho(15)", 1, make_config(work_path=tmp_path).yafu_paths).cpu_time == pytest.approx(2.5)
+
+    monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, "3 5\n", "", 4.0)))
+
+    assert run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), tmp_path).cpu_time == pytest.approx(4.0)
 
 
 def test_a_long_running_tool_is_warned_about_until_it_finishes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

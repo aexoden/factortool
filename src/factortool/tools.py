@@ -72,6 +72,29 @@ class ToolResult(NamedTuple):
     # Its standard output.
     output: str
 
+    # The CPU time its process tree used, in seconds, or None where it isn't known.
+    cpu_time: float | None = None
+
+
+class CompletedTool(subprocess.CompletedProcess[str]):
+    """A finished run of an external tool, with the CPU time its process tree used."""
+
+    def __init__(
+        self, args: list[str], returncode: int, stdout: str, stderr: str, cpu_time: float | None = None
+    ) -> None:
+        """Initialize the record of the run.
+
+        Args:
+            args: The command run.
+            returncode: Its exit status.
+            stdout: Its standard output.
+            stderr: Its standard error.
+            cpu_time: The CPU time, in seconds, used by the tool and every helper process it waited for, or None where
+                it isn't known.
+        """
+        super().__init__(args, returncode, stdout, stderr)
+        self.cpu_time: float | None = cpu_time
+
 
 class ToolFailures:
     """Record of how the external tools have fared."""
@@ -189,6 +212,47 @@ if sys.platform == "win32":
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.restype = wintypes.LONG
 
+    # The class of a job's information that holds the CPU time used by every process that has been part of it.
+    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+
+    # The CPU times Windows gives, in 100-nanosecond intervals, as a number of seconds.
+    WINDOWS_TIME_UNITS_PER_SECOND = 10_000_000
+
+    # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION is four LARGE_INTEGERs (the total user and kernel times, then those of the
+    # current period) and four DWORDs, the size of six 64-bit integers.
+    JOB_ACCOUNTING_WORDS = 6
+
+    _kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+    ]
+    _kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+
+    def _job_cpu_time(job: int) -> float | None:
+        """Read the CPU time used by every process that has been part of a job.
+
+        Returns:
+            float | None: The CPU time in seconds, or None if it could not be read.
+        """
+        info = (ctypes.c_int64 * JOB_ACCOUNTING_WORDS)()
+
+        if not cast(
+            "int",
+            _kernel32.QueryInformationJobObject(
+                job, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, ctypes.byref(info), ctypes.sizeof(info), None
+            ),
+        ):
+            logger.debug("Failed to read a tool's CPU time: {}", ctypes.WinError(ctypes.get_last_error()))
+            return None
+
+        # The total user time, then the total kernel time.
+        user, kernel = cast("int", info[0]), cast("int", info[1])
+
+        return (user + kernel) / WINDOWS_TIME_UNITS_PER_SECOND
+
     def _create_job(process_handle: int) -> int | None:
         """Place a process in a new job, which every process it spawns will also be part of.
 
@@ -257,6 +321,48 @@ if sys.platform == "win32":
             _kernel32.CloseHandle(process_handle)
 
         return job
+
+
+class _ToolProcess(subprocess.Popen[str]):
+    """A tool's process, which on POSIX keeps the CPU time its process tree used once it has been waited for."""
+
+    cpu_time: float | None = None
+
+    if sys.platform != "win32":
+
+        def _try_wait(self, wait_flags: int) -> tuple[int, int]:
+            """Wait for the process as Popen does, but with wait4, which also gives the resources it used.
+
+            The resources include those of every descendant the process waited for, but not of those it left to run
+            on, such as CADO-NFS's workers, which leave its process tree.
+            Popen calls this, with its lock held, whenever it waits for the process, so it is a private method
+            of CPython's that this replaces, and the CPU time stays unknown should a later version stop calling it.
+
+            Returns:
+                tuple[int, int]: The process id, or 0 if it hasn't ended, and its wait status, as os.waitpid gives.
+            """
+            try:
+                pid, status, usage = os.wait4(self.pid, wait_flags)
+            except ChildProcessError:
+                # As Popen does: the process can't be waited for, as when SIGCHLD is ignored.
+                return self.pid, 0
+
+            if pid == self.pid:
+                self.cpu_time = usage.ru_utime + usage.ru_stime
+
+            return pid, status
+
+
+def _tool_cpu_time(process: _ToolProcess, job: int | None) -> float | None:
+    """Give the CPU time used by a tool that has exited, along with every helper process it waited for.
+
+    Returns:
+        float | None: The CPU time in seconds, or None if it isn't known.
+    """
+    if sys.platform == "win32":
+        return None if job is None else _job_cpu_time(job)
+
+    return process.cpu_time
 
 
 def _kill_tool(process: subprocess.Popen[str], job: int | None) -> None:
@@ -361,8 +467,8 @@ def _tool_environment(threads: int) -> dict[str, str]:
 
 def run_tool(
     cmd: list[str], cwd: Path, threads: int, *, stdin: str | None = None, description: str | None = None
-) -> subprocess.CompletedProcess[str]:
-    """Run an external tool in its own process group, capturing its output.
+) -> CompletedTool:
+    """Run an external tool in its own process group, capturing its output and the CPU time it used.
 
     The separate process group ensures that the process isn't immediately killed in the event of a terminal interrupt.
     On Windows, the tool is also placed in a job, so that it can be killed along with its helper processes.
@@ -371,8 +477,12 @@ def run_tool(
     allowed, as anything built with OpenMP otherwise uses every available core, and factortool's virtual environment,
     which is removed from PATH.
 
+    The CPU time is that of the tool and every helper process it waited for, from wait4 on POSIX and from the job's
+    accounting on Windows, which also counts a helper that outlived it until the tool ended. It is unknown on Windows
+    if the tool couldn't be placed in a job.
+
     Returns:
-        subprocess.CompletedProcess[str]: The finished process and its output.
+        CompletedTool: The finished process, its output and the CPU time it used.
 
     Raises:
         OSError: If the tool cannot be started.
@@ -390,7 +500,7 @@ def run_tool(
     start_time = time.monotonic()
 
     try:
-        process = subprocess.Popen(
+        process = _ToolProcess(
             cmd,
             cwd=cwd,
             env=_tool_environment(threads),
@@ -422,6 +532,9 @@ def run_tool(
         except BaseException:
             _kill_tool(process, job)
             raise
+        else:
+            # On Windows, it is read from the job before its handle is closed.
+            cpu_time = _tool_cpu_time(process, job)
         finally:
             with _tools_lock:
                 _ = _running_tools.pop(process, None)
@@ -441,7 +554,7 @@ def run_tool(
     if process.returncode != 0:
         raise subprocess.CalledProcessError(process.returncode, cmd, stdout, stderr)
 
-    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+    return CompletedTool(cmd, process.returncode, stdout, stderr, cpu_time)
 
 
 def _check_factors(n: int, factors: list[int], *, must_split: bool) -> str | None:
@@ -571,7 +684,7 @@ def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own ex
         msg = f"YAFU failed for {expression}: {problem}"
         raise ToolFailure(msg)
 
-    return ToolResult(factors, execution_time, result.stdout)
+    return ToolResult(factors, execution_time, result.stdout, result.cpu_time)
 
 
 def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_path: Path) -> ToolResult:
@@ -624,4 +737,4 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
 
     tool_failures.succeeded(method)
 
-    return ToolResult(factors, execution_time, result.stdout)
+    return ToolResult(factors, execution_time, result.stdout, result.cpu_time)

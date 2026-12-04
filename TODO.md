@@ -13,10 +13,9 @@ dropped as findings change the priorities.
   factortool on other CPUs. For the final methods it samples where their fitted
   costs are close, near their crossovers, until the choice between them is
   clear, and for ECM and the pretests, each step's cost over the sizes in use.
-  - Note: Runs leave `cpu_time`, `parameters` and `parameter_set` empty, and
-    sessions their tool versions, until this records them: the CPU time of each
-    run's process tree (from `wait4` on POSIX and the job's accounting on
-    Windows), the YAFU and CADO-NFS versions, the parameters each run used,
+  - Note: Runs leave `parameters` and `parameter_set` empty, and sessions
+    their tool versions, until this records them: the YAFU and CADO-NFS
+    versions, the parameters each run used,
     passing the pretests' explicitly as YAFU doesn't report them, and the
     parameter set the tool chose where it reports one. ECM's B2 is recorded only
     where YAFU prints it, on its AVX-ECM path, along with the stage 1 engine

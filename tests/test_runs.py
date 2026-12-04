@@ -27,12 +27,12 @@ from factortool.number import Number
 from factortool.progress import EcmWork
 from factortool.runs import RunEntry, RunLog, SessionInfo, format_cpu_set, logged_run, start_session
 from factortool.stats import FactoringStats
-from factortool.tools import ToolDeadlineExceeded, ToolFailure, YafuError
+from factortool.tools import CompletedTool, ToolDeadlineExceeded, ToolFailure, YafuError
 
-from .helpers import make_config
+from .helpers import fake_time, make_config
 
 # The columns of a run that the tests compare.
-RUN_COLUMNS = "method, n, digits, threads, outcome, ecm_b1, ecm_b2, ecm_curves"
+RUN_COLUMNS = "method, n, digits, threads, cpu_time, outcome, ecm_b1, ecm_b2, ecm_curves"
 
 
 @pytest.fixture
@@ -104,9 +104,9 @@ def test_a_run_that_splits_its_composite_records_its_factors(database: StateData
     work = EcmWork(b1=11000, curves=16, b2=1784474)
 
     with logged_run(run_log, "ecm", 3 * 3 * 1001, 4) as run:
-        run.finish([3, 3, 1001], 1.5, work)
+        run.finish([3, 3, 1001], 1.5, 5.5, work)
 
-    assert stored_runs(database) == [("ecm", "9009", 4, 4, "split", 11000, 1784474, 16)]
+    assert stored_runs(database) == [("ecm", "9009", 4, 4, 5.5, "split", 11000, 1784474, 16)]
     assert stored_factors(database) == [("1001", 1), ("3", 2)]
 
 
@@ -125,7 +125,7 @@ def stored_layouts(database: StateDatabase) -> list[tuple[object, ...]]:
 def test_a_run_outside_a_job_leaves_its_layout_unmeasured(database: StateDatabase, run_log: RunLog) -> None:
     """Test that a run made outside of any job has no CPUs or concurrent jobs recorded."""
     with logged_run(run_log, "rho", 1001, 1) as run:
-        run.finish([1001], 0.1)
+        run.finish([1001], 0.1, None)
 
     assert stored_layouts(database) == [(None, None)]
 
@@ -138,7 +138,7 @@ def test_a_run_in_a_job_records_its_layout(database: StateDatabase, run_log: Run
         with pool.job(1):
             pass
 
-        run.finish([1001], 0.1)
+        run.finish([1001], 0.1, None)
 
     assert stored_layouts(database) == [(3, 2)]
 
@@ -157,7 +157,7 @@ def test_a_run_layout_is_taken_as_it_ends(
     monkeypatch.setattr(run_log, "record", record_late, raising=True)
 
     with pool.job(1), logged_run(run_log, "rho", 1001, 1) as run:
-        run.finish([1001], 0.1)
+        run.finish([1001], 0.1, None)
 
     assert stored_layouts(database) == [(1, 1)]
 
@@ -165,9 +165,9 @@ def test_a_run_layout_is_taken_as_it_ends(
 def test_a_run_that_finds_nothing_records_no_factors(database: StateDatabase, run_log: RunLog) -> None:
     """Test that a run that found no factor is recorded as such, without the composite as a factor."""
     with logged_run(run_log, "rho", 1001, 1) as run:
-        run.finish([1001], 0.1)
+        run.finish([1001], 0.1, None)
 
-    assert stored_runs(database) == [("rho", "1001", 4, 1, "no_factor", None, None, None)]
+    assert stored_runs(database) == [("rho", "1001", 4, 1, None, "no_factor", None, None, None)]
     assert stored_factors(database) == []
 
 
@@ -192,7 +192,7 @@ def test_a_run_that_does_not_finish_is_recorded_with_its_time(
     with pytest.raises(type(error)):
         fail()
 
-    assert stored_runs(database) == [("siqs", "1001", 4, 2, outcome, None, None, None)]
+    assert stored_runs(database) == [("siqs", "1001", 4, 2, None, outcome, None, None, None)]
 
     with database.transaction() as db:
         (wall_time,) = cast("tuple[float]", db.execute("SELECT wall_time FROM runs").fetchone())
@@ -224,7 +224,7 @@ def test_a_run_that_cannot_be_recorded_is_logged_once(
 
     for _ in range(3):
         with logged_run(run_log, "rho", 1001, 1) as run:
-            run.finish([7, 11, 13], 0.1)
+            run.finish([7, 11, 13], 0.1, None)
 
     assert error.call_count == 1
 
@@ -232,11 +232,10 @@ def test_a_run_that_cannot_be_recorded_is_logged_once(
 def test_a_number_records_each_method_it_runs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
 ) -> None:
-    """Test that each method a number runs is recorded, the composite it ran on being the one it was given."""
+    """Test that each method a number runs is recorded, with the composite it was given and the CPU time it used."""
     output = "\n\n***factors found***\nP2 = 11\nP2 = 13\n\nans = 1\n"
-    monkeypatch.setattr(
-        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
-    )
+    run_tool = Mock(return_value=CompletedTool([], 0, output, "", 0.25))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     config = make_config(work_path=tmp_path)
     number = Number(7 * 11 * 13 * 10007, config, FactoringStats(tmp_path / "stats.json", read_only=True), None)
     number._runs = run_log
@@ -245,7 +244,7 @@ def test_a_number_records_each_method_it_runs(
 
     number.factor_rho()
 
-    assert stored_runs(database) == [("rho", "143", 3, 1, "split", None, None, None)]
+    assert stored_runs(database) == [("rho", "143", 3, 1, 0.25, "split", None, None, None)]
     assert stored_factors(database) == [("11", 1), ("13", 1)]
 
 
@@ -278,9 +277,7 @@ def test_each_method_is_recorded_under_its_statistics_key(
     factors = "".join(f"P{len(str(x))} = {x}\n" for x in C90_SPLIT)
     nfs = f"nfs: commencing nfs on c90: {C90}\n" if method == "nfs" else ""
     output = " ".join(map(str, C90_SPLIT)) if method == "nfs_cado" else f"{nfs}\n***factors found***\n{factors}"
-    monkeypatch.setattr(
-        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
-    )
+    monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "")), raising=True)
     config = make_config(work_path=tmp_path)
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     stats.update_final("siqs", 90, 1, 1.0)
@@ -314,6 +311,21 @@ def test_trial_factoring_is_recorded_from_its_start(database: StateDatabase, run
     assert before <= started_at <= time.time() - wall_time + 0.01
 
 
+def test_trial_factoring_records_the_cpu_time_of_its_thread(
+    monkeypatch: pytest.MonkeyPatch, database: StateDatabase, run_log: RunLog, tmp_path: Path
+) -> None:
+    """Test that trial factoring, which runs in factortool itself, records the CPU time its thread used."""
+    clock = iter([5_000_000_000, 7_500_000_000])
+    monkeypatch.setattr("factortool.number.time", fake_time(thread_time_ns=lambda: next(clock)))
+
+    _ = number_module.factor_tf(2 * 1000003, FactoringStats(tmp_path / "stats.json", read_only=True), run_log)
+
+    with database.transaction() as db:
+        (cpu_time,) = cast("tuple[float]", db.execute("SELECT cpu_time FROM runs").fetchone())
+
+    assert cpu_time == pytest.approx(2.5)
+
+
 def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
 ) -> None:
@@ -327,7 +339,7 @@ def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
         _ = number_module.factor_ecm(C90, 3, config.final_methods, config.yafu_paths, stats, run_log)
 
     curves, b1 = ECM_CURVES[3]
-    assert stored_runs(database) == [("ecm", str(C90), 90, 1, "tool_failure", b1, None, curves)]
+    assert stored_runs(database) == [("ecm", str(C90), 90, 1, None, "tool_failure", b1, None, curves)]
 
 
 def test_a_failure_to_record_runs_is_raised_at_the_end(
@@ -338,7 +350,7 @@ def test_a_failure_to_record_runs_is_raised_at_the_end(
     monkeypatch.setattr(database, "transaction", Mock(side_effect=DatabaseError("disk full")))
 
     with logged_run(run_log, "rho", 1001, 1) as run:
-        run.finish([7, 11, 13], 0.1)
+        run.finish([7, 11, 13], 0.1, None)
 
     with pytest.raises(DatabaseError, match="could not be recorded"):
         run_log.raise_if_failed()

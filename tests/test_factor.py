@@ -37,7 +37,7 @@ from factortool.number import (
 )
 from factortool.progress import CompositeProgress, EcmWork, schedule_work
 from factortool.stats import ECMCutoffs, FactoringStats, ProbabilityStats
-from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuError, run_tool
+from factortool.tools import CadoNfsError, CompletedTool, ToolError, ToolFailure, ToolResult, YafuError, run_tool
 
 from .helpers import NO_STATS_PATH, ecm_run, fake_time, make_config, make_number
 
@@ -223,7 +223,7 @@ def test_ecm_cutoff_follows_the_latest_statistics() -> None:
 def test_yafu_nfs_forces_nfs_and_records_its_own_statistics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that YAFU NFS is forced below YAFU's QS/NFS crossover and recorded separately from CADO-NFS."""
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT, nfs=True), ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT, nfs=True), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
     factors = factor_yafu(C90, "nfs", make_config(work_path=tmp_path).yafu_paths, stats)
@@ -271,7 +271,7 @@ def test_yafu_nfs_falling_back_to_siqs_counts_as_a_failure_of_yafu(
     """
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     output = f"WARNING: could not find ggnfs sievers, reverting to siqs!\nstarting SIQS on c90: {C90}\n"
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, output + yafu_output(C90_SPLIT), ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, output + yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     yafu = make_config(work_path=tmp_path).yafu_paths
 
@@ -400,7 +400,7 @@ def test_tools_are_given_the_threads_their_method_can_use(
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     stats.update_final("siqs", 90, JOB_THREADS, 1.0)
     output = " ".join(map(str, C90_SPLIT)) if tool == "nfs_cado" else yafu_output(C90_SPLIT, nfs=tool == "nfs")
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, output, ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     config = make_config(work_path=tmp_path)
     yafu = config.yafu_paths
@@ -519,7 +519,7 @@ def test_tool_returning_an_unusable_result_fails_without_recording_statistics(
     """Test that output that isn't a factorization of the number is a failure, with no statistics recorded."""
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     stats.update_final("siqs", 90, 1, 1.0)
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, output, ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, output, ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
     with pytest.raises(ToolFailure, match=problem):
@@ -935,9 +935,7 @@ def test_ecm_records_the_work_as_it_ran(
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     stats.update_final("siqs", 90, 1, 1.0)
     output = report + yafu_output([C90])
-    monkeypatch.setattr(
-        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
-    )
+    monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "")), raising=True)
     config = make_config(work_path=tmp_path)
 
     run = factor_ecm(C90, 2, config.final_methods, config.yafu_paths, stats)
@@ -1041,7 +1039,7 @@ def test_decisions_use_single_threaded_statistics_whatever_max_threads_is(
 def test_statistics_are_kept_under_the_threads_a_run_had(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a run given spare CPUs is recorded apart from the single-threaded runs decisions are made from."""
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT), ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
     with CpuPool(4).job(3):
@@ -1056,7 +1054,7 @@ def test_ecm_runs_while_another_job_collects_the_sample(monkeypatch: pytest.Monk
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     number = Number(C90, make_config(work_path=tmp_path), stats, None)
     factor_yafu = Mock(return_value=C90_SPLIT)
-    run_yafu = Mock(return_value=([C90], 1.0, ""))
+    run_yafu = Mock(return_value=ToolResult([C90], 1.0, ""))
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.run_yafu", run_yafu, raising=True)
 
@@ -1115,7 +1113,7 @@ def test_a_sample_runs_single_threaded_in_a_job_given_spare_cpus(
     """Test that a final method's first sample is single-threaded, so it adds the statistics decisions are made from."""
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     number = Number(C90, make_config(work_path=tmp_path), stats, None)
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT), ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 
@@ -1132,7 +1130,7 @@ def test_a_final_method_with_data_uses_every_cpu_its_job_holds(monkeypatch: pyte
     stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     stats.update_final("siqs", 90, JOB_THREADS, 10.0)
     number = Number(C90, make_config(work_path=tmp_path), stats, None)
-    run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, yafu_output(C90_SPLIT), ""))
+    run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 

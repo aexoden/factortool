@@ -173,14 +173,14 @@ def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-argument
     with logged_run(runs, "ecm", n, threads) as run:
         # A run that fails or is abandoned is recorded with the curves it was asked for.
         run.ecm_work = EcmWork(b1=b1, curves=curves)
-        factors, execution_time, output = run_yafu("ECM", n, expression, threads, yafu, *options)
+        factors, execution_time, output, cpu_time = run_yafu("ECM", n, expression, threads, yafu, *options)
 
         # AVX-ECM runs more curves than it is asked for, and YAFU stops early once it finds a factor. Only AVX-ECM,
         # which YAFU runs stage 1 with when it can, reports B2. Its stage 2 may be its own or GMP-ECM's.
         b2 = parse_yafu_ecm_b2(output)
         stage1_engine = "avx-ecm" if b2 is not None else None
         work = EcmWork(b1=b1, curves=parse_yafu_ecm_curves(output) or curves, b2=b2, stage1_engine=stage1_engine)
-        run.finish(factors, execution_time, work)
+        run.finish(factors, execution_time, cpu_time, work)
 
     stats.update_ecm(digits, level, threads, execution_time, success=len(factors) > 1)
 
@@ -262,7 +262,7 @@ def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, run
     # The final methods are expected to find a factor, so failure is considered an error. A run of NFS that fell back to
     # SIQS or otherwise didn't run YAFU's NFS fails as YAFU does, rather than its time being recorded as NFS's.
     with logged_run(runs, "nfs_yafu" if method == "nfs" else method, n, threads) as run:
-        factors, execution_time, _ = run_yafu(
+        factors, execution_time, _, cpu_time = run_yafu(
             YAFU_METHOD_NAMES[method],
             n,
             f"{method}({n})",
@@ -272,7 +272,7 @@ def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, run
             must_split=method in {"siqs", "nfs"},
             check_tool=check_yafu_nfs_output if method == "nfs" else None,
         )
-        run.finish(factors, execution_time)
+        run.finish(factors, execution_time, cpu_time)
 
     if method == "siqs":
         stats.update_final("siqs", digits, threads, execution_time)
@@ -297,10 +297,10 @@ def factor_yafu_direct(n: int, yafu: YafuPaths, stats: FactoringStats, runs: Run
     threads = job_cpus()
 
     with logged_run(runs, "yafu", n, threads) as run:
-        factors, execution_time, _ = run_yafu(
+        factors, execution_time, _, cpu_time = run_yafu(
             "YAFU", n, f"factor({n})", threads, yafu, "-threads", str(threads), must_split=True
         )
-        run.finish(factors, execution_time)
+        run.finish(factors, execution_time, cpu_time)
 
     stats.update_probability(len(str(n)), "yafu", threads, execution_time, success=True)
     log_factor_result(["YAFU"], n, factors)
@@ -329,8 +329,10 @@ def factor_nfs_cado(
     threads = job_cpus()
 
     with logged_run(runs, "nfs_cado", n, threads) as run:
-        factors, execution_time, _ = run_cado_nfs(FINAL_METHOD_NAMES["nfs_cado"], n, threads, cado_nfs_path, work_path)
-        run.finish(factors, execution_time)
+        factors, execution_time, _, cpu_time = run_cado_nfs(
+            FINAL_METHOD_NAMES["nfs_cado"], n, threads, cado_nfs_path, work_path
+        )
+        run.finish(factors, execution_time, cpu_time)
 
     stats.update_final("nfs_cado", digits, threads, execution_time)
     log_factor_result([FINAL_METHOD_NAMES["nfs_cado"]], n, factors)
@@ -354,6 +356,9 @@ def factor_tf(n: int, stats: FactoringStats, runs: RunLog | None = None) -> list
     with logged_run(runs, "tf", original_n, 1) as run:
         start_time = time.perf_counter_ns()
 
+        # Trial factoring runs in this thread, so the CPU time it uses is the thread's.
+        start_cpu_time = time.thread_time_ns()
+
         for p in primes:
             while n % p == 0:
                 factors.append(p)
@@ -373,7 +378,8 @@ def factor_tf(n: int, stats: FactoringStats, runs: RunLog | None = None) -> list
             factors.append(n)
 
         execution_time = (time.perf_counter_ns() - start_time) / 1_000_000_000.0
-        run.finish(factors, execution_time)
+        cpu_time = (time.thread_time_ns() - start_cpu_time) / 1_000_000_000.0
+        run.finish(factors, execution_time, cpu_time)
 
     # Log the factoring result.
     if len(factors) > 1:
