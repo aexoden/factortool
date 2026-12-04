@@ -7,6 +7,11 @@ from __future__ import annotations
 import threading
 import time
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 import pytest
 
 from factortool.interrupt import Interrupted
@@ -15,7 +20,7 @@ from factortool.jobs import CpuPool, RunLayout, job_cpus, single_threaded, watch
 from .helpers import TOOL_STOP_TIMEOUT
 
 
-def never_skip(_item: int) -> bool:
+def never_skip(_item: object) -> bool:
     """Start every item.
 
     Returns:
@@ -24,7 +29,7 @@ def never_skip(_item: int) -> bool:
     return False
 
 
-def run_recording_cpus(pool: CpuPool, items: list[int], **kwargs: int) -> dict[int, int]:
+def run_recording_cpus(pool: CpuPool, items: list[int], last: Callable[[int], bool] | None = None) -> dict[int, int]:
     """Run a job for each item, recording the CPUs each held.
 
     Returns:
@@ -37,7 +42,7 @@ def run_recording_cpus(pool: CpuPool, items: list[int], **kwargs: int) -> dict[i
         with lock:
             held[item] = job_cpus()
 
-    pool.run(items, work, skip=never_skip, **kwargs)
+    pool.run(items, work, skip=never_skip, last=last)
 
     return held
 
@@ -68,9 +73,107 @@ def test_spare_cpus_are_shared_among_the_last_jobs() -> None:
     assert run_recording_cpus(CpuPool(8), [1, 2, 3]) == {1: 3, 2: 3, 3: 2}
 
 
-def test_max_job_cpus_limits_each_job() -> None:
-    """Test that a job holds no more CPUs than the limit, however many are spare."""
-    assert run_recording_cpus(CpuPool(8), [1, 2], max_job_cpus=1) == {1: 1, 2: 1}
+def test_jobs_before_the_last_of_their_chain_hold_one_cpu() -> None:
+    """Test that a job that isn't the last of its chain holds one CPU, however many are spare."""
+    assert run_recording_cpus(CpuPool(8), [1, 2], last=lambda _item: False) == {1: 1, 2: 1}
+
+
+def test_items_start_in_priority_order() -> None:
+    """Test that the item of lowest priority starts first, and items of equal priority in the order given."""
+    started: list[int] = []
+
+    CpuPool(1).run([3, 1, 4, 5, 9, 2], started.append, skip=never_skip, priority=lambda item: (item % 2,))
+
+    assert started == [4, 2, 3, 1, 5, 9]
+
+
+def test_jobs_queue_the_items_that_follow_them() -> None:
+    """Test that the item a job returns is queued once it ends, starting by its priority among those already queued."""
+    started: list[tuple[str, int]] = []
+
+    def work(item: tuple[str, int]) -> tuple[str, int] | None:
+        started.append(item)
+        step, n = item
+        return ("b", n) if step == "a" else None
+
+    CpuPool(1).run([("a", 2), ("a", 1)], work, skip=lambda _item: False, priority=lambda item: (ord(item[0]), item[1]))
+
+    assert started == [("a", 1), ("a", 2), ("b", 1), ("b", 2)]
+
+
+def test_the_last_jobs_share_the_cpus_with_the_chains_still_running() -> None:
+    """Test that a chain's last job leaves a share of the spare CPUs to each chain still running an earlier job."""
+    pool = CpuPool(8)
+    last_started = threading.Event()
+    late_last_started = threading.Event()
+    held: dict[str, int] = {}
+
+    def work(item: str) -> str | None:
+        held[item] = job_cpus()
+
+        if item == "early":
+            return "early last"
+
+        if item == "late":
+            # Still running when the other chain's last job starts.
+            _ = last_started.wait(TOOL_STOP_TIMEOUT)
+            return "late last"
+
+        if item == "early last":
+            # Still running when the late chain's last job starts.
+            last_started.set()
+            _ = late_last_started.wait(TOOL_STOP_TIMEOUT)
+        else:
+            late_last_started.set()
+
+        return None
+
+    pool.run(["early", "late"], work, skip=never_skip, last=lambda item: item.endswith("last"))
+
+    # The early chain's last job finds 7 CPUs free, one chain still running and its own: it takes 4, leaving 3 free.
+    # When the late chain's ends, freeing its CPU, its last job finds those 4 free and no other chain left.
+    assert held == {"early": 1, "late": 1, "early last": 4, "late last": 4}
+
+
+def test_a_failed_job_queues_nothing_to_follow() -> None:
+    """Test that the item returned by a job ending after another has failed is not started."""
+    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+    failed = threading.Event()
+    started: list[str] = []
+
+    def work(item: str) -> str | None:
+        started.append(item)
+
+        if item in {"fails", "succeeds"}:
+            _ = both_started.wait()
+
+        if item == "fails":
+            failed.set()
+            message = "failed"
+            raise RuntimeError(message)
+
+        # Outlast the failure, so that the run has seen it by the time this job ends.
+        _ = failed.wait(TOOL_STOP_TIMEOUT)
+        time.sleep(0.05)
+        return "follows" if item == "succeeds" else None
+
+    with pytest.raises(RuntimeError):
+        CpuPool(2).run(["fails", "succeeds"], work, skip=never_skip)
+
+    assert sorted(started) == ["fails", "succeeds"]
+
+
+def test_a_skipped_item_ends_its_chain() -> None:
+    """Test that an item skip rejects when a job returns it is not started, and its chain goes no further."""
+    started: list[str] = []
+
+    def work(item: str) -> str | None:
+        started.append(item)
+        return {"first": "skipped", "skipped": "after"}.get(item)
+
+    CpuPool(1).run(["first"], work, skip=lambda item: item == "skipped")
+
+    assert started == ["first"]
 
 
 def test_jobs_beyond_the_cpus_wait_for_a_free_one() -> None:
@@ -225,7 +328,7 @@ def test_a_run_counts_the_jobs_running_alongside_it() -> None:
 
         layouts.append(layout)
 
-    pool.run([1, 2], work, skip=never_skip, max_job_cpus=1)
+    pool.run([1, 2], work, skip=never_skip, last=lambda _item: False)
 
     assert [described(layout) for layout in layouts] == [(1, 2), (1, 2)]
 

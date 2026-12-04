@@ -159,12 +159,12 @@ class FactorEngine:
         return None
 
     def _factor_concurrently(
-        self, numbers: Collection[Number], factor: Callable[[Number], None], *, max_job_cpus: int | None = None
+        self, numbers: Collection[Number], factor: Callable[[Number], None], *, one_cpu: bool = False
     ) -> None:
         """Apply a factoring method to each unfactored number, running as many at once as the CPUs allow.
 
         Each number is a job, holding one CPU unless fewer numbers are left to start than CPUs are free, when it is
-        given its share of them, but no more than max_job_cpus. The numbers with the largest composites start first,
+        given its share of them, unless one_cpu is set. The numbers with the largest composites start first,
         leaving the shortest jobs to fill the CPUs at the end.
 
         An exception in any job ends the stage. The numbers still queued are not started, the tools already running
@@ -184,7 +184,7 @@ class FactorEngine:
             skip=lambda number: (
                 self._interrupts.stop_factoring or self._is_time_limit_exceeded() or self._skip_expired(number)
             ),
-            max_job_cpus=max_job_cpus,
+            last=(lambda _number: False) if one_cpu else None,
         )
 
     #
@@ -272,7 +272,7 @@ class FactorEngine:
         # Attempt to find factors via the Rho method.
         logger.info("Attempting rho factoring on {}", format_count(len(numbers), "number"))
 
-        self._factor_concurrently(numbers, Number.factor_rho, max_job_cpus=1)
+        self._factor_concurrently(numbers, Number.factor_rho, one_cpu=True)
 
         if (status := self._stop_status()) is not None:
             return status
@@ -280,7 +280,7 @@ class FactorEngine:
         # Attempt to find factors via P-1.
         logger.info("Attempting P-1 factoring on {}", format_count(len(numbers), "number"))
 
-        self._factor_concurrently(numbers, Number.factor_pm1, max_job_cpus=1)
+        self._factor_concurrently(numbers, Number.factor_pm1, one_cpu=True)
 
         return self._stop_status()
 
@@ -315,7 +315,7 @@ class FactorEngine:
 
             # ECM always runs single-threaded, which it gains the most from, so that its statistics are those the
             # cutoffs are decided from.
-            self._factor_concurrently(ecm_numbers, partial(Number.factor_ecm, level=ecm_level), max_job_cpus=1)
+            self._factor_concurrently(ecm_numbers, partial(Number.factor_ecm, level=ecm_level), one_cpu=True)
 
             if (status := self._stop_status("ECM")) is not None:
                 return status
