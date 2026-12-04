@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import math
 import random
+import signal
 import threading
 import time
 
+from concurrent.futures.process import BrokenProcessPool
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
@@ -666,3 +668,37 @@ def test_each_method_is_run_with_one_cpu(
         tuner._run(sample, 15)
 
     assert calls == [("tf", 1), ("ecm", 1), ("nfs_cado", 1), ("yafu_method", 1)]
+
+
+def test_tuning_stops_if_the_refitting_process_cant_be_used(tmp_path: Path, database: StateDatabase) -> None:
+    """Test that a failed refitting process ends tuning, rather than refitting here, which would skew the timings."""
+    tuner = make_tuner(tmp_path, database, arguments())
+    shutdown = Mock()
+    pool = Mock(spec=["submit", "shutdown"])
+    pool.submit = Mock(side_effect=BrokenProcessPool)
+    pool.shutdown = shutdown
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            "factortool.tune.main.concurrent.futures.ProcessPoolExecutor", Mock(return_value=pool), raising=True
+        )
+
+        with pytest.raises(tune_main.RefitError, match="BrokenProcessPool"):
+            tuner.refresh()
+
+    tuner.close()
+    shutdown.assert_called_once()
+
+
+def test_the_refitting_process_leaves_terminal_signals_to_tuning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the refitting process ignores an interrupt typed at the terminal, which tuning handles."""
+    ignored: list[int] = []
+
+    def ignore(signum: int, handler: object) -> None:
+        assert handler is signal.SIG_IGN
+        ignored.append(signum)
+
+    monkeypatch.setattr("factortool.tune.main.signal.signal", ignore, raising=True)
+    tune_main._leave_signals_to_parent()
+
+    assert signal.SIGINT in ignored

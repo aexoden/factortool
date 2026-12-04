@@ -136,6 +136,8 @@ the run needed next, until every 95% interval of the mean is within the
 precision (`--precision`, 10% by default) from a fit with `MIN_SETTLED_DOF`
 degrees of freedom. A fitted step may run on several CPUs at once, up to the
 runs it is estimated to need. Final-method selection is to use the same fits.
+The refit runs in a process of its own (`refit`), as holding the GIL here would
+delay the threads timing the runs.
 
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a
 temporary directory under `work_path` (`util.get_work_dir`, which copies and

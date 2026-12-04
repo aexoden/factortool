@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
 import os
 import random
+import signal
 import sys
 import threading
 import time
 
 from collections import defaultdict
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -20,9 +23,10 @@ if TYPE_CHECKING:
     import contextlib
 
     from collections.abc import Mapping, Sequence
+    from pathlib import Path
 
     from factortool.config import Config
-    from factortool.costs import CostEstimate, CostFit, CostRun
+    from factortool.costs import CostEstimate, CostFit
 
 import click
 
@@ -34,7 +38,7 @@ from factortool.cli.main import validate_tools
 from factortool.config import load_config
 from factortool.constants import ECM_CURVES
 from factortool.costs import Step, Versions, fit_costs, latest_cado_nfs_version, load_tuning_runs
-from factortool.database import StateDatabase, UnusableDatabaseError
+from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool
@@ -170,8 +174,62 @@ def composite(digits: int, index: int) -> int:
     return balanced_semiprime(digits, random.Random(f"tune:{digits}:{index}"))
 
 
+@dataclass(frozen=True)
+class Refit:
+    """The costs fitted from the tuning runs, and the sizes each step has runs at, with repeats."""
+
+    fits: dict[Step, CostFit]
+    sizes: dict[Step, list[int]]
+
+
+# The database each refitting process reads, opened once.
+_refit_databases: dict[Path, StateDatabase] = {}
+
+
+def refit(path: Path, versions: Versions) -> Refit:
+    """Fit the costs from every tuning run made on the given CPU with the given YAFU and the latest CADO-NFS.
+
+    Args:
+        path: The state database.
+        versions: The CPU and YAFU whose runs are fitted.
+
+    Returns:
+        Refit: The fits, and the sizes each step has runs at.
+
+    Raises:
+        DatabaseError: If the runs cannot be read.
+    """
+    if (database := _refit_databases.get(path)) is None:
+        database = _refit_databases[path] = StateDatabase(path)
+
+    costs = load_tuning_runs(database, dataclasses.replace(versions, cado_nfs=latest_cado_nfs_version(database)))
+    sizes: defaultdict[Step, list[int]] = defaultdict(list)
+
+    for run in costs:
+        sizes[run.step].append(run.digits)
+
+    return Refit(fit_costs(costs), dict(sizes))
+
+
+def _leave_signals_to_parent() -> None:
+    """Ignore the signals a terminal sends its whole process group, which tuning itself handles."""
+    _ = signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    if sys.platform != "win32":  # pragma: no branch (Windows has no SIGHUP)
+        _ = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+
+class RefitError(Exception):
+    """The costs couldn't be refitted in a process of their own."""
+
+
 class Tuner:
-    """Makes the runs the planner asks for, one single-threaded job on each CPU, until none are needed."""
+    """Makes the runs the planner asks for, one single-threaded job on each CPU, until none are needed.
+
+    The costs are refitted in a process of their own: a run's time is measured in the thread that waits for its tool,
+    and refitting in this process would hold the interpreter's lock, delaying the thread, and so add to short runs'
+    times.
+    """
 
     def __init__(  # ruff: ignore[too-many-arguments] (What a tuning session works with)
         self,
@@ -208,18 +266,37 @@ class Tuner:
         self._unversioned: bool = False
         self._last_checked: int = 0
 
-        self.costs: list[CostRun] = []
+        self._fitter: concurrent.futures.ProcessPoolExecutor | None = None
+
+        self.sizes: dict[Step, list[int]] = {}
         self.fits: dict[Step, CostFit] = {}
 
     def refresh(self) -> None:
-        """Fit the costs again from every tuning run made on this machine with these tools.
+        """Fit the costs again from every tuning run made on this machine with these tools, in a process of their own.
 
         Raises:
             DatabaseError: If the runs cannot be read.
+            RefitError: If the process can't be started or fails.
         """
-        versions = Versions(self._versions.cpu_model, self._versions.yafu, latest_cado_nfs_version(self._database))
-        self.costs = load_tuning_runs(self._database, versions)
-        self.fits = fit_costs(self.costs)
+        try:
+            if self._fitter is None:
+                self._fitter = concurrent.futures.ProcessPoolExecutor(1, initializer=_leave_signals_to_parent)
+
+            result = self._fitter.submit(refit, self._database.path, self._versions).result()
+        except DatabaseError:
+            raise
+        except (BrokenProcessPool, OSError) as e:
+            # Refitting here instead would delay the threads timing the runs, and so skew the costs.
+            msg = f"The process refitting the costs failed: {str(e) or type(e).__name__}"
+            raise RefitError(msg) from e
+
+        self.fits, self.sizes = result.fits, result.sizes
+
+    def close(self) -> None:
+        """Stop the process the costs are refitted in, if any."""
+        if self._fitter is not None:
+            self._fitter.shutdown(cancel_futures=True)
+            self._fitter = None
 
     def sampled(self, running: Sequence[Sample]) -> dict[Step, list[int]]:
         """Give the sizes each step has been run at, or is being run at.
@@ -229,8 +306,8 @@ class Tuner:
         """
         sizes: defaultdict[Step, list[int]] = defaultdict(list)
 
-        for run in self.costs:
-            sizes[run.step].append(run.digits)
+        for step, step_sizes in self.sizes.items():
+            sizes[step].extend(step_sizes)
 
         for sample in running:
             sizes[sample.step].append(sample.digits)
@@ -315,19 +392,12 @@ class Tuner:
         Raises:
             ToolError: If a tool fails too many times in a row, once the runs already started have ended.
             DatabaseError: If the runs cannot be read.
+            RefitError: If the costs can't be refitted.
         """
-        self.refresh()
-
-        with (
-            self._interrupts.abortable(abandon_tools),
-            concurrent.futures.ThreadPoolExecutor(max_workers=self._config.max_threads) as executor,
-        ):
-            try:
-                self._run_loop(executor)
-            except BaseException:
-                # Leaving the executor waits for the runs, which may take hours, before the error is seen.
-                abandon_tools()
-                raise
+        try:
+            self._make_runs()
+        finally:
+            self.close()
 
         if self._tool_error is not None:
             raise self._tool_error
@@ -352,11 +422,32 @@ class Tuner:
 
         return ExitStatus.SUCCESS
 
+    def _make_runs(self) -> None:
+        """Make the runs needed until none are, or runs are to stop, refitting the costs as each one ends.
+
+        Raises:
+            DatabaseError: If the runs cannot be read.
+            RefitError: If the costs can't be refitted.
+        """
+        self.refresh()
+
+        with (
+            self._interrupts.abortable(abandon_tools),
+            concurrent.futures.ThreadPoolExecutor(max_workers=self._config.max_threads) as executor,
+        ):
+            try:
+                self._run_loop(executor)
+            except BaseException:
+                # Leaving the executor waits for the runs, which may take hours, before the error is seen.
+                abandon_tools()
+                raise
+
     def _run_loop(self, executor: concurrent.futures.Executor) -> None:
         """Start runs as CPUs come free, and refit the costs as each run ends, until no runs are needed or running.
 
         Raises:
             DatabaseError: If the runs cannot be read.
+            RefitError: If the costs can't be refitted.
         """
         while True:
             self._start_runs(executor)
@@ -532,8 +623,8 @@ def cost_table(tuner: Tuner, sizes: Sequence[int]) -> list[list[str]]:
     fits: Mapping[Step, CostFit] = tuner.fits
     counts: defaultdict[Step, int] = defaultdict(int)
 
-    for run in tuner.costs:
-        counts[run.step] += 1
+    for step, sizes_run in tuner.sizes.items():
+        counts[step] += len(sizes_run)
 
     # Each level of ECM is given only where it is worth running, up to the first costing more than a final method.
     ecm_sizes = {ecm_step(level): set(x) for level, x in tuner.planner.ecm_sizes(fits).items()}
@@ -648,6 +739,9 @@ def tune(args: Arguments, config: Config, database: StateDatabase, interrupts: I
     except ToolError as e:
         logger.critical("{}", e)
         status = ExitStatus.TOOL_FAILURE
+    except RefitError as e:
+        logger.critical("{}", e)
+        status = ExitStatus.INTERNAL_ERROR
 
     runs.raise_if_failed()
     report(tuner, args.min_digits, args.max_digits)
