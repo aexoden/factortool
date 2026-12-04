@@ -61,8 +61,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   time it used (including that of the helper processes a tool waited for, such
   as CADO-NFS's), how it ended (a split, no factor, a tool failure or
   abandoned) and the factors it found, along with B1, B2 and the curves run for
-  ECM. Each invocation records its backend, fetch options and the CPU it ran
-  on.
+  ECM. Each invocation records its backend, fetch options, the CPU it ran on,
+  and the versions of YAFU (with the GMP-ECM and GMP it was built with) and
+  CADO-NFS, the latter as the revision its programs report once it has run.
 - A `benchmark-threads` utility, which finds how best to divide a number of
   CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
   division on the same generated balanced semiprimes and comparing its

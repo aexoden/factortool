@@ -24,11 +24,14 @@ from factortool.tools import (
     ToolFailures,
     YafuError,
     parse_yafu_factors,
+    parse_yafu_version,
+    read_cado_nfs_revision,
     run_cado_nfs,
     run_tool,
     run_yafu,
     tool_deadline,
     tool_failures,
+    yafu_version,
 )
 
 if TYPE_CHECKING:
@@ -342,6 +345,71 @@ def test_the_cpu_time_of_a_run_of_yafu_or_cado_nfs_is_returned(monkeypatch: pyte
     monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, "3 5\n", "", 4.0)))
 
     assert run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), tmp_path).cpu_time == pytest.approx(4.0)
+
+
+YAFU_BANNER = (
+    "\n\nYAFU Version 3.1.9\nBuilt with GCC 16\nUsing GMP-ECM 7.0.6, Powered by GMP 6.3.0\n"
+    "Detected AMD Ryzen 9 9950X 16-Core Processor\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (YAFU_BANNER, "3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)"),
+        ("YAFU Version 2.11\n", "2.11"),
+        ("YAFU Version 2.11\nUsing GMP-ECM 7.0.5, Powered by MPIR 3.0.0\n", "2.11 (GMP-ECM 7.0.5, MPIR 3.0.0)"),
+        ("\nans = 1\n", None),
+    ],
+    ids=["with-libraries", "without-libraries", "with-mpir", "silent"],
+)
+def test_yafus_version_is_read_from_its_banner(output: str, expected: str | None) -> None:
+    """Test that YAFU's version comes with the GMP-ECM and GMP it was built with, which affect how ECM runs."""
+    assert parse_yafu_version(output) == expected
+
+
+def test_yafu_is_asked_for_its_version_verbosely(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that YAFU is run with -v, as it reports its version only when verbose."""
+    run_tool = Mock(return_value=CompletedTool([], 0, YAFU_BANNER, ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+
+    assert yafu_version(make_config(work_path=tmp_path).yafu_paths) == "3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)"
+    assert "-v" in run_tool.call_args.args[0]
+    assert run_tool.call_args.kwargs["stdin"] == "1\n"
+
+
+def test_a_yafu_that_cannot_give_its_version_is_not_counted_as_failing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that YAFU failing to give its version leaves it unknown, without counting towards YAFU's failures."""
+    monkeypatch.setattr("factortool.tools.run_tool", Mock(side_effect=OSError("no yafu")), raising=True)
+
+    for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES):
+        assert yafu_version(make_config(work_path=tmp_path).yafu_paths) is None
+
+    assert tool_failures._streaks == {}
+
+
+def test_cado_nfs_reports_the_revision_its_programs_give(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that CADO-NFS's revision is read from the output its programs leave in its working directory."""
+
+    def run_tool(_cmd: list[str], work_dir: Path, _threads: int, **_kwargs: object) -> CompletedTool:
+        _ = (work_dir / "c60.freerel.stderr.1").write_text("# (0123456) not the output\n", encoding="utf-8")
+        _ = (work_dir / "c60.purge.stdout.1").write_text("# (381dd22fd+) /cado/filter/purge -t 1\n", encoding="utf-8")
+        _ = (work_dir / "c60.bwc.stdout.1").write_text("no revision here\n", encoding="utf-8")
+
+        return CompletedTool([], 0, "3 5\n", "")
+
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+
+    assert run_cado_nfs("CADO-NFS", 15, 1, Path("cado-nfs.py"), tmp_path).version == "381dd22fd+"
+
+
+def test_a_cado_nfs_whose_programs_give_no_revision_has_none(tmp_path: Path) -> None:
+    """Test that a working directory without a program's output gives no revision."""
+    _ = (tmp_path / "c60.log").write_text("# (381dd22fd+) not a program's output\n", encoding="utf-8")
+
+    assert read_cado_nfs_revision(tmp_path) is None
 
 
 def test_a_long_running_tool_is_warned_about_until_it_finishes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

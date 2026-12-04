@@ -13,14 +13,13 @@ dropped as findings change the priorities.
   factortool on other CPUs. For the final methods it samples where their fitted
   costs are close, near their crossovers, until the choice between them is
   clear, and for ECM and the pretests, each step's cost over the sizes in use.
-  - Note: Runs leave `parameters` and `parameter_set` empty, and sessions
-    their tool versions, until this records them: the YAFU and CADO-NFS
-    versions, the parameters each run used,
-    passing the pretests' explicitly as YAFU doesn't report them, and the
-    parameter set the tool chose where it reports one. ECM's B2 is recorded only
-    where YAFU prints it, on its AVX-ECM path, along with the stage 1 engine
-    that implies; elsewhere B2 is to be derived as GMP-ECM's default, and the
-    engine of each stage recorded.
+  - Note: Runs leave `parameters` and `parameter_set` empty until this
+    records them: the parameters each run used, passing the pretests'
+    explicitly as YAFU doesn't report them, and the parameter set the tool
+    chose where it reports one. ECM's B2 is recorded only where YAFU prints it,
+    on its AVX-ECM path, along with the stage 1 engine that implies; elsewhere
+    B2 is to be derived as GMP-ECM's default, and the engine of each stage
+    recorded.
   - Note: A run's cost is the CPU time of its process tree, which preemption
     by unrelated tasks doesn't inflate as it does wall time, so costs at
     different thread counts pool, and ECM and the final methods are compared

@@ -36,7 +36,7 @@ from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.number import Number, Outcome
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.stats import FactoringStats, InvalidStatsError
-from factortool.tools import ToolError, tool_failures
+from factortool.tools import ToolError, tool_failures, yafu_version
 from factortool.util import format_count, format_number, remove_stale_work_dirs, setup_logger
 
 if TYPE_CHECKING:
@@ -501,7 +501,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
 
 def record_session(args: Arguments, config: Config, database: StateDatabase) -> int:
-    """Record the start of the session, with what it fetches, exiting if the state database can't be written.
+    """Record the start of the session, with what it fetches and YAFU's version, exiting if it can't be recorded.
 
     Returns:
         int: The session's id.
@@ -513,6 +513,7 @@ def record_session(args: Arguments, config: Config, database: StateDatabase) -> 
         max_digits=args.max_digits or None,
         skip_count=args.skip_count,
         sequential=args.fetch_sequentially,
+        yafu_version=yafu_version(config.yafu_paths),
     )
 
     try:

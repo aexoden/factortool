@@ -106,7 +106,7 @@ def cpu_set() -> str | None:
 
 @dataclass(frozen=True, kw_only=True)
 class SessionInfo:
-    """What a factoring session fetches, recorded with its runs."""
+    """What a factoring session fetches and the YAFU it runs, recorded with its runs."""
 
     backend: str
     factoring_mode: str
@@ -114,6 +114,7 @@ class SessionInfo:
     max_digits: int | None = None
     skip_count: int | None = None
     sequential: bool | None = None
+    yafu_version: str | None = None
 
 
 def start_session(database: StateDatabase, info: SessionInfo) -> int:
@@ -134,7 +135,7 @@ def start_session(database: StateDatabase, info: SessionInfo) -> int:
             "int",
             db.execute(
                 "INSERT INTO sessions (started_at, backend, factoring_mode, min_digits, max_digits, skip_count, "
-                "sequential, cpu_model, cpu_set) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "sequential, cpu_model, cpu_set, yafu_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     time.time(),
                     info.backend,
@@ -145,6 +146,7 @@ def start_session(database: StateDatabase, info: SessionInfo) -> int:
                     None if info.sequential is None else int(info.sequential),
                     model,
                     cpus,
+                    info.yafu_version,
                 ),
             ).lastrowid,
         )
@@ -200,6 +202,21 @@ class RunLog:
             if self._failed:
                 msg = "some runs, and the factors they found, could not be recorded"
                 raise DatabaseError(msg)
+
+    def record_cado_nfs_version(self, version: str) -> None:
+        """Record the revision of CADO-NFS the session runs, which it reports only once it has run.
+
+        The first revision recorded is kept.
+        """
+        try:
+            with self._database.transaction() as db:
+                _ = db.execute(
+                    "UPDATE sessions SET cado_nfs_version = ? WHERE id = ? AND cado_nfs_version IS NULL",
+                    (version, self._session_id),
+                )
+        except OSError as e:
+            # Only the revision is lost, which doesn't affect the factoring or the runs' records.
+            logger.warning("Failed to record the revision of CADO-NFS in {}: {}", self._database.path, e)
 
     def record(self, entry: RunEntry) -> None:
         """Record a run, along with the factors it found if it split its composite."""

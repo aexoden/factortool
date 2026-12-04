@@ -62,6 +62,13 @@ CARRIED_OVER = [100, 102]
 FETCHED = [104, 106, 108]
 
 
+# Every run asks YAFU for its version, which the stand-in for YAFU can't give.
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse] (See the comment above)
+def _no_yafu_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave YAFU's version unknown rather than run the stand-in for YAFU to ask it."""
+    monkeypatch.setattr("factortool.cli.main.yafu_version", Mock(return_value=None), raising=True)
+
+
 def write_config(tmp_path: Path, **overrides: object) -> None:
     """Write a configuration file whose tools are present, with any executable standing in for YAFU."""
     config = {"backend": "factordb", "max_threads": 1, "yafu_path": sys.executable, **overrides}
@@ -1196,6 +1203,25 @@ def test_the_backend_is_given_the_sessions_run_log(monkeypatch: pytest.MonkeyPat
     main()
 
     assert isinstance(create_backend.call_args.args[4], RunLog)
+
+
+def test_the_session_records_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that the session records the version of YAFU its runs use."""
+    write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool", "--batch-size", "1"])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=FakeBackend(assigns_work=False)))
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
+    monkeypatch.setattr("factortool.cli.main.yafu_version", Mock(return_value="3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)"))
+
+    main()
+
+    with state_database(make_config(state_path=tmp_path / "state")).transaction() as db:
+        versions = db.execute("SELECT yafu_version, cado_nfs_version FROM sessions").fetchall()
+
+    assert versions == [("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", None)]
 
 
 def test_a_session_that_cannot_be_recorded_ends_the_run_as_a_configuration_error(

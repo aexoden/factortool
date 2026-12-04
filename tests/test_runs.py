@@ -27,7 +27,7 @@ from factortool.number import Number
 from factortool.progress import EcmWork
 from factortool.runs import RunEntry, RunLog, SessionInfo, format_cpu_set, logged_run, start_session
 from factortool.stats import FactoringStats
-from factortool.tools import CompletedTool, ToolDeadlineExceeded, ToolFailure, YafuError
+from factortool.tools import CompletedTool, ToolDeadlineExceeded, ToolFailure, ToolResult, YafuError
 
 from .helpers import fake_time, make_config
 
@@ -97,6 +97,34 @@ def test_a_session_records_what_it_fetches_and_where_it_runs(database: StateData
         )
 
     assert row == ("factordb", "standard", 60, 70, 5, 1, runs_module.cpu_model())
+
+
+def test_a_session_records_the_versions_of_its_tools(database: StateDatabase) -> None:
+    """Test that a session records YAFU's version as it starts, and the first CADO-NFS version its runs report."""
+    session_id = start_session(database, SessionInfo(backend="factordb", factoring_mode="standard", yafu_version="3"))
+    run_log = RunLog(database, session_id)
+
+    run_log.record_cado_nfs_version("381dd22fd+")
+    run_log.record_cado_nfs_version("later")
+
+    with database.transaction() as db:
+        versions = db.execute("SELECT yafu_version, cado_nfs_version FROM sessions").fetchall()
+
+    assert versions == [("3", "381dd22fd+")]
+
+
+def test_cado_nfs_records_its_revision_with_the_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that a run of CADO-NFS records the revision it reported on the session."""
+    result = ToolResult([3, 5], 1.0, "3 5\n", 2.0, "381dd22fd+")
+    monkeypatch.setattr("factortool.number.run_cado_nfs", Mock(return_value=result), raising=True)
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+
+    _ = number_module.factor_nfs_cado(10**56 + 1, tmp_path / "cado-nfs.py", tmp_path, stats, run_log)
+
+    with database.transaction() as db:
+        assert db.execute("SELECT cado_nfs_version FROM sessions").fetchall() == [("381dd22fd+",)]
 
 
 def test_a_run_that_splits_its_composite_records_its_factors(database: StateDatabase, run_log: RunLog) -> None:

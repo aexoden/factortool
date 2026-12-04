@@ -75,6 +75,9 @@ class ToolResult(NamedTuple):
     # The CPU time its process tree used, in seconds, or None where it isn't known.
     cpu_time: float | None = None
 
+    # The version the tool reported, or None if it reported none.
+    version: str | None = None
+
 
 class CompletedTool(subprocess.CompletedProcess[str]):
     """A finished run of an external tool, with the CPU time its process tree used."""
@@ -629,6 +632,76 @@ def parse_yafu_ecm_curves(output: str) -> int | None:
     return curves[-1] if curves else None
 
 
+# YAFU's report of its version, and of the GMP-ECM and GMP it was built with, which it prints only when verbose.
+YAFU_VERSION_PATTERN = re.compile(r"^YAFU Version (?P<version>\S+)", re.MULTILINE)
+YAFU_LIBRARIES_PATTERN = re.compile(
+    r"^Using GMP-ECM (?P<ecm>[^,\s]+), Powered by (?P<library>GMP|MPIR) (?P<gmp>\S+)", re.MULTILINE
+)
+
+
+def parse_yafu_version(output: str) -> str | None:
+    """Read YAFU's version, with those of the GMP-ECM and GMP (or MPIR) it was built with, from its verbose output.
+
+    Returns:
+        str | None: The version, such as "3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", or None if it reported none.
+    """
+    if (version := YAFU_VERSION_PATTERN.search(output)) is None:
+        return None
+
+    if (libraries := YAFU_LIBRARIES_PATTERN.search(output)) is None:
+        return version["version"]
+
+    return f"{version['version']} (GMP-ECM {libraries['ecm']}, {libraries['library']} {libraries['gmp']})"
+
+
+def yafu_version(yafu: YafuPaths) -> str | None:
+    """Ask YAFU for its version, which it reports only when verbose, so that runs can be told apart by it.
+
+    A failure is logged rather than raised, and doesn't count towards YAFU's failures, as the version is only recorded.
+
+    Returns:
+        str | None: The version, as parse_yafu_version gives it, or None if YAFU didn't report it.
+    """
+    try:
+        with get_work_dir(yafu.work, yafu.ini, YAFU_WORK_DIR_PREFIX) as work_dir:
+            # As in run_yafu, the expression is given both ways. YAFU only prints its banner with -v.
+            result = run_tool([str(yafu.binary), "1", "-v"], work_dir, 1, stdin="1\n", description="YAFU's version")
+    except (OSError, subprocess.CalledProcessError) as e:
+        logger.warning("Unable to ask YAFU for its version: {}", _describe_tool_failure(e))
+        return None
+
+    if (version := parse_yafu_version(result.stdout)) is None:
+        logger.warning("YAFU didn't report its version, which it doesn't if yafu.ini silences it")
+
+    return version
+
+
+# The revision CADO-NFS's programs report at the start of their output, such as "# (381dd22fd+) .../las ...".
+CADO_NFS_REVISION_PATTERN = re.compile(r"# \((?P<revision>[^)\s]+)\) ")
+
+
+def read_cado_nfs_revision(work_dir: Path) -> str | None:
+    """Read the revision of CADO-NFS from the output its programs left in its working directory.
+
+    CADO-NFS has no option that reports its version, but each of its programs gives its revision at the start of its
+    output, which cado-nfs.py keeps as a file for each run of a program.
+
+    Returns:
+        str | None: The revision, or None if no program's output gives one.
+    """
+    for path in sorted(work_dir.glob("*.stdout.*")):
+        try:
+            with path.open(encoding="utf-8", errors="replace") as f:
+                first_line = f.readline()
+        except OSError:
+            continue
+
+        if (match := CADO_NFS_REVISION_PATTERN.match(first_line)) is not None:
+            return match["revision"]
+
+    return None
+
+
 def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own expression and options)
     method: str,
     n: int,
@@ -693,7 +766,8 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
     The factors are checked before they are returned.
 
     Returns:
-        ToolResult: The sorted factors, the execution time in seconds and CADO-NFS's output.
+        ToolResult: The sorted factors, the execution time in seconds, CADO-NFS's output, the CPU time it used and its
+            revision.
 
     Raises:
         ToolFailure: If CADO-NFS cannot be started, exits with an error or doesn't return a usable factorization.
@@ -716,6 +790,7 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
                 str(work_dir.absolute()),
             ]
             result = run_tool(cmd, work_dir, threads, description=f"{method} on {format_number(n)}")
+            version = read_cado_nfs_revision(work_dir)
     except (OSError, subprocess.CalledProcessError) as e:
         tool_failures.failed(
             CadoNfsError, method, f"CADO-NFS failed for {format_number(n, truncate=False)}: {_describe_tool_failure(e)}"
@@ -737,4 +812,4 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
 
     tool_failures.succeeded(method)
 
-    return ToolResult(factors, execution_time, result.stdout, result.cpu_time)
+    return ToolResult(factors, execution_time, result.stdout, result.cpu_time, version)

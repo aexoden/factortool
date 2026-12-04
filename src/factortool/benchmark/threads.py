@@ -595,7 +595,7 @@ def run_job(key: RoundKey, n: int, threads: int, config: Config) -> float:
             raise ToolFailure(msg)
 
         expression, options = ecm_command(n, curves=key.curves, b1=ECM_CURVES[key.level][1], threads=threads)
-        factors, seconds, _, _ = run_yafu(
+        result = run_yafu(
             METHOD_NAMES[method],
             n,
             expression,
@@ -604,6 +604,8 @@ def run_job(key: RoundKey, n: int, threads: int, config: Config) -> float:
             *options,
             check_output=partial(check_ecm_curves, key.curves),
         )
+
+        factors, seconds = result.factors, result.execution_time
 
         # A factor can be found during the last curves, cutting them short while YAFU still reports running them all.
         if len(factors) > 1:
@@ -616,10 +618,10 @@ def run_job(key: RoundKey, n: int, threads: int, config: Config) -> float:
             msg = "CADO-NFS is not configured"
             raise ToolFailure(msg)
 
-        _, seconds, _, _ = run_cado_nfs(METHOD_NAMES[method], n, threads, cado_nfs_path, work_path)
+        seconds = run_cado_nfs(METHOD_NAMES[method], n, threads, cado_nfs_path, work_path).execution_time
     else:
         yafu_method = "siqs" if method == "siqs" else "nfs"
-        _, seconds, _, _ = run_yafu(
+        seconds = run_yafu(
             METHOD_NAMES[method],
             n,
             f"{yafu_method}({n})",
@@ -628,7 +630,7 @@ def run_job(key: RoundKey, n: int, threads: int, config: Config) -> float:
             *yafu_options(yafu_method, threads),
             must_split=True,
             check_tool=check_yafu_nfs_output if method == "nfs_yafu" else None,
-        )
+        ).execution_time
 
     return seconds
 
