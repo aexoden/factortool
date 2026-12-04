@@ -101,8 +101,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   kept separately for CADO-NFS and YAFU NFS, so an existing `stats.json` is
   reported as incompatible. To keep it, rename its `nfs` key to `nfs_cado`, add
   `"schema_version": 1`, and move it into the state directory; otherwise, delete
-  it to start over. Remove the old settings. A batch state file from 0.1.0 is
-  discarded and the batch size measured afresh.
+  it to start over. Remove the old settings, and delete 0.1.0's
+  `batch_state.json`: it measured a single rate, which doesn't carry over, so
+  the batch size is measured afresh.
 - **Breaking:** Results files are no longer written, and `result_output_path`
   is rejected, as every factoring run and the factors it found are recorded in
   the state database instead. Remove the setting; existing results files can be

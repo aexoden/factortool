@@ -36,6 +36,17 @@ class ToolState(BaseModel):
     streaks: dict[str, NonNegativeInt] = {}
 
 
+class _OutdatedFileError(Exception):
+    """Raised when a state file was written in a format that holds nothing worth carrying over, saying why."""
+
+
+class SingleRateBatchState(BaseModel):
+    """The batch state file of 0.1.0 and the development versions after it, which measured a single rate."""
+
+    last_update: float
+    items_per_second: float
+
+
 class BatchState(BaseModel):
     """The batch state file."""
 
@@ -153,8 +164,25 @@ def _import_batch_state(db: Connection, data: bytes) -> None:
 
     Raises:
         ValidationError: If the file isn't valid.
+        _OutdatedFileError: If the file measured a single rate, which doesn't carry over.
     """
-    save_measurements(db, BatchState.model_validate_json(data).measurements)
+    try:
+        measurements = BatchState.model_validate_json(data).measurements
+    except ValidationError:
+        try:
+            _ = SingleRateBatchState.model_validate_json(data)
+        except ValidationError:
+            pass
+        else:
+            msg = (
+                "it is from an earlier version that measured a single rate for every selection of work, which doesn't "
+                "carry over, so batch sizes will be measured afresh"
+            )
+            raise _OutdatedFileError(msg) from None
+
+        raise
+
+    save_measurements(db, measurements)
 
 
 class _UnreadableFileError(Exception):
@@ -168,7 +196,8 @@ def _import_file(
 
     The file is deleted only once the import is committed, so that it is never lost. If deleting it fails, the next run
     imports it again, which replaces what it imported the first time. A file that can't be understood, or that breaks
-    one of the database's constraints, is discarded whole, as importing it would fail on every run.
+    one of the database's constraints, is discarded whole with a warning, as importing it would fail on every run. A
+    file in an earlier format that holds nothing worth carrying over is removed, saying why.
 
     Raises:
         OSError: If the file cannot be read or deleted, or the database cannot be written.
@@ -189,6 +218,10 @@ def _import_file(
     try:
         with database.transaction() as db:
             run_importer(db)
+    except _OutdatedFileError as e:
+        path.unlink()
+        logger.info("Removed the {} at {}: {}", description, path, e)
+        return
     except _UnreadableFileError as e:
         logger.warning("Discarding unreadable {} at {}: {}", description, path, e)
         path.unlink()

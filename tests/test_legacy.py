@@ -157,7 +157,7 @@ def test_pending_submissions_are_imported(
         ("tool_state_path", b'{"streaks": {"ECM": -1}}'),
         ("tool_state_path", b"\xff"),
         ("tool_state_path", b'{"streaks": []}'),
-        ("batch_state_path", b'{"last_update": 1.0, "key": {}, "items_per_second": 1.0}'),
+        ("batch_state_path", b'{"measurements": [{"key": {}}]}'),
         ("assignment_state_path", b"{not json"),
         (
             "assignment_state_path",
@@ -217,3 +217,35 @@ def test_a_file_that_cannot_be_removed_is_imported_again_harmlessly(
 
     with database.transaction() as db:
         assert db.execute("SELECT method, streak FROM tool_failure_streaks").fetchall() == [("ECM", 2)]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"last_update": 1.0, "min_digits": 60, "skip_count": 0, "items_per_second": 0.5}',
+        b'{"last_update": 1.0, "key": {"backend": "factordb"}, "items_per_second": 0.5}',
+    ],
+    ids=["0.1.0", "development"],
+)
+def test_a_single_rate_batch_state_is_removed_with_an_explanation(
+    database: StateDatabase, config: Config, content: bytes
+) -> None:
+    """Test that the batch state of an earlier version is removed with a note saying why, rather than a warning."""
+    _ = config.batch_state_path.write_bytes(content)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{level} {message}")
+
+    try:
+        import_legacy_state(database, config)
+    finally:
+        logger.remove(sink)
+
+    assert not config.batch_state_path.exists()
+    expected = (
+        f"INFO Removed the batch state at {config.batch_state_path}: it is from an earlier version that measured a "
+        "single rate for every selection of work, which doesn't carry over, so batch sizes will be measured afresh\n"
+    )
+    assert messages == [expected]
+
+    with database.transaction() as db:
+        assert db.execute("SELECT COUNT(*) FROM batch_measurements").fetchone() == (0,)
