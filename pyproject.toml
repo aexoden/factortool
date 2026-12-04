@@ -20,8 +20,10 @@ dependencies = [
   "filelock==4.3.2",
   "gmpy2==2.3.2",
   "loguru==0.8.0",
+  "numpy==2.5.5",
   "pydantic==2.14.4",
   "requests==2.34.2",
+  "scipy==1.18.1",
 ]
 dynamic = ["version"]
 
@@ -43,6 +45,7 @@ dev = [
   "pytest==9.2.0",
   "pytest-cov==7.1.0",
   "ruff==0.17.6",
+  "scipy-stubs==1.18.1.1",
   "types-requests==2.33.0.20261030",
 ]
 

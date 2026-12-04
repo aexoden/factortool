@@ -1,0 +1,452 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""The cost of each factoring step, fitted from the time tuning runs held their CPUs for."""
+
+from __future__ import annotations
+
+import bisect
+import dataclasses
+import math
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+import numpy as np
+import numpy.typing as npt
+
+from scipy import stats as scipy_stats
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Sequence
+
+    from factortool.database import StateDatabase
+
+# The share of the time an interval should hold the cost it is for.
+CONFIDENCE = 0.95
+
+
+def _polynomial(x: float) -> float:
+    """Give the feature in which the cost of an operation polynomial in the size of the number is linear.
+
+    Trial factoring, rho, P-1 and each curve of ECM do a fixed amount of arithmetic on the number, whose cost grows
+    as a power of its length.
+
+    Returns:
+        float: The log of the number's log.
+    """
+    return math.log(x)
+
+
+def _quadratic_sieve(x: float) -> float:
+    """Give the feature in which the log of the quadratic sieve's cost is linear, its L[1/2] exponent.
+
+    Returns:
+        float: sqrt(ln N ln ln N).
+    """
+    return math.sqrt(x * math.log(x))
+
+
+def _number_field_sieve(x: float) -> float:
+    """Give the feature in which the log of the number field sieve's cost is linear, its L[1/3] exponent.
+
+    Returns:
+        float: (ln N)^(1/3) (ln ln N)^(2/3).
+    """
+    return math.cbrt(x) * math.cbrt(math.log(x)) ** 2
+
+
+# For each method, the function of ln N that the log of its cost is fitted as linear in, following its asymptotic cost.
+# Over the sizes factortool runs, these differ enough to matter when a fit is extrapolated.
+COST_FEATURES: dict[str, Callable[[float], float]] = {
+    "tf": _polynomial,
+    "rho": _polynomial,
+    "pm1": _polynomial,
+    "ecm": _polynomial,
+    "siqs": _quadratic_sieve,
+    "nfs_yafu": _number_field_sieve,
+    "nfs_cado": _number_field_sieve,
+}
+
+# The methods YAFU runs, whose runs are only comparable with others made with the same YAFU.
+YAFU_METHODS = frozenset({"rho", "pm1", "ecm", "siqs", "nfs_yafu"})
+
+
+@dataclass(frozen=True)
+class Step:
+    """A factoring step whose cost is fitted on its own: a method, and for ECM, the B1 its curves run with."""
+
+    method: str
+    b1: int | None = None
+
+
+@dataclass(frozen=True)
+class CostRun:
+    """A tuning run's cost in seconds of a CPU, its wall time times the CPUs its job held, or for ECM, a curve's."""
+
+    step: Step
+    digits: int
+    log_n: float
+    parameter_set: str | None
+    cost: float
+
+    # The units the cost is of that the run ran: for ECM, the curves it ran, and otherwise one.
+    units: int = 1
+
+
+@dataclass(frozen=True)
+class Versions:
+    """The machine and tools whose runs are comparable with each other."""
+
+    cpu_model: str | None
+    yafu: str | None
+    cado_nfs: str | None
+
+
+def latest_cado_nfs_version(database: StateDatabase) -> str | None:
+    """Find the CADO-NFS version most recently recorded, which a session records only once CADO-NFS has run.
+
+    Returns:
+        str | None: The version, or None if none has been recorded.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
+    with database.transaction() as db:
+        row = cast(
+            "tuple[str] | None",
+            db.execute(
+                "SELECT cado_nfs_version FROM sessions WHERE cado_nfs_version IS NOT NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone(),
+        )
+
+    return None if row is None else row[0]
+
+
+def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRun]:
+    """Read the tuning runs that finished, made on the given CPU with the given tools, as costs to fit.
+
+    A run's cost is the CPUs its job held for its wall time, as no other work can use them meanwhile, so time a tool
+    spends idle, such as CADO-NFS's polling, counts. Failed and abandoned runs are left out, as their time says nothing
+    of the method's cost. A run of ECM's cost is per curve, as AVX-ECM may run more curves than it was asked for, and
+    only runs that found no factor count, as a run that stops early on finding one still pays YAFU's start-up, which
+    inflates its cost per curve.
+
+    Returns:
+        list[CostRun]: The costs.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
+    with database.transaction() as db:
+        rows = cast(
+            "list[tuple[str, str, int, float, int | None, int | None, str | None, str | None, str | None]]",
+            db.execute(
+                "SELECT runs.method, runs.n, runs.digits, runs.wall_time * COALESCE(runs.cpus, runs.threads), "
+                "runs.ecm_b1, runs.ecm_curves, runs.parameter_set, sessions.yafu_version, sessions.cado_nfs_version "
+                "FROM runs JOIN sessions ON sessions.id = runs.session_id "
+                "WHERE runs.tuning = 1 AND runs.outcome IN ('split', 'no_factor') AND runs.wall_time > 0 "
+                "AND (runs.method != 'ecm' OR runs.outcome = 'no_factor') "
+                "AND sessions.cpu_model IS ? ORDER BY runs.id",
+                (versions.cpu_model,),
+            ).fetchall(),
+        )
+
+    costs: list[CostRun] = []
+
+    for method, n, digits, cost, b1, curves, parameter_set, yafu, cado_nfs in rows:
+        if method not in COST_FEATURES:
+            continue
+
+        # Runs made with a tool whose version is unknown can't be told apart by it, so they are left out.
+        if method in YAFU_METHODS and (yafu is None or yafu != versions.yafu):
+            continue
+
+        if method == "nfs_cado" and (cado_nfs is None or cado_nfs != versions.cado_nfs):
+            continue
+
+        if method == "ecm":
+            if b1 is None or not curves:
+                continue
+
+            costs.append(CostRun(Step("ecm", b1), digits, math.log(int(n)), parameter_set, cost / curves, curves))
+        else:
+            costs.append(CostRun(Step(method), digits, math.log(int(n)), parameter_set, cost))
+
+    return costs
+
+
+def _exp(x: float) -> float:
+    """Give e to a power, or infinity where that is too large to represent, as far beyond a fit's runs.
+
+    Returns:
+        float: The result.
+    """
+    try:
+        return math.exp(x)
+    except OverflowError:
+        return math.inf
+
+
+@dataclass(frozen=True)
+class CostEstimate:
+    """A step's estimated cost at a size, as the log of the seconds of a CPU it takes, with an interval around it."""
+
+    log_cost: float
+
+    # Half the width of the interval for the mean cost, in the log, so that the mean lies within log_cost plus or minus
+    # it with the probability CONFIDENCE.
+    half_width: float
+
+    # The degrees of freedom of the fit the estimate is from, fewer of which leave its residual variance, and so its
+    # intervals, less certain.
+    dof: int
+
+    # Whether the size is beyond those the step has runs at, where the interval assumes the fit's shape holds, which
+    # it may not.
+    extrapolated: bool = False
+
+    @property
+    def cost(self) -> float:
+        """The estimated cost, in seconds of a CPU."""
+        return _exp(self.log_cost)
+
+    @property
+    def low(self) -> float:
+        """The low end of the interval for the mean cost, in seconds of a CPU."""
+        return _exp(self.log_cost - self.half_width)
+
+    @property
+    def high(self) -> float:
+        """The high end of the interval for the mean cost, in seconds of a CPU."""
+        return _exp(self.log_cost + self.half_width)
+
+    @property
+    def relative_width(self) -> float:
+        """How far above the estimate the interval reaches, as a share of it: 0.05 is within 5%."""
+        try:
+            return math.expm1(self.half_width)
+        except OverflowError:
+            return math.inf
+
+    def combined(self, other: CostEstimate) -> CostEstimate:
+        """Combine two estimates of the same cost, as when it isn't known which applies, into one that covers both.
+
+        Returns:
+            CostEstimate: The estimate midway between them, with an interval reaching the ends of both.
+        """
+        low = min(self.log_cost - self.half_width, other.log_cost - other.half_width)
+        high = max(self.log_cost + self.half_width, other.log_cost + other.half_width)
+
+        return CostEstimate(
+            (low + high) / 2, (high - low) / 2, min(self.dof, other.dof), self.extrapolated or other.extrapolated
+        )
+
+
+def _set_key(parameter_set: str | None) -> tuple[bool, str]:
+    """Order parameter sets, the unnamed one first, so that fits don't depend on the order runs come in.
+
+    Returns:
+        tuple[bool, str]: The sort key.
+    """
+    return parameter_set is not None, parameter_set or ""
+
+
+# The sizes a step's runs must cover before the curvature of its cost is fitted too.
+CURVATURE_SIZES = 3
+
+
+def _design_row(
+    sets: Sequence[str | None], feature: float, parameter_set: str | None, *, curvature: bool
+) -> list[float]:
+    """Give the terms of the fit for a run: one for each parameter set, then the feature and, if fitted, its square.
+
+    Returns:
+        list[float]: The terms.
+    """
+    return [float(parameter_set == s) for s in sets] + [feature, *([feature**2] if curvature else [])]
+
+
+@dataclass(frozen=True)
+class SetRange:
+    """The sizes at which a step's runs used a parameter set."""
+
+    parameter_set: str | None
+    digits: int
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class CostFit:
+    """A step's cost, fitted in the log as a quadratic in a feature of ln N, its log.
+
+    The feature follows the method's asymptotic cost, and the quadratic term takes up what it leaves out, such as a
+    tool's fixed start-up cost, which dominates at small sizes. It is fitted only once runs cover CURVATURE_SIZES
+    sizes, and the fit is linear until then.
+
+    The tools switch parameter sets at fixed sizes, which may step the cost, so each set has an intercept of its own,
+    while sharing the shape fitted from every set's runs, which stands in for that of a set with few runs.
+    """
+
+    step: Step
+
+    # The parameter sets, in the order of their intercepts among the coefficients, which end with the slope and, if
+    # fitted, the quadratic term, both of the feature less feature_center.
+    sets: tuple[str | None, ...]
+    coefficients: npt.NDArray[np.float64]
+    feature_center: float
+    curvature: bool
+
+    # The covariance of the coefficients, as a multiple of the residual variance.
+    covariance: npt.NDArray[np.float64]
+    residual_variance: float
+
+    # The degrees of freedom left by the fit, and the quantile of Student's t distribution for them that bounds an
+    # interval of the confidence wanted.
+    dof: int
+    t: float
+
+    # The digit counts the runs were made at, each with the set it used, in order of size.
+    observed: tuple[SetRange, ...]
+
+    # The units of cost a run of the step runs in full: for ECM, the most curves a run ran, as AVX-ECM rounds the
+    # curves up, and otherwise one.
+    units: int
+
+    @classmethod
+    def fit(cls, step: Step, runs: Iterable[CostRun]) -> CostFit | None:
+        """Fit a step's cost from its runs.
+
+        Returns:
+            CostFit | None: The fit, or None if there are too few runs to fit the step with an interval: at least one
+                for each parameter set, runs at two sizes or more, and one run more than there are coefficients.
+        """
+        runs = [run for run in runs if run.step == step]
+        sets = sorted({run.parameter_set for run in runs}, key=_set_key)
+        feature = COST_FEATURES[step.method]
+
+        sizes = len({run.digits for run in runs})
+
+        if sizes < 2:  # ruff: ignore[magic-value-comparison] (A slope needs two sizes)
+            return None
+
+        center = sum(feature(run.log_n) for run in runs) / len(runs)
+        costs = np.array([math.log(run.cost) for run in runs], dtype=np.float64)
+
+        # The curvature is fitted where the runs allow it: within the parameter sets, as each has an intercept of its
+        # own, they need to cover enough sizes, which a rank-deficient design shows they don't.
+        for curvature in dict.fromkeys((sizes >= CURVATURE_SIZES, False)):
+            design = np.array(
+                [
+                    _design_row(sets, feature(run.log_n) - center, run.parameter_set, curvature=curvature)
+                    for run in runs
+                ],
+                dtype=np.float64,
+            )
+            parameters = len(sets) + 1 + int(curvature)
+            dof = len(runs) - parameters
+
+            if dof >= 1 and cast("int", np.linalg.matrix_rank(design)) == parameters:
+                break
+        else:
+            return None
+
+        coefficients: npt.NDArray[np.float64] = np.linalg.lstsq(design, costs)[0]
+        residuals = costs - design @ coefficients
+        observed = sorted(
+            {SetRange(run.parameter_set, run.digits) for run in runs},
+            key=lambda x: (x.digits, _set_key(x.parameter_set)),
+        )
+
+        return cls(
+            step=step,
+            sets=tuple(sets),
+            coefficients=coefficients,
+            feature_center=center,
+            curvature=curvature,
+            covariance=np.linalg.pinv(design.T @ design),
+            residual_variance=float(residuals @ residuals) / dof,
+            dof=dof,
+            t=float(scipy_stats.t.ppf((1 + CONFIDENCE) / 2, dof)),
+            observed=tuple(observed),
+            units=max(run.units for run in runs),
+        )
+
+    def sets_at(self, digits: int) -> tuple[str | None, ...]:
+        """Give the parameter sets that may apply at a size, from those of the nearest sizes with runs.
+
+        A size between two sizes with runs that used the same set is taken to use it too, as is a size beyond all of
+        them, which uses the set of the nearest. A size between two sizes with different sets may use either.
+
+        Returns:
+            tuple[str | None, ...]: The sets, one or two.
+        """
+        sizes = [x.digits for x in self.observed]
+        index = bisect.bisect_left(sizes, digits)
+
+        if index < len(sizes) and sizes[index] == digits:
+            return tuple(dict.fromkeys(x.parameter_set for x in self.observed if x.digits == digits))
+
+        below = self.observed[index - 1].parameter_set if index > 0 else None
+        above = self.observed[index].parameter_set if index < len(sizes) else None
+
+        if index == 0:
+            return (above,)
+
+        if index == len(sizes) or below == above:
+            return (below,)
+
+        return (below, above)
+
+    def estimate(self, digits: int, log_n: float | None = None) -> CostEstimate:
+        """Estimate the step's cost at a size, covering every parameter set that may apply there.
+
+        Args:
+            digits: The size, in digits, which decides the parameter set.
+            log_n: The log of the number, or by default that of the middle of the size.
+
+        Returns:
+            CostEstimate: The estimate.
+        """
+        if log_n is None:
+            log_n = (digits - 0.5) * math.log(10)
+
+        estimates = [self._estimate_in_set(log_n, parameter_set) for parameter_set in self.sets_at(digits)]
+        result = estimates[0]
+
+        for estimate in estimates[1:]:
+            result = result.combined(estimate)
+
+        if not self.observed[0].digits <= digits <= self.observed[-1].digits:
+            result = dataclasses.replace(result, extrapolated=True)
+
+        return result
+
+    def _estimate_in_set(self, log_n: float, parameter_set: str | None) -> CostEstimate:
+        """Estimate the step's cost at a size, within a parameter set.
+
+        Returns:
+            CostEstimate: The estimate.
+        """
+        feature = COST_FEATURES[self.step.method](log_n) - self.feature_center
+        point = np.array(_design_row(self.sets, feature, parameter_set, curvature=self.curvature), dtype=np.float64)
+        # The fit is of the log, whose mean is the log of the median cost. Runs' costs are taken to be lognormal, so
+        # the mean cost is higher by half their variance in the log.
+        log_cost = float(point @ self.coefficients) + self.residual_variance / 2
+        leverage = float(point @ self.covariance @ point)
+        mean_error = math.sqrt(max(self.residual_variance * leverage, 0.0))
+
+        return CostEstimate(log_cost, self.t * mean_error, self.dof)
+
+
+def fit_costs(runs: Sequence[CostRun]) -> dict[Step, CostFit]:
+    """Fit the cost of every step with enough runs.
+
+    Returns:
+        dict[Step, CostFit]: The fits, by step.
+    """
+    fits: dict[Step, CostFit] = {}
+
+    for step in dict.fromkeys(run.step for run in runs):
+        if (fit := CostFit.fit(step, runs)) is not None:
+            fits[step] = fit
+
+    return fits
