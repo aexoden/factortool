@@ -270,7 +270,7 @@ class Config(BaseModel):
 
     @property
     def assignment_state_path(self) -> Path:
-        """Path to the assignment state file within the state directory."""
+        """Path to the assignment state file earlier versions kept, which is imported into the state database."""
         return self.state_path / "assignment_state.json"
 
     @property

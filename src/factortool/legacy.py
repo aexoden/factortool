@@ -20,9 +20,12 @@ if TYPE_CHECKING:
     from factortool.database import StateDatabase
 
 from loguru import logger
-from pydantic import BaseModel, NonNegativeInt, ValidationError
+from pydantic import BaseModel, Field, NonNegativeInt, ValidationError
 
+from factortool.assignments import Assignment, insert_assignment
 from factortool.batch import BatchMeasurement, save_measurements
+from factortool.constants import ECM_MAX_LEVEL, MIN_FACTORABLE
+from factortool.progress import CompositeProgress, PretestMethod, schedule_work
 from factortool.submissions import Submission, insert_submission, set_rate_limit
 from factortool.util import format_count
 
@@ -37,6 +40,54 @@ class BatchState(BaseModel):
     """The batch state file."""
 
     measurements: list[BatchMeasurement]
+
+
+class LegacyProgress(BaseModel):
+    """The progress on a composite as the assignment state file recorded it, with ECM as the last level run."""
+
+    n: int = Field(ge=MIN_FACTORABLE)
+    completed: frozenset[PretestMethod] = frozenset()
+    ecm_level: int = Field(default=0, ge=0, le=ECM_MAX_LEVEL)
+
+    def migrated(self) -> CompositeProgress:
+        """The progress as it is now recorded, taking each ECM level run as the current schedule's curves at its B1.
+
+        Returns:
+            CompositeProgress: The progress.
+        """
+        return CompositeProgress(n=self.n, completed=self.completed, ecm_work=schedule_work(self.ecm_level))
+
+
+class LegacyAssignment(BaseModel):
+    """An assignment as the assignment state file recorded it."""
+
+    n: int = Field(ge=MIN_FACTORABLE)
+    expires_at: float
+    factors: tuple[int, ...] = ()
+    progress: tuple[LegacyProgress, ...] = ()
+
+
+class AssignmentState(BaseModel):
+    """The assignment state file."""
+
+    last_update: float
+    backend: str
+    assignments: list[LegacyAssignment] = []
+
+
+def _import_assignments(db: Connection, data: bytes) -> None:
+    """Import the assignments, expired ones included, which the backend discards when it loads them.
+
+    Raises:
+        ValidationError: If the file isn't valid.
+    """
+    state = AssignmentState.model_validate_json(data)
+
+    for x in state.assignments:
+        assignment = Assignment(
+            n=x.n, expires_at=x.expires_at, factors=x.factors, progress=tuple(p.migrated() for p in x.progress)
+        )
+        insert_assignment(db, state.backend, assignment)
 
 
 class JournalRecord(BaseModel):
@@ -154,6 +205,7 @@ def import_legacy_state(database: StateDatabase, config: Config) -> None:
     Raises:
         OSError: If a file cannot be read or deleted, or the database cannot be written.
     """
+    _import_file(database, config.assignment_state_path, "assignments", _import_assignments)
     _import_file(database, config.pending_submissions_path, "pending submissions", _import_submissions)
     _import_file(database, config.tool_state_path, "tool state", _import_tool_state)
     _import_file(database, config.batch_state_path, "batch state", _import_batch_state)

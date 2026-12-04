@@ -6,12 +6,54 @@ from __future__ import annotations
 
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
-from factortool.constants import ECM_MAX_LEVEL, MIN_FACTORABLE
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MIN_FACTORABLE
 
 # The methods run once on each composite before ECM.
 PretestMethod = Literal["tf", "rho", "pm1"]
+
+
+class EcmWork(BaseModel):
+    """Curves of ECM run on a composite, as they ran. B2 and the engine of each stage are None where not known."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+
+    b1: PositiveInt
+    curves: PositiveInt
+    b2: PositiveInt | None = None
+    stage1_engine: str | None = None
+    stage2_engine: str | None = None
+
+
+def ecm_level_reached(work: tuple[EcmWork, ...]) -> int:
+    """The highest level of the ECM schedule the given work completes, along with every level below it.
+
+    A level is complete when the curves run with at least its B1 number at least as many as the schedule asks for.
+
+    Returns:
+        int: The level, or zero if not even the first level is complete.
+    """
+    reached = 0
+
+    for level in range(ECM_MIN_LEVEL, max(ECM_CURVES) + 1):
+        curves, b1 = ECM_CURVES[level]
+
+        if sum(x.curves for x in work if x.b1 >= b1) < curves:
+            break
+
+        reached = level
+
+    return reached
+
+
+def schedule_work(level: int) -> tuple[EcmWork, ...]:
+    """The work the ECM schedule runs up to and including a level, with B2 and the engines unknown.
+
+    Returns:
+        tuple[EcmWork, ...]: The work of each level in turn.
+    """
+    return tuple(EcmWork(b1=ECM_CURVES[x][1], curves=ECM_CURVES[x][0]) for x in range(ECM_MIN_LEVEL, level + 1))
 
 
 class CompositeProgress(BaseModel):
@@ -28,8 +70,13 @@ class CompositeProgress(BaseModel):
     # The methods run on the composite before ECM.
     completed: frozenset[PretestMethod] = frozenset()
 
-    # The highest ECM level run on the composite, or zero if none has been.
-    ecm_level: int = Field(default=0, ge=0, le=ECM_MAX_LEVEL)
+    # The ECM work run on the composite, in the order it ran.
+    ecm_work: tuple[EcmWork, ...] = ()
+
+    @property
+    def ecm_level(self) -> int:
+        """The highest ECM level the work run on the composite completes, or zero if it completes none."""
+        return ecm_level_reached(self.ecm_work)
 
     def after(self, method: PretestMethod) -> CompositeProgress:
         """The progress once the given method has also been run.
@@ -38,6 +85,14 @@ class CompositeProgress(BaseModel):
             CompositeProgress: The updated progress.
         """
         return self.model_copy(update={"completed": self.completed | {method}})
+
+    def after_ecm(self, work: EcmWork) -> CompositeProgress:
+        """The progress once the given ECM work has also been run.
+
+        Returns:
+            CompositeProgress: The updated progress.
+        """
+        return self.model_copy(update={"ecm_work": (*self.ecm_work, work)})
 
     def for_factor(self, n: int) -> CompositeProgress:
         """The progress inherited by a factor of this composite.
@@ -50,9 +105,14 @@ class CompositeProgress(BaseModel):
     def merged(self, other: CompositeProgress) -> CompositeProgress:
         """The combined progress of two records for the same composite.
 
+        The ECM work of the two may be largely the same work, inherited from a common composite, so it is not added
+        together. The record whose work reaches the higher level is kept, or the one with more curves on a tie.
+
         Returns:
-            CompositeProgress: The progress with the methods of both and the higher ECM level.
+            CompositeProgress: The progress with the methods of both and the greater ECM work.
         """
-        return self.model_copy(
-            update={"completed": self.completed | other.completed, "ecm_level": max(self.ecm_level, other.ecm_level)}
+        ecm_work = max(
+            self.ecm_work, other.ecm_work, key=lambda work: (ecm_level_reached(work), sum(x.curves for x in work))
         )
+
+        return self.model_copy(update={"completed": self.completed | other.completed, "ecm_work": ecm_work})

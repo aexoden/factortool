@@ -16,9 +16,11 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
 from factortool.config import Config
+from factortool.constants import ECM_CURVES
 from factortool.database import StateDatabase
 from factortool.interrupt import InterruptState
-from factortool.number import Number
+from factortool.number import EcmRun, Number
+from factortool.progress import EcmWork
 from factortool.stats import FactoringStats
 
 
@@ -79,6 +81,17 @@ def close_state_databases() -> None:
         database.close()
 
     _databases.clear()
+
+
+def ecm_run(factors: list[int], level: int) -> EcmRun:
+    """Build the outcome of a run of ECM at a level of the schedule, as if it ran exactly the level's curves.
+
+    Returns:
+        EcmRun: The outcome.
+    """
+    curves, b1 = ECM_CURVES[level]
+
+    return EcmRun(factors, EcmWork(b1=b1, curves=curves))
 
 
 def make_number(n: int) -> Number:

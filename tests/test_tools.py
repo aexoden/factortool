@@ -60,7 +60,7 @@ def test_yafu_is_given_its_expression_on_standard_input(monkeypatch: pytest.Monk
     run_tool = Mock(return_value=subprocess.CompletedProcess([], 0, "***factors found***\nP1 = 3\nP1 = 5\n", ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
-    factors, _ = run_yafu("Rho", 15, "rho(15)", 1, make_config(work_path=tmp_path).yafu_paths)
+    factors, _, _ = run_yafu("Rho", 15, "rho(15)", 1, make_config(work_path=tmp_path).yafu_paths)
 
     assert factors == [3, 5]
     assert run_tool.call_args.args[0][1] == "rho(15)"
@@ -76,6 +76,14 @@ def test_the_curves_yafu_ran_are_read_from_its_last_progress_report() -> None:
 
     assert tools.parse_yafu_ecm_curves(output) == 32
     assert tools.parse_yafu_ecm_curves("***factors found***\nC2 = 15\n") is None
+
+
+def test_the_b2_yafu_ran_ecm_with_is_read_from_its_progress_report() -> None:
+    """Test that the B2 of AVX-ECM is read, and that output without one, as from GMP-ECM, gives none."""
+    output = "ecm: 16/16 curves on C100 @ B1=11000, B2=1784474ecm: 16/16 curves on C100 @ B1=11000, B2=1784474\n"
+
+    assert tools.parse_yafu_ecm_b2(output) == 1784474
+    assert tools.parse_yafu_ecm_b2("ecm: 16/16 curves on C100\n") is None
 
 
 @pytest.mark.parametrize(("problem", "expected"), [(None, None), ("it ran 32 curves", "it ran 32 curves")])
@@ -138,7 +146,7 @@ def test_cado_nfs_works_in_the_managed_working_directory(monkeypatch: pytest.Mon
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     monkeypatch.chdir(tmp_path)
 
-    factors, _ = run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), Path("work"))
+    factors, _, _ = run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), Path("work"))
 
     cmd = cast("list[str]", run_tool.call_args.args[0])
     work_dir = Path(cmd[cmd.index("--workdir") + 1])

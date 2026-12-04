@@ -23,13 +23,14 @@ from loguru import logger
 from factortool.constants import ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
-from factortool.number import Number
-from factortool.progress import CompositeProgress
+from factortool.number import EcmRun, Number
+from factortool.progress import CompositeProgress, schedule_work
 from factortool.stats import ECMCutoffs, FactoringStats
 from factortool.tools import YafuError, run_tool, tool_failures
 
 from .helpers import (
     TOOL_STOP_TIMEOUT,
+    ecm_run,
     heartbeat_stopped,
     installed_interrupts,
     make_config,
@@ -84,7 +85,7 @@ def run_interrupted_on(
 
     def factor_ecm(self: Number, level: int) -> None:
         factor(self)
-        self._progress = {n: CompositeProgress(n=n, ecm_level=level) for n in self.composite_factors}
+        self._progress = {n: CompositeProgress(n=n, ecm_work=schedule_work(level)) for n in self.composite_factors}
 
     for method in ("factor_yafu_direct", "factor_tf", "factor_rho", "factor_pm1", "factor_final"):
         monkeypatch.setattr(f"factortool.number.Number.{method}", factor, raising=True)
@@ -129,13 +130,13 @@ def test_finished_ecm_number_does_not_resume_when_statistics_change(monkeypatch:
     ecm_calls: list[tuple[int, int]] = []
     final_calls: list[int] = []
 
-    def factor_ecm(n: int, level: int, *_args: object) -> list[int]:
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
         ecm_calls.append((n, level))
         if n == continuing.n:
             # Lower the first number's cutoff after round 2, then raise it after round 3.
             # The second number keeps the engine running so round 4 can expose an erroneous resume.
             get_ecm_cutoffs.return_value = ECMCutoffs(2, first_level if level == first_level else 4)
-        return [n]
+        return ecm_run([n], level)
 
     def factor_yafu(n: int, method: str, *_args: object) -> list[int]:
         assert method == "siqs"
@@ -391,7 +392,9 @@ def run_acting_during(
             attempted.append((method, self.n))
 
             if level is not None:
-                self._progress = {n: CompositeProgress(n=n, ecm_level=level) for n in self.composite_factors}
+                self._progress = {
+                    n: CompositeProgress(n=n, ecm_work=schedule_work(level)) for n in self.composite_factors
+                }
 
             if method == stage and self is first:
                 act(engine, second)
@@ -857,12 +860,12 @@ def test_ecm_skips_levels_a_number_has_already_done(monkeypatch: pytest.MonkeyPa
     )
     early = Number(100, config, stats, None)
     ahead = Number(1001, config, stats, None)
-    ahead._progress = {1001: CompositeProgress(n=1001, ecm_level=3)}
+    ahead._progress = {1001: CompositeProgress(n=1001, ecm_work=schedule_work(3))}
     ecm_calls: list[tuple[int, int]] = []
 
-    def factor_ecm(n: int, level: int, *_args: object) -> list[int]:
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
         ecm_calls.append((n, level))
-        return [n]
+        return ecm_run([n], level)
 
     for method in ("factor_tf", "factor_rho", "factor_pm1", "factor_final"):
         monkeypatch.setattr(Number, method, Mock(), raising=True)

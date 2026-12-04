@@ -20,8 +20,10 @@ import pytest
 
 from loguru import logger
 
+from factortool.assignments import AssignmentStore
 from factortool.batch import BatchKey, load_measurements
 from factortool.legacy import import_legacy_state
+from factortool.progress import CompositeProgress, schedule_work
 from factortool.submissions import Submission, SubmissionStore
 from factortool.tools import ToolFailures, YafuError
 
@@ -78,6 +80,33 @@ def test_batch_measurements_are_imported(database: StateDatabase, config: Config
     assert (imported.key, imported.numbers, imported.seconds, imported.largest_batch) == (key, 5.0, 10.0, 3)
 
 
+def test_assignments_are_imported_with_ecm_levels_as_the_schedules_work(
+    database: StateDatabase, config: Config
+) -> None:
+    """Test that assignments carry over, each ECM level reached becoming the current schedule's curves at its B1."""
+    expires_at = time.time() + 3600.0
+    progress = [{"n": 1001, "completed": ["tf", "rho"], "ecm_level": 12}, {"n": 1003}]
+    assignments = [
+        {"n": 15015 * 1003, "expires_at": expires_at, "factors": [3, 5, 1001, 1003], "progress": progress},
+        {"n": 101, "expires_at": expires_at},
+    ]
+    state = {"last_update": time.time(), "backend": "mersenne_ca", "assignments": assignments}
+    _ = config.assignment_state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    import_legacy_state(database, config)
+
+    assert not config.assignment_state_path.exists()
+    small, large = AssignmentStore(database, "mersenne_ca").load()
+
+    assert (small.n, small.factors, small.progress) == (101, (), ())
+    assert large.factors == (3, 5, 1001, 1003)
+    assert large.progress == (
+        CompositeProgress(n=1001, completed=frozenset({"tf", "rho"}), ecm_work=schedule_work(12)),
+        CompositeProgress(n=1003),
+    )
+    assert large.progress[0].ecm_level == 12
+
+
 def journal_line(backend: str, **record: object) -> str:
     """Format a line of the pending submissions journal.
 
@@ -129,6 +158,19 @@ def test_pending_submissions_are_imported(
         ("tool_state_path", b"\xff"),
         ("tool_state_path", b'{"streaks": []}'),
         ("batch_state_path", b'{"last_update": 1.0, "key": {}, "items_per_second": 1.0}'),
+        ("assignment_state_path", b"{not json"),
+        (
+            "assignment_state_path",
+            b'{"last_update": 1.0, "backend": "mersenne_ca", "assignments": [{"n": 1, "expires_at": 1.0}]}',
+        ),
+        # Valid on its own, but with the progress on a composite twice, which the database refuses.
+        (
+            "assignment_state_path",
+            (
+                b'{"last_update": 1.0, "backend": "mersenne_ca", "assignments": [{"n": 1002001, "expires_at": 1.0, '
+                b'"factors": [1001, 1001], "progress": [{"n": 1001}, {"n": 1001}]}]}'
+            ),
+        ),
     ],
 )
 def test_an_unreadable_file_is_discarded(database: StateDatabase, config: Config, setting: str, content: bytes) -> None:
@@ -150,6 +192,7 @@ def test_an_unreadable_file_is_discarded(database: StateDatabase, config: Config
     with database.transaction() as db:
         assert db.execute("SELECT COUNT(*) FROM tool_failure_streaks").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM batch_measurements").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM assignments").fetchone() == (0,)
 
 
 def test_a_file_that_cannot_be_removed_is_imported_again_harmlessly(

@@ -22,7 +22,7 @@ import requests
 
 from loguru import logger
 
-from factortool.assignments import Assignment, AssignmentState, AssignmentStore
+from factortool.assignments import Assignment, AssignmentStore, read_assignments
 from factortool.backends.base import (
     NO_WORK_DELAY,
     SUBMIT_ATTEMPTS,
@@ -48,15 +48,15 @@ from factortool.database import DatabaseError
 from factortool.engine import EngineStatus, FactorEngine
 from factortool.http import HttpClient, PermanentHttpError, build_user_agent
 from factortool.interrupt import ABORT, Interrupted, InterruptState
-from factortool.number import Number, Outcome
-from factortool.progress import CompositeProgress
+from factortool.number import EcmRun, Number, Outcome
+from factortool.progress import CompositeProgress, schedule_work
 from factortool.stats import ECMCutoffs, FactoringStats
 from factortool.submissions import Submission, SubmissionStore
 
 if TYPE_CHECKING:
     from factortool.config import BackendName, Config
 
-from .helpers import fake_time, make_config, state_database
+from .helpers import ecm_run, fake_time, make_config, state_database
 
 
 class FakeBackend(BaseBackend):
@@ -1899,17 +1899,18 @@ def make_assigning_backend(config: Config, responses: Iterable[str | Exception] 
 
 
 def retained(config: Config) -> list[Assignment]:
-    """Read the assignments in the state file as they stand, without discarding any that have expired.
+    """Read the stored assignments as they stand, without discarding any that have expired.
 
     Returns:
         list[Assignment]: The assignments, smallest composite first.
     """
-    return AssignmentState.model_validate_json(config.assignment_state_path.read_text(encoding="utf-8")).assignments
+    with state_database(config).transaction() as db:
+        return read_assignments(db, config.backend)
 
 
 def retain(config: Config, *assignments: Assignment) -> None:
-    """Leave assignments in the state file, as a previous run would have."""
-    store = AssignmentStore(config.assignment_state_path, config.backend)
+    """Leave assignments stored, as a previous run would have."""
+    store = AssignmentStore(state_database(config), config.backend)
     store.record(assignments)
 
 
@@ -1942,7 +1943,7 @@ def test_work_that_is_not_assigned_is_not_recorded(config: Config) -> None:
     finally:
         backend.close()
 
-    assert not config.assignment_state_path.exists()
+    assert retained(config) == []
 
 
 def test_progress_on_an_assigned_number_is_recorded_as_it_is_made(config: Config) -> None:
@@ -2021,7 +2022,7 @@ def test_resumed_work_continues_from_the_factors_already_found(config: Config) -
 def test_resumed_work_continues_from_the_methods_already_run(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
     """Test that a retained number skips the work saved for its composites, and saves the work done since at once."""
     composite = HARD_COMPOSITES[0]
-    saved = CompositeProgress(n=composite, completed=frozenset({"tf", "rho"}), ecm_level=5)
+    saved = CompositeProgress(n=composite, completed=frozenset({"tf", "rho"}), ecm_work=schedule_work(5))
     retain(
         config, Assignment(n=2 * composite, expires_at=time.time() + 1800.0, factors=(2, composite), progress=(saved,))
     )
@@ -2052,16 +2053,16 @@ def test_resumed_work_continues_from_the_methods_already_run(monkeypatch: pytest
 def test_resumed_work_continues_ecm_from_the_level_reached(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
     """Test that the engine resumes ECM on a retained number after its saved level, saving each level as it ends."""
     composite = HARD_COMPOSITES[0]
-    saved = CompositeProgress(n=composite, completed=frozenset({"tf", "rho", "pm1"}), ecm_level=3)
+    saved = CompositeProgress(n=composite, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(3))
     retain(config, Assignment(n=composite, expires_at=time.time() + 1800.0, progress=(saved,)))
     backend = make_assigning_backend(config)
     levels: list[int] = []
     retained_levels: list[int] = []
 
-    def factor_ecm(n: int, level: int, *_args: object) -> list[int]:
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
         retained_levels.append(retained(config)[0].progress[0].ecm_level)
         levels.append(level)
-        return [n]
+        return ecm_run([n], level)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
     monkeypatch.setattr("factortool.number.Number._ecm_cutoffs", Mock(return_value=ECMCutoffs(None, 5)), raising=True)
@@ -2074,7 +2075,7 @@ def test_resumed_work_continues_ecm_from_the_level_reached(monkeypatch: pytest.M
         assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
         assert levels == [4, 5]
         assert retained_levels == [3, 4]
-        assert retained(config)[0].progress == (saved.model_copy(update={"ecm_level": 5}),)
+        assert retained(config)[0].progress == (saved.model_copy(update={"ecm_work": schedule_work(5)}),)
     finally:
         backend.close()
 
@@ -2097,7 +2098,10 @@ def test_a_resumed_number_skipped_entirely_is_not_started(config: Config) -> Non
 def test_resumed_work_ignores_progress_for_factors_it_does_not_have(config: Config) -> None:
     """Test that saved progress is dropped for a composite that is not among the factors, or if they are unusable."""
     expires_at = time.time() + 1800.0
-    stray = (CompositeProgress(n=1003, ecm_level=5), CompositeProgress(n=15015, ecm_level=5))
+    stray = (
+        CompositeProgress(n=1003, ecm_work=schedule_work(5)),
+        CompositeProgress(n=15015, ecm_work=schedule_work(5)),
+    )
     kept = CompositeProgress(n=1001, completed=frozenset({"tf"}))
     retain(
         config,
@@ -2187,7 +2191,7 @@ def test_closing_reports_a_failure_to_retain_unfinished_work(monkeypatch: pytest
     backend = make_assigning_backend(config)
     compact = Mock()
     monkeypatch.setattr(backend._submissions, "close", compact)
-    monkeypatch.setattr(AssignmentStore, "compact", Mock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(AssignmentStore, "close", Mock(side_effect=OSError("disk full")))
 
     with pytest.raises(OSError, match="disk full"):
         backend.close()

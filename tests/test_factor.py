@@ -22,6 +22,7 @@ from loguru import logger
 
 from factortool.constants import ECM_CURVES, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.number import (
+    EcmRun,
     FinalMethodNeeded,
     Number,
     Outcome,
@@ -32,11 +33,11 @@ from factortool.number import (
     factor_yafu,
     factor_yafu_direct,
 )
-from factortool.progress import CompositeProgress
+from factortool.progress import CompositeProgress, EcmWork, schedule_work
 from factortool.stats import ECMCutoffs, FactoringStats, ProbabilityStats
 from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuError, run_tool
 
-from .helpers import NO_STATS_PATH, fake_time, make_config, make_number
+from .helpers import NO_STATS_PATH, ecm_run, fake_time, make_config, make_number
 
 # A composite below the CADO-NFS minimum.
 C56 = 10**55 + 1
@@ -182,13 +183,13 @@ def test_small_cofactors_use_statistical_ecm_cutoffs() -> None:
     get_ecm_cutoffs = Mock(return_value=ECMCutoffs(2, 5))
     number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=get_ecm_cutoffs)
     number.composite_factors = [10**40 + 1]
-    number._progress = {10**40 + 1: CompositeProgress(n=10**40 + 1, ecm_level=4)}
+    number._progress = {10**40 + 1: CompositeProgress(n=10**40 + 1, ecm_work=schedule_work(4))}
 
     assert number.ecm_needed()
 
     get_ecm_cutoffs.assert_called_once_with(41, number._config.max_threads, ("siqs",))
 
-    number._progress = {10**40 + 1: CompositeProgress(n=10**40 + 1, ecm_level=5)}
+    number._progress = {10**40 + 1: CompositeProgress(n=10**40 + 1, ecm_work=schedule_work(5))}
     assert not number.ecm_needed()
 
 
@@ -205,7 +206,7 @@ def test_ecm_cutoff_follows_the_latest_statistics() -> None:
     number = make_number(10**59 + 1)
     get_ecm_cutoffs = Mock()
     number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=get_ecm_cutoffs)
-    number._progress = {number.n: CompositeProgress(n=number.n, ecm_level=10)}
+    number._progress = {number.n: CompositeProgress(n=number.n, ecm_work=schedule_work(10))}
 
     # Each reading is collected rather than asserted in turn, which type checkers would narrow as if it couldn't change.
     # In the last case, resuming would skip the levels the engine ran in the meantime.
@@ -768,12 +769,12 @@ def test_an_immediate_final_run_does_not_rename_the_method_for_later_composites(
     number.composite_factors = [15, 77]
     number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 5)))
 
-    def factor_ecm(n: int, *_args: object) -> list[int]:
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
         if n == 15:
             method = "siqs"
             raise FinalMethodNeeded(method)
 
-        return [7, 11]
+        return ecm_run([7, 11], level)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
@@ -793,7 +794,7 @@ def test_a_factor_equal_to_another_composite_keeps_the_progress_of_both(monkeypa
     a, b = 1001, 1003
     number = make_number(a * b * b)
     number.composite_factors = [a * b, b]
-    number._progress = {b: CompositeProgress(n=b, completed=frozenset({"rho"}), ecm_level=3)}
+    number._progress = {b: CompositeProgress(n=b, completed=frozenset({"rho"}), ecm_work=schedule_work(3))}
     factor_yafu = Mock(return_value=[a, b])
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
@@ -802,14 +803,16 @@ def test_a_factor_equal_to_another_composite_keeps_the_progress_of_both(monkeypa
 
     factor_yafu.assert_called_once_with(a * b, "pm1", *number._yafu_args)
     assert sorted(number.composite_factors) == [a, b, b]
-    assert number._progress_of(b) == CompositeProgress(n=b, completed=frozenset({"rho", "pm1"}), ecm_level=3)
+    assert number._progress_of(b) == CompositeProgress(
+        n=b, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)
+    )
 
 
 def test_factors_found_by_yafu_inherit_the_progress(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that YAFU's factor() runs whatever the progress, and passes it on to any composite factors it leaves."""
     a, b = 1001, 1003
     number = make_number(a * b)
-    progress = CompositeProgress(n=a * b, completed=frozenset({"tf", "rho", "pm1"}), ecm_level=10)
+    progress = CompositeProgress(n=a * b, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(10))
     number._progress = {a * b: progress}
     monkeypatch.setattr("factortool.number.factor_yafu_direct", Mock(return_value=[a, b]), raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
@@ -832,9 +835,9 @@ def test_ecm_runs_each_composite_up_to_its_own_cutoff(monkeypatch: pytest.Monkey
     number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(side_effect=get_ecm_cutoffs))
     calls: list[tuple[int, int]] = []
 
-    def factor_ecm(n: int, level: int, *_args: object) -> list[int]:
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
         calls.append((n, level))
-        return [n]
+        return ecm_run([n], level)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
@@ -859,9 +862,9 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
         calls.append((method, n))
         return [n] if method == "pm1" else splits[n]
 
-    def factor_ecm(n: int, level: int, *_args: object) -> list[int]:
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
         calls.append((f"ecm{level}", n))
-        return splits.get(n, [n])
+        return ecm_run(splits.get(n, [n]), level)
 
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
@@ -885,15 +888,15 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
         ("ecm3", c),
     ]
     assert {n: number._progress_of(n) for n in number.composite_factors} == {
-        a: CompositeProgress(n=a, completed=frozenset({"rho", "pm1"}), ecm_level=3),
-        b: CompositeProgress(n=b, completed=frozenset({"rho", "pm1"}), ecm_level=3),
-        c: CompositeProgress(n=c, completed=frozenset({"rho", "pm1"}), ecm_level=3),
+        a: CompositeProgress(n=a, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)),
+        b: CompositeProgress(n=b, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)),
+        c: CompositeProgress(n=c, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)),
     }
 
 
 def test_yafu_mode_ignores_but_keeps_the_saved_progress(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that YAFU's factor() runs on composites whatever standard mode did, keeping the progress if it fails."""
-    progress = (CompositeProgress(n=1001, completed=frozenset({"tf", "rho", "pm1"}), ecm_level=10),)
+    progress = (CompositeProgress(n=1001, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(10)),)
     number = Number(15015, make_config(), FactoringStats(NO_STATS_PATH, read_only=True), None, (3, 5, 1001), progress)
     factor_yafu_direct = Mock(side_effect=ToolFailure("YAFU failed"))
     monkeypatch.setattr("factortool.number.factor_yafu_direct", factor_yafu_direct, raising=True)
@@ -915,3 +918,97 @@ def test_progress_without_a_new_factor_is_checkpointed(monkeypatch: pytest.Monke
 
     checkpoint.assert_called_once_with(number)
     assert number.progress == (CompositeProgress(n=1001, completed=frozenset({"rho"})),)
+
+
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        ("ecm: 32/5 curves on C90 @ B1=340, B2=34000\n", EcmWork(b1=340, curves=32, b2=34000, stage1_engine="avx-ecm")),
+        ("ecm: 3/5 curves on C90 @ B1=340, B2=34000\n", EcmWork(b1=340, curves=3, b2=34000, stage1_engine="avx-ecm")),
+        ("", EcmWork(b1=340, curves=5)),
+    ],
+    ids=["avx-ecm", "stopped-early", "unreported"],
+)
+def test_ecm_records_the_work_as_it_ran(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, report: str, expected: EcmWork
+) -> None:
+    """Test that a run of ECM records the curves and B2 YAFU reports, or the curves asked for if it reports none."""
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    stats.update_final("siqs", 90, 1, 1.0)
+    output = report + yafu_output([C90])
+    monkeypatch.setattr(
+        "factortool.tools.run_tool", Mock(return_value=subprocess.CompletedProcess([], 0, output, "")), raising=True
+    )
+    config = make_config(work_path=tmp_path)
+
+    run = factor_ecm(C90, 2, config.final_methods, 1, config.yafu_paths, stats)
+
+    assert run == EcmRun([C90], expected)
+
+
+def test_a_composite_left_partway_through_a_level_catches_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite whose work stops short of a level runs that level, and then the one asked for."""
+    number = make_number(10**40 + 1)
+    curves, b1 = ECM_CURVES[13]
+    partial = (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))
+    number._progress = {number.n: CompositeProgress(n=number.n, ecm_work=partial)}
+    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 15)))
+    levels: list[int] = []
+
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
+        levels.append(level)
+        return ecm_run([n], level)
+
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+
+    number.factor_ecm(14)
+    number.factor_ecm(14)
+
+    assert levels == [13, 14]
+    assert number._progress_of(number.n).ecm_level == 14
+
+
+def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a cofactor left by ECM stopping at a factor completes the level in the same pass."""
+    p, cofactor = 1009, 10**40 + 1
+    number = make_number(p * cofactor)
+    number._progress = {number.n: CompositeProgress(n=number.n, ecm_work=schedule_work(12))}
+    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 15)))
+    calls: list[tuple[int, int]] = []
+
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
+        calls.append((n, level))
+        curves, b1 = ECM_CURVES[level]
+
+        if n == number.n:
+            return EcmRun([p, cofactor], EcmWork(b1=b1, curves=curves - 1))
+
+        return ecm_run([n], level)
+
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+
+    def is_prime(n: int) -> bool:
+        return n == p
+
+    monkeypatch.setattr("factortool.number.is_prime", is_prime, raising=True)
+
+    number.factor_ecm(13)
+
+    assert calls == [(number.n, 13), (cofactor, 13)]
+    assert number._progress_of(cofactor).ecm_level == 13
+
+
+def test_a_level_that_ran_short_without_a_factor_is_not_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a level ECM ran too few curves of without a factor isn't run again, as the run is cached."""
+    number = make_number(10**40 + 1)
+    number._progress = {number.n: CompositeProgress(n=number.n, ecm_work=schedule_work(12))}
+    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 15)))
+    curves, b1 = ECM_CURVES[13]
+    factor_ecm = Mock(return_value=EcmRun([number.n], EcmWork(b1=b1, curves=curves - 1)))
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+
+    number.factor_ecm(13)
+    number.factor_ecm(14)
+
+    factor_ecm.assert_called_once()
+    assert number._progress_of(number.n).ecm_work == (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))

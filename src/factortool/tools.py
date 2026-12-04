@@ -18,7 +18,7 @@ import threading
 import time
 
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, NoReturn, cast
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, NoReturn, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -58,6 +58,19 @@ class CadoNfsError(ToolError):
     """Exception raised when CADO-NFS continues to fail."""
 
     tool_name: ClassVar[str] = "CADO-NFS"
+
+
+class ToolResult(NamedTuple):
+    """The outcome of a successful run of an external tool."""
+
+    # The sorted factors it found.
+    factors: list[int]
+
+    # How long it ran, in seconds.
+    execution_time: float
+
+    # Its standard output.
+    output: str
 
 
 class ToolFailures:
@@ -477,6 +490,21 @@ def parse_yafu_factors(output: str) -> list[int]:
 YAFU_ECM_CURVES_PATTERN = re.compile(r"ecm: (?P<curves>[0-9]+)/[0-9]+ curves")
 
 
+# YAFU's report of the bounds of its ECM, which its AVX-ECM path prints with its progress.
+YAFU_ECM_B2_PATTERN = re.compile(r"curves on C[0-9]+ @ B1=[0-9]+, B2=(?P<b2>[0-9]+)")
+
+
+def parse_yafu_ecm_b2(output: str) -> int | None:
+    """Read the B2 YAFU ran ECM with, which it reports only on its AVX-ECM path.
+
+    Returns:
+        int | None: The B2 of its last progress report, or None if it reported none.
+    """
+    b2 = [int(match["b2"]) for match in YAFU_ECM_B2_PATTERN.finditer(output)]
+
+    return b2[-1] if b2 else None
+
+
 def parse_yafu_ecm_curves(output: str) -> int | None:
     """Read how many curves of ECM YAFU ran, which may be more than it was asked for, as AVX-ECM runs them in batches.
 
@@ -498,7 +526,7 @@ def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own ex
     must_split: bool = False,
     check_tool: Callable[[str], str | None] | None = None,
     check_output: Callable[[str], str | None] | None = None,
-) -> tuple[list[int], float]:
+) -> ToolResult:
     """Evaluate an expression that factors a number using YAFU, allowing it to use the given number of threads.
 
     The factors are checked before they are returned, and then the output, by check_tool and check_output if they are
@@ -508,7 +536,7 @@ def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own ex
     whether YAFU works.
 
     Returns:
-        tuple[list[int], float]: A tuple containing the sorted list of factors and the execution time in seconds.
+        ToolResult: The sorted factors, the execution time in seconds and YAFU's output.
 
     Raises:
         ToolFailure: If YAFU cannot be started, exits with an error, doesn't return a usable factorization, or
@@ -543,16 +571,16 @@ def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own ex
         msg = f"YAFU failed for {expression}: {problem}"
         raise ToolFailure(msg)
 
-    return factors, execution_time
+    return ToolResult(factors, execution_time, result.stdout)
 
 
-def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_path: Path) -> tuple[list[int], float]:
+def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_path: Path) -> ToolResult:
     """Factor a number using CADO-NFS, allowing it to use the given number of threads.
 
     The factors are checked before they are returned.
 
     Returns:
-        tuple[list[int], float]: A tuple containing the sorted list of factors and the execution time in seconds.
+        ToolResult: The sorted factors, the execution time in seconds and CADO-NFS's output.
 
     Raises:
         ToolFailure: If CADO-NFS cannot be started, exits with an error or doesn't return a usable factorization.
@@ -596,4 +624,4 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
 
     tool_failures.succeeded(method)
 
-    return factors, execution_time
+    return ToolResult(factors, execution_time, result.stdout)

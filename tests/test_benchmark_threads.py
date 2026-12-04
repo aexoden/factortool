@@ -45,7 +45,7 @@ from factortool.benchmark.threads import (
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import lock_directories
-from factortool.tools import ToolFailure, YafuError
+from factortool.tools import ToolFailure, ToolResult, YafuError
 from factortool.util import WORK_DIR_MARKER
 
 from .helpers import make_config
@@ -91,11 +91,11 @@ class FakeYafu:
         must_split: bool = False,
         check_tool: Callable[[str], str | None] | None = None,
         check_output: Callable[[str], str | None] | None = None,
-    ) -> tuple[list[int], float]:
+    ) -> ToolResult:
         """Record the call, then fail or report the composite as factored, or for ECM as having run its curves.
 
         Returns:
-            tuple[list[int], float]: The composite as its only factor, and the time taken.
+            ToolResult: The composite as its only factor, and the time taken.
 
         Raises:
             Exception: The failure given for the composite.
@@ -132,7 +132,7 @@ class FakeYafu:
         if n in self.failures:
             raise self.failures[n]
 
-        return [n], 1.0
+        return ToolResult([n], 1.0, "")
 
     def composites(self, threads: int) -> list[int]:
         """List the composites factored with a number of threads, in the order the calls were made.
@@ -421,7 +421,7 @@ def test_ecm_running_other_curves_than_asked_fails_the_round(monkeypatch: pytest
 
 def test_ecm_finding_a_factor_fails_the_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that ECM splitting a composite fails, even with every curve reported, as the last may be cut short."""
-    monkeypatch.setattr(threads, "run_yafu", Mock(return_value=([3, 5], 1.0)), raising=True)
+    monkeypatch.setattr(threads, "run_yafu", Mock(return_value=ToolResult([3, 5], 1.0, "")), raising=True)
     key = RoundKey("ecm", 60, 1, 2, 0, 0, "0", 20, 8)
 
     with pytest.raises(ToolFailure, match="ECM found a factor of 15"):
@@ -450,7 +450,7 @@ def test_ecm_must_run_exactly_the_curves_asked_for(output: str, expected: str | 
 
 def test_cado_nfs_is_run_with_the_threads_of_the_layout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that CADO-NFS is given the layout's threads and the benchmark's working directory."""
-    cado = Mock(return_value=([1], 2.0))
+    cado = Mock(return_value=ToolResult([1], 2.0, ""))
     monkeypatch.setattr(threads, "run_cado_nfs", cado, raising=True)
     monkeypatch.setattr(threads, "available_cpus", lambda: 4, raising=True)
     config = make_config(work_path=tmp_path, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
@@ -823,7 +823,7 @@ def run_main(
     tmp_path: Path,
     *args: str,
     settings: Mapping[str, object] | None = None,
-    yafu: Callable[..., tuple[list[int], float]] | None = None,
+    yafu: Callable[..., ToolResult] | None = None,
 ) -> tuple[int, str]:
     """Run the benchmark's entry point against a stand-in for YAFU, with its configuration and directories in tmp_path.
 

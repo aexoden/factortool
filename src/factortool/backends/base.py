@@ -182,7 +182,7 @@ def snapshot_assignment(number: Number) -> Assignment | None:
         return None
 
     return Assignment(
-        n=number.n, expires_at=number.expires_at, factors=tuple(number.known_factors), progress=number.progress
+        n=number.n, expires_at=number.expires_at, factors=tuple(sorted(number.known_factors)), progress=number.progress
     )
 
 
@@ -241,7 +241,7 @@ class BaseBackend(ABC):
         Args:
             config (Config): Application configuration.
             stats (FactoringStats): Factoring statistics.
-            database (StateDatabase): The state database, which holds the unsent results and rate limits.
+            database (StateDatabase): The state database, which holds the unsent results, rate limits and assignments.
             request_interval (float): The minimum time between the starts of consecutive requests, in seconds.
             identity (str): Account name used with the service, included in the User-Agent. May be empty.
             interrupts (InterruptState | None): Interrupt state for interrupt signals, or None for a private one.
@@ -256,7 +256,7 @@ class BaseBackend(ABC):
         self._submit_queue: queue.Queue[QueuedSubmission] = queue.Queue()
 
         self._assignments: AssignmentStore | None = (
-            AssignmentStore(config.assignment_state_path, config.backend) if self.assigns_work else None
+            AssignmentStore(database, config.backend) if self.assigns_work else None
         )
         self._assigned: dict[int, Number] = {}
         self._assigned_lock: threading.Lock = threading.Lock()
@@ -623,7 +623,7 @@ class BaseBackend(ABC):
             self._release_unrecorded()
         finally:
             if self._assignments is not None:
-                self._assignments.compact()
+                self._assignments.close()
 
         if self._successful_submissions > 0:
             logger.info(

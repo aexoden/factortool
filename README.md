@@ -213,9 +213,9 @@ the configuration file.
   described under [Results Files](#results-files). Default `results`.
 - `state_path`: The directory holding the state kept between runs, along with
   the lock that keeps a second instance out. Statistics are kept in
-  `stats.json`, mersenne.ca assignments in `assignment_state.json`, and
-  automatic batch sizes, unsent results, rate limits imposed by the backends and
-  tool failure counts in the SQLite database `factortool.db`. The [thread
+  `stats.json`, and the rest (automatic batch sizes, unsent results, rate limits
+  imposed by the backends, mersenne.ca assignments and tool failure counts) in
+  the SQLite database `factortool.db`. The [thread
   benchmark](#thread-benchmark) also keeps its measurements here by default.
   Default `state`.
 - `use_nfs_cado`: Whether CADO-NFS may be used as a final factoring method.
@@ -285,13 +285,13 @@ one or more factors.
 
 For `mersenne_ca`, only complete factorizations are submitted. Assignments are
 saved in the state directory, along with the factors found and, in `standard`
-mode, the methods already run on each remaining composite (trial factoring,
-rho, P-1 and the ECM level reached), so a later run resumes them without
-repeating that work. A run in `yafu` mode leaves YAFU to choose its own methods,
-but keeps the saved progress for a later `standard` run. Work continues on an
-assignment until it expires, an hour after it was fetched. Once it has expired,
-it is dropped, and any factors found for it are recorded only in the results
-file.
+mode, the methods already run on each remaining composite (trial factoring, rho,
+P-1, and the ECM curves run with their B1 and, where YAFU reports it, B2), so a
+later run resumes them without repeating that work. A run in `yafu` mode leaves
+YAFU to choose its own methods, but keeps the saved progress for a later
+`standard` run. Work continues on an assignment until it expires, an hour after
+it was fetched. Once it has expired, it is dropped, and any factors found for it
+are recorded only in the results file.
 
 ## Results Files
 

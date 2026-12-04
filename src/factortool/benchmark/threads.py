@@ -595,7 +595,7 @@ def run_job(key: RoundKey, n: int, threads: int, config: Config) -> float:
             raise ToolFailure(msg)
 
         expression, options = ecm_command(n, curves=key.curves, b1=ECM_CURVES[key.level][1], threads=threads)
-        factors, seconds = run_yafu(
+        factors, seconds, _ = run_yafu(
             METHOD_NAMES[method],
             n,
             expression,
@@ -616,10 +616,10 @@ def run_job(key: RoundKey, n: int, threads: int, config: Config) -> float:
             msg = "CADO-NFS is not configured"
             raise ToolFailure(msg)
 
-        _, seconds = run_cado_nfs(METHOD_NAMES[method], n, threads, cado_nfs_path, work_path)
+        _, seconds, _ = run_cado_nfs(METHOD_NAMES[method], n, threads, cado_nfs_path, work_path)
     else:
         yafu_method = "siqs" if method == "siqs" else "nfs"
-        _, seconds = run_yafu(
+        _, seconds, _ = run_yafu(
             METHOD_NAMES[method],
             n,
             f"{yafu_method}({n})",

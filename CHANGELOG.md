@@ -85,19 +85,19 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `factordb_request_interval`, and is now the minimum time between any two
   requests, retries included, rather than the delay before a retry. Rename the
   setting in `config.json`.
-- **Breaking:** State now lives in the directory set by `state_path`
-  (`state/` by default), and `stats_path` and `batch_state_path` are rejected.
-  Statistics stay in `stats.json`, while the batch sizes, unsent results, rate
-  limits and tool failure counts are kept in a SQLite database,
-  `factortool.db`, which is updated in transactions so that a run killed at
-  any point leaves it intact. State files
-  written by development versions since 0.1.0 are moved into the database on
-  the first run. NFS statistics are now kept separately for
-  CADO-NFS and YAFU NFS, so an existing `stats.json` is reported as
-  incompatible. To keep it, rename its `nfs` key to `nfs_cado`, add
-  `"schema_version": 1`, and move it into the state directory; otherwise,
-  delete it to start over. Remove the old settings. A batch state file from
-  0.1.0 is discarded and the batch size measured afresh.
+- **Breaking:** State now lives in the directory set by `state_path` (`state/`
+  by default), and `stats_path` and `batch_state_path` are rejected. Statistics
+  stay in `stats.json`, while the batch sizes, unsent results, rate limits,
+  assignments and tool failure counts are kept in a SQLite database,
+  `factortool.db`, which is updated in transactions so that a run killed at any
+  point leaves it intact. State files written by development versions since
+  0.1.0 are moved into the database on the first run, an assignment's ECM levels
+  becoming the curves the current schedule runs for them. NFS statistics are now
+  kept separately for CADO-NFS and YAFU NFS, so an existing `stats.json` is
+  reported as incompatible. To keep it, rename its `nfs` key to `nfs_cado`, add
+  `"schema_version": 1`, and move it into the state directory; otherwise, delete
+  it to start over. Remove the old settings. A batch state file from 0.1.0 is
+  discarded and the batch size measured afresh.
 - **Breaking:** CADO-NFS is used only when `use_nfs_cado` is `true`, and
   `cado_nfs_path` is needed only then. A configuration that sets
   `cado_nfs_path` must also set `use_nfs_cado`, so one from an earlier version
