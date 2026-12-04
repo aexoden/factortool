@@ -3,11 +3,6 @@
 Potential improvements, roughly in implementation order. Items may be revised or
 dropped as findings change the priorities.
 
-## Persistent State
-
-- Retain unfinished FactorDB work so it can resume across invocations, using
-  the same progress storage as assignments.
-
 ## Factoring Changes After the Migration
 
 - Run ECM and the final methods as concurrent single-threaded jobs, running
