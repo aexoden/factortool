@@ -61,6 +61,7 @@ from factortool.tune.main import (
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
     MIN_SETTLED_DOF,
+    REACH_RUNS,
     Need,
     Planner,
     Sample,
@@ -301,7 +302,7 @@ def test_ecm_waits_until_the_final_methods_are_known_closely() -> None:
 
     assert planner.ecm_sizes(few) == {}
     assert {x.sample.step for x in planner.needs(few, {})} == {siqs}
-    assert planner._ecm_walk(many) == ({}, [60, 61, 62, 63, 64])
+    assert planner._ecm_walk(many, {}, {}) == ({}, [60, 61, 62, 63, 64])
 
     many = fitted(make_runs(siqs, [60, 62, 64] * 20, noise=0.01), ecm_startup_runs([60, 64, 62]))
 
@@ -376,6 +377,38 @@ def test_a_level_whose_interval_is_mostly_the_start_ups_runs_the_start_up() -> N
     assert planner._step_need(ecm_step(level), [60], [60, 61], fits, {}, level=level) == [
         Need(Sample(ECM_STARTUP, 60), parts.startup.cost)
     ]
+
+
+def test_a_step_whose_runs_mostly_find_the_factor_is_out_of_reach_there_and_below() -> None:
+    """Test that a step stops being needed at a size once most of enough runs there found a factor, and below it."""
+    planner = Planner(20, 30, ["rho"], SIQS_ONLY)
+    rho = Step("rho")
+    split = {rho: [22] * (REACH_RUNS // 2 + 1)}
+
+    assert planner._within_reach(rho, range(20, 31), {rho: [22] * REACH_RUNS}, split) == list(range(23, 31))
+    assert planner._within_reach(rho, range(20, 31), {rho: [22] * (REACH_RUNS - 1)}, split) == list(range(20, 31))
+    assert planner._within_reach(rho, range(20, 31), {rho: [22] * (REACH_RUNS + 2)}, split) == list(range(20, 31))
+
+    sampled = {rho: [22] * REACH_RUNS}
+    needs = planner.needs({}, sampled, split)
+
+    assert [x.sample for x in needs] == [Sample(rho, 23)]
+
+
+def test_a_level_of_ecm_is_out_of_reach_wherever_a_lower_level_is() -> None:
+    """Test that the levels above one out of reach at a size are too, and that the walk stops there."""
+    planner = Planner(60, 61, ["ecm"], SIQS_ONLY)
+    final = make_runs(Step("siqs"), [60, 61] * 20, noise=0.001)
+    ecm_runs = [run for level in range(min(ECM_CURVES), 40) for run in ecm_batch_runs(level, [60, 61, 60])]
+    fits = fitted(final, ecm_startup_runs([60, 61, 60]), ecm_runs)
+    low = min(ECM_CURVES) + 1
+    sampled = {ecm_step(low): [61] * REACH_RUNS}
+    split = {ecm_step(low): [61] * REACH_RUNS}
+    reach = planner._ecm_reach(sampled, split)
+
+    assert reach[low - 1] == 0
+    assert all(reach[level] == 61 for level in ECM_CURVES if level >= low)
+    assert planner.ecm_sizes(fits, sampled, split) == {low - 1: [60, 61]}
 
 
 def test_a_step_whose_first_sizes_each_use_a_set_of_their_own_is_fitted() -> None:
@@ -788,6 +821,23 @@ def test_each_method_is_run_with_one_cpu(
 
     assert calls == [("tf", 1), ("ecm", 1), ("ecm", 1), ("ecm", 1), ("nfs_cado", 1), ("yafu_method", 1)]
     assert ecm_calls == [(1, ECM_STARTUP_B1), (ECM_CURVES[15][0], ECM_CURVES[15][1]), (ECM_BATCH_CURVES, 23500)]
+
+
+def test_a_refit_counts_runs_that_stopped_early_without_fitting_them(tmp_path: Path, database: StateDatabase) -> None:
+    """Test that a run that found a factor and stopped early counts as run at its size, but isn't fitted."""
+    tuner = make_tuner(tmp_path, database, arguments())
+    n = 10**29 + 1
+
+    with logged_run(tuner._runs, "rho", n, 1) as entry:
+        entry.finish([3, n // 3], 0.5, 0.5)
+
+    with logged_run(tuner._runs, "rho", n, 1) as entry:
+        entry.finish([n], 0.5, 0.5)
+
+    result = tune_main.refit(database.path, tuner._versions)
+
+    assert result.sizes == {Step("rho"): [30, 30]}
+    assert result.split == {Step("rho"): [30]}
 
 
 def test_tuning_stops_if_the_refitting_process_cant_be_used(tmp_path: Path, database: StateDatabase) -> None:

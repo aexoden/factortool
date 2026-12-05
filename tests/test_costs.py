@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import random
 
@@ -31,6 +32,7 @@ from factortool.costs import (
     fit_costs,
     latest_cado_nfs_version,
     load_tuning_runs,
+    usable_runs,
 )
 
 SIQS = Step("siqs")
@@ -234,8 +236,8 @@ def add_run(
 def test_only_finished_tuning_runs_on_this_machine_and_these_tools_are_costed(database: StateDatabase) -> None:
     """Test that the costs come from tuning runs alone, made on the same CPU with the same tools, that finished.
 
-    A run's cost is its wall time times the CPUs its job held, or its threads where those weren't recorded. ECM's
-    runs count only if they found no factor, as one that stopped early ran its curves only in part, and those at
+    A run's cost is its wall time times the CPUs its job held, or its threads where those weren't recorded. A run of
+    rho, P-1 or ECM that found a factor is marked as having stopped early, as it ran only in part, and ECM's runs at
     ECM_STARTUP_B1 measure YAFU's start-up.
     """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs="abc")
@@ -254,6 +256,7 @@ def test_only_finished_tuning_runs_on_this_machine_and_these_tools_are_costed(da
     add_run(database, current, "ecm", 8.0, b1=11000, curves=16)
     add_run(database, current, "ecm", 2.0, outcome="split", b1=11000, curves=2)
     add_run(database, current, "ecm", 0.25, b1=ECM_STARTUP_B1, curves=8)
+    add_run(database, current, "rho", 0.125, outcome="split")
     add_run(database, current, "nfs_cado", 5.0)
     add_run(database, earlier_cado, "nfs_cado", 6.0)
     add_run(database, earlier_cado, "tf", 0.5)
@@ -263,18 +266,29 @@ def test_only_finished_tuning_runs_on_this_machine_and_these_tools_are_costed(da
     add_run(database, unknown, "siqs", 9.0)
     add_run(database, unknown, "nfs_cado", 9.0)
 
-    costs = [(run.step, run.cost, run.units) for run in load_tuning_runs(database, versions)]
+    costs = [(run.step, run.cost, run.units, run.stopped) for run in load_tuning_runs(database, versions)]
 
     assert costs == [
-        (SIQS, 2.0, 1),
-        (SIQS, 3.0, 1),
-        (SIQS, 1.25, 1),
-        (Step("ecm", 11000), 8.0, 16),
-        (ECM_STARTUP, 0.25, 8),
-        (CADO, 6.0, 1),
-        (Step("tf"), 0.5, 1),
-        (Step("tf"), 0.25, 1),
+        (SIQS, 2.0, 1, False),
+        (SIQS, 3.0, 1, False),
+        (SIQS, 1.25, 1, False),
+        (Step("ecm", 11000), 8.0, 16, False),
+        (Step("ecm", 11000), 2.0, 2, True),
+        (ECM_STARTUP, 0.25, 8, False),
+        (Step("rho"), 0.125, 1, True),
+        (CADO, 6.0, 1, False),
+        (Step("tf"), 0.5, 1, False),
+        (Step("tf"), 0.25, 1, False),
     ]
+
+
+def test_runs_that_stopped_early_arent_fitted() -> None:
+    """Test that a run that found a factor and stopped early is left out of the fit, as it cost only part of a run."""
+    runs = siqs_runs([50, 60, 70] * 2, noise=0.1)
+    stopped = dataclasses.replace(runs[0], step=SIQS, cost=runs[0].cost / 10, stopped=True)
+
+    assert usable_runs([*runs, stopped]) == runs
+    assert fit_costs([*runs, stopped])[SIQS].dof == fit_costs(runs)[SIQS].dof
 
 
 def test_the_latest_cado_nfs_version_is_the_last_one_recorded(database: StateDatabase) -> None:

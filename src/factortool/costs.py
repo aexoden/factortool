@@ -73,6 +73,9 @@ COST_FEATURES: dict[str, Callable[[float], float]] = {
 # The methods YAFU runs, whose runs are only comparable with others made with the same YAFU.
 YAFU_METHODS = frozenset({"rho", "pm1", "ecm", "ecm_startup", "siqs", "nfs_yafu"})
 
+# The methods whose runs stop once they find a factor, so that a run that finds one costs only part of a run in full.
+STOPS_ON_FACTOR = frozenset({"rho", "pm1", "ecm"})
+
 # The B1 of the runs of ECM that measure YAFU's start-up, the lowest it runs ECM with, so that the curves cost next to
 # nothing. Each asks for one curve, and runs as many as YAFU runs at once.
 ECM_STARTUP_B1 = 50
@@ -120,6 +123,9 @@ class CostRun:
     # The units the run ran: for ECM and its start-up, the curves it ran, and otherwise one.
     units: int = 1
 
+    # Whether the run found a factor and stopped early, so that its cost is only part of the step's (STOPS_ON_FACTOR).
+    stopped: bool = False
+
 
 @dataclass(frozen=True)
 class Versions:
@@ -155,8 +161,9 @@ def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRu
 
     A run's cost is the CPUs its job held for its wall time, as no other work can use them meanwhile, so time a tool
     spends idle, such as CADO-NFS's polling, counts. Failed and abandoned runs are left out, as their time says nothing
-    of the method's cost. Runs of ECM count only if they found no factor, as one that stops early runs its curves only
-    in part, and those measuring YAFU's start-up, at ECM_STARTUP_B1, are of ECM_STARTUP.
+    of the method's cost. A run of a method that stops once it finds a factor is marked as stopped if it found one, as
+    its cost is then only part of the step's. Runs of ECM measuring YAFU's start-up, at ECM_STARTUP_B1, are of
+    ECM_STARTUP.
 
     Returns:
         list[CostRun]: The costs.
@@ -166,13 +173,12 @@ def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRu
     """
     with database.transaction() as db:
         rows = cast(
-            "list[tuple[str, str, int, float, int | None, int | None, str | None, str | None, str | None]]",
+            "list[tuple[str, str, int, float, str, int | None, int | None, str | None, str | None, str | None]]",
             db.execute(
                 "SELECT runs.method, runs.n, runs.digits, runs.wall_time * COALESCE(runs.cpus, runs.threads), "
-                "runs.ecm_b1, runs.ecm_curves, runs.parameter_set, sessions.yafu_version, sessions.cado_nfs_version "
-                "FROM runs JOIN sessions ON sessions.id = runs.session_id "
+                "runs.outcome, runs.ecm_b1, runs.ecm_curves, runs.parameter_set, sessions.yafu_version, "
+                "sessions.cado_nfs_version FROM runs JOIN sessions ON sessions.id = runs.session_id "
                 "WHERE runs.tuning = 1 AND runs.outcome IN ('split', 'no_factor') AND runs.wall_time > 0 "
-                "AND (runs.method != 'ecm' OR runs.outcome = 'no_factor') "
                 "AND sessions.cpu_model IS ? ORDER BY runs.id",
                 (versions.cpu_model,),
             ).fetchall(),
@@ -180,9 +186,11 @@ def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRu
 
     costs: list[CostRun] = []
 
-    for method, n, digits, cost, b1, curves, parameter_set, yafu, cado_nfs in rows:
+    for method, n, digits, cost, outcome, b1, curves, parameter_set, yafu, cado_nfs in rows:
         if method not in COST_FEATURES:
             continue
+
+        stopped = method in STOPS_ON_FACTOR and outcome == "split"
 
         # Runs made with a tool whose version is unknown can't be told apart by it, so they are left out.
         if method in YAFU_METHODS and (yafu is None or yafu != versions.yafu):
@@ -192,13 +200,13 @@ def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRu
             continue
 
         if method == "ecm":
-            if b1 is None or not curves:
+            if b1 is None or not (curves or stopped):
                 continue
 
             step = ECM_STARTUP if b1 == ECM_STARTUP_B1 else Step("ecm", b1)
-            costs.append(CostRun(step, digits, math.log(int(n)), parameter_set, cost, curves))
+            costs.append(CostRun(step, digits, math.log(int(n)), parameter_set, cost, curves or 0, stopped))
         else:
-            costs.append(CostRun(Step(method), digits, math.log(int(n)), parameter_set, cost))
+            costs.append(CostRun(Step(method), digits, math.log(int(n)), parameter_set, cost, stopped=stopped))
 
     return costs
 
@@ -465,19 +473,30 @@ class CostFit:
         return CostEstimate(log_cost, self.t * mean_error, self.dof)
 
 
-def fit_costs(runs: Sequence[CostRun]) -> dict[Step, CostFit]:
-    """Fit the cost of every step with enough runs.
+def usable_runs(runs: Iterable[CostRun]) -> list[CostRun]:
+    """Give the runs whose costs are their steps', and so are fitted.
 
-    A B1 of ECM is fitted by the cost of its tuning runs, each a batch of the curves of its level with YAFU's start-up.
-    Only the runs of the batch that the current schedule gives the B1 are fitted, as YAFU runs it, so that runs made
-    under an earlier schedule don't mix with them. Those are known only once a run of the start-up shows how many curves
-    YAFU runs at once.
+    A run that stopped early, finding a factor, is left out. A B1 of ECM is fitted by the cost of its tuning runs, each
+    a batch of the curves of its level with YAFU's start-up, and only the runs of the batch that the current schedule
+    gives the B1 are fitted, as YAFU runs it, so that runs made under an earlier schedule don't mix with them. Those
+    are known only once a run of the start-up shows how many curves YAFU runs at once.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    runs = [run for run in runs if not run.stopped]
+    at_once = max((run.units for run in runs if run.step == ECM_STARTUP), default=None)
+
+    return [run for run in runs if _is_current_batch(run, at_once)]
+
+
+def fit_costs(runs: Iterable[CostRun]) -> dict[Step, CostFit]:
+    """Fit the cost of every step with enough usable runs (usable_runs).
 
     Returns:
         dict[Step, CostFit]: The fits, by step.
     """
-    at_once = max((run.units for run in runs if run.step == ECM_STARTUP), default=None)
-    runs = [run for run in runs if _is_current_batch(run, at_once)]
+    runs = usable_runs(runs)
     fits: dict[Step, CostFit] = {}
 
     for step in dict.fromkeys(run.step for run in runs):

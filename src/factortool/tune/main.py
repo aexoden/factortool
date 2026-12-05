@@ -37,7 +37,15 @@ from factortool.benchmark.composites import balanced_semiprime
 from factortool.cli.main import validate_tools
 from factortool.config import load_config
 from factortool.constants import ECM_CURVES
-from factortool.costs import ECM_STARTUP_B1, Step, Versions, fit_costs, latest_cado_nfs_version, load_tuning_runs
+from factortool.costs import (
+    ECM_STARTUP_B1,
+    Step,
+    Versions,
+    fit_costs,
+    latest_cado_nfs_version,
+    load_tuning_runs,
+    usable_runs,
+)
 from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
@@ -178,10 +186,15 @@ def composite(digits: int, index: int) -> int:
 
 @dataclass(frozen=True)
 class Refit:
-    """The costs fitted from the tuning runs, and the sizes each step has runs at, with repeats."""
+    """The costs fitted from the tuning runs, the sizes each step has runs at, and those of its runs that stopped early.
+
+    The sizes are given with repeats, and count a run that stopped early, finding a factor, as made, though it isn't
+    fitted, so that the step's need for runs there can be judged from how many do.
+    """
 
     fits: dict[Step, CostFit]
     sizes: dict[Step, list[int]]
+    split: dict[Step, list[int]]
 
 
 # The database each refitting process reads, opened once.
@@ -196,7 +209,7 @@ def refit(path: Path, versions: Versions) -> Refit:
         versions: The CPU and YAFU whose runs are fitted.
 
     Returns:
-        Refit: The fits, and the sizes each step has runs at.
+        Refit: The fits, the sizes each step has runs at, and those at which its runs stopped early.
 
     Raises:
         DatabaseError: If the runs cannot be read.
@@ -205,12 +218,18 @@ def refit(path: Path, versions: Versions) -> Refit:
         database = _refit_databases[path] = StateDatabase(path)
 
     costs = load_tuning_runs(database, dataclasses.replace(versions, cado_nfs=latest_cado_nfs_version(database)))
+    usable = usable_runs(costs)
+    stopped = [run for run in costs if run.stopped]
     sizes: defaultdict[Step, list[int]] = defaultdict(list)
+    split: defaultdict[Step, list[int]] = defaultdict(list)
 
-    for run in costs:
+    for run in [*usable, *stopped]:
         sizes[run.step].append(run.digits)
 
-    return Refit(fit_costs(costs), dict(sizes))
+    for run in stopped:
+        split[run.step].append(run.digits)
+
+    return Refit(fit_costs(usable), dict(sizes), dict(split))
 
 
 def _leave_signals_to_parent() -> None:
@@ -271,6 +290,7 @@ class Tuner:
         self._fitter: concurrent.futures.ProcessPoolExecutor | None = None
 
         self.sizes: dict[Step, list[int]] = {}
+        self.split: dict[Step, list[int]] = {}
         self.fits: dict[Step, CostFit] = {}
 
     def refresh(self) -> None:
@@ -292,7 +312,7 @@ class Tuner:
             msg = f"The process refitting the costs failed: {str(e) or type(e).__name__}"
             raise RefitError(msg) from e
 
-        self.fits, self.sizes = result.fits, result.sizes
+        self.fits, self.sizes, self.split = result.fits, result.sizes, result.split
 
     def close(self) -> None:
         """Stop the process the costs are refitted in, if any."""
@@ -413,7 +433,7 @@ class Tuner:
             logger.warning("Tuning was interrupted, and carries on from its recorded runs when run again")
             return ExitStatus.INTERRUPTED
 
-        if needed := self.planner.needs(self.fits, self.sampled([])):
+        if needed := self.planner.needs(self.fits, self.sampled([]), self.split):
             logger.info("Stopped at the time limit, with {} still needed", format_count(len(needed), "step"))
         elif unrun := self.planner.unrun_dependencies(self.fits):
             logger.warning(
@@ -526,7 +546,7 @@ class Tuner:
         while len(self._running) < self._config.max_threads and not self._stopping():
             running = list(self._running.values())
 
-            if (sample := self.planner.next_sample(self.fits, self.sampled(running), running)) is None:
+            if (sample := self.planner.next_sample(self.fits, self.sampled(running), running, self.split)) is None:
                 return
 
             n = self._composite(sample.digits)
@@ -648,7 +668,9 @@ def cost_table(tuner: Tuner, sizes: Sequence[int]) -> list[list[str]]:
         counts[step] += len(sizes_run)
 
     # Each level of ECM is given only where it is worth running, up to the first costing more than a final method.
-    ecm_sizes = {ecm_step(level): set(x) for level, x in tuner.planner.ecm_sizes(fits).items()}
+    ecm_sizes = {
+        ecm_step(level): set(x) for level, x in tuner.planner.ecm_sizes(fits, tuner.sampled([]), tuner.split).items()
+    }
     rows = [["Step", "Runs", *(f"{d} digits" for d in sizes)]]
 
     for step in sorted(fits, key=step_order):
@@ -699,7 +721,7 @@ def report(tuner: Tuner, min_digits: int, max_digits: int) -> None:
     for name, first, last in segments:
         print(f"  {first}-{last} digits: {name}")
 
-    needed = tuner.planner.needs(fits, tuner.sampled([]))
+    needed = tuner.planner.needs(fits, tuner.sampled([]), tuner.split)
     unrun = tuner.planner.unrun_dependencies(fits)
     print()
 

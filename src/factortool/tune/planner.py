@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, get_args, override
 
@@ -52,6 +53,11 @@ FIRST_SIZES = 3
 
 # The share of the sizes a step is needed at between the sizes it is first run at.
 FIRST_SIZE_SPACING = 0.1
+
+# The runs a step that stops once it finds a factor needs at a size before it can be found out of reach there, as more
+# than half of them found one. Its cost there can't be measured, as too few of its runs go in full, and the composite's
+# factor is within its reach there, so its cost run in full doesn't matter.
+REACH_RUNS = 8
 
 
 def ecm_max_level(digits: int) -> int:
@@ -143,7 +149,9 @@ class Planner:
     up to the first that costs more than the cheapest final method there, once the size is settled for the final
     methods, so they come first. ECM's runs are batches of a few curves, so that few find the composite's factor, and a
     level of more curves costs several batches, which pay YAFU's start-up only once, so the start-up, fitted apart,
-    comes before them. Where the start-up's error is most of a level's, it is run rather than the level. A cost is
+    comes before them. Where the start-up's error is most of a level's, it is run rather than the level. A step that
+    stops once it finds a factor is fitted only from runs that didn't, and isn't needed at a size, or any below, once
+    it is out of reach there (REACH_RUNS). A cost is
     known closely once the interval for its mean is within the precision asked for, from a fit with at least
     MIN_SETTLED_DOF degrees of freedom.
     """
@@ -170,23 +178,31 @@ class Planner:
         self._methods: frozenset[str] = frozenset(methods)
         self._final_methods: FinalMethods = final_methods
 
-    def needs(self, fits: Mapping[Step, CostFit], sampled: Mapping[Step, Collection[int]]) -> list[Need]:
+    def needs(
+        self,
+        fits: Mapping[Step, CostFit],
+        sampled: Mapping[Step, Collection[int]],
+        split: Mapping[Step, Collection[int]] | None = None,
+    ) -> list[Need]:
         """List the runs still needed, one for each step that needs any, soonest first.
 
         Args:
             fits: The fit of each step that has one.
             sampled: The sizes each step has been run at, or is being run at, with repeats.
+            split: The sizes at which each step's runs found a factor and stopped early, with repeats.
 
         Returns:
             list[Need]: The runs.
         """
         needs: list[Need] = []
+        split = split or {}
 
         every_size = list(self._sizes)
 
         for pretest in PRETESTS:
             if pretest in self._methods:
-                needs.extend(self._step_need(Step(pretest), every_size, every_size, fits, sampled))
+                sizes = self._within_reach(Step(pretest), every_size, sampled, split)
+                needs.extend(self._step_need(Step(pretest), sizes, sizes, fits, sampled))
 
         for final, sizes in self._final_sizes(fits).items():
             if final in self._methods:
@@ -194,17 +210,23 @@ class Planner:
                 needs.extend(self._step_need(Step(final), sizes, usable, fits, sampled))
 
         if "ecm" in self._methods:
-            levels, startup_sizes = self._ecm_walk(fits)
-            needs.extend(self._step_need(ECM_STARTUP, startup_sizes, every_size, fits, sampled))
+            levels, startup_sizes = self._ecm_walk(fits, sampled, split)
+            usable = self._within_reach(ECM_STARTUP, every_size, sampled, split)
+            needs.extend(self._step_need(ECM_STARTUP, startup_sizes, usable, fits, sampled))
+            reach = self._ecm_reach(sampled, split)
 
             for level, sizes in levels.items():
-                usable = [d for d in self._sizes if ecm_max_level(d) >= level]
+                usable = [d for d in self._sizes if ecm_max_level(d) >= level and d > reach[level]]
                 needs.extend(self._step_need(ecm_step(level), sizes, usable, fits, sampled, level=level))
 
         return sorted(needs, key=lambda need: (need.priority, need.sample.digits, str(need.sample)))
 
     def next_sample(
-        self, fits: Mapping[Step, CostFit], sampled: Mapping[Step, Collection[int]], running: Collection[Sample]
+        self,
+        fits: Mapping[Step, CostFit],
+        sampled: Mapping[Step, Collection[int]],
+        running: Collection[Sample],
+        split: Mapping[Step, Collection[int]] | None = None,
     ) -> Sample | None:
         """Choose the next run to make: the soonest needed that isn't already running as often as it is needed.
 
@@ -217,7 +239,7 @@ class Planner:
         return next(
             (
                 x.sample
-                for x in self.needs(fits, sampled)
+                for x in self.needs(fits, sampled, split)
                 if x.sample not in running or sum(r.step == x.sample.step for r in running) < x.count
             ),
             None,
@@ -331,34 +353,50 @@ class Planner:
 
         return limits
 
-    def ecm_sizes(self, fits: Mapping[Step, CostFit]) -> dict[int, list[int]]:
+    def ecm_sizes(
+        self,
+        fits: Mapping[Step, CostFit],
+        sampled: Mapping[Step, Collection[int]] | None = None,
+        split: Mapping[Step, Collection[int]] | None = None,
+    ) -> dict[int, list[int]]:
         """Find the sizes each level of ECM is needed at.
 
         Returns:
             dict[int, list[int]]: The sizes of each level needed at any.
         """
-        return self._ecm_walk(fits)[0]
+        return self._ecm_walk(fits, sampled or {}, split or {})[0]
 
-    def _ecm_walk(self, fits: Mapping[Step, CostFit]) -> tuple[dict[int, list[int]], list[int]]:
+    def _ecm_walk(
+        self,
+        fits: Mapping[Step, CostFit],
+        sampled: Mapping[Step, Collection[int]],
+        split: Mapping[Step, Collection[int]],
+    ) -> tuple[dict[int, list[int]], list[int]]:
         """Find the sizes each level of ECM is needed at, and those YAFU's start-up is needed at.
 
         At each size whose final methods are settled, the start-up is needed, and once it is fitted, the levels in
         turn from the lowest, up to and including the first not yet fitted, and otherwise until one run in full costs
-        more than the cheapest final method by ECM_FINAL_MARGIN even at the low end of its estimate.
+        more than the cheapest final method by ECM_FINAL_MARGIN even at the low end of its estimate, or one is out of
+        reach (_ecm_reach).
 
         Returns:
             tuple[dict[int, list[int]], list[int]]: The sizes of each level needed at any, and the start-up's sizes.
         """
         needed: dict[int, list[int]] = {}
         startup_sizes: list[int] = []
+        reach = self._ecm_reach(sampled, split)
 
         for digits, limit in self._ecm_limits(fits).items():
-            startup_sizes.append(digits)
+            if digits in self._within_reach(ECM_STARTUP, [digits], sampled, split):
+                startup_sizes.append(digits)
 
             if ECM_STARTUP not in fits:
                 continue
 
             for level in range(min(ECM_CURVES), ecm_max_level(digits) + 1):
+                if digits <= reach[level]:
+                    break
+
                 if (estimate := ecm_level_estimate(fits, level, digits)) is None:
                     needed.setdefault(level, []).append(digits)
                     break
@@ -369,6 +407,58 @@ class Planner:
                 needed.setdefault(level, []).append(digits)
 
         return needed, startup_sizes
+
+    @staticmethod
+    def _out_of_reach(
+        step: Step, sampled: Mapping[Step, Collection[int]], split: Mapping[Step, Collection[int]]
+    ) -> int:
+        """Find the largest size at which a step that stops once it finds a factor is out of reach.
+
+        It is at a size once it has REACH_RUNS runs there, more than half of which found a factor, and so at any size
+        below, whose factors are smaller still.
+
+        Returns:
+            int: The size, or 0 if there is none.
+        """
+        runs = Counter(sampled.get(step, ()))
+        found = Counter(split.get(step, ()))
+
+        return max((d for d, count in runs.items() if count >= REACH_RUNS and 2 * found[d] > count), default=0)
+
+    def _within_reach(
+        self,
+        step: Step,
+        sizes: Collection[int],
+        sampled: Mapping[Step, Collection[int]],
+        split: Mapping[Step, Collection[int]],
+    ) -> list[int]:
+        """Give the sizes at which a step that stops once it finds a factor isn't out of reach.
+
+        Returns:
+            list[int]: The sizes.
+        """
+        reach = self._out_of_reach(step, sampled, split)
+
+        return [d for d in sizes if d > reach]
+
+    def _ecm_reach(
+        self, sampled: Mapping[Step, Collection[int]], split: Mapping[Step, Collection[int]]
+    ) -> dict[int, int]:
+        """Find the largest size at which each level of ECM is out of reach.
+
+        A level is out of reach wherever a lower level is, as its curves find a factor at least as readily.
+
+        Returns:
+            dict[int, int]: The size for each level, or 0 where there is none.
+        """
+        reach: dict[int, int] = {}
+        largest = 0
+
+        for level in sorted(ECM_CURVES):
+            largest = max(largest, self._out_of_reach(ecm_step(level), sampled, split))
+            reach[level] = largest
+
+        return reach
 
     def _step_need(  # ruff: ignore[too-many-arguments] (The step, where it is needed, and what is known of it)
         self,
@@ -408,7 +498,7 @@ class Planner:
         if (fit := fits.get(step)) is None:
             span = sorted(sizes)
             spacing = max(1, round((span[-1] - span[0]) * FIRST_SIZE_SPACING))
-            done = set(sampled.get(step, ()))
+            done = {d for d in sampled.get(step, ()) if d in usable}
             first_sizes = [next((d for d in span if d >= span[0] + i * spacing), span[-1]) for i in range(FIRST_SIZES)]
             digits = next((d for d in first_sizes if d not in done), None)
 
