@@ -43,6 +43,7 @@ from factortool.database import DatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import FINISH_BATCH, InterruptState
 from factortool.jobs import job_cpus
+from factortool.model import NEAR_DIGITS
 from factortool.number import MethodRun
 from factortool.progress import EcmWork
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
@@ -60,6 +61,7 @@ from factortool.tune.main import (
 )
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
+    ECM_FINAL_MARGIN,
     MIN_SETTLED_DOF,
     REACH_RUNS,
     Need,
@@ -334,6 +336,44 @@ def test_the_first_level_of_ecm_not_yet_fitted_is_needed_and_the_rest_wait() -> 
     fits = fitted(make_runs(Step("siqs"), [60, 61] * 20, noise=0.001), ecm_startup_runs([60, 61, 60]))
 
     assert sorted(planner.ecm_sizes(fits)) == [min(ECM_CURVES)]
+
+
+def test_a_level_of_ecm_far_from_its_runs_is_needed_however_its_fit_extrapolates() -> None:
+    """Test that a level's fit far from its runs doesn't stop the levels, as the model doesn't cost it there."""
+    siqs = Step("siqs")
+    level = min(ECM_CURVES)
+    planner = Planner(60, 70, ["ecm"], SIQS_ONLY)
+    startup = ecm_startup_runs([60, 65, 70] * 4)
+
+    # The level's runs, at three sizes, cost more steeply at each, so its quadratic fit soars beyond them.
+    steep = [
+        CostRun(ecm_step(level), d, log_n(d), None, ECM_STARTUP_COST + cost, ECM_BATCH_CURVES)
+        for d, cost in [(60, 0.01), (61, 0.02), (62, 0.2)] * 4
+    ]
+    fits = fitted(make_runs(siqs, list(range(60, 71)) * 4, noise=0.001), startup, steep)
+    far = ecm_level_estimate(fits, level, 70)
+    assert far is not None
+    assert far.low > ECM_FINAL_MARGIN * fits[siqs].estimate(70).high
+
+    sizes = planner.ecm_sizes(fits)[level]
+
+    assert set(range(62 + NEAR_DIGITS + 1, 71)) <= set(sizes)
+    assert {x.sample for x in planner.needs(fits, {})} >= {Sample(ecm_step(level), 70, level)}
+
+
+def test_the_levels_of_ecm_wait_for_the_start_up_near_the_size() -> None:
+    """Test that no level is needed at a size far from the start-up's runs, which is needed there first."""
+    planner = Planner(60, 70, ["ecm"], SIQS_ONLY)
+    level = min(ECM_CURVES)
+    fits = fitted(
+        make_runs(Step("siqs"), list(range(60, 71)) * 4, noise=0.001),
+        ecm_startup_runs([60, 61, 62] * 4),
+        ecm_batch_runs(level, [60, 65, 70] * 4),
+    )
+    levels, startup_sizes = planner._ecm_walk(fits, {}, {})
+
+    assert all(d <= 62 + NEAR_DIGITS for sizes in levels.values() for d in sizes)
+    assert 70 in startup_sizes
 
 
 def test_the_levels_of_ecm_wait_for_the_start_up_and_run_in_batches() -> None:

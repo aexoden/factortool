@@ -189,7 +189,7 @@ class CostSource:
         )
 
 
-def _near(fit: CostFit, digits: int) -> bool:
+def near_runs(fit: CostFit, digits: int) -> bool:
     """Whether a size is near enough the sizes a fit has runs at for its estimate there to stand.
 
     Returns:
@@ -379,7 +379,7 @@ class FactoringModel:
 
             if (
                 all(
-                    (fit := tuned.get(step)) is not None and (not strict or _near(fit, digits))
+                    (fit := tuned.get(step)) is not None and (not strict or near_runs(fit, digits))
                     for step in (stage.step, ECM_STARTUP)
                 )
                 and (estimate := ecm_estimate(tuned, b1, curves, _clamp(tuned, (stage.step, ECM_STARTUP), digits)))
@@ -397,7 +397,7 @@ class FactoringModel:
         Returns:
             Estimate | None: The estimate, or None if there is none.
         """
-        if (fit := self._costs.tuned.get(step)) is not None and (not strict or _near(fit, digits)):
+        if (fit := self._costs.tuned.get(step)) is not None and (not strict or near_runs(fit, digits)):
             estimate = fit.estimate(_clamp(self._costs.tuned, (step,), digits))
 
             return Estimate(estimate.cost, run_range=estimate.run_range)
@@ -410,7 +410,7 @@ class FactoringModel:
         Returns:
             Estimate | None: The estimate, or None if there is none.
         """
-        if (fit := self._costs.production.get(step)) is None or (strict and not _near(fit, digits)):
+        if (fit := self._costs.production.get(step)) is None or (strict and not near_runs(fit, digits)):
             return None
 
         if strict:

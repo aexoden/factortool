@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES
 from factortool.costs import ECM_BATCH_CURVES, ECM_STARTUP, Step, ecm_parts
-from factortool.model import SAMPLE_COST_LIMIT, ecm_max_level
+from factortool.model import SAMPLE_COST_LIMIT, ecm_max_level, near_runs
 from factortool.util import format_count
 
 TuneMethod = Literal["tf", "rho", "pm1", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
@@ -134,15 +134,14 @@ class Planner:
 
     The pretests are needed across the sizes tuned. A size is settled for the final methods once every one that may be
     the cheapest there is known closely, the cheapest included, as its cost also decides ECM's levels: a method
-    clearly dearer than the cheapest needn't be. ECM's levels are needed at each size from the lowest
-    up to the first that costs more than the cheapest final method there, once the size is settled for the final
-    methods, so they come first. ECM's runs are batches of a few curves, so that few find the composite's factor, and a
-    level of more curves costs several batches, which pay YAFU's start-up only once, so the start-up, fitted apart,
-    comes before them. Where the start-up's error is most of a level's, it is run rather than the level. A step that
-    stops once it finds a factor is fitted only from runs that didn't, and isn't needed at a size, or any below, once
-    it is out of reach there (REACH_RUNS). A cost is
-    known closely once the interval for its mean is within the precision asked for, from a fit with at least
-    MIN_SETTLED_DOF degrees of freedom.
+    clearly dearer than the cheapest needn't be. ECM's levels are needed at each size from the lowest up to the first
+    that costs more than the cheapest final method there, or that has no runs near the size, once the size is settled
+    for the final methods, so they come first. ECM's runs are batches of a few curves, so that few find the composite's
+    factor, and a level of more curves costs several batches, which pay YAFU's start-up only once, so the start-up,
+    fitted apart, comes before them. Where the start-up's error is most of a level's, it is run rather than the level.
+    A step that stops once it finds a factor is fitted only from runs that didn't, and isn't needed at a size, or any
+    below, once it is out of reach there (REACH_RUNS). A cost is known closely once the interval for its mean is
+    within the precision asked for, from a fit with at least MIN_SETTLED_DOF degrees of freedom.
     """
 
     def __init__(
@@ -371,10 +370,12 @@ class Planner:
     ) -> tuple[dict[int, list[int]], list[int]]:
         """Find the sizes each level of ECM is needed at, and those YAFU's start-up is needed at.
 
-        At each size whose final methods are settled, the start-up is needed, and once it is fitted, the levels in
-        turn from the lowest, up to and including the first not yet fitted, and otherwise until one run in full costs
-        more than the cheapest final method by ECM_FINAL_MARGIN even at the low end of its estimate, or one is out of
-        reach (_ecm_reach).
+        At each size whose final methods are settled, the start-up is needed, and once it is fitted there, the levels
+        in turn from the lowest, up to and including the first not yet fitted there, and otherwise until one run in
+        full costs more than the cheapest final method by ECM_FINAL_MARGIN even at the low end of its estimate, or one
+        is out of reach (_ecm_reach). A step counts as fitted at a size only near the sizes it has runs at (near_runs),
+        as the model costs a level there only then: a fit extrapolated further can be far out, and stop the levels at
+        one the model, with no cost for it, leaves to the built-in policy, which runs it.
 
         Returns:
             tuple[dict[int, list[int]], list[int]]: The sizes of each level needed at any, and the start-up's sizes.
@@ -387,14 +388,16 @@ class Planner:
             if digits in self._within_reach(ECM_STARTUP, [digits], sampled, split):
                 startup_sizes.append(digits)
 
-            if ECM_STARTUP not in fits:
+            if ECM_STARTUP not in fits or not near_runs(fits[ECM_STARTUP], digits):
                 continue
 
             for level in range(min(ECM_CURVES), ecm_max_level(digits) + 1):
                 if digits <= reach[level]:
                     break
 
-                if (estimate := ecm_level_estimate(fits, level, digits)) is None:
+                if (estimate := ecm_level_estimate(fits, level, digits)) is None or not near_runs(
+                    fits[ecm_step(level)], digits
+                ):
                     needed.setdefault(level, []).append(digits)
                     break
 
