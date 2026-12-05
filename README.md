@@ -425,15 +425,16 @@ For a composite fresh from the backend whose steps each find nothing, it shows
 each step's cost, where the cost comes from (tuning, production runs, or none),
 its chance of finding a factor at that point, and whether it is run or skipped,
 up to the first step skipped after the last one run. It then shows each final
-method's cost and whether it is selected, sampled by one composite a run,
-eligible or not used, the expected cost of completing the composite, and the
-pretesting elsewhere and the efficiency of ECM's curves that the chances were
-fitted with. Its costs are complete factorizations, so they can be compared with
-YAFU's own in `yafu` mode, which it shows too where it has runs near the size.
-It reads the same configuration file and state, without changing the state, and
-accepts `--config-path` and `--log-level` as `factortool` does, and `--backend`
-to analyze another backend's composites, whose pretesting is fitted apart,
-without needing that backend's settings.
+method's cost, the range one run's cost lies in 95% of the time, and whether it
+is selected, sampled by one composite a run, eligible or not used, the expected
+cost of completing the composite, and the pretesting elsewhere and the
+efficiency of ECM's curves that the chances were fitted with. Its costs are
+complete factorizations, so they can be compared with YAFU's own in `yafu` mode,
+which it shows too where it has runs near the size. It reads the same
+configuration file and state, without changing the state, and accepts
+`--config-path` and `--log-level` as `factortool` does, and `--backend` to
+analyze another backend's composites, whose pretesting is fitted apart, without
+needing that backend's settings.
 
 ## Thread Benchmark
 

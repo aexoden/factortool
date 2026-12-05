@@ -19,10 +19,12 @@ import pytest
 
 from loguru import logger
 
+from factortool.analyzer import main as analyzer_main
 from factortool.analyzer.main import NO_DATA_EXIT_STATUS, main
 from factortool.costs import ECM_STARTUP, ECM_STARTUP_B1
 from factortool.database import StateDatabase
 from factortool.exit_status import ExitStatus
+from factortool.model import Estimate
 from factortool.runs import cpu_model
 
 from .test_model import REALISTIC_SIZES, realistic_runs, siqs_cost
@@ -157,10 +159,12 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
     assert any(line.startswith("ECM t2") for line in steps)
 
     finals = lines[lines.index("Final factoring methods:") + 2 :]
-    assert finals[0].split()[2:4] == ["tuned", "selected"]
+    assert finals[0].split()[2::2] == ["tuned", "selected"]
     assert float(finals[0].split()[1].removesuffix("s")) == pytest.approx(siqs_cost(DIGITS), rel=0.25)
-    assert finals[1] == "CADO-NFS          N/A  none        sampled once a run (no cost near this size)"
-    assert finals[2] == "YAFU NFS          N/A  none        not used (use_nfs_yafu is disabled)"
+    assert finals[1] == f"CADO-NFS          N/A  none        {'-':<23}  sampled once a run (no cost near this size)"
+    assert finals[2] == f"YAFU NFS          N/A  none        {'-':<23}  not used (use_nfs_yafu is disabled)"
+    low, high = (float(x.removesuffix("s")) for x in finals[0].split()[3].split("-"))
+    assert low < float(finals[0].split()[1].removesuffix("s")) < high
     assert any(line.startswith("Expected cost of completing a fresh composite:") for line in lines)
     assert "Pretesting elsewhere, fitted to factordb's composites: none 100.0%" in lines
 
@@ -173,7 +177,7 @@ def test_a_final_method_to_be_sampled_is_shown_as_such(
 
     lines = analyze(monkeypatch, capsys, tmp_path)
 
-    assert "SIQS              N/A  none        sampled once a run (no cost near this size)" in lines
+    assert f"SIQS              N/A  none        {'-':<23}  sampled once a run (no cost near this size)" in lines
     assert any(line.startswith("ECM t2") and line.endswith("run") for line in lines)
     assert "No final method has a cost near this size, so the built-in policy decides the steps." in lines
 
@@ -296,3 +300,12 @@ def test_the_expected_cost_says_what_it_leaves_out(
     assert (
         "It leaves out 1 step the built-in policy runs with no cost near this size, shown with no cost above." in lines
     )
+
+
+def test_a_cost_too_wide_for_its_column_is_shortened() -> None:
+    """Test that a cost of a million seconds or more is shown to three significant digits, to fit its column."""
+    format_range = analyzer_main._format_range
+
+    assert format_range(Estimate(2.0, run_range=(1.5, 2.5))) == "1.500s-2.500s"
+    assert format_range(Estimate(2e6, run_range=(1.5e6, 2.5e6))) == "1.5e+06s-2.5e+06s"
+    assert format_range(None) == "-"

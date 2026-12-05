@@ -369,6 +369,15 @@ class CostEstimate:
     # it may not.
     extrapolated: bool = False
 
+    # The interval a single run's cost lies in with the probability CONFIDENCE, as the logs of its ends, if known. Runs
+    # vary around the mean, and this holds that variation as well as the mean's uncertainty.
+    run_interval: tuple[float, float] | None = None
+
+    @property
+    def run_range(self) -> tuple[float, float] | None:
+        """The interval a single run's cost lies in, in seconds of a CPU, if known."""
+        return None if self.run_interval is None else (_exp(self.run_interval[0]), _exp(self.run_interval[1]))
+
     @property
     def cost(self) -> float:
         """The estimated cost, in seconds of a CPU."""
@@ -400,9 +409,18 @@ class CostEstimate:
         """
         low = min(self.log_cost - self.half_width, other.log_cost - other.half_width)
         high = max(self.log_cost + self.half_width, other.log_cost + other.half_width)
+        run_interval = (
+            None
+            if self.run_interval is None or other.run_interval is None
+            else (min(self.run_interval[0], other.run_interval[0]), max(self.run_interval[1], other.run_interval[1]))
+        )
 
         return CostEstimate(
-            (low + high) / 2, (high - low) / 2, min(self.dof, other.dof), self.extrapolated or other.extrapolated
+            (low + high) / 2,
+            (high - low) / 2,
+            min(self.dof, other.dof),
+            self.extrapolated or other.extrapolated,
+            run_interval,
         )
 
 
@@ -594,11 +612,17 @@ class CostFit:
         point = np.array(_design_row(self.sets, feature, parameter_set, curvature=self.curvature), dtype=np.float64)
         # The fit is of the log, whose mean is the log of the median cost. Runs' costs are taken to be lognormal, so
         # the mean cost is higher by half their variance in the log.
-        log_cost = float(point @ self.coefficients) + self.residual_variance / 2
+        log_median = float(point @ self.coefficients)
+        log_cost = log_median + self.residual_variance / 2
         leverage = float(point @ self.covariance @ point)
         mean_error = math.sqrt(max(self.residual_variance * leverage, 0.0))
 
-        return CostEstimate(log_cost, self.t * mean_error, self.dof)
+        # A single run varies about the median by the residual variance, on top of the uncertainty of the fit.
+        run_error = self.t * math.sqrt(max(self.residual_variance * (1 + leverage), 0.0))
+
+        return CostEstimate(
+            log_cost, self.t * mean_error, self.dof, run_interval=(log_median - run_error, log_median + run_error)
+        )
 
 
 def usable_runs(runs: Iterable[CostRun]) -> list[CostRun]:

@@ -277,10 +277,14 @@ class Report:
 
 @dataclass(frozen=True)
 class Estimate:
-    """A step's estimated cost at a size, in seconds of a CPU, and whether it is from production runs."""
+    """A step's estimated cost at a size, in seconds of a CPU, and whether it is from production runs.
+
+    The range a single run's cost lies in is given where the fit gives it.
+    """
 
     cost: float
     untuned: bool = False
+    run_range: tuple[float, float] | None = None
 
 
 class FactoringModel:
@@ -394,7 +398,9 @@ class FactoringModel:
             Estimate | None: The estimate, or None if there is none.
         """
         if (fit := self._costs.tuned.get(step)) is not None and (not strict or _near(fit, digits)):
-            return Estimate(fit.estimate(_clamp(self._costs.tuned, (step,), digits)).cost)
+            estimate = fit.estimate(_clamp(self._costs.tuned, (step,), digits))
+
+            return Estimate(estimate.cost, run_range=estimate.run_range)
 
         return self._production_estimate(step, digits, strict=strict)
 
@@ -419,7 +425,9 @@ class FactoringModel:
                     digits,
                 )
 
-        return Estimate(fit.estimate(_clamp(self._costs.production, (step,), digits)).cost, untuned=True)
+        estimate = fit.estimate(_clamp(self._costs.production, (step,), digits))
+
+        return Estimate(estimate.cost, untuned=True, run_range=estimate.run_range)
 
     def has_costs(self, digits: int) -> bool:
         """Whether any step has a cost near a size.

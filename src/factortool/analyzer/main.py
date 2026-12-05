@@ -118,6 +118,20 @@ def _format_seconds(seconds: float) -> str:
     return f"{seconds:0.3f}" if seconds < WIDE_SECONDS else f"{seconds:0.3g}"
 
 
+def _format_range(estimate: Estimate | None) -> str:
+    """Format the range a single run's cost lies in, for a table.
+
+    Returns:
+        str: The range, or a dash if it isn't known.
+    """
+    if estimate is None or estimate.run_range is None:
+        return "-"
+
+    low, high = estimate.run_range
+
+    return f"{_format_seconds(low)}s-{_format_seconds(high)}s"
+
+
 def _stage_name(stage: int) -> str:
     """Name a stage for a table.
 
@@ -150,7 +164,7 @@ def _print_final_methods(model: FactoringModel, report: Report, digits: int, con
     eligible = model.eligible_final_methods(digits)
 
     print("Final factoring methods:")
-    print(f"  {'Method':<8}  {'Cost':>11}  {'Source':<10}  Status")
+    print(f"  {'Method':<8}  {'Cost':>11}  {'Source':<10}  {'One run (95%)':<23}  Status")
 
     for method, method_name in FINAL_METHOD_NAMES.items():
         estimate = model.step_estimate(Step(method), digits) if method in eligible else None
@@ -165,11 +179,13 @@ def _print_final_methods(model: FactoringModel, report: Report, digits: int, con
         else:
             status = "eligible"
 
-        print(f"  {method_name:<8}  {cost}  {source:<10}  {status}")
+        print(f"  {method_name:<8}  {cost}  {source:<10}  {_format_range(estimate):<23}  {status}")
 
     if (yafu := model.step_estimate(Step("yafu"), digits)) is not None:
         print()
-        print(f"YAFU's factor() in yafu mode, from production runs: {_format_seconds(yafu.cost)}s")
+        print(
+            f"YAFU's factor() in yafu mode, from production runs: {_format_seconds(yafu.cost)}s ({_format_range(yafu)})"
+        )
 
 
 def _print_model(model: FactoringModel, report: Report, backend: str, *, theoretical: bool) -> None:

@@ -516,3 +516,54 @@ def test_the_latest_versions_are_those_of_the_last_session_on_the_cpu(database: 
 
     assert latest_versions(database, "CPU") == Versions(cpu_model="CPU", yafu="2", cado_nfs="abc")
     assert latest_versions(database, "None") == Versions(cpu_model="None", yafu=None, cado_nfs="abc")
+
+
+def test_a_single_runs_interval_holds_most_runs() -> None:
+    """Test that the interval for a single run holds about the share of runs it should, and is wider than the mean's.
+
+    The share is averaged over fits from several sets of runs, as any one fit's interval varies.
+    """
+    shares: list[float] = []
+
+    for seed in range(8):
+        fit = CostFit.fit(SIQS, siqs_runs([50, 55, 60, 65, 70] * 8, noise=0.2, seed=seed))
+        fresh = siqs_runs([60] * 400, noise=0.2, seed=100 + seed)
+
+        assert fit is not None
+
+        estimate = fit.estimate(60)
+
+        assert estimate.run_range is not None
+
+        low, high = estimate.run_range
+        shares.append(sum(low <= run.cost <= high for run in fresh) / len(fresh))
+
+        assert low < estimate.low < estimate.high < high
+
+    assert sum(shares) / len(shares) == pytest.approx(0.95, abs=0.02)
+
+
+def test_a_single_runs_interval_is_about_the_median() -> None:
+    """Test that a single run's interval is centred on the median, and as wide as runs vary plus the fit's error."""
+    fit = CostFit.fit(SIQS, siqs_runs([50, 55, 60, 65, 70] * 4, noise=0.2))
+
+    assert fit is not None
+
+    estimate = fit.estimate(60)
+    leverage = (estimate.half_width / fit.t) ** 2 / fit.residual_variance
+
+    assert estimate.run_interval is not None
+
+    low, high = estimate.run_interval
+
+    assert (low + high) / 2 == pytest.approx(estimate.log_cost - fit.residual_variance / 2)
+    assert (high - low) / 2 == pytest.approx(fit.t * math.sqrt(fit.residual_variance * (1 + leverage)))
+
+
+def test_combined_estimates_cover_both_single_run_intervals() -> None:
+    """Test that combining estimates keeps a single run's interval reaching the ends of both."""
+    a = CostEstimate(1.0, 0.1, 10, run_interval=(0.5, 1.5))
+    b = CostEstimate(2.0, 0.1, 10, run_interval=(1.5, 2.5))
+
+    assert a.combined(b).run_interval == (0.5, 2.5)
+    assert a.combined(CostEstimate(2.0, 0.1, 10)).run_interval is None
