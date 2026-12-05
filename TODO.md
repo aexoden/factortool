@@ -5,83 +5,80 @@ dropped as findings change the priorities.
 
 ## Factoring Changes After the Migration
 
-- Implement final-method selection and revised preprocessing cutoffs from
-  fitted costs, with the analyzer reporting from the same model, so that trial
+- Implement final-method selection and revised preprocessing cutoffs from fitted
+  costs, with the analyzer reporting from the same model, so that trial
   factoring, rho, P-1 and ECM can each be skipped when they offer no measurable
   benefit.
-  - Note: `stats.json` keeps feeding today's model until this replaces it,
-    after which it is left in place, unread, as it holds totals rather than
-    runs.
-  - Note: Estimates are to cover completing a composite, not finding its
-    first factor as `stats.py` does now, which ignores the work a split leaves
-    and so overstates the lowest ECM levels and the pretests. It also makes
-    them comparable with yafu mode, whose times are complete factorizations.
-    A composite's state is its size and the work done on it, and a step's
-    cost from a state is its time plus the expected cost of each composite
-    it leaves, from that composite's own state. A cofactor inherits
-    its parent's work, and its runs pool with those of fresh composites of its
-    size, as ECM's chance depends on the factor's size and the work already
-    done. The work inherited must be what was actually run, though: YAFU's
-    `ecm()` stops after the batch of curves (8 a thread) that finds a factor
-    on its AVX-ECM path, which runs every level unless yafu.ini's `ext_ecm` is
-    lowered, and the curves it does run go to the cofactor alone, not to a
-    composite factor. Every composite, whatever left it, gets the same
-    choice of further ECM or a final method; today one a final method leaves
-    goes straight to another final run, with a warning, as a final method
-    shouldn't leave one at all.
+  - Note: `stats.json` keeps feeding today's model until this replaces it, after
+    which it is left in place, unread, as it holds totals rather than runs.
+  - Note: Estimates are to cover completing a composite, not finding its first
+    factor as `stats.py` does now, which ignores the work a split leaves and so
+    overstates the lowest ECM levels and the pretests. It also makes them
+    comparable with yafu mode, whose times are complete factorizations. A
+    composite's state is its size and the work done on it, and a step's cost
+    from a state is its time plus the expected cost of each composite it leaves,
+    from that composite's own state. A cofactor inherits its parent's work, and
+    its runs pool with those of fresh composites of its size, as ECM's chance
+    depends on the factor's size and the work already done. The work inherited
+    must be what was actually run, though: YAFU's `ecm()` stops after the batch
+    of curves (8 a thread) that finds a factor on its AVX-ECM path, which runs
+    every level unless yafu.ini's `ext_ecm` is lowered, and the curves it does
+    run go to the cofactor alone, not to a composite factor. Every composite,
+    whatever left it, gets the same choice of further ECM or a final method;
+    today one a final method leaves goes straight to another final run, with a
+    warning, as a final method shouldn't leave one at all.
   - Note: The chance of a step finding a factor combines theory with
-    observation. Theory gives the chance that a step with given parameters
-    (the trial factoring bound, rho's iterations, P-1's and ECM's B1 and B2,
-    the curves run) finds a factor of each size, and a prior on the sizes of
-    a composite's factors given the work done on it. Production outcomes fit
-    the prior's scale to the input regime, as FactorDB numbers have often
-    been pretested elsewhere: each production run records its backend and
-    the fetch options in effect (order, skip count, digit range), and the
-    scale is fitted per backend, weighting recent outcomes more, so that it
-    follows changes in what is fetched. Tuning outcomes stay out of that
-    fit, as tuning's composites are balanced semiprimes, but with their
-    factors' sizes known they measure any efficiency an engine's curves have
-    beyond the theory's, as AVX-ECM's may, which production outcomes can't
-    tell apart from pretesting done elsewhere. A setting, off by default, is
-    to use the theoretical chances alone, without the fit, as the model does
-    anyway before there are outcomes to fit.
-  - Note: Costs come from tuning runs. Production runs feed only their
-    outcomes (whether a step found a factor, and the sizes of its factors)
-    into the model, as contention doesn't skew those. Their timings are kept
-    for the analyzer and, from runs that pass the contention check, as a
-    fallback where tuning has no data near a size, with a log message that
-    the estimate is untuned. Only in that fallback does production run a
-    method with no data to sample it, and only within reach of data: a few
-    digits beyond the sizes where the method has runs or, with none
-    anywhere, below a built-in starting size for the method (for SIQS, YAFU
-    NFS's minimum of 85 digits when an NFS method is eligible), and never
-    where its extrapolated cost is far beyond the best.
-  - Note: Each step's cost is fitted by `costs.py`, as `tune` uses it: wall
-    time times CPUs held of tuning runs on the current CPU model and tool
-    versions, fitted over the log of the size with an intercept per parameter
-    set, with intervals for the mean and for a single run. Production takes
-    the method with the lowest predicted cost of completing the composite.
+    observation. Theory gives the chance that a step with given parameters (the
+    trial factoring bound, rho's iterations, P-1's and ECM's B1 and B2, the
+    curves run) finds a factor of each size, and a prior on the sizes of a
+    composite's factors given the work done on it. Production outcomes fit the
+    prior's scale to the input regime, as FactorDB numbers have often been
+    pretested elsewhere: each production run records its backend and the fetch
+    options in effect (order, skip count, digit range), and the scale is fitted
+    per backend, weighting recent outcomes more, so that it follows changes in
+    what is fetched. Tuning outcomes stay out of that fit, as tuning's
+    composites are balanced semiprimes, but with their factors' sizes known they
+    measure any efficiency an engine's curves have beyond the theory's, as
+    AVX-ECM's may, which production outcomes can't tell apart from pretesting
+    done elsewhere. A setting, off by default, is to use the theoretical chances
+    alone, without the fit, as the model does anyway before there are outcomes
+    to fit.
+  - Note: Costs come from tuning runs. Production runs feed only their outcomes
+    (whether a step found a factor, and the sizes of its factors) into the
+    model, as contention doesn't skew those. Their timings are kept for the
+    analyzer and, from runs that pass the contention check, as a fallback where
+    tuning has no data near a size, with a log message that the estimate is
+    untuned. Only in that fallback does production run a method with no data to
+    sample it, and only within reach of data: a few digits beyond the sizes
+    where the method has runs or, with none anywhere, below a built-in starting
+    size for the method (for SIQS, YAFU NFS's minimum of 85 digits when an NFS
+    method is eligible), and never where its extrapolated cost is far beyond the
+    best.
+  - Note: Each step's cost is fitted by `costs.py`, as `tune` uses it: wall time
+    times CPUs held of tuning runs on the current CPU model and tool versions,
+    fitted over the log of the size with an intercept per parameter set, with
+    intervals for the mean and for a single run. Production takes the method
+    with the lowest predicted cost of completing the composite.
     `max_siqs_digits` is to be removed, as the fallback's bound replaces it.
-  - Note: A run's cost is its wall time times the CPUs its job held, as the
-    pool keeps them from other work for that long, so a tool's idle time
-    (CADO-NFS's polling, a multi-threaded run's single-threaded phases) counts
-    and costs at different thread counts compare. Preemption by unrelated
-    tasks inflates it, and so does sharing cores: SMT siblings gave only
-    25-30% more SIQS throughput, so a task on a run's sibling CPUs can add
-    half to its time unseen. A single-threaded production run whose CPU time
-    falls well below its wall time is to be counted as contended and left out
-    of the fallback; runs given spare CPUs at the end of a batch can't be
-    checked that way, as their threads idle in single-threaded phases, nor can
-    CADO-NFS until its workers' CPU time is counted.
+  - Note: A run's cost is its wall time times the CPUs its job held, as the pool
+    keeps them from other work for that long, so a tool's idle time (CADO-NFS's
+    polling, a multi-threaded run's single-threaded phases) counts and costs at
+    different thread counts compare. Preemption by unrelated tasks inflates it,
+    and so does sharing cores: SMT siblings gave only 25-30% more SIQS
+    throughput, so a task on a run's sibling CPUs can add half to its time
+    unseen. A single-threaded production run whose CPU time falls well below its
+    wall time is to be counted as contended and left out of the fallback; runs
+    given spare CPUs at the end of a batch can't be checked that way, as their
+    threads idle in single-threaded phases, nor can CADO-NFS until its workers'
+    CPU time is counted.
 - Count the CPU time of CADO-NFS's workers, and kill them when a run is
-  abandoned. `cado-nfs-client.py` daemonizes and calls `setsid()`, so its
-  `las` and polynomial selection leave CADO-NFS's process tree: `wait4` misses
-  them (a 65-digit run recorded 6.9 s of 32.1 s), and killing the tool's
-  process group at the third interrupt probably leaves them running.
-  CADO-NFS logs each worker's PID. On Linux factortool could become a child
-  subreaper and wait for those PIDs; CADO-NFS's own "Total cpu" line is a
-  portable fallback that leaves out its Python overhead. Windows's job object
-  should already hold them.
+  abandoned. `cado-nfs-client.py` daemonizes and calls `setsid()`, so its `las`
+  and polynomial selection leave CADO-NFS's process tree: `wait4` misses them (a
+  65-digit run recorded 6.9 s of 32.1 s), and killing the tool's process group
+  at the third interrupt probably leaves them running. CADO-NFS logs each
+  worker's PID. On Linux factortool could become a child subreaper and wait for
+  those PIDs; CADO-NFS's own "Total cpu" line is a portable fallback that leaves
+  out its Python overhead. Windows's job object should already hold them.
 - Measure the memory YAFU NFS and CADO-NFS need at the sizes factortool runs
   them, alone and alongside each other, and decide how to keep concurrent NFS
   jobs within the machine's memory: a setting capping them, a cap worked out
@@ -94,12 +91,12 @@ dropped as findings change the priorities.
   schedule. Map retained work to YAFU's `-work` option, as the t-level the work
   recorded on a composite amounts to, omitting a t-level below 1, which YAFU
   reads as a fraction of the input's size.
-  - Note: A composite's ECM progress is the work as it ran, and the level it
-    has reached is for now found by matching that work against the current
-    schedule (`ecm_level_reached` in `progress.py`). Compute the t-level the
-    work amounts to instead, which `-work` needs too, taking work recorded
-    without B2 (all imported progress, and runs whose output YAFU silenced) at
-    GMP-ECM's default B2.
+  - Note: A composite's ECM progress is the work as it ran, and the level it has
+    reached is for now found by matching that work against the current schedule
+    (`ecm_level_reached` in `progress.py`). Compute the t-level the work amounts
+    to instead, which `-work` needs too, taking work recorded without B2 (all
+    imported progress, and runs whose output YAFU silenced) at GMP-ECM's default
+    B2.
   - Note: YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up the
     count it is asked for (16 curves on 4 threads ran 32, on a C80), so at the
     lowest levels, where `ECM_CURVES` asks for a single curve, factortool runs
@@ -109,7 +106,8 @@ dropped as findings change the priorities.
   `tune` command's seeded ones), then evaluate across input regimes. Include
   retained-work handling in the comparison.
 - Consider a depth-first standard mode if it offers benefits beyond yafu mode
-  and retained progress. Evaluate its effect on concurrency and interrupted work.
+  and retained progress. Evaluate its effect on concurrency and interrupted
+  work.
 - Support mersenne.ca's ECM-only pretest assignments, reusing per-composite
   progress tracking and the revised ECM schedule.
 

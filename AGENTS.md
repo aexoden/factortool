@@ -24,38 +24,38 @@ uv run pytest tests/test_engine.py -k <name>  # one file, or tests matching a na
 prek run --all-files                       # every pre-commit hook, incl. reuse, markdownlint, norms
 ```
 
-Both type checkers must pass, and the code is written to satisfy each: no
-`Any`, every class attribute annotated, `@override` on overrides, and unused
-call results discarded with `_ =`. Lint suppressions use Ruff's rule-name form,
-e.g. `# ruff: ignore[too-many-arguments] (reason)`. Docstrings use Google style
-and also document exceptions that callees raise through a function.
+Both type checkers must pass, and the code is written to satisfy each: no `Any`,
+every class attribute annotated, `@override` on overrides, and unused call
+results discarded with `_ =`. Lint suppressions use Ruff's rule-name form, e.g.
+`# ruff: ignore[too-many-arguments] (reason)`. Docstrings use Google style and
+also document exceptions that callees raise through a function.
 
-CI runs the tests on Linux, Windows and macOS: signal handling, file locking
-and killing external processes are platform-specific (see `interrupt.py`,
-`lock.py`, and the Windows job-object code in `tools.py`).
+CI runs the tests on Linux, Windows and macOS: signal handling, file locking and
+killing external processes are platform-specific (see `interrupt.py`, `lock.py`,
+and the Windows job-object code in `tools.py`).
 
 ## Conventions
 
 - Commits follow Conventional Commits (`feat`, `fix`, `perf`, `refactor`,
   `style`, `test`, `docs`, `build`, `ci`, `revert`, `chore`), enforced by the
   `commit-msg` hooks. Subjects are lowercase imperative, ideally within 50
-  characters and never over 72, e.g.
-  `fix: retry FactorDB's transient 405 responses`. Wrap the body at 72.
-  Commits written with an AI agent carry a `Co-Authored-By` trailer naming it.
+  characters and never over 72, e.g. `fix: retry FactorDB's transient 405
+  responses`. Wrap the body at 72. Commits written with an AI agent carry a
+  `Co-Authored-By` trailer naming it.
 - Notable changes get an entry under `[Unreleased]` in `CHANGELOG.md` in the
   same commit (Keep a Changelog). Write the section as if it were written at
   release time, for its readers rather than as a commit log: changes that
   together make one difference are one entry, and a change reverted before the
   release isn't mentioned, so remove its entry. An entry for a breaking change
   (to the options, configuration, exit statuses or state files) starts with
-  `**Breaking:**` and says briefly how to upgrade, and its commit marks the
-  type with `!`, as in `feat!: drop the <name> setting`.
-- Source files start with SPDX headers giving the MIT license and the
-  copyright holder with the year the file was created, in the form existing
-  files use but with the current year for a new file. Files that can't carry
-  them, such as Markdown, are annotated in `REUSE.toml`, whose later
-  annotations give a year to files created after the first. The `reuse` hook
-  checks that headers are present, not that the year is right.
+  `**Breaking:**` and says briefly how to upgrade, and its commit marks the type
+  with `!`, as in `feat!: drop the <name> setting`.
+- Source files start with SPDX headers giving the MIT license and the copyright
+  holder with the year the file was created, in the form existing files use but
+  with the current year for a new file. Files that can't carry them, such as
+  Markdown, are annotated in `REUSE.toml`, whose later annotations give a year
+  to files created after the first. The `reuse` hook checks that headers are
+  present, not that the year is right.
 - User-facing behavior (options, settings, exit statuses, state handling) is
   documented in `README.md`; keep it in step with behavior changes. `TODO.md`
   holds planned work. Do not include implementation details or other internal
@@ -66,21 +66,21 @@ and killing external processes are platform-specific (see `interrupt.py`,
 
 ## Architecture
 
-factortool runs **one batch per invocation**; its exit status
-(`exit_status.py`) tells a wrapping shell loop whether it is safe to run again.
+factortool runs **one batch per invocation**; its exit status (`exit_status.py`)
+tells a wrapping shell loop whether it is safe to run again.
 
 **Run flow** (`cli/main.py`): parse args (click, with the shared options and
-`parse_command` in `arguments.py`) → `load_config` with CLI overrides →
-validate args and tools → `lock_instance` (filelock on state and work dirs) →
+`parse_command` in `arguments.py`) → `load_config` with CLI overrides → validate
+args and tools → `lock_instance` (filelock on state and work dirs) →
 `run_session` (`open_state` opens the database, imports old state files and
 loads the tool failure streaks; `record_session` starts the session the runs
 belong to) → `run_batch`. A batch: `BatchController` picks a size (adapted
-toward `--target-duration`, persisted per backend/mode/threads/digit
-range/skip count/fetch order) → `acquire_numbers` (retained work, then a
-fetch) → `FactorEngine.run` → cleanup steps through `Cleanup.run`, each
-attempted even if another fails (batch measurement, stats, tool state, and
-reporting runs that couldn't be recorded).
-`backend.close()` runs last, as it flushes pending submissions.
+toward `--target-duration`, persisted per backend/mode/threads/digit range/skip
+count/fetch order) → `acquire_numbers` (retained work, then a fetch) →
+`FactorEngine.run` → cleanup steps through `Cleanup.run`, each attempted even if
+another fails (batch measurement, stats, tool state, and reporting runs that
+couldn't be recorded). `backend.close()` runs last, as it flushes pending
+submissions.
 
 **Engine** (`engine.py`): two modes. `yafu` runs YAFU's `factor()` on each
 number. `standard` trial factors each number in turn (pure Python, so not
@@ -100,10 +100,9 @@ are checked before each job starts.
 **Number** (`number.py`): holds `prime_factors` and `composite_factors` for one
 input and runs each method over its remaining composites. It reports progress
 through the `ResultSink` protocol (`checkpoint` for partial progress, `submit`
-when complete), which backends implement; this keeps `number` from importing
-the backends. `FinalMethodNeeded` lets ECM jump straight to a final method to
-gather statistics, and a failed final method falls back to the other eligible
-ones.
+when complete), which backends implement; this keeps `number` from importing the
+backends. `FinalMethodNeeded` lets ECM jump straight to a final method to gather
+statistics, and a failed final method falls back to the other eligible ones.
 
 **Statistics** (`stats.py`): `FactoringStats` records time and success per
 method, keyed by digit count and the thread count each run had, and from the
@@ -112,17 +111,17 @@ and the fastest final method (`choose_final_method`; a method with no data is
 run first to collect a sample, claimed so that only one job at a time collects
 it). The `analyzer` CLI reports on the same data.
 
-**Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times
-ECM, SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs`
-directly, so no statistics are recorded, on seeded balanced semiprimes from
-`composites.py`. ECM runs a fixed number of curves at a level's B1, and its
-`check_output` rejects a run whose curves differ (AVX-ECM rounds them up to
-8 a thread). YAFU NFS uses `run_yafu`'s `check_tool` with
-`number.check_yafu_nfs_output`, as `factor_yafu` does, so YAFU not running its
-own NFS counts as a failure of YAFU. Each round is one set of composites that
-every layout (threads × jobs using exactly `--cpus`) factors, so layouts are
-compared round by round on the same work. It keeps its measurements apart from
-real work (`Config.thread_benchmark_path`), and works in and locks only
+**Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times ECM,
+SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs` directly, so
+no statistics are recorded, on seeded balanced semiprimes from `composites.py`.
+ECM runs a fixed number of curves at a level's B1, and its `check_output`
+rejects a run whose curves differ (AVX-ECM rounds them up to 8 a thread). YAFU
+NFS uses `run_yafu`'s `check_tool` with `number.check_yafu_nfs_output`, as
+`factor_yafu` does, so YAFU not running its own NFS counts as a failure of YAFU.
+Each round is one set of composites that every layout (threads × jobs using
+exactly `--cpus`) factors, so layouts are compared round by round on the same
+work. It keeps its measurements apart from real work
+(`Config.thread_benchmark_path`), and works in and locks only
 `Config.benchmark_work_path`, so it can run alongside factortool.
 
 **Tuning** (`tune/`, `costs.py`): `tune` (`tune/main.py`) runs the steps on
@@ -156,13 +155,13 @@ three in a row raise `ToolError` (exit 4). `tests/conftest.py` resets it for
 every test.
 
 **Backends** (`backends/`): the `Backend` protocol plus `BaseBackend`, which
-implements fetching, resuming retained work, and a background submission
-worker thread. Concrete backends (`factordb.py` via JSON-RPC, `mersenne_ca.py`
-via the assignment service) only describe their service, largely through
-class attributes such as `assigns_work`, `accepts_partial_results`,
-`submit_batch_size` and `transient_status_codes`. `factory.create_backend`
-picks one. All HTTP goes through `http.HttpClient` (rate limits persisted
-across runs, retry with backoff, `PermanentHttpError` for refusals → exit 5).
+implements fetching, resuming retained work, and a background submission worker
+thread. Concrete backends (`factordb.py` via JSON-RPC, `mersenne_ca.py` via the
+assignment service) only describe their service, largely through class
+attributes such as `assigns_work`, `accepts_partial_results`,
+`submit_batch_size` and `transient_status_codes`. `factory.create_backend` picks
+one. All HTTP goes through `http.HttpClient` (rate limits persisted across runs,
+retry with backoff, `PermanentHttpError` for refusals → exit 5).
 
 **Persistent state** (under `state_path`): statistics stay in `stats.json`,
 rewritten atomically via `util.safe_write`, and everything else is in the SQLite

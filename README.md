@@ -30,8 +30,8 @@ Copy the `config.dist.json` to `config.json` and edit it as appropriate. Only
 `backend`, `max_threads` and `yafu_path` are required. If you are using the
 `mersenne_ca` backend, you also need to set `gimps_login`, and if you enable
 `use_nfs_cado`, you also need to set `cado_nfs_path`. If you set
-`cado_nfs_path`, you must also set `use_nfs_cado`. Any other setting left
-out takes its default, as in `config.dist.json`. An unrecognized setting is an
+`cado_nfs_path`, you must also set `use_nfs_cado`. Any other setting left out
+takes its default, as in `config.dist.json`. An unrecognized setting is an
 error, as is one that has been removed or renamed, whose message says what to
 use instead. [Settings](#settings) describes each one.
 
@@ -67,14 +67,14 @@ You may then run the program. It accepts the following options:
 - `--target-duration`: The number of seconds to target when using an automatic
   batch size. Must be positive. The default is 600 seconds (ten minutes). On
   `mersenne_ca`, a batch is sized for at most half the assignment lifetime
-  (about 30 minutes), with a warning if that is less than the target, so that
-  it finishes before its assignments expire even if it runs twice as long as
+  (about 30 minutes), with a warning if that is less than the target, so that it
+  finishes before its assignments expire even if it runs twice as long as
   expected. Retained assignments resumed into a batch have less time left, and
   may still expire.
 - `--time-limit`: The number of seconds after which no more factorizations are
-  started. The run ends once those running finish. A value of 0 means no
-  limit. By default, a `factordb` run with an automatic batch size is limited to
-  twice the target duration, and any other run has no limit.
+  started. The run ends once those running finish. A value of 0 means no limit.
+  By default, a `factordb` run with an automatic batch size is limited to twice
+  the target duration, and any other run has no limit.
 - `--hard-time-limit`: The number of seconds after which the factorizations
   still running are abandoned, ending the run. A value of 0 (default) means no
   limit. This is the only protection against a hung tool on `factordb` (on
@@ -143,11 +143,11 @@ stops it sooner:
 - A fourth exits immediately, without saving anything further or submitting the
   remaining results.
 
-Short of the fourth, `factortool` saves whatever results are in hand and
-submits them before exiting, first waiting out any rate limit the backend has
-imposed. After the third, it doesn't wait for a rate limit, and leaves those
-results for the next run. An interrupt that arrives while the results are being
-submitted stops the submission, and leaves the rest for the next run.
+Short of the fourth, `factortool` saves whatever results are in hand and submits
+them before exiting, first waiting out any rate limit the backend has imposed.
+After the third, it doesn't wait for a rate limit, and leaves those results for
+the next run. An interrupt that arrives while the results are being submitted
+stops the submission, and leaves the rest for the next run.
 
 SIGTERM, SIGHUP and, on Windows, Ctrl-Break act as the third interrupt. Any
 signal after the third interrupt or one of these exits immediately, like the
@@ -165,10 +165,10 @@ final factoring method that fails is first retried with the other eligible final
 methods. If the same method fails three times in a row, the installation is
 assumed to be broken and `factortool` exits with status 4, once the other
 numbers being factored at the time have finished (a third Ctrl-C abandons them
-instead). The count carries
-over from one run to the next, and only resets once that method succeeds. A
-final method that leaves a composite factor, rather than only primes, is warned
-about, and the composite is finished with a final method of its own.
+instead). The count carries over from one run to the next, and only resets once
+that method succeeds. A final method that leaves a composite factor, rather than
+only primes, is warned about, and the composite is finished with a final method
+of its own.
 
 If you are using direct YAFU support (by setting `factoring_mode` to `yafu` in
 config.json), I recommend ensuring YAFU's NFS functionality is correctly
@@ -180,11 +180,11 @@ The configuration file is a JSON object with the following settings. Relative
 paths are taken from the directory `factortool` is run in, not the one holding
 the configuration file.
 
-- `backend` (required): Where composite numbers come from and results go. One
-  of `factordb` or `mersenne_ca`, as described under [Backends](#backends).
+- `backend` (required): Where composite numbers come from and results go. One of
+  `factordb` or `mersenne_ca`, as described under [Backends](#backends).
 - `max_threads` (required): The number of CPUs `factortool` uses, as described
-  under [Concurrent Jobs](#concurrent-jobs). Must be at least 1. Automatic
-  batch sizes are kept separately for each value.
+  under [Concurrent Jobs](#concurrent-jobs). Must be at least 1. Automatic batch
+  sizes are kept separately for each value.
 - `yafu_path` (required): The YAFU executable. Must be an executable file.
 - `cado_nfs_path`: The CADO-NFS script, `cado-nfs.py`. Required, and must be an
   executable file, if `use_nfs_cado` is enabled. If it is set, `use_nfs_cado`
@@ -196,8 +196,8 @@ the configuration file.
 - `factordb_request_interval`: The minimum number of seconds between the starts
   of consecutive requests to FactorDB. Must be at least 0. Default 1.0.
 - `factoring_mode`: `standard` (the default) for factortool's own sequence of
-  methods, described under [Concurrent Jobs](#concurrent-jobs), or `yafu` to
-  run YAFU's `factor()` on each number.
+  methods, described under [Concurrent Jobs](#concurrent-jobs), or `yafu` to run
+  YAFU's `factor()` on each number.
 - `gimps_login`: Your GIMPS username, which also identifies you in the
   User-Agent sent to mersenne.ca. Required by the `mersenne_ca` backend. Default
   empty.
@@ -240,14 +240,14 @@ every thread. When fewer numbers are left than CPUs, the final methods and
 `yafu` mode use the spare CPUs as extra threads.
 
 In `standard` mode, trial factoring, which takes milliseconds, runs first on
-each number in turn. Then each number goes through rho, P-1, ECM level by
-level, and a final method, skipping the steps it doesn't need. Rho and P-1 run
-with fixed parameters, whatever `yafu.ini` sets. Each step is a
-job of its own, and a number goes on to its next step as soon as one ends,
-without waiting for the rest of the batch, so CPUs are left idle only near the
-end of a batch. The earliest step waiting starts first, and among
-numbers waiting at the same step, the largest. The log notes when each step
-starts on its first number, with how many numbers are left.
+each number in turn. Then each number goes through rho, P-1, ECM level by level,
+and a final method, skipping the steps it doesn't need. Rho and P-1 run with
+fixed parameters, whatever `yafu.ini` sets. Each step is a job of its own, and a
+number goes on to its next step as soon as one ends, without waiting for the
+rest of the batch, so CPUs are left idle only near the end of a batch. The
+earliest step waiting starts first, and among numbers waiting at the same step,
+the largest. The log notes when each step starts on its first number, with how
+many numbers are left.
 
 Up to `max_threads` YAFU NFS or CADO-NFS jobs may run at once, each needing its
 own memory, so make sure the machine has enough for that many.
@@ -265,11 +265,10 @@ composite is finished with one of three methods:
   85 digits. Configure YAFU via the `yafu.ini` configuration file, and make sure
   `nfs()` works in YAFU, including its GGNFS sievers (`ggnfs_dir`). A run in
   which YAFU doesn't run its own NFS counts as a failure of YAFU rather than
-  being recorded as NFS, so three in a row end the run with status 4: YAFU
-  runs SIQS instead without the sievers or when built without NFS, and runs
-  CADO-NFS with msieve if `yafu.ini` sets `cadoMsieve`. `yafu.ini` mustn't
-  silence YAFU (`silent`, or a negative `v`), as YAFU then doesn't report
-  whether it ran NFS.
+  being recorded as NFS, so three in a row end the run with status 4: YAFU runs
+  SIQS instead without the sievers or when built without NFS, and runs CADO-NFS
+  with msieve if `yafu.ini` sets `cadoMsieve`. `yafu.ini` mustn't silence YAFU
+  (`silent`, or a negative `v`), as YAFU then doesn't report whether it ran NFS.
 - CADO-NFS, if `use_nfs_cado` is `true`, for composites of at least 57 digits.
 
 Among the eligible methods, `factortool` picks the one with the lowest average
@@ -384,11 +383,11 @@ time and success rate of each ECM level, and the ECM cutoff the data suggests
 alongside the one currently in use. Its time estimates, and the cutoffs, run
 until a number first splits and leave out any composite cofactor still to
 factor, so they understate a complete factorization and can't be compared with
-YAFU's times in `yafu` mode. It reads the same configuration file, and
-accepts `--config-path` and `--log-level` as `factortool` does. `--threads`
-chooses which thread count's ECM, final method and YAFU statistics are shown.
-The default, 1, is what `factortool` decides from; trial factoring, rho and P-1
-are always single-threaded.
+YAFU's times in `yafu` mode. It reads the same configuration file, and accepts
+`--config-path` and `--log-level` as `factortool` does. `--threads` chooses
+which thread count's ECM, final method and YAFU statistics are shown. The
+default, 1, is what `factortool` decides from; trial factoring, rho and P-1 are
+always single-threaded.
 
 ## Thread Benchmark
 
@@ -411,8 +410,8 @@ lists) measures the cores alone. By default it times SIQS (`--methods` takes any
 of `siqs`, `nfs_yafu`, `nfs_cado` and `ecm`). `--digits` is required. YAFU NFS
 needs at least 85 digits and CADO-NFS at least 57, and CADO-NFS must be
 configured with `cado_nfs_path` and `use_nfs_cado`. A run of YAFU NFS in which
-YAFU doesn't run its own NFS, as when it can't find its GGNFS sievers, counts
-as a failure of YAFU, as it does for `factortool`, so three in a row end the
+YAFU doesn't run its own NFS, as when it can't find its GGNFS sievers, counts as
+a failure of YAFU, as it does for `factortool`, so three in a row end the
 benchmark.
 
 ECM is timed at each t-level in `--ecm-levels` (required with `ecm`, and like
@@ -439,15 +438,14 @@ run fails in the same way.
 
 Each number of CPUs is timed for `--rounds` rounds (3 by default). A round is a
 set of `--composites` balanced semiprimes (twice the CPUs by default, and a
-multiple of each number of CPUs, so that every job gets as many), generated
-from `--seed` (0 by default), and every layout factors the same ones, so that
-the layouts are compared on equal work. The layouts of a round are timed one
-after another, in the opposite order in every other round and rotated every two
-rounds, so that a change in the machine's load falls on all of them alike.
-A layout's jobs each take the next of the round's composites as they finish
-the last, as a long batch would. If one fails, the others are abandoned. The
-tools are run with the options `factortool` uses, but no statistics are
-recorded.
+multiple of each number of CPUs, so that every job gets as many), generated from
+`--seed` (0 by default), and every layout factors the same ones, so that the
+layouts are compared on equal work. The layouts of a round are timed one after
+another, in the opposite order in every other round and rotated every two
+rounds, so that a change in the machine's load falls on all of them alike. A
+layout's jobs each take the next of the round's composites as they finish the
+last, as a long batch would. If one fails, the others are abandoned. The tools
+are run with the options `factortool` uses, but no statistics are recorded.
 
 Every layout's round is kept as soon as it finishes in `benchmark/threads.json`
 under `state_path`, or in the file given with `--results-path`, and one already
@@ -456,14 +454,14 @@ several runs, and repeating a run only reports on it. Raising `--rounds` later
 times only the new rounds. Rounds are told apart by the CPUs available (on
 Linux, which ones; elsewhere, how many), so a run under a different `taskset`
 restriction times its layouts again, and the report gives it its own table. A
-layout's round on which a tool fails is left for the next run, and the log
-says how many were.
+layout's round on which a tool fails is left for the next run, and the log says
+how many were.
 
 The report has a table for each method, digit count and number of CPUs asked
 for, and for ECM each t-level and number of curves, combining the rounds of
-every seed, with a row for each layout measured.
-It summarizes only the rounds every layout has measured, so that each row is of
-the same composites, and says how many it left out. Each row gives:
+every seed, with a row for each layout measured. It summarizes only the rounds
+every layout has measured, so that each row is of the same composites, and says
+how many it left out. Each row gives:
 
 - the rounds measured,
 - the time a round took per composite in it (the inverse of the throughput),
@@ -491,15 +489,15 @@ next run, and the third abandons those too.
 ## Tuning
 
 `tune` measures how long each step of `standard` mode takes over a range of
-sizes, which the choice of final method and the ECM cutoffs are to be
-decided from:
+sizes, which the choice of final method and the ECM cutoffs are to be decided
+from:
 
 ```sh
 taskset -c 12-15 uv run tune --min-digits 60 --max-digits 100
 ```
 
-It factors generated balanced semiprimes with the tools and options
-`factortool` uses, one single-threaded job on each of `max_threads` CPUs (or
+It factors generated balanced semiprimes with the tools and options `factortool`
+uses, one single-threaded job on each of `max_threads` CPUs (or
 `--max-threads`), until each step's cost is known to within 10% (or
 `--precision`, a percentage) at 95% confidence. It ends with a table of each
 step's cost across the range and the cheapest final method. `--methods` limits
@@ -509,11 +507,10 @@ range lets run at only one size, such as YAFU NFS at 85 digits with
 `--max-digits 85`, isn't measured.
 
 Time lost to other work counts towards a step's cost, so tune on the CPUs
-`factortool` uses, with as little else running as you can manage. On a CPU
-whose cores differ, such as one with performance and efficiency cores or with
-cache on only some, tune on the cores `factortool` uses. A warning that a run
-spent less than 80% of its time on a CPU means other work may be competing for
-the CPUs.
+`factortool` uses, with as little else running as you can manage. On a CPU whose
+cores differ, such as one with performance and efficiency cores or with cache on
+only some, tune on the cores `factortool` uses. A warning that a run spent less
+than 80% of its time on a CPU means other work may be competing for the CPUs.
 
 The runs are recorded in the state database, without touching `stats.json`, so
 running `tune` again carries on where it left off. They count only on the same
@@ -521,10 +518,10 @@ CPU model with the same versions of YAFU and CADO-NFS, so tuning starts afresh
 after an upgrade or on another machine. `tune` therefore needs YAFU's version,
 which it can't get if `yafu.ini` silences YAFU.
 
-Tuning sizes that NFS factors takes a long time: each step needs a dozen or
-more runs, many of them at the largest sizes. A `--precision` of 5 needs about
-four times as many, and chooses between SIQS and NFS little better, as their
-time varies by 10–20% between numbers of the same size.
+Tuning sizes that NFS factors takes a long time: each step needs a dozen or more
+runs, many of them at the largest sizes. A `--precision` of 5 needs about four
+times as many, and chooses between SIQS and NFS little better, as their time
+varies by 10–20% between numbers of the same size.
 
 `tune` works in `tune` under `work_path`, and locks only that directory, so it
 can run alongside `factortool` on other CPUs. Interrupts work as for the thread
@@ -536,7 +533,8 @@ memory.
 
 `factortool` exits with one of the following statuses:
 
-- 0: The run completed, including a run that ended due to reaching the time limit
+- 0: The run completed, including a run that ended due to reaching the time
+  limit
 - 1: An unexpected error, reported with a traceback
 - 2: Invalid arguments, configuration or statistics data, or state or working
   directories that can't be used
@@ -556,8 +554,8 @@ The thread benchmark uses the same statuses as `factortool` where they apply: 0,
 
 `tune` does too: 0 (including stopping at its time limit), 1, 2 (including a
 YAFU whose version is unknown), 3 (another `tune` is running), 4 (including a
-CADO-NFS whose revision can't be read), 6 (the state database couldn't be
-read or written) and 130.
+CADO-NFS whose revision can't be read), 6 (the state database couldn't be read
+or written) and 130.
 
 ## Development
 
@@ -568,8 +566,8 @@ prek install
 ```
 
 Python uses [uv](https://docs.astral.sh/uv/), which installs the Python version
-pinned in `.python-version`. `AGENTS.md` describes the commands, conventions
-and architecture in more detail.
+pinned in `.python-version`. `AGENTS.md` describes the commands, conventions and
+architecture in more detail.
 
 ## License
 
