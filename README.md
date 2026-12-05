@@ -413,24 +413,27 @@ historical curiosity.
 
 ## Analyzer
 
-The analyzer reports on the statistics `factortool` has gathered for one digit
-count:
+The analyzer shows how `factortool` chooses the steps for a composite of one
+size, from the same costs and chances, as described under [Choosing the
+Steps](#choosing-the-steps):
 
 ```sh
 uv run analyzer --digits 90
 ```
 
-It shows the time and success rate of trial factoring, rho and P-1, the runs and
-average time of each final factoring method (and of YAFU in `yafu` mode), the
-time and success rate of each ECM level, and the ECM cutoff the data suggests
-alongside the one currently in use. Its time estimates, and the cutoffs, run
-until a number first splits and leave out any composite cofactor still to
-factor, so they understate a complete factorization and can't be compared with
-YAFU's times in `yafu` mode. It reads the same configuration file, and accepts
-`--config-path` and `--log-level` as `factortool` does. `--threads` chooses
-which thread count's ECM, final method and YAFU statistics are shown. The
-default, 1, is what `factortool` decides from; trial factoring, rho and P-1 are
-always single-threaded.
+For a composite fresh from the backend whose steps each find nothing, it shows
+each step's cost, where the cost comes from (tuning, production runs, or none),
+its chance of finding a factor at that point, and whether it is run or skipped,
+up to the first step skipped after the last one run. It then shows each final
+method's cost and whether it is selected, sampled by one composite a run,
+eligible or not used, the expected cost of completing the composite, and the
+pretesting elsewhere and the efficiency of ECM's curves that the chances were
+fitted with. Its costs are complete factorizations, so they can be compared with
+YAFU's own in `yafu` mode, which it shows too where it has runs near the size.
+It reads the same configuration file and state, without changing the state, and
+accepts `--config-path` and `--log-level` as `factortool` does, and `--backend`
+to analyze another backend's composites, whose pretesting is fitted apart,
+without needing that backend's settings.
 
 ## Thread Benchmark
 
@@ -588,9 +591,9 @@ memory.
 - 6: Error saving state or during shutdown
 - 130: Interrupted (any interrupt level) or asked to end by a signal
 
-The analyzer exits with status 2 for invalid arguments, configuration or
-statistics data, and with status 1 if it has no YAFU, SIQS or NFS data for the
-requested digit count.
+The analyzer exits with status 2 for invalid arguments, configuration or a state
+database it can't read, and with status 1 if no step has tuning or production
+runs near the requested digit count.
 
 The thread benchmark uses the same statuses as `factortool` where they apply: 0,
 1, 2 (including a results file it can't read), 3 (another benchmark is running),

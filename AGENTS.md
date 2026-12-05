@@ -112,12 +112,12 @@ before it (`cofactor_only`): the factors YAFU reports the curves found
 composite but the number itself is noted as inherited, which `RunLog` records as
 not fresh.
 
-**Statistics** (`stats.py`): `FactoringStats` records time and success per
-method, keyed by digit count and the thread count each run had, and from the
-single-threaded runs (`JOB_THREADS`) decides the ECM cutoffs (`get_ecm_cutoffs`)
-and the fastest final method (`choose_final_method`; a method with no data is
-run first to collect a sample, claimed so that only one job at a time collects
-it). The `analyzer` CLI reports on the same data.
+**Analyzer** (`analyzer/main.py`): reports `FactoringModel.report` for a size:
+the decisions for a fresh composite whose steps all find nothing, with each
+step's cost, its source and chance, and each final method's status, the sample
+apart (`Report.sample`). It opens the state database read-only
+(`StateDatabase(read_only=True)`, which requires the current schema), taking the
+YAFU version from the latest session on the CPU (`costs.latest_versions`).
 
 **Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times ECM,
 SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs` directly, so
@@ -201,25 +201,25 @@ attributes such as `assigns_work`, `accepts_partial_results`,
 one. All HTTP goes through `http.HttpClient` (rate limits persisted across runs,
 retry with backoff, `PermanentHttpError` for refusals → exit 5).
 
-**Persistent state** (under `state_path`): statistics stay in `stats.json`,
-rewritten atomically via `util.safe_write`, and everything else is in the SQLite
-database `factortool.db` (`database.py`). `StateDatabase` shares one connection
-between threads and runs `transaction()`s one at a time, and the schema is a
-list of versions applied in turn (`SCHEMA`, `PRAGMA user_version`), so a change
-to it is a new version. It uses WAL with `synchronous = NORMAL`, so a commit
-waits for the disk only at checkpoints: a killed run loses nothing, but a power
-loss or OS crash can lose the last few commits. Numbers and factors are stored
-as decimal text, and factors once each with their multiplicity, in a table for
-the record they belong to. The database holds pending submissions
-(`submissions.py`), assignments with the work done on each composite, ECM as the
-list of work run (`assignments.py`, `progress.py`), rate limits, batch
-measurements, tool failure streaks, and every run with its factors, grouped by
-session (`runs.py`: `logged_run` records a run however it ends). A result is
-recorded as soon as it's ready and removed only once the backend accepts or
-rejects it, so nothing is lost if a run dies. The stores keep what they hold in
-memory too, so that after a failed write the next write, or closing the store,
-writes it all. `legacy.py` imports and then deletes the state files of earlier
-versions; their paths are the remaining `Config` properties.
+**Persistent state** (under `state_path`): everything is in the SQLite database
+`factortool.db` (`database.py`); the `stats.json` of earlier versions is left
+unread. `StateDatabase` shares one connection between threads and runs
+`transaction()`s one at a time, and the schema is a list of versions applied in
+turn (`SCHEMA`, `PRAGMA user_version`), so a change to it is a new version. It
+uses WAL with `synchronous = NORMAL`, so a commit waits for the disk only at
+checkpoints: a killed run loses nothing, but a power loss or OS crash can lose
+the last few commits. Numbers and factors are stored as decimal text, and
+factors once each with their multiplicity, in a table for the record they belong
+to. The database holds pending submissions (`submissions.py`), assignments with
+the work done on each composite, ECM as the list of work run (`assignments.py`,
+`progress.py`), rate limits, batch measurements, tool failure streaks, and every
+run with its factors, grouped by session (`runs.py`: `logged_run` records a run
+however it ends). A result is recorded as soon as it's ready and removed only
+once the backend accepts or rejects it, so nothing is lost if a run dies. The
+stores keep what they hold in memory too, so that after a failed write the next
+write, or closing the store, writes it all. `legacy.py` imports and then deletes
+the state files of earlier versions; their paths are the remaining `Config`
+properties.
 
 **Interrupts** (`interrupt.py`): `InterruptState` escalates with each signal.
 Level 1 stops fetching, level 2 stops starting factorizations, level 3 abandons

@@ -66,7 +66,6 @@ REMOVED_STATE_SETTINGS = {
     "assignment_state_path": "assignment_state.json",
     "batch_state_path": "batch_state.json",
     "pending_submissions_path": "pending_submissions.jsonl",
-    "stats_path": "stats.json",
 }
 
 # Settings for logging in to FactorDB's web site, before the switch to its JSON-RPC API.
@@ -74,11 +73,24 @@ REMOVED_FACTORDB_SETTINGS = frozenset(
     {"factordb_password", "factordb_response_path", "factordb_session_path", "factordb_username"}
 )
 
-# The setting that named the directory of each run's results file, before runs were recorded in the state database.
-REMOVED_RESULTS_SETTING = "result_output_path"
-
-# The setting that limited SIQS to composites below a size, before the final method was chosen from fitted costs.
-REMOVED_SIQS_SETTING = "max_siqs_digits"
+# Settings that were removed on their own, with what to do instead.
+REMOVED_SETTINGS = {
+    # It named the statistics file, which is no longer kept.
+    "stats_path": (
+        "Statistics are no longer kept, as the steps are chosen from the costs of the runs recorded in the state "
+        "database. Remove the setting; the statistics file can be deleted."
+    ),
+    # It named the directory of each run's results file, before runs were recorded in the state database.
+    "result_output_path": (
+        "Results files are no longer written, as every factoring run and the factors it found are recorded in the "
+        "state database instead. Remove the setting; any existing results files can be deleted or kept as they are."
+    ),
+    # It limited SIQS to composites below a size, before the final method was chosen from fitted costs.
+    "max_siqs_digits": (
+        "The final method is chosen from the costs fitted from tuning and production runs, and SIQS is sampled only "
+        "near the sizes it has run at. Remove the setting."
+    ),
+}
 
 # Settings that were renamed, with their new names.
 RENAMED_SETTINGS = {
@@ -172,19 +184,11 @@ class Config(BaseModel):
         renamed = sorted(settings & RENAMED_SETTINGS.keys())
         messages: list[str] = []
 
-        if REMOVED_SIQS_SETTING in settings:
-            messages.append(
-                f"no longer supported: {REMOVED_SIQS_SETTING}. The final method is chosen from the costs fitted from "
-                "tuning and production runs, and SIQS is sampled only near the sizes it has run at. Remove the "
-                "setting."
-            )
-
-        if REMOVED_RESULTS_SETTING in settings:
-            messages.append(
-                f"no longer supported: {REMOVED_RESULTS_SETTING}. Results files are no longer written, as every "
-                "factoring run and the factors it found are recorded in the state database instead. Remove the "
-                "setting; any existing results files can be deleted or kept as they are."
-            )
+        messages.extend(
+            f"no longer supported: {setting}. {advice}"
+            for setting, advice in REMOVED_SETTINGS.items()
+            if setting in settings
+        )
 
         if removed:
             messages.append(
@@ -320,11 +324,6 @@ class Config(BaseModel):
     def pending_submissions_path(self) -> Path:
         """Path to the pending submissions journal earlier versions kept, which is imported into the state database."""
         return self.state_path / "pending_submissions.jsonl"
-
-    @property
-    def stats_path(self) -> Path:
-        """Path to the stats file within the state directory."""
-        return self.state_path / "stats.json"
 
     @property
     def tool_state_path(self) -> Path:

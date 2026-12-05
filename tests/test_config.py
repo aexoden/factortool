@@ -285,7 +285,6 @@ def test_state_files_live_in_the_state_directory() -> None:
     assert config.assignment_state_path == Path("somewhere/assignment_state.json")
     assert config.batch_state_path == Path("somewhere/batch_state.json")
     assert config.pending_submissions_path == Path("somewhere/pending_submissions.jsonl")
-    assert config.stats_path == Path("somewhere/stats.json")
     assert config.tool_state_path == Path("somewhere/tool_state.json")
 
 
@@ -295,8 +294,9 @@ def test_read_config_rejects_the_removed_state_file_settings(tmp_path: Path) -> 
 
     (message,) = read_invalid_config(write_config(tmp_path, settings))
 
-    assert "no longer supported: pending_submissions_path, stats_path" in message
+    assert "no longer supported: pending_submissions_path." in message
     assert "state_path" in message
+    assert "no longer supported: stats_path. Statistics are no longer kept" in message
 
 
 def test_read_config_rejects_the_removed_results_setting(tmp_path: Path) -> None:

@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import math
-
 # The smallest number with a prime factorization.
 MIN_FACTORABLE = 2
 
@@ -25,10 +23,6 @@ FINAL_METHOD_NAMES: dict[str, str] = {
     "nfs_yafu": "YAFU NFS",
 }
 
-# The threads of a job, unless it is given CPUs that would otherwise be left idle, and so the thread count whose
-# statistics decide how numbers are factored.
-JOB_THREADS = 1
-
 # The parameters of the pretests run through YAFU, passed explicitly so that they are known whatever yafu.ini says:
 # rho's iterations for each of the up to three polynomials it tries, which are YAFU's default, and P-1's bounds, whose
 # B1 is YAFU's default. P-1's B2 is otherwise GMP-ECM's default, which isn't reported.
@@ -45,9 +39,6 @@ AVX_ECM_CURVES_PER_THREAD = 8
 
 # Maximum number of consecutive failures allowed for a tool before it is considered broken.
 MAX_CONSECUTIVE_TOOL_FAILURES = 3
-
-ECM_P_FACTOR_DEFAULT = 0.1
-ECM_P_FACTOR_DECAY = math.pow(0.5, 1 / 16)
 
 ECM_CURVES: dict[int, tuple[int, int]] = {
     2: (5, 340),

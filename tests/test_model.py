@@ -28,6 +28,7 @@ from factortool.model import (
     STAGES,
     CostSource,
     Decision,
+    EcmBound,
     FactoringModel,
     default_ecm_level,
     load_ecm_bounds,
@@ -388,8 +389,12 @@ def test_a_stage_with_no_cost_is_never_free() -> None:
     model = FactoringModel(make_config(), CostSource.from_runs(ecm_runs_up_to(25), []))
     final = model.step_estimate(Step("siqs"), 90)
 
+    report = model.report(90)
+
     assert final is not None
+    assert report.cost is not None
     assert 0.02 * final.cost < model.children_values(90)[0] < final.cost
+    assert 0.02 * final.cost < report.cost < final.cost
 
 
 def test_a_stage_with_no_cost_near_the_size_follows_the_built_in_policy() -> None:
@@ -454,3 +459,67 @@ def test_costs_below_the_runs_are_those_of_the_smallest_size_run() -> None:
 
     assert smallest is not None
     assert model.step_estimate(Step("siqs"), 10, strict=False) == smallest
+
+
+def test_the_report_follows_the_plan_through_ecm(costs: CostSource) -> None:
+    """Test that a report runs the stages the plan does, ECM included, up to the first skipped after the last run."""
+    model = FactoringModel(make_config(), costs)
+    report = model.report(70)
+    run = [STAGES[x.stage] for x in report.stages if x.run]
+
+    assert [x.method for x in run[:3]] == ["tf", "rho", "pm1"]
+    assert [x.level for x in run[3:]] == list(range(ECM_MIN_LEVEL, ECM_MIN_LEVEL + len(run) - 3))
+    assert len(run) > FIRST_ECM_STAGE
+    assert not report.stages[-1].run
+    assert report.final == Decision(final_method="siqs")
+    assert report.cost is not None
+    assert report.sample is None
+    assert all(0 <= x.chance <= 1 for x in report.stages)
+
+
+def test_the_report_names_a_sample_apart_from_the_plan(costs: CostSource) -> None:
+    """Test that a final method one composite samples is reported apart, the plan being every other composite's."""
+    model = FactoringModel(make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True), costs)
+    report = model.report(70)
+
+    assert report.sample == "nfs_cado"
+    assert report.final == Decision(final_method="siqs")
+    assert any(STAGES[x.stage].level is not None and x.run for x in report.stages)
+
+
+def test_any_step_with_a_cost_near_a_size_counts_as_data() -> None:
+    """Test that a model with only a level of ECM costed near a size has costs there, and one with none hasn't."""
+    curves, b1 = ECM_CURVES[20]
+    runs = [CostRun(Step("ecm", b1), d, log_n(d), None, 5.0, units=curves) for d in (60, 62) for _ in range(2)]
+    model = FactoringModel(make_config(), CostSource.from_runs([], runs))
+
+    assert model.has_costs(61)
+    assert not model.has_costs(90)
+
+
+def test_the_report_follows_the_curves_production_would_record(costs: CostSource) -> None:
+    """Test that the report's steps after a level of ECM follow from the curves production would record, B2 included."""
+    model = FactoringModel(
+        make_config(),
+        costs,
+        ecm_bounds={b1: [EcmBound(70, 100 * b1, ("avx-ecm", "avx-ecm"))] for _, b1 in ECM_CURVES.values()},
+    )
+    report = model.report(70)
+    progress = CompositeProgress(n=int("1" + "0" * 68 + "1"))
+    expected: list[int] = []
+
+    for _ in range(len(STAGES)):
+        decision = model.decide(progress)
+
+        if decision.stage is None:
+            break
+
+        expected.append(decision.stage)
+        level = STAGES[decision.stage].level
+        progress = (
+            progress.after(cast("PretestMethod", STAGES[decision.stage].method))
+            if level is None
+            else progress.after_ecm(model.planned_work(level, 70))
+        )
+
+    assert [x.stage for x in report.stages if x.run] == expected

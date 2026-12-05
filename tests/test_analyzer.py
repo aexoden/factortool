@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 
 from typing import TYPE_CHECKING
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -19,11 +20,58 @@ import pytest
 from loguru import logger
 
 from factortool.analyzer.main import NO_DATA_EXIT_STATUS, main
-from factortool.constants import ECM_MIN_LEVEL
+from factortool.costs import ECM_STARTUP, ECM_STARTUP_B1
+from factortool.database import StateDatabase
 from factortool.exit_status import ExitStatus
-from factortool.stats import FactoringStats
+from factortool.runs import cpu_model
 
-DIGITS = 50
+from .test_model import REALISTIC_SIZES, realistic_runs, siqs_cost
+
+DIGITS = 60
+
+
+def write_config(tmp_path: Path, settings: Mapping[str, object] | None = None) -> Path:
+    """Write a configuration keeping its state in tmp_path.
+
+    Returns:
+        Path: The configuration file.
+    """
+    config = {"backend": "factordb", "max_threads": 1, "state_path": str(tmp_path), "yafu_path": "yafu"}
+    path = tmp_path / "config.json"
+    _ = path.write_text(json.dumps({**config, **(settings or {})}), encoding="utf-8")
+
+    return path
+
+
+def record_tuning(tmp_path: Path, *, siqs: bool = True, sizes: range = REALISTIC_SIZES) -> None:
+    """Record realistic tuning runs of each step, but SIQS only if asked, at the given sizes, made on this machine."""
+    database = StateDatabase(tmp_path / "factortool.db")
+    runs = [run for run in realistic_runs() if run.digits in sizes and (siqs or run.step.method != "siqs")]
+
+    try:
+        with database.transaction() as db:
+            _ = db.execute(
+                "INSERT INTO sessions (id, started_at, backend, factoring_mode, cpu_model, yafu_version) "
+                "VALUES (1, 0, 'tune', 'standard', ?, '3')",
+                (cpu_model(),),
+            )
+            _ = db.executemany(
+                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, "
+                "outcome, ecm_b1, ecm_curves) VALUES (1, ?, ?, ?, 0, ?, 1, 1, 1, 'no_factor', ?, ?)",
+                [
+                    (
+                        "ecm" if run.step == ECM_STARTUP else run.step.method,
+                        "1" + "0" * (run.digits - 2) + "1",
+                        run.digits,
+                        run.cost,
+                        ECM_STARTUP_B1 if run.step == ECM_STARTUP else run.step.b1,
+                        run.units if run.step.method in {"ecm", "ecm_startup"} else None,
+                    )
+                    for run in runs
+                ],
+            )
+    finally:
+        database.close()
 
 
 def analyze(
@@ -31,26 +79,16 @@ def analyze(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     *arguments: str,
-    digits: int = DIGITS,
     settings: Mapping[str, object] | None = None,
 ) -> list[str]:
-    """Run the analyzer for a digit count against the statistics in tmp_path, with any extra arguments and settings.
+    """Run the analyzer for DIGITS against the state in tmp_path, with any extra arguments and settings.
 
     Returns:
         list[str]: The lines of the output, without their leading and trailing whitespace.
     """
-    config = {
-        "backend": "factordb",
-        "max_threads": 1,
-        "state_path": str(tmp_path),
-        "yafu_path": "yafu",
-        **(settings or {}),
-    }
-    config_path = tmp_path / "config.json"
-    _ = config_path.write_text(json.dumps(config), encoding="utf-8")
-
+    config_path = write_config(tmp_path, settings)
     monkeypatch.setattr(
-        sys, "argv", ["analyzer", "--config-path", str(config_path), "--digits", str(digits), *arguments]
+        sys, "argv", ["analyzer", "--config-path", str(config_path), "--digits", str(DIGITS), *arguments]
     )
     monkeypatch.setattr("factortool.analyzer.main.setup_logger", Mock(), raising=True)
 
@@ -59,273 +97,202 @@ def analyze(
     return [line.strip() for line in capsys.readouterr().out.splitlines()]
 
 
-def run_analyzer(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-    stats: FactoringStats,
-    *arguments: str,
-) -> list[str]:
-    """Run the analyzer for DIGITS against the given statistics, with any extra arguments.
+def analyze_failing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path, *arguments: str
+) -> tuple[int | str | None, list[str]]:
+    """Run the analyzer expecting it to exit, capturing what it logged.
 
     Returns:
-        list[str]: The lines of the ECM table, without their leading and trailing whitespace.
+        tuple[int | str | None, list[str]]: The exit status, and the messages logged.
     """
-    stats.save_data()
-
-    lines = analyze(monkeypatch, capsys, tmp_path, *arguments)
-
-    return lines[lines.index("Stopping ECM after doing the given level averages:") + 2 :]
-
-
-def add_ecm_runs(stats: FactoringStats, level: int, runs: int = 1024, threads: int = 1) -> None:
-    """Record ECM runs at a level that take one second and find a factor half of the time."""
-    for run in range(runs):
-        stats.update_ecm(DIGITS, level, threads, 1.0, success=run % 2 == 0)
-
-
-@pytest.mark.parametrize("digits", ["0", "-5", "many"])
-def test_an_unusable_digit_count_is_rejected(monkeypatch: pytest.MonkeyPatch, digits: str) -> None:
-    """Test that a digit count no number could have is refused as invalid input."""
-    monkeypatch.setattr(sys, "argv", ["analyzer", "--digits", digits])
-    monkeypatch.setattr("factortool.analyzer.main.setup_logger", Mock(), raising=True)
-
-    with pytest.raises(SystemExit) as raised:
-        main()
-
-    assert raised.value.code == ExitStatus.INVALID_INPUT
-
-
-@pytest.mark.parametrize(
-    ("argv", "expected"),
-    [([], [call(None), call("WARNING")]), (["--log-level", "debug"], [call("DEBUG"), call("DEBUG")])],
-    ids=["configured", "overridden"],
-)
-def test_the_log_level_option_overrides_the_configuration(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str], expected: list[object]
-) -> None:
-    """Test that logging is set up before the configuration is read, then at the configured level unless overridden."""
-    config = {
-        "backend": "factordb",
-        "log_level": "warning",
-        "max_threads": 1,
-        "state_path": str(tmp_path),
-        "yafu_path": "yafu",
-    }
-    config_path = tmp_path / "config.json"
-    _ = config_path.write_text(json.dumps(config), encoding="utf-8")
-    setup_logger = Mock()
-    monkeypatch.setattr(sys, "argv", ["analyzer", "--config-path", str(config_path), "--digits", str(DIGITS), *argv])
-    monkeypatch.setattr("factortool.analyzer.main.setup_logger", setup_logger, raising=True)
-
-    # Without any statistics, the analyzer exits once the configuration has been read.
-    with pytest.raises(SystemExit) as raised:
-        main()
-
-    assert raised.value.code == NO_DATA_EXIT_STATUS
-    assert setup_logger.call_args_list == expected
-
-
-def test_ecm_levels_beyond_a_gap_are_shown(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    """Test that a level with no data is marked as skipped, rather than ending the table."""
-    stats = FactoringStats(tmp_path / "stats.json")
-    stats.update_final("siqs", DIGITS, 1, 10.0)
-    add_ecm_runs(stats, ECM_MIN_LEVEL)
-    add_ecm_runs(stats, ECM_MIN_LEVEL + 1)
-    add_ecm_runs(stats, ECM_MIN_LEVEL + 5, runs=4)
-
-    rows = [line.split() for line in run_analyzer(monkeypatch, capsys, tmp_path, stats)]
-
-    # The first unmeasured level is being done to collect data, so it is shown as the current cutoff.
-    assert rows[:6] == [
-        ["none", "-", "-", "-", "10.000s", "N/A"],
-        ["2", "1024", "1.000s", "50.000%", "6.000s", "N/A"],
-        ["3", "1024", "1.000s", "50.000%", "4.000s", "N/A", "<-", "optimal"],
-        ["..."],
-        ["7", "4", "1.000s", "50.000%", "N/A", "N/A"],
-        ["..."],
-    ]
-    assert rows[6][:2] == ["13", "0"]
-    assert rows[6][-2:] == ["<-", "current"]
-
-
-def test_ecm_levels_are_shown_without_data_for_the_first_levels(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    """Test that data starting partway through the levels is analyzed from there, noting what is missing."""
-    stats = FactoringStats(tmp_path / "stats.json")
-    stats.update_final("siqs", DIGITS, 1, 10.0)
-    add_ecm_runs(stats, 20)
-    add_ecm_runs(stats, 21)
-
-    lines = run_analyzer(monkeypatch, capsys, tmp_path, stats)
-
-    assert [line.split() for line in lines[:4]] == [
-        ["none", "-", "-", "-", "10.000s", "N/A"],
-        ["..."],
-        ["20", "1024", "1.000s", "50.000%", "6.000s", "N/A"],
-        ["21", "1024", "1.000s", "50.000%", "4.000s", "N/A", "<-", "optimal"],
-    ]
-    assert "There is no ECM data below level 20. The From ECM times assume the levels before it are done." in lines
-    assert "The Overall times can't be estimated without data for those levels." in lines
-    assert (
-        "The From ECM and Overall times, and the cutoffs, run until the number first splits. They leave out any"
-        in lines
-    )
-    assert "Optimal ECM cutoff: 21" in lines
-
-
-def test_the_thread_count_option_selects_the_statistics_analyzed(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    """Test that the statistics gathered with the given thread count are analyzed, rather than single-threaded ones."""
-    stats = FactoringStats(tmp_path / "stats.json")
-    stats.update_final("siqs", DIGITS, 4, 10.0)
-    add_ecm_runs(stats, ECM_MIN_LEVEL, threads=4)
-
-    rows = [line.split() for line in run_analyzer(monkeypatch, capsys, tmp_path, stats, "--threads", "4")]
-
-    assert rows[:2] == [
-        ["none", "-", "-", "-", "10.000s", "N/A"],
-        ["2", "1024", "1.000s", "50.000%", "6.000s", "N/A", "<-", "optimal"],
-    ]
-
-
-def test_single_threaded_statistics_are_analyzed_whatever_max_threads_is(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    """Test that the analyzer reports the statistics factortool decides from, rather than those of max_threads."""
-    stats = FactoringStats(tmp_path / "stats.json")
-    stats.update_final("siqs", DIGITS, 1, 10.0)
-    stats.update_final("siqs", DIGITS, 4, 99.0)
-    stats.save_data()
-
-    lines = analyze(monkeypatch, capsys, tmp_path, settings={"max_threads": 4})
-
-    assert any(line.split()[:3] == ["SIQS", "1", "10.000s"] for line in lines)
-
-
-@pytest.mark.parametrize("threads", ["0", "-3", "many"])
-def test_an_unusable_thread_count_is_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, threads: str) -> None:
-    """Test that a thread count no run could use is refused before the statistics are opened."""
-    config = {"backend": "factordb", "max_threads": 1, "state_path": str(tmp_path), "yafu_path": "yafu"}
-    config_path = tmp_path / "config.json"
-    _ = config_path.write_text(json.dumps(config), encoding="utf-8")
-    factoring_stats = Mock()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["analyzer", "--config-path", str(config_path), "--digits", str(DIGITS), "--threads", threads],
-    )
-    monkeypatch.setattr("factortool.analyzer.main.setup_logger", Mock(), raising=True)
-    monkeypatch.setattr("factortool.analyzer.main.FactoringStats", factoring_stats, raising=True)
-
-    with pytest.raises(SystemExit) as raised:
-        main()
-
-    assert raised.value.code == ExitStatus.INVALID_INPUT
-    factoring_stats.assert_not_called()
-
-
-def test_an_invalid_statistics_file_is_rejected(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    """Test that a statistics file that can't be read as statistics is refused, with the status of invalid input."""
-    _ = (tmp_path / "stats.json").write_text("not statistics", encoding="utf-8")
     messages: list[str] = []
-    sink = logger.add(messages.append, format="{message}", level="ERROR")
+    sink = logger.add(messages.append, format="{message}")
 
     try:
         with pytest.raises(SystemExit) as raised:
-            _ = analyze(monkeypatch, capsys, tmp_path)
+            _ = analyze(monkeypatch, capsys, tmp_path, *arguments)
     finally:
         logger.remove(sink)
 
-    assert raised.value.code == ExitStatus.INVALID_INPUT
-    assert len(messages) == 1
-    assert "is invalid or incompatible" in messages[0]
+    return raised.value.code, [message.rstrip("\n") for message in messages]
 
 
-@pytest.mark.parametrize(
-    ("digits", "settings", "final_times", "expected"),
-    [
-        (
-            60,
-            {"cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True, "use_nfs_yafu": True},
-            {"siqs": 10.0, "nfs_cado": 20.0},
-            [
-                "SIQS             1    10.000s  selected",
-                "CADO-NFS         1    20.000s  eligible",
-                "YAFU NFS         0        N/A  not used (below minimum of 85 digits)",
-            ],
-        ),
-    ],
-    ids=["nfs_too_small"],
-)
-def test_each_final_method_is_shown_with_whether_it_is_used(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-    digits: int,
-    settings: Mapping[str, object],
-    final_times: Mapping[str, float],
-    expected: list[str],
-) -> None:
-    """Test that a final method is shown as selected, eligible, or not used along with the reason it isn't."""
-    stats = FactoringStats(tmp_path / "stats.json")
-
-    for method, final_time in final_times.items():
-        stats.update_final(method, digits, 1, final_time)
-
-    stats.save_data()
-
-    lines = analyze(monkeypatch, capsys, tmp_path, digits=digits, settings=settings)
-
-    table = lines.index("Final factoring methods:") + 2
-    assert lines[table : table + 3] == expected
-
-
-def test_the_single_threaded_methods_and_yafu_are_summarized(
+def test_without_a_state_database_there_is_nothing_to_analyze(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """Test that the trial factoring, rho, P-1 and direct YAFU averages are shown, with no ECM cutoff yet estimated."""
-    stats = FactoringStats(tmp_path / "stats.json")
+    """Test that the analyzer reports no data, rather than creating a state database to read nothing from."""
+    status, messages = analyze_failing(monkeypatch, capsys, tmp_path)
 
-    for method in ("tf", "rho", "pm1"):
-        stats.update_probability(DIGITS, method, 1, 0.5, success=True)
-        stats.update_probability(DIGITS, method, 1, 1.5, success=False)
+    assert status == NO_DATA_EXIT_STATUS
+    assert messages == [f"No tuning or production runs near {DIGITS} digits."]
+    assert not (tmp_path / "factortool.db").exists()
 
-    stats.update_probability(DIGITS, "yafu", 1, 4.0, success=True)
-    stats.save_data()
+
+def test_runs_far_from_the_size_are_nothing_to_analyze(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that runs only at sizes far from the one asked about leave nothing to analyze."""
+    record_tuning(tmp_path, sizes=range(90, 100, 5))
+
+    status, _ = analyze_failing(monkeypatch, capsys, tmp_path)
+
+    assert status == NO_DATA_EXIT_STATUS
+
+
+def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that each step is shown with its cost, chance and decision, and each final method with its status.
+
+    CADO-NFS, never run, is sampled at this size by one composite a run, which the other composites' steps don't show.
+    """
+    record_tuning(tmp_path)
+
+    lines = analyze(monkeypatch, capsys, tmp_path, settings={"cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True})
+
+    assert lines[0] == f"Factoring a {DIGITS}-digit composite from factordb:"
+    steps = lines[lines.index("Steps, for a fresh composite whose earlier steps found nothing:") + 2 :]
+    assert steps[0].split()[:3] == ["TF", "0.002s", "tuned"]
+    assert steps[0].endswith("run")
+    assert any(line.startswith("ECM t2") for line in steps)
+
+    finals = lines[lines.index("Final factoring methods:") + 2 :]
+    assert finals[0].split()[2:4] == ["tuned", "selected"]
+    assert float(finals[0].split()[1].removesuffix("s")) == pytest.approx(siqs_cost(DIGITS), rel=0.25)
+    assert finals[1] == "CADO-NFS          N/A  none        sampled once a run (no cost near this size)"
+    assert finals[2] == "YAFU NFS          N/A  none        not used (use_nfs_yafu is disabled)"
+    assert any(line.startswith("Expected cost of completing a fresh composite:") for line in lines)
+    assert "Pretesting elsewhere, fitted to factordb's composites: none 100.0%" in lines
+
+
+def test_a_final_method_to_be_sampled_is_shown_as_such(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that a final method with no cost near the size, within reach of a sample, is shown as sampled."""
+    record_tuning(tmp_path, siqs=False)
 
     lines = analyze(monkeypatch, capsys, tmp_path)
 
-    assert lines[:3] == [
-        "Average time for 2 trial factoring runs with a 50.000% success rate is 1.000s",
-        "Average time for 2 rho runs with a 50.000% success rate is 1.000s",
-        "Average time for 2 P-1 runs with a 50.000% success rate is 1.000s",
-    ]
-    assert "Average time for YAFU (direct) is 4.000s" in lines
-    assert lines[-2:] == [
-        "Optimal ECM cutoff: N/A (insufficient data)",
-        f"Current ECM cutoff: {DIGITS // 3} (initial estimate; insufficient data)",
-    ]
+    assert "SIQS              N/A  none        sampled once a run (no cost near this size)" in lines
+    assert any(line.startswith("ECM t2") and line.endswith("run") for line in lines)
+    assert "No final method has a cost near this size, so the built-in policy decides the steps." in lines
 
 
-def test_a_current_cutoff_at_the_optimal_one_is_shown_without_a_note(
+def test_theory_alone_is_noted(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """Test that a cutoff that isn't extended beyond the optimal one is shown plainly."""
-    stats = FactoringStats(tmp_path / "stats.json")
-    stats.update_final("siqs", DIGITS, 1, 10.0)
-    add_ecm_runs(stats, ECM_MIN_LEVEL)
+    """Test that the analyzer says when the chances are from theory alone."""
+    record_tuning(tmp_path)
 
-    # A level slower than the final method is never run to collect data.
-    for _ in range(4):
-        stats.update_ecm(DIGITS, ECM_MIN_LEVEL + 1, 1, 20.0, success=False)
+    lines = analyze(monkeypatch, capsys, tmp_path, settings={"theoretical_chances": True})
 
-    lines = run_analyzer(monkeypatch, capsys, tmp_path, stats)
+    assert lines[-1] == "Chances are from theory alone, as theoretical_chances is set."
 
-    assert lines[-2:] == [f"Optimal ECM cutoff: {ECM_MIN_LEVEL}", f"Current ECM cutoff: {ECM_MIN_LEVEL}"]
+
+def test_another_backend_can_be_analyzed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that --backend analyzes another backend's composites, without that backend's settings, as it isn't used."""
+    record_tuning(tmp_path)
+
+    lines = analyze(monkeypatch, capsys, tmp_path, "--backend", "mersenne_ca")
+
+    assert lines[0] == f"Factoring a {DIGITS}-digit composite from mersenne_ca:"
+
+
+def test_the_threads_option_is_gone(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that --threads, which chose among statistics no longer kept, is rejected."""
+    status, _ = analyze_failing(monkeypatch, capsys, tmp_path, "--threads", "2")
+
+    assert status == ExitStatus.INVALID_INPUT
+
+
+def test_an_unusable_state_database_is_a_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that a state database that can't be opened ends the analyzer as invalid input."""
+    _ = (tmp_path / "factortool.db").write_bytes(b"not a database" * 100)
+
+    status, _ = analyze_failing(monkeypatch, capsys, tmp_path)
+
+    assert status == ExitStatus.INVALID_INPUT
+
+
+def test_the_state_database_is_read_without_being_changed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that the analyzer leaves the state database as it was, and refuses one of an older schema to upgrade."""
+    record_tuning(tmp_path)
+    path = tmp_path / "factortool.db"
+    before = path.read_bytes()
+
+    _ = analyze(monkeypatch, capsys, tmp_path)
+
+    assert path.read_bytes() == before
+
+    connection = sqlite3.connect(path)
+    _ = connection.execute("PRAGMA user_version = 1")
+    connection.close()
+
+    status, messages = analyze_failing(monkeypatch, capsys, tmp_path)
+
+    assert status == ExitStatus.INVALID_INPUT
+    assert "an older version of factortool" in messages[0]
+
+
+def test_yafu_modes_cost_is_shown_alongside(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that the cost of YAFU's factor() in yafu mode, from production runs, is shown to compare with."""
+    record_tuning(tmp_path)
+    database = StateDatabase(tmp_path / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            _ = db.executemany(
+                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, "
+                "outcome) VALUES (1, 'yafu', ?, ?, 0, 4.0, 1, 1, 0, 'split')",
+                [("1" + "0" * (d - 2) + "1", d) for d in (58, 62) for _ in range(2)],
+            )
+    finally:
+        database.close()
+
+    lines = analyze(monkeypatch, capsys, tmp_path)
+
+    assert any(line.startswith("YAFU's factor() in yafu mode, from production runs: 4.000s") for line in lines)
+
+
+def test_runs_that_cant_be_fitted_are_a_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that a failure to fit the costs ends the analyzer with a message, rather than a traceback."""
+    record_tuning(tmp_path)
+    monkeypatch.setattr("factortool.analyzer.main.FactoringModel.load", Mock(side_effect=ValueError("singular")))
+
+    status, messages = analyze_failing(monkeypatch, capsys, tmp_path)
+
+    assert status == ExitStatus.INVALID_INPUT
+    assert "Unable to fit the costs" in messages[0]
+
+
+def test_the_expected_cost_says_what_it_leaves_out(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that steps the built-in policy runs with no cost, which the expected cost can't include, are pointed out."""
+    record_tuning(tmp_path)
+    database = StateDatabase(tmp_path / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            _ = db.execute("DELETE FROM runs WHERE method = 'rho'")
+    finally:
+        database.close()
+
+    lines = analyze(monkeypatch, capsys, tmp_path)
+
+    assert any(line.startswith("Rho") and line.endswith("run") and "N/A" in line for line in lines)
+    assert (
+        "It leaves out 1 step the built-in policy runs with no cost near this size, shown with no cost above." in lines
+    )

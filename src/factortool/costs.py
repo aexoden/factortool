@@ -68,10 +68,12 @@ COST_FEATURES: dict[str, Callable[[float], float]] = {
     "siqs": _quadratic_sieve,
     "nfs_yafu": _number_field_sieve,
     "nfs_cado": _number_field_sieve,
+    # YAFU's factor() in yafu mode, which the analyzer reports alongside, mostly SIQS at the sizes it is run at.
+    "yafu": _quadratic_sieve,
 }
 
 # The methods YAFU runs, whose runs are only comparable with others made with the same YAFU.
-YAFU_METHODS = frozenset({"rho", "pm1", "ecm", "ecm_startup", "siqs", "nfs_yafu"})
+YAFU_METHODS = frozenset({"rho", "pm1", "ecm", "ecm_startup", "siqs", "nfs_yafu", "yafu"})
 
 # The methods whose runs stop once they find a factor, so that a run that finds one costs only part of a run in full.
 STOPS_ON_FACTOR = frozenset({"rho", "pm1", "ecm"})
@@ -185,6 +187,28 @@ def session_versions(database: StateDatabase, session_id: int) -> Versions:
     cpu, yafu = row or (None, None)
 
     return Versions(cpu, yafu, latest_cado_nfs_version(database))
+
+
+def latest_versions(database: StateDatabase, cpu: str | None) -> Versions:
+    """Give the YAFU the latest session on a CPU recorded, with the CADO-NFS most recently recorded.
+
+    Returns:
+        Versions: The versions, the YAFU's None if no session on the CPU recorded one.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
+    with database.transaction() as db:
+        row = cast(
+            "tuple[str] | None",
+            db.execute(
+                "SELECT yafu_version FROM sessions WHERE cpu_model IS ? AND yafu_version IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1",
+                (cpu,),
+            ).fetchone(),
+        )
+
+    return Versions(cpu, None if row is None else row[0], latest_cado_nfs_version(database))
 
 
 def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRun]:

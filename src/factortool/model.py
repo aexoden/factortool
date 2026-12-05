@@ -52,14 +52,14 @@ from factortool.pretesting import (
     load_outcomes,
     theoretical_weights,
 )
-from factortool.progress import EcmWork
+from factortool.progress import CompositeProgress, EcmWork
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from factortool.config import Config
     from factortool.database import StateDatabase
-    from factortool.progress import CompositeProgress, PretestMethod
+    from factortool.progress import PretestMethod
 
 # A run that split a composite, as split_weights takes it: a pretest, curves of ECM, or a final method.
 type SplitRun = PretestMethod | EcmWork | Literal["final"]
@@ -252,6 +252,30 @@ def _clamp(fits: Mapping[Step, CostFit], steps: Sequence[Step], digits: int) -> 
 
 
 @dataclass(frozen=True)
+class StageReport:
+    """A stage as the analyzer reports it: its cost, its chance of finding a factor, and whether it is run."""
+
+    stage: int
+    estimate: Estimate | None
+    chance: float
+    run: bool
+
+
+@dataclass(frozen=True)
+class Report:
+    """What is decided for a fresh composite of a size whose steps all find nothing, as the analyzer reports it."""
+
+    stages: tuple[StageReport, ...]
+    final: Decision
+
+    # The expected cost of completing such a composite, or None where the built-in policy decides.
+    cost: float | None
+
+    # The final method one composite of the size samples in a run instead of following the plan, if any.
+    sample: str | None = None
+
+
+@dataclass(frozen=True)
 class Estimate:
     """A step's estimated cost at a size, in seconds of a CPU, and whether it is from production runs."""
 
@@ -292,8 +316,16 @@ class FactoringModel:
         self._decisions: dict[tuple[object, ...], Decision] = {}
 
     @classmethod
-    def load(cls, config: Config, database: StateDatabase, versions: Versions) -> FactoringModel:
+    def load(
+        cls, config: Config, database: StateDatabase, versions: Versions, backend: str | None = None
+    ) -> FactoringModel:
         """Build the model from the runs in the state database made on the given CPU with the given YAFU.
+
+        Args:
+            config: The configuration.
+            database: The state database.
+            versions: The CPU and YAFU whose runs are fitted.
+            backend: The backend whose composites' pretesting is fitted, or by default the configured one.
 
         Returns:
             FactoringModel: The model.
@@ -308,7 +340,7 @@ class FactoringModel:
             return cls(config, costs, ecm_bounds=bounds)
 
         efficiency = fit_ecm_efficiency(load_ecm_trials(database, versions))
-        weights = fit_depth_weights(load_outcomes(database, config.backend, efficiency))
+        weights = fit_depth_weights(load_outcomes(database, backend or config.backend, efficiency))
 
         return cls(config, costs, efficiency, weights, bounds)
 
@@ -388,6 +420,16 @@ class FactoringModel:
                 )
 
         return Estimate(fit.estimate(_clamp(self._costs.production, (step,), digits)).cost, untuned=True)
+
+    def has_costs(self, digits: int) -> bool:
+        """Whether any step has a cost near a size.
+
+        Returns:
+            bool: True if one has.
+        """
+        return any(self.stage_estimate(stage, digits) is not None for stage in STAGES) or any(
+            estimate is not None for estimate in self.final_estimates(digits).values()
+        )
 
     #
     # Final methods
@@ -557,18 +599,19 @@ class FactoringModel:
             cached = self._decisions.get(key)
 
         if cached is None:
-            cached = self._decide(progress, digits, position)
+            cached = self._decide(progress, digits, position)[0]
 
             with self._lock:
                 self._decisions[key] = cached
 
         return cached
 
-    def _decide(self, progress: CompositeProgress, digits: int, position: int) -> Decision:
+    def _decide(self, progress: CompositeProgress, digits: int, position: int) -> tuple[Decision, float | None]:
         """Decide what a composite should run next, apart from sampling.
 
         Returns:
-            Decision: The decision.
+            tuple[Decision, float | None]: The decision, and the expected cost of completing the composite by the plan
+                it begins, or None where the built-in policy decides.
         """
         final = self.final_order(digits)[0]
         final_cost = self.step_estimate(Step(final), digits)
@@ -580,7 +623,7 @@ class FactoringModel:
         if final_cost is None or (
             default.stage is not None and self.stage_estimate(STAGES[default.stage], digits) is None
         ):
-            return default
+            return default, None
 
         posterior = self.posterior(progress, digits)
         best_cost, best_stage = final_cost.cost, None
@@ -591,7 +634,58 @@ class FactoringModel:
             if cost < best_cost * (1 - _RUN_MARGIN):
                 best_cost, best_stage = cost, plan[0]
 
-        return Decision(stage=best_stage, final_method=None if best_stage is not None else final)
+        return Decision(stage=best_stage, final_method=None if best_stage is not None else final), best_cost
+
+    def report(self, digits: int) -> Report:
+        """Describe what is decided for a fresh composite of a size whose steps all find nothing, for the analyzer.
+
+        Each stage is reported, with its cost and its chance of finding a factor at that point, up to the first that
+        isn't run after the last that is. The steps are those every composite of the size follows but the one that
+        samples a final method, if any, which is reported apart. The expected cost leaves out the stages the built-in
+        policy runs with no cost near the size, which are reported with no estimate.
+
+        Returns:
+            Report: The report.
+        """
+        progress = CompositeProgress(n=int("1" + "0" * (digits - 2) + "1") if digits > 1 else 2)
+        cost = self._decide(progress, digits, 0)[1]
+        sample = self._sample(digits, claim=False)
+        stages: list[StageReport] = []
+
+        while True:
+            decision = self._cached_decision(progress, digits)
+            position = stage_position(progress)
+            posterior = self.posterior(progress, digits)
+            end = len(STAGES) if decision.stage is None else decision.stage
+            skipped = range(position, min(end, FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1))
+
+            for stage in skipped:
+                stages.append(self._stage_report(stage, digits, posterior, run=False))
+
+                if STAGES[stage].level is not None:
+                    break
+
+            if decision.stage is None:
+                return Report(tuple(stages), decision, cost, sample)
+
+            stages.append(self._stage_report(decision.stage, digits, posterior, run=True))
+            info = STAGES[decision.stage]
+
+            if info.level is None:
+                progress = progress.after(cast("PretestMethod", info.method))
+            else:
+                # The curves are those production would record, so that the steps after follow as they would there.
+                progress = progress.after_ecm(self.planned_work(info.level, digits))
+
+    def _stage_report(self, stage: int, digits: int, posterior: FactorPosterior, *, run: bool) -> StageReport:
+        """Describe a stage of a report.
+
+        Returns:
+            StageReport: The description.
+        """
+        return StageReport(
+            stage, self.stage_estimate(STAGES[stage], digits), posterior.split_chance(self._detect(stage, digits)), run
+        )
 
     @staticmethod
     def _default_decision(digits: int, position: int, final: str) -> Decision:
@@ -861,4 +955,6 @@ def _step_name(step: Step) -> str:
     if step.method == "ecm":
         return f"ECM at B1 = {step.b1}"
 
-    return FINAL_METHOD_NAMES.get(step.method) or {"tf": "trial factoring", "rho": "rho", "pm1": "P-1"}[step.method]
+    names = {"tf": "trial factoring", "rho": "rho", "pm1": "P-1", "yafu": "YAFU's factor()"}
+
+    return FINAL_METHOD_NAMES.get(step.method) or names[step.method]

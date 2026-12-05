@@ -225,3 +225,25 @@ def test_a_database_opened_again_keeps_its_schema(database: StateDatabase) -> No
             assert db.execute("SELECT COUNT(*) FROM rate_limits").fetchone() == (1,)
     finally:
         again.close()
+
+
+def test_a_database_opened_to_read_only_is_not_changed(tmp_path: Path) -> None:
+    """Test that a database opened to read only is read but not written, and must exist and be up to date."""
+    path = tmp_path / "factortool.db"
+
+    with pytest.raises(UnusableDatabaseError):
+        _ = StateDatabase(path, read_only=True)
+
+    assert not path.exists()
+
+    StateDatabase(path).close()
+    reader = StateDatabase(path, read_only=True)
+
+    try:
+        with reader.transaction() as db:
+            assert db.execute("SELECT COUNT(*) FROM runs").fetchone() == (0,)
+
+        with pytest.raises(DatabaseError), reader.transaction() as db:
+            _ = db.execute("INSERT INTO rate_limits (backend, until) VALUES ('x', 0)")
+    finally:
+        reader.close()

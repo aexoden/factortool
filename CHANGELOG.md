@@ -29,7 +29,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - `--max-digits` limits the size of fetched composites, and `--max-threads`,
   `--backend`, `--factoring-mode` and `--log-level` override the corresponding
   settings for a single run. The analyzer also accepts `--log-level`, and
-  `--threads` to report the statistics gathered with another thread count.
+  `--backend` to analyze another backend's composites.
 - `--time-limit` sets when no more factorizations are started, and
   `--hard-time-limit` sets when the running ones are abandoned.
 - `--version`, with the version taken from git when the package is built.
@@ -52,7 +52,6 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - When the backend has no work to hand out, the fetch is retried with backoff.
 - A YAFU or CADO-NFS run lasting more than half an hour is noted in the log,
   and again every half hour until it ends.
-- The analyzer shows the optimal and current ECM cutoffs.
 - A final factoring method that leaves a composite factor is warned about, as
   it may point to a problem with the tool or how it is run.
 - Every run of a factoring method is recorded in the state database: the
@@ -217,9 +216,12 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - Every logged number shows its digit count.
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.
-- The analyzer notes that its time estimates and ECM cutoffs run until a
-  number first splits, leaving out any composite cofactor, so they understate a
-  complete factorization and can't be compared with YAFU's times.
+- The analyzer reports how `factortool` chooses the steps for a composite of the
+  size asked about, from the same costs and chances: each step's cost and where
+  it comes from, its chance of finding a factor and whether it is run, each
+  final method's cost and status, and the expected cost of completing the
+  composite, a complete factorization, with YAFU's own in `yafu` mode to
+  compare. It leaves the state as it is, and exits 1 without runs near the size.
 
 ### Fixed
 

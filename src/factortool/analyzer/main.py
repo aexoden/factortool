@@ -1,38 +1,46 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2024-2026 Jason Lynch <jason@aexoden.com>
 # ruff:file-ignore[print] (print() used for output)
-"""Utility for analyzing factorization statistics."""
+"""Utility reporting how factortool chooses the steps for a composite of a given size."""
 
 from __future__ import annotations
 
 import sys
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast, get_args
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+
+    from factortool.model import Estimate, Report
 
 import click
 
 from loguru import logger
 
 from factortool.arguments import CONTEXT_SETTINGS, config_options, parse_command
-from factortool.config import Config, load_config
-from factortool.constants import (
-    ECM_MIN_LEVEL,
-    FINAL_METHOD_NAMES,
-    JOB_THREADS,
-    NFS_CADO_MIN_DIGITS,
-    NFS_YAFU_MIN_DIGITS,
-)
+from factortool.config import BackendName, Config, load_config
+from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES, NFS_CADO_MIN_DIGITS, NFS_YAFU_MIN_DIGITS
+from factortool.costs import Step, latest_versions
+from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
-from factortool.stats import ECMCutoffs, FactoringStats, InvalidStatsError
-from factortool.util import LogLevel, setup_logger
+from factortool.model import STAGES, FactoringModel
+from factortool.pretesting import DEPTHS
+from factortool.runs import cpu_model
+from factortool.util import LogLevel, format_count, setup_logger
 
 # Like grep finding no match, there being no data to analyze is reported apart from an error.
 NO_DATA_EXIT_STATUS = 1
+
+# The time from which a cost is shown to three significant digits, as three decimals would overflow its column.
+WIDE_SECONDS = 1e6
+
+# The smallest weight of a depth of pretesting shown.
+MIN_SHOWN_WEIGHT = 0.005
+
+STAGE_NAMES: dict[str, str] = {"tf": "TF", "rho": "Rho", "pm1": "P-1"}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -42,20 +50,19 @@ class Arguments:
     config_path: Path
     log_level: LogLevel | None
     digits: int
-    threads: int
+    backend: BackendName | None
 
 
 COMMAND = click.Command(
     "analyzer",
-    help="Utility for analyzing statistics gathered by factortool.",
+    help="Utility reporting how factortool chooses the steps for a composite of a given size.",
     context_settings=CONTEXT_SETTINGS,
     params=[
-        click.Option(["--digits"], type=click.IntRange(min=1), required=True, help="Digits to analyze"),
+        click.Option(["--digits"], type=click.IntRange(min=2), required=True, help="Digits to analyze"),
         click.Option(
-            ["--threads"],
-            type=click.IntRange(min=1),
-            default=JOB_THREADS,
-            help="Analyze statistics gathered with this many threads, which factortool decides from by default",
+            ["--backend"],
+            type=click.Choice(get_args(BackendName)),
+            help="Backend whose composites to analyze, whose pretesting is fitted apart (overrides backend in config)",
         ),
         *config_options(None),
     ],
@@ -74,10 +81,11 @@ def parse_arguments(args: Sequence[str] | None = None) -> Arguments:
 def _ineligible_reason(method: str, config: Config) -> str:
     """Describe why an ineligible final factoring method won't be used.
 
+    SIQS is always eligible.
+
     Returns:
         str: A short description of the reason.
     """
-    # SIQS is always eligible.
     enabled, setting, min_digits = {
         "nfs_cado": (config.use_nfs_cado, "use_nfs_cado", NFS_CADO_MIN_DIGITS),
         "nfs_yafu": (config.use_nfs_yafu, "use_nfs_yafu", NFS_YAFU_MIN_DIGITS),
@@ -89,173 +97,162 @@ def _ineligible_reason(method: str, config: Config) -> str:
     return f"below minimum of {min_digits} digits"
 
 
-def _format_time(seconds: float | None) -> str:
-    """Format a time for a table column, or as unavailable if there is none.
+def _format_cost(estimate: Estimate | None) -> tuple[str, str]:
+    """Format a cost and where it comes from, for a table.
 
     Returns:
-        str: The formatted time.
+        tuple[str, str]: The cost, and its source: tuned, production, or none.
     """
-    return f"{seconds:7.3f}s" if seconds is not None else f"{'N/A':>8}"
+    if estimate is None:
+        return f"{'N/A':>11}", "none"
+
+    return f"{_format_seconds(estimate.cost):>10}s", "production" if estimate.untuned else "tuned"
 
 
-def _print_ecm_table(
-    stats: FactoringStats, digits: int, threads: int, final_methods: Sequence[str], cutoffs: ECMCutoffs
-) -> None:
-    """Print the estimated average times from stopping ECM after each level with data.
+def _format_seconds(seconds: float) -> str:
+    """Format a time in seconds with three decimals, or fewer significant digits once it would be too wide.
 
-    The estimates run until a number first splits, so they leave out the work on any composite cofactor.
+    Returns:
+        str: The time, without its unit.
     """
-    levels = stats.get_ecm_levels(digits, threads)
-
-    # A level of zero is doing no ECM at all. The cutoffs are shown even without data, as they may be beyond it.
-    shown_levels = {0, *levels, cutoffs.target}
-
-    if cutoffs.optimal is not None:
-        shown_levels.add(cutoffs.optimal)
-
-    print("Stopping ECM after doing the given level averages:")
-    print(f"  {'Lvl':>4}  {'Runs':>8}  {'ECM time':>8}  {'P(fact)':>8}  {'From ECM':>8}  {'Overall':>8}")
-
-    previous_level = 0
-
-    for ecm_level in sorted(shown_levels):
-        # There can be gaps, as cofactors start ECM at whichever level found them.
-        if ecm_level > max(previous_level + 1, ECM_MIN_LEVEL):
-            print(f"  {'...':>4}")
-
-        previous_level = ecm_level
-
-        ecm = stats.get_ecm_stats(digits, ecm_level, threads)
-        _, ecm_average_time = stats.get_ecm_average_time(digits, ecm_level, threads, final_methods)
-        _, average_time = stats.get_average_time(digits, ecm_level, threads, final_methods)
-
-        markers: list[str] = []
-
-        if ecm_level == cutoffs.optimal:
-            markers.append("optimal")
-
-        if ecm_level == cutoffs.target:
-            markers.append("current")
-
-        marker_str = f"  <- {', '.join(markers)}" if markers else ""
-
-        if ecm_level == 0:
-            ecm_str = f"{'none':>4}  {'-':>8}  {'-':>8}  {'-':>8}"
-        elif ecm is None:
-            ecm_str = f"{ecm_level:4}  {0:8}  {'-':>8}  {'-':>8}"
-        else:
-            ecm_str = f"{ecm_level:4}  {ecm.run_count:8}  {_format_time(ecm.average_time)}  {ecm.p_factor * 100:7.3f}%"
-
-        print(f"  {ecm_str}  {_format_time(ecm_average_time)}  {_format_time(average_time)}{marker_str}")
-
-    print()
-    print("The From ECM and Overall times, and the cutoffs, run until the number first splits. They leave out any")
-    print("composite cofactor still to factor, unlike YAFU's times, which are complete factorizations.")
-
-    if levels and levels[0] > ECM_MIN_LEVEL:
-        print()
-        print(f"There is no ECM data below level {levels[0]}. The From ECM times assume the levels before it are done.")
-        print("The Overall times can't be estimated without data for those levels.")
+    return f"{seconds:0.3f}" if seconds < WIDE_SECONDS else f"{seconds:0.3g}"
 
 
-def _print_probability_stats(stats: FactoringStats, digits: int) -> None:
-    """Print the statistics for trial factoring, rho and P-1, which always run single-threaded."""
-    for method, method_name in (("tf", "trial factoring"), ("rho", "rho"), ("pm1", "P-1")):
-        if (method_stats := stats.get_probability_stats(digits, method, 1)) is None:
-            print(f"No {method_name} data present for {digits} digits.")
-        else:
-            print(
-                f"Average time for {method_stats.run_count} {method_name} runs with a"
-                f" {method_stats.p_factor * 100:0.3f}% success rate is {method_stats.average_time:0.3f}s"
-            )
+def _stage_name(stage: int) -> str:
+    """Name a stage for a table.
+
+    Returns:
+        str: The name.
+    """
+    info = STAGES[stage]
+
+    if info.level is None:
+        return STAGE_NAMES[info.method]
+
+    curves, b1 = ECM_CURVES[info.level]
+
+    return f"ECM t{info.level} ({curves} x B1={b1})"
 
 
-def _print_final_methods(
-    stats: FactoringStats, digits: int, threads: int, config: Config, final_methods: Sequence[str]
-) -> None:
-    """Print each final factoring method's statistics and whether it is used."""
-    selected_method = stats.get_final_method(digits, threads, final_methods)
+def _print_stages(report: Report) -> None:
+    """Print each stage's cost and chance, and whether it is run."""
+    print("Steps, for a fresh composite whose earlier steps found nothing:")
+    print(f"  {'Step':<28}  {'Cost':>11}  {'Source':<10}  {'P(factor)':>9}  Decision")
+
+    for stage in report.stages:
+        cost, source = _format_cost(stage.estimate)
+        decision = "run" if stage.run else "skip"
+        print(f"  {_stage_name(stage.stage):<28}  {cost}  {source:<10}  {stage.chance * 100:8.3f}%  {decision}")
+
+
+def _print_final_methods(model: FactoringModel, report: Report, digits: int, config: Config) -> None:
+    """Print each final factoring method's cost and whether it is used."""
+    eligible = model.eligible_final_methods(digits)
 
     print("Final factoring methods:")
-    print(f"  {'Method':<8}  {'Runs':>8}  {'Avg time':>9}  Status")
+    print(f"  {'Method':<8}  {'Cost':>11}  {'Source':<10}  Status")
 
     for method, method_name in FINAL_METHOD_NAMES.items():
-        final_count, final_time = stats.get_final_stats(method, digits, threads)
-        final_time_str = f"{final_time:8.3f}s" if final_time is not None else f"{'N/A':>9}"
+        estimate = model.step_estimate(Step(method), digits) if method in eligible else None
+        cost, source = _format_cost(estimate)
 
-        if method == selected_method:
-            status = "selected" if final_time is not None else "selected (to collect data)"
-        elif method in final_methods:
-            status = "eligible"
-        else:
+        if method not in eligible:
             status = f"not used ({_ineligible_reason(method, config)})"
+        elif method == report.sample:
+            status = "sampled once a run (no cost near this size)"
+        elif method == report.final.final_method:
+            status = "selected"
+        else:
+            status = "eligible"
 
-        print(f"  {method_name:<8}  {final_count:8}  {final_time_str}  {status}")
+        print(f"  {method_name:<8}  {cost}  {source:<10}  {status}")
+
+    if (yafu := model.step_estimate(Step("yafu"), digits)) is not None:
+        print()
+        print(f"YAFU's factor() in yafu mode, from production runs: {_format_seconds(yafu.cost)}s")
 
 
-def _print_ecm_cutoffs(cutoffs: ECMCutoffs) -> None:
-    """Print the optimal ECM cutoff and the one currently in use."""
-    optimal_ecm_level, current_ecm_level = cutoffs
-
-    if optimal_ecm_level is None:
-        print("Optimal ECM cutoff: N/A (insufficient data)")
+def _print_model(model: FactoringModel, report: Report, backend: str, *, theoretical: bool) -> None:
+    """Print the expected cost, and what the chances were fitted from."""
+    if report.cost is None:
+        print("No final method has a cost near this size, so the built-in policy decides the steps.")
     else:
-        print(f"Optimal ECM cutoff: {optimal_ecm_level or 'none'}")
+        print(f"Expected cost of completing a fresh composite: {report.cost:0.3f}s of a CPU")
 
-    if optimal_ecm_level is None:
-        extra_text = " (initial estimate; insufficient data)"
-    elif current_ecm_level > optimal_ecm_level:
-        extra_text = " (extended to gather data)"
-    else:
-        extra_text = ""
+        if untuned := sum(1 for stage in report.stages if stage.run and stage.estimate is None):
+            print(
+                f"It leaves out {format_count(untuned, 'step')} the built-in policy runs with no cost near this size, "
+                "shown with no cost above."
+            )
 
-    print(f"Current ECM cutoff: {current_ecm_level or 'none'}{extra_text}")
+    print()
+
+    if theoretical:
+        print("Chances are from theory alone, as theoretical_chances is set.")
+        return
+
+    weights = ", ".join(
+        f"{depth} {weight * 100:0.1f}%"
+        for depth, weight in zip(DEPTHS, cast("list[float]", model.weights.tolist()), strict=True)
+        if weight >= MIN_SHOWN_WEIGHT
+    )
+    print(f"Pretesting elsewhere, fitted to {backend}'s composites: {weights}")
+    print(f"Efficiency of ECM's curves over theory, fitted to tuning runs: {model.efficiency.pooled:0.3f}")
+
+
+def _load_model(config: Config, backend: str) -> FactoringModel | None:
+    """Build the model from the state database for a backend's composites, reading the database without changing it.
+
+    Returns:
+        FactoringModel | None: The model, or None if there is no state database.
+    """
+    if not config.database_path.exists():
+        return None
+
+    try:
+        database = StateDatabase(config.database_path, read_only=True)
+    except UnusableDatabaseError as e:
+        logger.error("{}", e)
+        sys.exit(ExitStatus.INVALID_INPUT)
+
+    try:
+        return FactoringModel.load(config, database, latest_versions(database, cpu_model()), backend)
+    except OSError as e:
+        logger.error("Unable to read the runs in {}: {}", config.state_path, e)
+        sys.exit(ExitStatus.INVALID_INPUT)
+    except ValueError as e:
+        # Numpy's LinAlgError among them, from fitting runs that don't fit.
+        logger.error("Unable to fit the costs of the runs in {}: {}", config.state_path, e)
+        sys.exit(ExitStatus.INVALID_INPUT)
+    finally:
+        database.close()
 
 
 def main() -> None:
-    """Analyze factorization statistics."""
+    """Report how factortool chooses the steps for a composite of a given size."""
     args = parse_arguments()
 
     setup_logger(args.log_level)
 
+    # The backend is only analyzed, not contacted, so it is given apart from the configuration, which would otherwise
+    # require its settings.
     config = load_config(args.config_path, log_level=args.log_level)
+    backend = args.backend or config.backend
 
     setup_logger(config.log_level)
 
-    try:
-        stats = FactoringStats(config.stats_path, read_only=True)
-    except InvalidStatsError as e:
-        logger.error("{}", e)
-        sys.exit(ExitStatus.INVALID_INPUT)
+    model = _load_model(config, backend)
 
-    _print_probability_stats(stats, args.digits)
-
-    print()
-
-    final_methods = config.final_methods.for_digits(args.digits)
-    yafu_count, yafu_time = stats.get_yafu_stats(args.digits, args.threads)
-
-    if yafu_count == 0 and all(
-        stats.get_final_stats(method, args.digits, args.threads)[0] == 0 for method in FINAL_METHOD_NAMES
-    ):
-        logger.error("No YAFU, SIQS or NFS data present for this digit count.")
+    if model is None or not model.has_costs(args.digits):
+        logger.error("No tuning or production runs near {} digits.", args.digits)
         sys.exit(NO_DATA_EXIT_STATUS)
 
-    print(f"ECM Crossover Analysis for {args.digits} digits:")
+    report = model.report(args.digits)
+
+    print(f"Factoring a {args.digits}-digit composite from {backend}:")
     print()
-
-    _print_final_methods(stats, args.digits, args.threads, config, final_methods)
-
+    _print_stages(report)
     print()
-
-    if yafu_time is not None:
-        print(f"Average time for YAFU (direct) is {yafu_time:0.3f}s")
-        print()
-
-    cutoffs = stats.get_ecm_cutoffs(args.digits, args.threads, final_methods)
-
-    _print_ecm_table(stats, args.digits, args.threads, final_methods, cutoffs)
-
+    _print_final_methods(model, report, args.digits, config)
     print()
-
-    _print_ecm_cutoffs(cutoffs)
+    _print_model(model, report, backend, theoretical=config.theoretical_chances)

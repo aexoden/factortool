@@ -199,30 +199,45 @@ class StateDatabase:
     A single connection is used, guarded by a lock, so that each transaction sees the effects of the ones before it.
     """
 
-    def __init__(self, path: Path) -> None:
-        """Open the database, creating it or bringing its schema up to date as needed.
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        """Open the database, creating it or bringing its schema up to date as needed, unless it is opened to read only.
+
+        Opened to read only, as by a utility reporting on it while factortool may be using it, it must exist and have
+        the schema this version knows, and nothing is changed.
 
         Raises:
-            UnusableDatabaseError: If the file isn't a usable database, or was written by a newer version.
+            UnusableDatabaseError: If the file isn't a usable database, or was written by a newer version, or, opened to
+                read only, by an older one.
         """
         self.path: Path = path
         self._lock: threading.RLock = threading.RLock()
+        self._read_only: bool = read_only
 
         # How many transactions the thread holding the lock has open, the outermost one included.
         self._depth: int = 0
 
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self._connection: sqlite3.Connection = sqlite3.connect(
-                path, timeout=BUSY_TIMEOUT, check_same_thread=False, autocommit=True
-            )
+            if read_only:
+                self._connection: sqlite3.Connection = sqlite3.connect(
+                    f"{path.absolute().as_uri()}?mode=ro",
+                    timeout=BUSY_TIMEOUT,
+                    check_same_thread=False,
+                    autocommit=True,
+                    uri=True,
+                )
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT, check_same_thread=False, autocommit=True)
         except (OSError, sqlite3.Error) as e:
             msg = f"Unable to open the state database {path}: {e}"
             raise UnusableDatabaseError(msg) from e
 
         try:
-            self._configure()
-            self._upgrade()
+            if read_only:
+                self._check_version()
+            else:
+                self._configure()
+                self._upgrade()
         except sqlite3.Error as e:
             self._connection.close()
             msg = f"Unable to use the state database {path}: {e}. Move it aside to start with fresh state"
@@ -230,6 +245,27 @@ class StateDatabase:
         except UnusableDatabaseError:
             self._connection.close()
             raise
+
+    def _check_version(self) -> None:
+        """Check that a database opened to read only has the schema this version knows.
+
+        Raises:
+            UnusableDatabaseError: If it has another schema.
+        """
+        (version,) = cast("tuple[int]", self._connection.execute("PRAGMA user_version").fetchone())
+
+        if version != SCHEMA_VERSION:
+            newer = version > SCHEMA_VERSION
+            msg = (
+                f"The state database {self.path} was written by {'a newer' if newer else 'an older'} version of "
+                f"factortool (schema {version}, but this version uses {SCHEMA_VERSION}). "
+                + (
+                    "Upgrade factortool to use it"
+                    if newer
+                    else "Run this version of factortool once to bring it up to date"
+                )
+            )
+            raise UnusableDatabaseError(msg)
 
     def _configure(self) -> None:
         """Set up the connection: foreign keys, the journal mode and how often commits wait for the disk."""
@@ -314,7 +350,7 @@ class StateDatabase:
                 return
 
             try:
-                _ = self._connection.execute("BEGIN IMMEDIATE")
+                _ = self._connection.execute("BEGIN" if self._read_only else "BEGIN IMMEDIATE")
             except sqlite3.Error as e:
                 raise DatabaseError(str(e)) from e
 

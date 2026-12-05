@@ -32,6 +32,7 @@ from factortool.costs import (
     ecm_run_curves,
     fit_costs,
     latest_cado_nfs_version,
+    latest_versions,
     load_production_runs,
     load_tuning_runs,
     usable_runs,
@@ -504,3 +505,14 @@ def test_production_ecm_counts_only_whole_levels_of_the_current_schedule(databas
 
     assert curves == 1
     assert [run.cost for run in load_production_runs(database, versions)] == [1.0]
+
+
+def test_the_latest_versions_are_those_of_the_last_session_on_the_cpu(database: StateDatabase) -> None:
+    """Test that the YAFU taken is the latest a session on this CPU recorded, and none if there is none."""
+    _ = add_session(database, "CPU", "1", None)
+    _ = add_session(database, "CPU", "2", "abc")
+    _ = add_session(database, "CPU", None, None)
+    _ = add_session(database, "Other", "3", None)
+
+    assert latest_versions(database, "CPU") == Versions(cpu_model="CPU", yafu="2", cado_nfs="abc")
+    assert latest_versions(database, "None") == Versions(cpu_model="None", yafu=None, cado_nfs="abc")
