@@ -851,7 +851,11 @@ def test_ecm_runs_each_composite_up_to_its_own_cutoff(monkeypatch: pytest.Monkey
 
 
 def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that composites split from another keep the work done on it, so it is not repeated on them."""
+    """Test that composites split from another keep the work done on it, so it is not repeated on them.
+
+    A composite factor found by ECM alongside the cofactor keeps only the work from before that run, as the run found
+    its factors rather than missing them, so it runs that level again.
+    """
     a, b, c = 1001, 1003, 1007
     number = make_number(a * b * c)
     splits = {a * b * c: [a, b * c], b * c: [b, c]}
@@ -882,9 +886,10 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
         ("pm1", b * c),
         ("ecm2", a),
         ("ecm2", b * c),
+        ("ecm2", b),
         ("ecm3", a),
-        ("ecm3", b),
         ("ecm3", c),
+        ("ecm3", b),
     ]
     assert {n: number._progress_of(n) for n in number.composite_factors} == {
         a: CompositeProgress(n=a, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)),
@@ -903,7 +908,7 @@ def test_yafu_mode_ignores_but_keeps_the_saved_progress(monkeypatch: pytest.Monk
     number.factor_yafu_direct()
 
     factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args)
-    assert number.progress == progress
+    assert number.progress == (progress[0].model_copy(update={"inherited": True}),)
 
 
 def test_progress_without_a_new_factor_is_checkpointed(monkeypatch: pytest.MonkeyPatch) -> None:

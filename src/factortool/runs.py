@@ -199,6 +199,9 @@ class RunLog:
         self._lock: threading.Lock = threading.Lock()
         self._failed: bool = False
 
+        # The composites that inherited the work on one that factortool's own work split.
+        self._inherited: set[int] = set()
+
     @property
     def session_id(self) -> int:
         """The id of the session the runs belong to."""
@@ -214,6 +217,23 @@ class RunLog:
             if self._failed:
                 msg = "some runs, and the factors they found, could not be recorded"
                 raise DatabaseError(msg)
+
+    def note_inherited(self, n: int) -> None:
+        """Note that a composite is a factor of one that factortool's own work split, so its runs aren't fresh."""
+        with self._lock:
+            self._inherited.add(n)
+
+    def _fresh(self, n: int) -> bool | None:
+        """Whether a run's composite came to factortool as it is, or None for a tuning run.
+
+        Returns:
+            bool | None: Whether it is fresh.
+        """
+        if self._tuning:
+            return None
+
+        with self._lock:
+            return n not in self._inherited
 
     def record_cado_nfs_version(self, version: str) -> None:
         """Record the revision of CADO-NFS the session runs, which it reports only once it has run.
@@ -234,14 +254,15 @@ class RunLog:
         """Record a run, along with the factors it found if it split its composite."""
         work = entry.ecm_work
         layout = entry.layout
+        fresh = self._fresh(entry.n)
 
         try:
             with self._database.transaction() as db:
                 run_id = db.execute(
                     "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, "
                     "concurrent_jobs, tuning, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, "
-                    "ecm_stage2_engine, parameters, parameter_set) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "ecm_stage2_engine, parameters, parameter_set, fresh) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         self._session_id,
                         entry.method,
@@ -262,6 +283,7 @@ class RunLog:
                         None if work is None else work.stage2_engine,
                         None if entry.parameters is None else json.dumps(entry.parameters, sort_keys=True),
                         entry.parameter_set,
+                        None if fresh is None else int(fresh),
                     ),
                 ).lastrowid
                 _ = db.executemany(

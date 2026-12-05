@@ -24,7 +24,7 @@ from factortool.database import DatabaseError
 from factortool.interrupt import Interrupted
 from factortool.jobs import CpuPool
 from factortool.number import Number
-from factortool.progress import EcmWork
+from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import RunEntry, RunLog, SessionInfo, format_cpu_set, logged_run, start_session
 from factortool.stats import FactoringStats
 from factortool.tools import CompletedTool, ToolDeadlineExceeded, ToolFailure, ToolResult, YafuError
@@ -548,3 +548,92 @@ def test_each_run_function_records_its_run_without_statistics(
         ("nfs_cado", 2.5, "split", None, "c90"),
     ]
     assert version == ("abc123",)
+
+
+def stored_freshness(database: StateDatabase) -> list[tuple[str, int | None]]:
+    """Read the composite of every recorded run, with whether it was fresh.
+
+    Returns:
+        list[tuple[str, int | None]]: The composites and their freshness.
+    """
+    with database.transaction() as db:
+        return cast("list[tuple[str, int | None]]", db.execute("SELECT n, fresh FROM runs ORDER BY id").fetchall())
+
+
+def test_a_run_records_whether_its_composite_inherited_work(database: StateDatabase, run_log: RunLog) -> None:
+    """Test that a composite is fresh until noted as a factor of one that factortool's own work split."""
+
+    def record(n: int) -> None:
+        entry = RunEntry(method="rho", n=n, threads=1)
+        entry.finish([n], 0.5, 0.5)
+        run_log.record(entry)
+
+    record(1001)
+    run_log.note_inherited(1001)
+    record(1001)
+    record(1003)
+
+    assert stored_freshness(database) == [("1001", 1), ("1001", 0), ("1003", 1)]
+
+
+def test_a_tuning_run_records_no_freshness(database: StateDatabase) -> None:
+    """Test that a tuning run's composite, which comes from no backend, is recorded with no freshness."""
+    tuning = RunLog(
+        database, start_session(database, SessionInfo(backend="tune", factoring_mode="standard")), tuning=True
+    )
+    entry = RunEntry(method="rho", n=1001, threads=1)
+    entry.finish([1001], 0.5, 0.5)
+    tuning.record(entry)
+
+    assert stored_freshness(database) == [("1001", None)]
+
+
+def test_a_number_notes_the_composites_that_inherited_work(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
+) -> None:
+    """Test that the factors a split leaves, and every composite a resumed number was split into, aren't fresh."""
+    a, b, c = 1001, 1003, 1007
+    splits = {a * b: [a, b]}
+
+    def run_yafu_method(n: int, *_args: object) -> number_module.MethodRun:
+        return number_module.MethodRun(splits.get(n, [n]), 0.5, 1)
+
+    def never_prime(_n: int) -> bool:
+        return False
+
+    monkeypatch.setattr("factortool.number.run_yafu_method", run_yafu_method, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
+    progress = [CompositeProgress(n=c)]
+    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    number = Number(a * b * c, make_config(work_path=tmp_path), stats, None, [a * b, c], progress, runs=run_log)
+    entry = RunEntry(method="pm1", n=a * b, threads=1)
+    entry.finish([a, b], 0.5, 0.5)
+    run_log.record(entry)
+    number.factor_rho()
+
+    for n in (a, b, c):
+        entry = RunEntry(method="pm1", n=n, threads=1)
+        entry.finish([n], 0.5, 0.5)
+        run_log.record(entry)
+
+    assert stored_freshness(database)[0] == (str(a * b), 0)
+    assert stored_freshness(database)[-3:] == [(str(a), 0), (str(b), 0), (str(c), 0)]
+
+
+def test_a_resumed_numbers_own_composite_is_fresh(tmp_path: Path, database: StateDatabase, run_log: RunLog) -> None:
+    """Test that a number resumed whole, with its own progress, is still fresh."""
+    progress = [CompositeProgress(n=1001, completed=frozenset({"tf"}))]
+    _ = Number(
+        1001,
+        make_config(work_path=tmp_path),
+        FactoringStats(tmp_path / "stats.json", read_only=True),
+        None,
+        (),
+        progress,
+        runs=run_log,
+    )
+    entry = RunEntry(method="rho", n=1001, threads=1)
+    entry.finish([1001], 0.5, 0.5)
+    run_log.record(entry)
+
+    assert stored_freshness(database) == [("1001", 1)]

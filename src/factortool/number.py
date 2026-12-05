@@ -598,6 +598,11 @@ class Number:
         self.composite_factors = [x for x in known_factors if not is_prime(x)]
         self._progress = {x.n: x for x in progress if x.n in self.composite_factors}
 
+        if runs is not None:
+            for x in self.composite_factors:
+                if x != n:
+                    runs.note_inherited(x)
+
         self.methods = []
 
     def __lt__(self, other: object) -> bool:
@@ -776,19 +781,26 @@ class Number:
         logger.warning("{}. Leaving {} unfactored", failure, format_number(self.n))
         self.tool_failed = True
 
-    def _replace_composite(self, n: int, method: str, factors: list[int], progress: CompositeProgress) -> list[int]:
+    def _replace_composite(
+        self, n: int, method: str, factors: list[int], progress: CompositeProgress, *, cofactor_only: bool = False
+    ) -> list[int]:
         """Replace a composite factor with the factors a method found for it.
 
-        Each composite factor found, or the composite itself if it did not split, takes the given progress. Any change
-        to an unfinished number is checkpointed at once.
+        Each composite factor found inherits the given progress, or the composite itself takes it if it did not split.
+        If the run's work goes to the cofactor only, the largest factor, a composite factor the run found with it
+        inherits the work from before the run instead, as the run found its prime factors rather than missing them.
+        Any change to an unfinished number is checkpointed at once.
 
         Returns:
             list[int]: The factors that are themselves composite.
         """
-        if len(factors) > 1:
+        split = len(factors) > 1
+        before = self._progress_of(n)
+
+        if split:
             self.methods.append(method)
 
-        changed = len(factors) > 1 or self._progress_of(n) != progress
+        changed = split or before != progress
         self.composite_factors.remove(n)
 
         if n not in self.composite_factors:
@@ -800,8 +812,16 @@ class Number:
             if is_prime(factor):
                 self.prime_factors.append(factor)
             else:
+                if not split:
+                    inherited = progress
+                else:
+                    source = before if cofactor_only and factor != max(factors) else progress
+                    inherited = source.for_factor(factor)
+
+                    if self._runs is not None:
+                        self._runs.note_inherited(factor)
+
                 # A factor may equal another remaining composite, whose own progress is kept as well.
-                inherited = progress.for_factor(factor)
                 existing = self._progress.get(factor)
                 self._progress[factor] = inherited if existing is None else existing.merged(inherited)
                 self.composite_factors.append(factor)
@@ -881,12 +901,15 @@ class Number:
         method: str,
         needed: Callable[[CompositeProgress], bool],
         run: Callable[[int, CompositeProgress], tuple[list[int], CompositeProgress]],
+        *,
+        cofactor_only: bool = False,
     ) -> None:
         """Run a method on each remaining composite that still needs it, judged from its progress.
 
         The run function factors a composite given its progress, returning the factors found and the composite's
-        progress once the method has run on it. A number counts as started only once a method has been run on it,
-        rather than skipped for work a previous run saved.
+        progress once the method has run on it, which goes to the cofactor only if cofactor_only is set (as for
+        _replace_composite). A number counts as started only once a method has been run on it, rather than skipped for
+        work a previous run saved.
         """
         for n in list(self.composite_factors):
             if n not in self.composite_factors or not needed(progress := self._progress_of(n)):
@@ -902,7 +925,7 @@ class Number:
             except ToolFailure as e:
                 self._set_aside(e)
             else:
-                _ = self._replace_composite(n, method, factors, after)
+                _ = self._replace_composite(n, method, factors, after, cofactor_only=cofactor_only)
 
             if not self.active:
                 break
@@ -974,7 +997,7 @@ class Number:
             return factors, after
 
         while self.active and any(needed(self._progress_of(n)) for n in self.composite_factors):
-            self._factor_generic("ECM", needed, run)
+            self._factor_generic("ECM", needed, run, cofactor_only=True)
 
     def factor_final(self) -> None:
         """Factor each remaining composite using its own fastest final method, falling back to the others."""

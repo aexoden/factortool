@@ -165,6 +165,11 @@ SCHEMA: tuple[str, ...] = (
         streak INTEGER NOT NULL CHECK (streak > 0)
     ) STRICT;
     """,
+    """
+    -- Whether a run's composite came to factortool as it is, rather than as a factor of a composite that factortool's
+    -- own work split, which leaves what was done on it elsewhere unknown. NULL for tuning runs and earlier runs.
+    ALTER TABLE runs ADD COLUMN fresh INTEGER CHECK (fresh IN (0, 1));
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)

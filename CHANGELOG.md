@@ -56,10 +56,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - A final factoring method that leaves a composite factor is warned about, as
   it may point to a problem with the tool or how it is run.
 - Every run of a factoring method is recorded in the state database: the
-  composite, the method, its threads, the CPUs its job held and the most jobs
-  running at once while it ran, when it started, how long it took and the CPU
-  time it used (including that of helper processes a tool waited for, but not
-  CADO-NFS's workers), how it ended (a split, no factor, a tool failure or
+  composite and whether it came from the backend as it is or as a factor of one
+  factortool split, the method, its threads, the CPUs its job held and the most
+  jobs running at once while it ran, when it started, how long it took and the
+  CPU time it used (including that of helper processes a tool waited for, but
+  not CADO-NFS's workers), how it ended (a split, no factor, a tool failure or
   abandoned) and the factors it found. ECM records B1, B2, the curves run and
   the engine of each stage (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM
   chooses it where it runs stage 2 to its default, which YAFU doesn't report.
