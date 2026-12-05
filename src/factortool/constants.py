@@ -40,6 +40,9 @@ PM1_B2 = 10_000_000
 # whatever the number.
 PM1_EFFECTIVE_B2 = 14_897_226
 
+# The curves YAFU's AVX-ECM runs at once on each thread, rounding up a count that isn't a multiple.
+AVX_ECM_CURVES_PER_THREAD = 8
+
 # Maximum number of consecutive failures allowed for a tool before it is considered broken.
 MAX_CONSECUTIVE_TOOL_FAILURES = 3
 

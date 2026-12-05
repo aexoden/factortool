@@ -44,7 +44,13 @@ from factortool.arguments import CONTEXT_SETTINGS, CommaSeparated, config_option
 from factortool.benchmark.composites import MIN_DIGITS, balanced_semiprime
 from factortool.cli.main import validate_tools
 from factortool.config import Config, load_config
-from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES, NFS_CADO_MIN_DIGITS, NFS_YAFU_MIN_DIGITS
+from factortool.constants import (
+    AVX_ECM_CURVES_PER_THREAD,
+    ECM_CURVES,
+    FINAL_METHOD_NAMES,
+    NFS_CADO_MIN_DIGITS,
+    NFS_YAFU_MIN_DIGITS,
+)
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import DirectoryInUseError, lock_directories
@@ -83,9 +89,6 @@ METHOD_MIN_DIGITS: dict[Method, int] = {
 # How many digits the factors of a composite ECM is timed on must have beyond its level, so that it is unlikely to find
 # one and stop before running every curve.
 ECM_FACTOR_MARGIN = 10
-
-# The curves YAFU's AVX-ECM runs at once on each thread, rounding up a count that isn't a multiple.
-AVX_ECM_CURVES_PER_THREAD = 8
 
 
 def ecm_min_digits(level: int) -> int:

@@ -16,7 +16,7 @@ import numpy.typing as npt
 
 from scipy import stats as scipy_stats
 
-from factortool.constants import ECM_CURVES
+from factortool.constants import AVX_ECM_CURVES_PER_THREAD, ECM_CURVES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -85,6 +85,17 @@ ECM_STARTUP_B1 = 50
 ECM_BATCH_CURVES = 8
 
 _ECM_LEVEL_CURVES: dict[int, int] = {b1: curves for curves, b1 in ECM_CURVES.values()}
+
+# A single-threaded run spending less than this share of its time on a CPU was contended, by other work on its CPU or
+# on the CPU's sibling, if it took at least this many seconds. A shorter run spends much of its time starting up,
+# reading files rather than computing, so it can't be told. Production runs found contended are left out of the costs,
+# and tune warns of its own.
+CONTENDED_SHARE = 0.8
+CONTENDED_MIN_TIME = 1.0
+
+# The methods whose CPU time can't show a run was contended: CADO-NFS's workers aren't counted, and trial factoring
+# takes milliseconds.
+_UNCHECKED_CPU_TIME = frozenset({"nfs_cado", "tf"})
 
 
 def ecm_run_curves(curves: int, at_once: int) -> int:
@@ -171,23 +182,59 @@ def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRu
     Raises:
         DatabaseError: If the database cannot be read.
     """
+    return _load_runs(database, versions, tuning=True)
+
+
+def load_production_runs(database: StateDatabase, versions: Versions) -> list[CostRun]:
+    """Read the production runs that finished uncontended, made on the given CPU with the given tools, as costs to fit.
+
+    Their costs stand in where tuning has no runs near a size. A run is costed as a tuning run is, and one of ECM is of
+    its B1, left out unless it ran a whole level of the current schedule (_whole_level), so that production's
+    Step("ecm", b1) is the cost of a whole level, unlike tuning's, a batch of its curves, and is never combined with
+    ECM_STARTUP (EcmParts). A single-threaded run that spent less than CONTENDED_SHARE of its wall time on its CPU, over
+    at least CONTENDED_MIN_TIME, was contended, and is left out. A run that held more CPUs than it had threads, given
+    the spare CPUs at the end of a batch, idles in its single-threaded phases, so it can't be checked that way, nor can
+    trial factoring, which takes milliseconds, or CADO-NFS, whose workers' CPU time isn't counted.
+
+    Returns:
+        list[CostRun]: The costs.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
+    return _load_runs(database, versions, tuning=False)
+
+
+def _load_runs(database: StateDatabase, versions: Versions, *, tuning: bool) -> list[CostRun]:
+    """Read the tuning or production runs that finished, made on the given CPU with the given tools, as costs to fit.
+
+    Returns:
+        list[CostRun]: The costs.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
     with database.transaction() as db:
         rows = cast(
-            "list[tuple[str, str, int, float, str, int | None, int | None, str | None, str | None, str | None]]",
+            "list[_RunRow]",
             db.execute(
                 "SELECT runs.method, runs.n, runs.digits, runs.wall_time * COALESCE(runs.cpus, runs.threads), "
-                "runs.outcome, runs.ecm_b1, runs.ecm_curves, runs.parameter_set, sessions.yafu_version, "
-                "sessions.cado_nfs_version FROM runs JOIN sessions ON sessions.id = runs.session_id "
-                "WHERE runs.tuning = 1 AND runs.outcome IN ('split', 'no_factor') AND runs.wall_time > 0 "
+                "runs.wall_time, runs.cpu_time, COALESCE(runs.cpus, runs.threads), runs.outcome, runs.ecm_b1, "
+                "runs.ecm_curves, runs.parameter_set, sessions.yafu_version, sessions.cado_nfs_version "
+                "FROM runs JOIN sessions ON sessions.id = runs.session_id "
+                "WHERE runs.tuning = ? AND runs.outcome IN ('split', 'no_factor') AND runs.wall_time > 0 "
                 "AND sessions.cpu_model IS ? ORDER BY runs.id",
-                (versions.cpu_model,),
+                (int(tuning), versions.cpu_model),
             ).fetchall(),
         )
 
     costs: list[CostRun] = []
 
-    for method, n, digits, cost, outcome, b1, curves, parameter_set, yafu, cado_nfs in rows:
+    for method, n, digits, cost, wall_time, cpu_time, cpus, outcome, b1, curves, parameter_set, yafu, cado_nfs in rows:
         if method not in COST_FEATURES:
+            continue
+
+        if not tuning and _contended(method, wall_time, cpu_time, cpus):
             continue
 
         stopped = method in STOPS_ON_FACTOR and outcome == "split"
@@ -203,12 +250,49 @@ def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRu
             if b1 is None or not (curves or stopped):
                 continue
 
-            step = ECM_STARTUP if b1 == ECM_STARTUP_B1 else Step("ecm", b1)
+            if not tuning and not stopped and not _whole_level(b1, curves or 0, cpus):
+                continue
+
+            step = ECM_STARTUP if tuning and b1 == ECM_STARTUP_B1 else Step("ecm", b1)
             costs.append(CostRun(step, digits, math.log(int(n)), parameter_set, cost, curves or 0, stopped))
         else:
             costs.append(CostRun(Step(method), digits, math.log(int(n)), parameter_set, cost, stopped=stopped))
 
     return costs
+
+
+# A run as _load_runs reads it: its method, composite, digits, cost, wall time, CPU time, CPUs, outcome, ECM's B1 and
+# curves, parameter set, and the versions of YAFU and CADO-NFS its session ran.
+type _RunRow = tuple[
+    str, str, int, float, float, float | None, int, str, int | None, int | None, str | None, str | None, str | None
+]
+
+
+def _whole_level(b1: int, curves: int, cpus: int) -> bool:
+    """Whether a production run of ECM ran a whole level of the current schedule, as AVX-ECM rounds it up at most.
+
+    A run with fewer curves stopped short, and one with more ran an earlier schedule's level, so neither costs what the
+    level does now.
+
+    Returns:
+        bool: True if it did.
+    """
+    if (level := _ECM_LEVEL_CURVES.get(b1)) is None:
+        return False
+
+    return level <= curves <= ecm_run_curves(level, AVX_ECM_CURVES_PER_THREAD * cpus)
+
+
+def _contended(method: str, wall_time: float, cpu_time: float | None, cpus: int) -> bool:
+    """Whether a production run was contended, spending too little of its wall time on its CPU.
+
+    Returns:
+        bool: True if it was, and False if it wasn't or that can't be told.
+    """
+    if cpus != 1 or cpu_time is None or method in _UNCHECKED_CPU_TIME or wall_time < CONTENDED_MIN_TIME:
+        return False
+
+    return cpu_time < CONTENDED_SHARE * wall_time
 
 
 def _exp(x: float) -> float:
@@ -490,13 +574,18 @@ def usable_runs(runs: Iterable[CostRun]) -> list[CostRun]:
     return [run for run in runs if _is_current_batch(run, at_once)]
 
 
-def fit_costs(runs: Iterable[CostRun]) -> dict[Step, CostFit]:
-    """Fit the cost of every step with enough usable runs (usable_runs).
+def fit_costs(runs: Iterable[CostRun], *, tuning: bool = True) -> dict[Step, CostFit]:
+    """Fit the cost of every step with enough usable runs.
+
+    Args:
+        runs: The runs.
+        tuning: Whether they are tuning runs, which are filtered by usable_runs. Of production runs, only those that
+            stopped early are left out, and ECM's are fitted by B1 as whole levels.
 
     Returns:
         dict[Step, CostFit]: The fits, by step.
     """
-    runs = usable_runs(runs)
+    runs = usable_runs(runs) if tuning else [run for run in runs if not run.stopped]
     fits: dict[Step, CostFit] = {}
 
     for step in dict.fromkeys(run.step for run in runs):

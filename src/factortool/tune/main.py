@@ -38,6 +38,8 @@ from factortool.cli.main import validate_tools
 from factortool.config import load_config
 from factortool.constants import ECM_CURVES
 from factortool.costs import (
+    CONTENDED_MIN_TIME,
+    CONTENDED_SHARE,
     ECM_STARTUP_B1,
     Step,
     Versions,
@@ -70,11 +72,6 @@ from factortool.util import format_count, remove_stale_work_dirs, setup_logger
 
 # The smallest size tuned, below which every step takes next to no time.
 MIN_TUNE_DIGITS = 20
-
-# A single-threaded run spending less than this share of its time on a CPU is warned about as contended, if it took at
-# least this many seconds. A shorter run spends much of its time starting up, reading files rather than computing.
-CONTENDED_SHARE = 0.8
-CONTENDED_MIN_TIME = 1.0
 
 # The ECM level each B1 belongs to, to name ECM's steps by.
 ECM_LEVELS: dict[int, int] = {b1: level for level, (_, b1) in ECM_CURVES.items()}

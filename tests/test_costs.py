@@ -17,6 +17,7 @@ import pytest
 
 from factortool.constants import ECM_CURVES
 from factortool.costs import (
+    CONTENDED_MIN_TIME,
     COST_FEATURES,
     ECM_BATCH_CURVES,
     ECM_STARTUP,
@@ -31,6 +32,7 @@ from factortool.costs import (
     ecm_run_curves,
     fit_costs,
     latest_cado_nfs_version,
+    load_production_runs,
     load_tuning_runs,
     usable_runs,
 )
@@ -223,13 +225,14 @@ def add_run(
     outcome: str = "no_factor",
     b1: int | None = None,
     curves: int | None = None,
+    cpu_time: float | None = None,
 ) -> None:
-    """Record a single-threaded run of a 60-digit composite, whose CPU time is unknown."""
+    """Record a single-threaded run of a 60-digit composite, whose CPU time is unknown unless given."""
     with database.transaction() as db:
         _ = db.execute(
-            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, outcome, "
-            "ecm_b1, ecm_curves) VALUES (?, ?, ?, 60, 0, ?, 1, ?, ?, ?, ?, ?)",
-            (session_id, method, str(10**59 + 1), wall_time, cpus, int(tuning), outcome, b1, curves),
+            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, tuning, "
+            "outcome, ecm_b1, ecm_curves) VALUES (?, ?, ?, 60, 0, ?, ?, 1, ?, ?, ?, ?, ?)",
+            (session_id, method, str(10**59 + 1), wall_time, cpu_time, cpus, int(tuning), outcome, b1, curves),
         )
 
 
@@ -431,3 +434,73 @@ def test_a_level_costs_no_less_than_a_batch_where_the_start_up_is_estimated_dear
     assert EcmParts(batch, CostEstimate(math.log(1.5), 0.1, 20), 3).total() == batch
     assert EcmParts(batch, CostEstimate(math.log(0.5), 0.1, 20), 1).total() == batch
     assert math.isinf(EcmParts(CostEstimate(math.inf, 0.1, 5), batch, 3).total().cost)
+
+
+def test_production_runs_are_costed_unless_contended(database: StateDatabase) -> None:
+    """Test that production runs are costed apart from tuning runs, leaving out those that were contended.
+
+    A single-threaded run that spent too little of its wall time on its CPU was contended. One given spare CPUs, or of
+    CADO-NFS, can't be checked. A run of ECM is costed as the whole level it ran, so one that ran fewer curves is left
+    out.
+    """
+    versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs="abc")
+    session = add_session(database, "CPU", "3.1.9", "abc")
+    curves, b1 = ECM_CURVES[20]
+
+    add_run(database, session, "siqs", 9.0)
+    add_run(database, session, "siqs", 2.0, tuning=False, cpu_time=1.9)
+    add_run(database, session, "siqs", 3.0, tuning=False, cpu_time=1.0)
+    add_run(database, session, "siqs", 1.0, tuning=False)
+    add_run(database, session, "siqs", 1.5, tuning=False, cpus=2, cpu_time=0.5)
+    add_run(database, session, "nfs_cado", 5.0, tuning=False, cpu_time=0.5)
+    add_run(database, session, "ecm", 4.0, tuning=False, b1=b1, curves=curves, cpu_time=4.0)
+    add_run(database, session, "ecm", 1.0, tuning=False, b1=b1, curves=curves - 1, cpu_time=1.0)
+    add_run(database, session, "ecm", 0.5, tuning=False, outcome="split", b1=b1, curves=1, cpu_time=0.5)
+
+    costs = [(run.step, run.cost, run.stopped) for run in load_production_runs(database, versions)]
+
+    assert costs == [
+        (SIQS, 2.0, False),
+        (SIQS, 1.0, False),
+        (SIQS, 3.0, False),
+        (CADO, 5.0, False),
+        (Step("ecm", b1), 4.0, False),
+        (Step("ecm", b1), 0.5, True),
+    ]
+
+
+def test_production_fits_take_whole_levels_of_ecm() -> None:
+    """Test that production runs of ECM are fitted by B1 whatever their curves, leaving out only those that stopped."""
+    step = Step("ecm", ECM_CURVES[10][1])
+    runs = [CostRun(step, d, log_n(d), None, 0.1 * d, units=ECM_CURVES[10][0]) for d in (40, 50, 60, 70)]
+    stopped = dataclasses.replace(runs[0], cost=0.01, stopped=True)
+
+    assert step not in fit_costs([*runs, stopped])
+    assert fit_costs([*runs, stopped], tuning=False)[step].dof == fit_costs(runs, tuning=False)[step].dof
+
+
+def test_runs_too_short_to_tell_are_kept_as_uncontended(database: StateDatabase) -> None:
+    """Test that a run shorter than CONTENDED_MIN_TIME, or of trial factoring, can't be found contended."""
+    versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs=None)
+    session = add_session(database, "CPU", "3.1.9", None)
+    add_run(database, session, "rho", CONTENDED_MIN_TIME / 2, tuning=False, cpu_time=0.0)
+    add_run(database, session, "tf", 2.0, tuning=False, cpu_time=0.0)
+    add_run(database, session, "rho", 2 * CONTENDED_MIN_TIME, tuning=False, cpu_time=0.0)
+
+    assert [(run.step, run.cost) for run in load_production_runs(database, versions)] == [
+        (Step("rho"), CONTENDED_MIN_TIME / 2),
+        (Step("tf"), 2.0),
+    ]
+
+
+def test_production_ecm_counts_only_whole_levels_of_the_current_schedule(database: StateDatabase) -> None:
+    """Test that a production run of ECM counts if it ran its level, rounded up as AVX-ECM does, but not more."""
+    versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs=None)
+    session = add_session(database, "CPU", "3.1.9", None)
+    curves, b1 = ECM_CURVES[10]
+    add_run(database, session, "ecm", 1.0, tuning=False, b1=b1, curves=8)
+    add_run(database, session, "ecm", 2.0, tuning=False, b1=b1, curves=9)
+    add_run(database, session, "ecm", 3.0, tuning=False, b1=12345, curves=8)
+
+    assert curves == 1
+    assert [run.cost for run in load_production_runs(database, versions)] == [1.0]
