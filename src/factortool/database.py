@@ -169,6 +169,9 @@ SCHEMA: tuple[str, ...] = (
     -- Whether a run's composite came to factortool as it is, rather than as a factor of a composite that factortool's
     -- own work split, which leaves what was done on it elsewhere unknown. NULL for tuning runs and earlier runs.
     ALTER TABLE runs ADD COLUMN fresh INTEGER CHECK (fresh IN (0, 1));
+
+    -- The runs of a composite, as the fit of a backend's pretesting reads them.
+    CREATE INDEX runs_n ON runs (n);
     """,
 )
 

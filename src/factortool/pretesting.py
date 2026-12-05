@@ -1,0 +1,486 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""What is known of a composite's prime factors, given the pretesting it may have had elsewhere and the work run on it.
+
+A composite's prime factors are taken as a Poisson process over the sizes, with the expected number in each size bin
+given by Mertens' theorem (chances.size_bins), up to half the composite's size, as its smallest prime factor is no
+larger, and conditioned on there being at least one, as the composite is known to be composite. Work run on it thins
+the process by the chance of missing a factor of each size, and work that misses changes what is expected of the rest.
+
+A backend's composites may have had any amount of pretesting elsewhere, which isn't reported, so a composite's depth is
+one of the DEPTHS, each of which thins the process by its own work, with weights fitted to each backend's outcomes by
+expectation maximization, weighting recent composites more.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+
+from dataclasses import dataclass
+from functools import cache
+from typing import TYPE_CHECKING, cast
+
+import numpy as np
+
+from factortool.chances import (
+    MAX_FACTOR_DIGITS,
+    FloatArray,
+    ecm_chance,
+    ecm_curve_chance,
+    pretest_chance,
+    size_bins,
+)
+from factortool.constants import FINAL_METHOD_NAMES
+from factortool.ecm import gmp_ecm_default_b2
+from factortool.efficiency import ecm_batch
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from factortool.database import StateDatabase
+    from factortool.efficiency import EcmEfficiency
+    from factortool.progress import PretestMethod
+
+# The B1 GMP-ECM's table gives each t-level, by which the depth of a t-level is the expected number of its curves needed
+# to find a factor of that many digits. B1 between them is interpolated in the log.
+_T_LEVEL_B1: dict[int, int] = {
+    10: 300,
+    15: 2_000,
+    20: 11_000,
+    25: 50_000,
+    30: 250_000,
+    35: 1_000_000,
+    40: 3_000_000,
+    45: 11_000_000,
+    50: 43_000_000,
+    55: 110_000_000,
+    60: 260_000_000,
+    65: 850_000_000,
+}
+
+# The t-level a composite pretested as fully as is worth doing before NFS has had, as a share of its digits. YAFU's
+# default pretest ratio.
+FULL_PRETEST_RATIO = 0.31
+
+# The depths of pretesting a composite may have had elsewhere: none, trial factoring alone, ECM to each t-level, or as
+# much as is worth doing before NFS.
+DEPTHS: tuple[str, ...] = ("none", "tf", *(f"t{t}" for t in range(15, 65, 5)), "full")
+
+# The weight given to having had no pretesting before a backend's outcomes are fitted, as pseudo-composites.
+PRIOR_COMPOSITES = 2.0
+
+# The number of a backend's composites after which an outcome counts for half as much, so the fit follows changes in
+# what is fetched.
+HALF_LIFE_COMPOSITES = 1000
+
+# Outcomes weighing less than this are left out of a fit, which leaves the latest MAX_OUTCOMES.
+_MIN_WEIGHT = 1e-3
+MAX_OUTCOMES = math.floor(HALF_LIFE_COMPOSITES * math.log2(1 / _MIN_WEIGHT)) + 1
+
+_EM_ITERATIONS = 200
+_EM_TOLERANCE = 1e-9
+
+
+def theoretical_weights() -> FloatArray:
+    """Give the weights of the depths where nothing is fitted: no pretesting elsewhere.
+
+    Returns:
+        FloatArray: The weights, by depth.
+    """
+    weights = np.zeros(len(DEPTHS), dtype=np.float64)
+    weights[0] = 1.0
+
+    return weights
+
+
+def _t_level_b1(t: float) -> float:
+    """Give the B1 of a t-level, interpolated in the log between those of GMP-ECM's table.
+
+    Returns:
+        float: The B1.
+    """
+    levels = sorted(_T_LEVEL_B1)
+
+    return math.exp(float(np.interp(t, levels, [math.log(_T_LEVEL_B1[x]) for x in levels])))
+
+
+def t_level_miss(t: float) -> FloatArray:
+    """Give the chance that ECM to a t-level misses a prime factor of each size bin.
+
+    A t-level is the curves at its B1 expected to find a factor of t digits, so it misses a factor of each size with a
+    chance of exp(-c(s) / c(t)), where c is the chance a curve finds one.
+
+    Returns:
+        FloatArray: The chances, by size bin.
+    """
+    b1 = round(_t_level_b1(t))
+    chance = ecm_curve_chance(b1, gmp_ecm_default_b2(b1))
+    # The bin of factors of t digits is at index t - 1.
+    at_t = float(np.interp(t - 1, np.arange(MAX_FACTOR_DIGITS, dtype=np.float64), chance))
+
+    return np.exp(-chance / at_t)
+
+
+@cache
+def depth_miss(depth: str, digits: int) -> FloatArray:
+    """Give the chance that the pretesting of a depth misses a prime factor of each size bin of a composite.
+
+    Every depth but none includes trial factoring.
+
+    Returns:
+        FloatArray: The chances, by size bin.
+    """
+    if depth == "none":
+        miss = np.ones(MAX_FACTOR_DIGITS, dtype=np.float64)
+    else:
+        miss = 1 - pretest_chance("tf")
+
+        if depth != "tf":
+            t = FULL_PRETEST_RATIO * digits if depth == "full" else float(depth.removeprefix("t"))
+            miss *= t_level_miss(t)
+
+    miss.flags.writeable = False
+
+    return miss
+
+
+def factor_bins(digits: int) -> int:
+    """Give the number of size bins a composite's smallest prime factor may lie in: up to half its digits.
+
+    Returns:
+        int: The bins.
+    """
+    return min(max(1, -(-digits // 2)), MAX_FACTOR_DIGITS)
+
+
+def _expected_factors(digits: int) -> FloatArray:
+    """Give the expected number of prime factors of a composite in each size bin up to half its digits, by depth.
+
+    Returns:
+        FloatArray: The expected numbers, by depth and size bin.
+    """
+    bins = factor_bins(digits)
+    means = size_bins()[1][:bins]
+
+    return np.stack([means * depth_miss(depth, digits)[:bins] for depth in DEPTHS])
+
+
+def _composite_chance(undetected: FloatArray) -> FloatArray:
+    """Give the chance, for each depth, that there is at least one factor among those expected.
+
+    Returns:
+        FloatArray: The chances, by depth.
+    """
+    return -np.expm1(-undetected.sum(axis=-1))
+
+
+@dataclass(frozen=True)
+class FactorPosterior:
+    """What is known of a composite's prime factors: the weight of each depth, and the factors expected of each.
+
+    The expected factors are those not yet found, by depth and size bin, before conditioning on there being any.
+    """
+
+    digits: int
+    weights: FloatArray
+    expected: FloatArray
+
+    @classmethod
+    def fresh(cls, digits: int, weights: FloatArray) -> FactorPosterior:
+        """Describe a composite that came to factortool with no work run on it.
+
+        A depth under which it couldn't be composite, its pretesting having found every factor, is given no weight.
+
+        Args:
+            digits: The composite's size.
+            weights: The weights of the depths.
+
+        Returns:
+            FactorPosterior: The posterior.
+        """
+        expected = _expected_factors(digits)
+
+        return cls(digits, _normalized(weights * (_composite_chance(expected) > 0)), expected)
+
+    def after_miss(self, miss: FloatArray) -> FactorPosterior:
+        """Update the posterior for work that found no factor.
+
+        Returns:
+            FactorPosterior: The posterior, with the depths reweighted by how likely each made the work miss.
+        """
+        after = self.expected * miss[: self.expected.shape[1]]
+
+        return dataclasses.replace(
+            self, weights=_normalized(self.weights * self._miss_likelihood(after)), expected=after
+        )
+
+    def _miss_likelihood(self, after: FloatArray) -> FloatArray:
+        """Give the chance, for each depth, that work leaving the given factors undetected found none.
+
+        It is P(none detected, some left) / P(some): (e^-D - e^-V) / (1 - e^-V), where V are the factors expected
+        before and D those detected.
+
+        Returns:
+            FloatArray: The chances, by depth.
+        """
+        before = _composite_chance(self.expected)
+        detected = (self.expected - after).sum(axis=1)
+
+        with np.errstate(invalid="ignore", divide="ignore"):
+            likelihood = np.exp(-detected) * _composite_chance(after) / before
+
+        return np.where(before > 0, likelihood, 0.0)
+
+    def split_chance(self, detect: FloatArray) -> float:
+        """Give the chance that work with the given chance of detecting a factor of each size finds one.
+
+        Returns:
+            float: The chance.
+        """
+        return float(self.weights @ (1 - self._miss_likelihood(self.expected * (1 - detect[: self.expected.shape[1]]))))
+
+    def found(self, detect: FloatArray) -> FloatArray:
+        """Give the chance that the smallest factor work finds is of each size bin.
+
+        It is of a bin if the work finds one there and none in the bins below, which over the bins sums to the chance
+        it finds any (split_chance).
+
+        Returns:
+            FloatArray: The chance of each depth and size bin of the smallest factor found.
+        """
+        found = self.expected * detect[: self.expected.shape[1]]
+        before = _composite_chance(self.expected)
+        below = np.cumsum(found, axis=1) - found
+
+        with np.errstate(invalid="ignore", divide="ignore"):
+            joint = -np.expm1(-found) * np.exp(-below) / before[:, np.newaxis]
+
+        return np.where(before[:, np.newaxis] > 0, joint, 0.0) * self.weights[:, np.newaxis]
+
+
+def _normalized(weights: FloatArray) -> FloatArray:
+    """Scale weights to sum to one, or give no pretesting all the weight if none have any.
+
+    Returns:
+        FloatArray: The weights.
+    """
+    total = float(weights.sum())
+
+    return theoretical_weights() if not total > 0 else weights / total
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What factortool's work on one fresh composite showed, for fitting its backend's depths.
+
+    The work is the chance each run missed a factor of each size, in order, up to and including the run that ended it,
+    if any. A run of a pretest or ECM that split it found a factor of found_digits. A final method that split it showed
+    its smallest prime factor, of smallest_digits. If neither is given, the work found nothing.
+    """
+
+    digits: int
+    misses: tuple[FloatArray, ...]
+    found_digits: int | None = None
+    smallest_digits: int | None = None
+
+
+def outcome_likelihood(outcome: Outcome) -> FloatArray:
+    """Give the chance, by depth, of what the work on a composite showed.
+
+    Returns:
+        FloatArray: The likelihoods, by depth.
+    """
+    expected = _expected_factors(outcome.digits)
+    bins = factor_bins(outcome.digits)
+    before = _composite_chance(expected)
+    misses = [miss[:bins] for miss in outcome.misses]
+
+    if outcome.found_digits is not None:
+        # The last run found a factor of a size, after the runs before it missed every factor, and found none smaller.
+        earlier = expected * math.prod(misses[:-1], start=np.ones(bins, dtype=np.float64))
+        found_bin = min(outcome.found_digits, bins) - 1
+        detected = (expected - earlier).sum(axis=1) + (earlier * (1 - misses[-1]))[:, :found_bin].sum(axis=1)
+        found = -np.expm1(-earlier[:, found_bin] * (1 - misses[-1][found_bin : found_bin + 1]))
+        likelihood = np.exp(-detected) * found
+    elif outcome.smallest_digits is not None:
+        # The work missed every factor, and there were none below the smallest bin and at least one in it.
+        smallest = min(outcome.smallest_digits, bins) - 1
+        undetected = expected * math.prod(misses, start=np.ones(bins, dtype=np.float64))
+        detected = (expected - undetected)[:, smallest:].sum(axis=1)
+        likelihood = np.exp(-expected[:, :smallest].sum(axis=1) - detected) * -np.expm1(-undetected[:, smallest])
+    else:
+        undetected = expected * math.prod(misses, start=np.ones(bins, dtype=np.float64))
+        detected = (expected - undetected).sum(axis=1)
+        likelihood = np.exp(-detected) * _composite_chance(undetected)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(before > 0, likelihood / before, 0.0)
+
+
+def recency_weights(count: int) -> FloatArray:
+    """Give the weight of each of a backend's outcomes, oldest first, halving every HALF_LIFE_COMPOSITES.
+
+    Returns:
+        FloatArray: The weights.
+    """
+    ages = np.arange(count - 1, -1, -1, dtype=np.float64)
+
+    return 0.5 ** (ages / HALF_LIFE_COMPOSITES)
+
+
+def fit_depth_weights(outcomes: Sequence[Outcome]) -> FloatArray:
+    """Fit the weights of the depths to a backend's outcomes, oldest first, by expectation maximization.
+
+    Recent outcomes weigh more (recency_weights), and PRIOR_COMPOSITES pseudo-composites with no pretesting keep the
+    fit near theory until there are outcomes to move it.
+
+    Returns:
+        FloatArray: The weights, by depth.
+    """
+    if not outcomes:
+        return theoretical_weights()
+
+    # The outcomes old enough to weigh less than _MIN_WEIGHT are left out.
+    start = max(0, len(outcomes) - MAX_OUTCOMES)
+    weight = recency_weights(len(outcomes))[start:]
+    likelihoods = np.stack([outcome_likelihood(outcome) for outcome in outcomes[start:]])
+    prior = PRIOR_COMPOSITES * theoretical_weights()
+    weights = np.full(len(DEPTHS), 1 / len(DEPTHS), dtype=np.float64)
+
+    for _ in range(_EM_ITERATIONS):
+        joint = likelihoods * weights
+        totals = joint.sum(axis=1, keepdims=True)
+
+        with np.errstate(invalid="ignore", divide="ignore"):
+            responsibilities = np.where(totals > 0, joint / totals, 0.0)
+
+        # An outcome no depth explains, which only a model this simple allows, counts for none.
+        counted = float(weight @ (totals[:, 0] > 0))
+        updated = (weight @ responsibilities + prior) / (counted + PRIOR_COMPOSITES)
+        converged = np.allclose(updated, weights, rtol=0, atol=_EM_TOLERANCE)
+        weights = updated
+
+        if converged:
+            break
+
+    return _normalized(weights)
+
+
+# A production run as load_outcomes reads it: its composite, method, outcome, ECM's B1, B2, curves and engines, its
+# threads, whether its composite was fresh, and the smallest factor it found, if it split it.
+type _OutcomeRow = tuple[
+    str, str, str, int | None, int | None, int | None, str | None, str | None, int, int | None, str | None
+]
+
+
+class _History:
+    """The work run so far on one fresh composite, as load_outcomes reads it."""
+
+    def __init__(self, n: str) -> None:
+        """Start the history of a composite."""
+        self.digits: int = len(n)
+        self.misses: list[FloatArray] = []
+
+    def add_run(self, row: _OutcomeRow, efficiency: EcmEfficiency) -> bool:
+        """Add the chance a run of a pretest or ECM missed a factor of each size to the work.
+
+        YAFU stops after the batch of curves that finds a factor, so the curves of a run of ECM that split the composite
+        before that batch missed, and the run that found it is that batch alone.
+
+        Returns:
+            bool: Whether the run was a pretest or ECM, and so added.
+        """
+        _, method, outcome, b1, b2, curves, stage1, stage2, threads, *_ = row
+
+        if method == "ecm" and b1 is not None and curves:
+            ecm_efficiency = efficiency.of((stage1, stage2))
+            batch = ecm_batch(stage1, threads, curves) if outcome == "split" else curves
+
+            if batch < curves:
+                self.misses.append(1 - ecm_chance(b1, b2, curves - batch, ecm_efficiency))
+
+            self.misses.append(1 - ecm_chance(b1, b2, batch, ecm_efficiency))
+        elif method in {"tf", "rho", "pm1"}:
+            self.misses.append(1 - pretest_chance(cast("PretestMethod", method)))
+        else:
+            return False
+
+        return True
+
+    def outcome(self, found_digits: int | None = None, smallest_digits: int | None = None) -> Outcome:
+        """Describe what the work showed.
+
+        Returns:
+            Outcome: The outcome.
+        """
+        return Outcome(self.digits, tuple(self.misses), found_digits, smallest_digits)
+
+
+def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficiency) -> list[Outcome]:
+    """Read what factortool's work showed of each fresh composite a backend gave it, oldest first.
+
+    Only standard mode's runs that finished count. A composite's work runs until it splits, and work since then, on a
+    composite fetched again, starts anew. Only the latest MAX_OUTCOMES composites are read, as older ones weigh too
+    little to be fitted.
+
+    Args:
+        database: The state database.
+        backend: The backend.
+        efficiency: The efficiency of ECM's engines, for the chance its runs missed a factor.
+
+    Returns:
+        list[Outcome]: The outcomes.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
+    with database.transaction() as db:
+        rows = cast(
+            "list[_OutcomeRow]",
+            db.execute(
+                "WITH production AS (SELECT runs.* FROM runs JOIN sessions ON sessions.id = runs.session_id "
+                "WHERE runs.tuning = 0 AND sessions.backend = ? AND sessions.factoring_mode = 'standard'), "
+                "recent AS (SELECT n FROM production WHERE fresh = 1 "
+                "GROUP BY n ORDER BY MIN(id) DESC LIMIT ?) "
+                "SELECT n, method, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine, "
+                "threads, fresh, (SELECT factor FROM run_factors WHERE run_id = production.id "
+                "ORDER BY length(factor), factor LIMIT 1) FROM production "
+                "WHERE outcome IN ('split', 'no_factor') AND n IN (SELECT n FROM recent) ORDER BY id",
+                (backend, MAX_OUTCOMES),
+            ).fetchall(),
+        )
+
+    open_histories: dict[str, _History] = {}
+    outcomes: dict[int, Outcome | None] = {}
+    order: dict[str, int] = {}
+
+    for row in rows:
+        n, method, outcome, fresh, smallest = row[0], row[1], row[2], row[9], row[10]
+
+        if fresh != 1:
+            continue
+
+        if (history := open_histories.get(n)) is None:
+            history = open_histories[n] = _History(n)
+            order[n] = len(outcomes)
+            outcomes[order[n]] = None
+
+        if method in FINAL_METHOD_NAMES:
+            if outcome == "split" and smallest is not None:
+                outcomes[order[n]] = history.outcome(smallest_digits=len(smallest))
+                del open_histories[n]
+
+            continue
+
+        if not history.add_run(row, efficiency):
+            continue
+
+        if outcome == "split" and smallest is not None:
+            outcomes[order[n]] = history.outcome(found_digits=len(smallest))
+            del open_histories[n]
+
+    for n, history in open_histories.items():
+        outcomes[order[n]] = history.outcome()
+
+    return [outcome for outcome in outcomes.values() if outcome is not None]
