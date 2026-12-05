@@ -424,7 +424,8 @@ uv run analyzer --digits 90
 For a composite fresh from the backend whose steps each find nothing, it shows
 each step's cost, where the cost comes from (tuning, production runs, or none),
 its chance of finding a factor at that point, and whether it is run or skipped,
-up to the first step skipped after the last one run. It then shows each final
+up to the first step skipped after the last one run. A step run with no cost
+near the size is shown as run by the built-in policy. It then shows each final
 method's cost, the range one run's cost lies in 95% of the time, and whether it
 is selected, sampled by one composite a run, eligible or not used, the expected
 cost of completing the composite, and the pretesting elsewhere and the

@@ -296,10 +296,28 @@ def test_the_expected_cost_says_what_it_leaves_out(
 
     lines = analyze(monkeypatch, capsys, tmp_path)
 
-    assert any(line.startswith("Rho") and line.endswith("run") and "N/A" in line for line in lines)
-    assert (
-        "It leaves out 1 step the built-in policy runs with no cost near this size, shown with no cost above." in lines
-    )
+    assert any(line.startswith("Rho") and line.endswith("run (built-in policy)") and "N/A" in line for line in lines)
+    assert "It leaves out 1 step the built-in policy runs with no cost near this size." in lines
+
+
+def test_a_first_step_with_no_cost_is_named_as_why_the_built_in_policy_decides(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that where the first step has no cost but a final method has, the step is named as the reason."""
+    record_tuning(tmp_path)
+    database = StateDatabase(tmp_path / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            _ = db.execute("DELETE FROM runs WHERE method = 'tf'")
+    finally:
+        database.close()
+
+    lines = analyze(monkeypatch, capsys, tmp_path)
+
+    assert any(line.startswith("TF") and line.endswith("run (built-in policy)") for line in lines)
+    assert "TF has no cost near this size, so the built-in policy decides the steps." in lines
+    assert not any(line.startswith("No final method") for line in lines)
 
 
 def test_a_cost_too_wide_for_its_column_is_shortened() -> None:

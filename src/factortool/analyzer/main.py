@@ -155,7 +155,7 @@ def _print_stages(report: Report) -> None:
 
     for stage in report.stages:
         cost, source = _format_cost(stage.estimate)
-        decision = "run" if stage.run else "skip"
+        decision = "skip" if not stage.run else "run" if stage.estimate is not None else "run (built-in policy)"
         print(f"  {_stage_name(stage.stage):<28}  {cost}  {source:<10}  {stage.chance * 100:8.3f}%  {decision}")
 
 
@@ -188,17 +188,23 @@ def _print_final_methods(model: FactoringModel, report: Report, digits: int, con
         )
 
 
-def _print_model(model: FactoringModel, report: Report, backend: str, *, theoretical: bool) -> None:
+def _print_model(model: FactoringModel, report: Report, digits: int, backend: str, *, theoretical: bool) -> None:
     """Print the expected cost, and what the chances were fitted from."""
     if report.cost is None:
-        print("No final method has a cost near this size, so the built-in policy decides the steps.")
+        uncosted = next((x.stage for x in report.stages if x.run and x.estimate is None), None)
+
+        if uncosted is None or model.step_estimate(Step(model.final_order(digits)[0]), digits) is None:
+            reason = "No final method has a cost near this size"
+        else:
+            reason = f"{_stage_name(uncosted)} has no cost near this size"
+
+        print(f"{reason}, so the built-in policy decides the steps.")
     else:
         print(f"Expected cost of completing a fresh composite: {report.cost:0.3f}s of a CPU")
 
         if untuned := sum(1 for stage in report.stages if stage.run and stage.estimate is None):
             print(
-                f"It leaves out {format_count(untuned, 'step')} the built-in policy runs with no cost near this size, "
-                "shown with no cost above."
+                f"It leaves out {format_count(untuned, 'step')} the built-in policy runs with no cost near this size."
             )
 
     print()
@@ -271,4 +277,4 @@ def main() -> None:
     print()
     _print_final_methods(model, report, args.digits, config)
     print()
-    _print_model(model, report, backend, theoretical=config.theoretical_chances)
+    _print_model(model, report, args.digits, backend, theoretical=config.theoretical_chances)
