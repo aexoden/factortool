@@ -149,7 +149,6 @@ def test_read_config_rejects_a_cado_nfs_path_without_use_nfs_cado(tmp_path: Path
     [
         ("max_threads", 0),
         ("max_threads", -1),
-        ("max_siqs_digits", 0),
         ("factordb_request_interval", -0.5),
         ("factordb_request_interval", float("inf")),
         ("mersenne_ca_request_interval", -0.5),
@@ -406,13 +405,13 @@ def test_user_agent_rejects_invalid_overrides(user_agent: str) -> None:
         pytest.param(57, CADO_NFS, ("siqs", "nfs_cado"), id="nfs-cado-minimum"),
         pytest.param(84, BOTH_NFS, ("siqs", "nfs_cado"), id="below-yafu-minimum"),
         pytest.param(85, BOTH_NFS, ("siqs", "nfs_cado", "nfs_yafu"), id="yafu-minimum"),
-        pytest.param(101, BOTH_NFS, ("nfs_cado", "nfs_yafu"), id="above-max-siqs-digits"),
-        pytest.param(101, {"use_nfs_cado": False, "use_nfs_yafu": True}, ("nfs_yafu",), id="cado-disabled"),
-        pytest.param(101, {"use_nfs_cado": False, "use_nfs_yafu": False}, ("siqs",), id="siqs-as-last-resort"),
+        pytest.param(150, BOTH_NFS, ("siqs", "nfs_cado", "nfs_yafu"), id="large"),
+        pytest.param(101, {"use_nfs_cado": False, "use_nfs_yafu": True}, ("siqs", "nfs_yafu"), id="cado-disabled"),
+        pytest.param(101, {"use_nfs_cado": False, "use_nfs_yafu": False}, ("siqs",), id="siqs-only"),
     ],
 )
 def test_final_methods_for_digits(digits: int, overrides: dict[str, object], expected: tuple[str, ...]) -> None:
-    """Allow only the enabled final methods suited to the size, falling back to SIQS when none are."""
+    """Allow SIQS at any size, and each enabled NFS method from the smallest composite it takes."""
     assert make_config(**overrides).final_methods.for_digits(digits) == expected
 
 
@@ -521,3 +520,17 @@ def test_read_config_rejects_a_file_that_is_not_an_object(tmp_path: Path) -> Non
 
     assert message.startswith("Error while processing configuration file: ")
     assert "Input should be an object" in message
+
+
+def test_read_config_rejects_the_removed_siqs_limit(tmp_path: Path) -> None:
+    """Test that the limit on SIQS's sizes is an error explaining that the final method is chosen from costs."""
+    (message,) = read_invalid_config(write_config(tmp_path, {**REQUIRED_SETTINGS, "max_siqs_digits": 100}))
+
+    assert "no longer supported: max_siqs_digits" in message
+    assert "costs" in message
+
+
+def test_theoretical_chances_are_off_by_default() -> None:
+    """Test that the chances of finding a factor are fitted to outcomes unless asked otherwise."""
+    assert not make_config().theoretical_chances
+    assert make_config(theoretical_chances=True).theoretical_chances

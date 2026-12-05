@@ -22,9 +22,7 @@ from loguru import logger
 from factortool.assignments import assignment_expired
 from factortool.constants import (
     ECM_CURVES,
-    ECM_MIN_LEVEL,
     FINAL_METHOD_NAMES,
-    JOB_THREADS,
     MIN_FACTORABLE,
     NFS_CADO_MIN_DIGITS,
     NFS_YAFU_MIN_DIGITS,
@@ -35,16 +33,24 @@ from factortool.constants import (
 )
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.jobs import job_cpus, single_threaded
+from factortool.model import STAGES, Decision
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import logged_run
-from factortool.tools import ToolFailure, parse_yafu_ecm_curves, parse_yafu_ecm_stages, run_cado_nfs, run_yafu
+from factortool.tools import (
+    ToolFailure,
+    parse_yafu_ecm_curves,
+    parse_yafu_ecm_found,
+    parse_yafu_ecm_stages,
+    run_cado_nfs,
+    run_yafu,
+)
 from factortool.util import SMALL_PRIME_LIMIT, format_count, format_number, is_prime, log_factor_result, small_primes
 
 if TYPE_CHECKING:
-    from factortool.config import Config, FinalMethods, YafuPaths
+    from factortool.config import Config, YafuPaths
+    from factortool.model import FactoringModel, SplitRun
     from factortool.progress import PretestMethod
     from factortool.runs import RunLog
-    from factortool.stats import ECMCutoffs, FactoringStats
     from factortool.submissions import Submission
 
 PRETEST_METHOD_NAMES: dict[PretestMethod, str] = {
@@ -117,18 +123,6 @@ class ResultSink(Protocol):
         ...
 
 
-class FinalMethodNeeded(Exception):
-    """Exception indicating that a final factoring method (SIQS or NFS) is needed for statistics.
-
-    The method's sample has been claimed, and is to be released once it has run.
-    """
-
-    def __init__(self, method: str) -> None:
-        """Initialize the exception with the statistics key of the needed method."""
-        super().__init__(method)
-        self.method: str = method
-
-
 def ecm_command(n: int, *, curves: int, b1: int, threads: int) -> tuple[str, list[str]]:
     """Build the YAFU expression and options for running curves of ECM with the given B1 on a number.
 
@@ -167,35 +161,33 @@ class EcmRun(NamedTuple):
     # The curves run, as they ran.
     work: EcmWork
 
+    # The factors the curves found, apart from the cofactor they leave, or None if YAFU didn't report them.
+    found: tuple[int, ...] | None = None
+
 
 @cache
-def factor_ecm(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The arguments are its cache key)
-    n: int, level: int, final_methods: FinalMethods, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None
-) -> EcmRun:
-    """Factor a number using ECM via YAFU, with as many threads as the current job's CPUs.
+def factor_ecm(n: int, level: int, yafu: YafuPaths, runs: RunLog | None = None) -> EcmRun:
+    """Factor a number using a level of ECM's schedule via YAFU, with as many threads as the current job's CPUs.
 
     Returns:
         EcmRun: The factors found and the curves run.
 
     Raises:
-        FinalMethodNeeded: If a final factoring method (SIQS or NFS) is needed for statistics, claiming its sample.
+        ToolFailure: If YAFU fails.
+        YafuError: If ECM has now failed too many times in a row.
     """
-    # If any eligible final method has no statistics data, and no other job is collecting it, signal doing an immediate
-    # run of it.
-    digits = len(str(n))
-
-    for method in final_methods.for_digits(digits):
-        if stats.claim_sample(method, digits, JOB_THREADS):
-            raise FinalMethodNeeded(method)
-
     curves, b1 = ECM_CURVES[level]
-    (factors, execution_time, threads), work = run_ecm(n, curves, b1, yafu, runs)
-    stats.update_ecm(digits, level, threads, execution_time, success=len(factors) > 1)
+    (factors, _, _), work, found = run_ecm(n, curves, b1, yafu, runs)
 
     if len(factors) > 1:
         log_factor_result(["ECM"], n, factors)
 
-    return EcmRun(factors, work)
+    return EcmRun(factors, work, found)
+
+
+# What a run of a method on a composite gives Number._run_method: the factors found, the composite's progress once it
+# has run, and the factors the run found apart from the cofactor, if known.
+type MethodOutcome = tuple[list[int], CompositeProgress, tuple[int, ...] | None]
 
 
 class MethodRun(NamedTuple):
@@ -211,14 +203,16 @@ class MethodRun(NamedTuple):
     threads: int
 
 
-def run_ecm(n: int, curves: int, b1: int, yafu: YafuPaths, runs: RunLog | None) -> tuple[MethodRun, EcmWork]:
+def run_ecm(
+    n: int, curves: int, b1: int, yafu: YafuPaths, runs: RunLog | None
+) -> tuple[MethodRun, EcmWork, tuple[int, ...] | None]:
     """Run curves of ECM with a B1 on a number via YAFU, with as many threads as the current job's CPUs.
 
-    The run is recorded in the run log, if any, but not in the statistics.
+    The run is recorded in the run log, if any.
 
     Returns:
-        tuple[MethodRun, EcmWork]: The factors found, the time taken and the threads used, and the curves run, as they
-            ran.
+        tuple[MethodRun, EcmWork, tuple[int, ...] | None]: The factors found, the time taken and the threads used, the
+            curves run, as they ran, and the factors YAFU reports the curves found, apart from the cofactor, if it does.
 
     Raises:
         ToolFailure: If YAFU fails.
@@ -234,7 +228,7 @@ def run_ecm(n: int, curves: int, b1: int, yafu: YafuPaths, runs: RunLog | None) 
         work = ecm_work_run(result.output, b1, curves)
         run.finish(result.factors, result.execution_time, result.cpu_time, work)
 
-    return MethodRun(result.factors, result.execution_time, threads), work
+    return MethodRun(result.factors, result.execution_time, threads), work, parse_yafu_ecm_found(result.output)
 
 
 # YAFU methods that use a single thread, so the engine runs several of them at once instead.
@@ -312,7 +306,7 @@ def check_yafu_nfs_output(output: str) -> str | None:
 
 
 @cache
-def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None) -> list[int]:
+def factor_yafu(n: int, method: str, yafu: YafuPaths, runs: RunLog | None = None) -> list[int]:
     """Factor a number using YAFU with a specified method, with as many threads as the current job's CPUs.
 
     Rho and P-1 are single-threaded, so they always run with one.
@@ -325,15 +319,7 @@ def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, run
         ToolFailure: If YAFU fails, or for NFS doesn't run its own NFS, as when it falls back to SIQS.
         YafuError: If the method has now failed too many times in a row.
     """
-    digits = len(str(n))
-    factors, execution_time, threads = run_yafu_method(n, method, yafu, runs)
-
-    if method == "siqs":
-        stats.update_final("siqs", digits, threads, execution_time)
-    elif method == "nfs":
-        stats.update_final("nfs_yafu", digits, threads, execution_time)
-    else:
-        stats.update_probability(digits, method, threads, execution_time, success=len(factors) > 1)
+    factors = run_yafu_method(n, method, yafu, runs).factors
 
     if len(factors) > 1:
         log_factor_result([YAFU_METHOD_NAMES[method]], n, factors)
@@ -344,8 +330,7 @@ def factor_yafu(n: int, method: str, yafu: YafuPaths, stats: FactoringStats, run
 def run_yafu_method(n: int, method: str, yafu: YafuPaths, runs: RunLog | None) -> MethodRun:
     """Run a method on a number using YAFU, with as many threads as the current job's CPUs.
 
-    Rho and P-1 are single-threaded, so they always run with one. The run is recorded in the run log, if any, but not in
-    the statistics.
+    Rho and P-1 are single-threaded, so they always run with one. The run is recorded in the run log, if any.
 
     Returns:
         MethodRun: The factors found, the time taken and the threads used.
@@ -386,7 +371,7 @@ def run_yafu_method(n: int, method: str, yafu: YafuPaths, runs: RunLog | None) -
 
 
 @cache
-def factor_yafu_direct(n: int, yafu: YafuPaths, stats: FactoringStats, runs: RunLog | None = None) -> list[int]:
+def factor_yafu_direct(n: int, yafu: YafuPaths, runs: RunLog | None = None) -> list[int]:
     """Factor a number using YAFU's automatic method selection, with as many threads as the current job's CPUs.
 
     Returns:
@@ -396,19 +381,16 @@ def factor_yafu_direct(n: int, yafu: YafuPaths, stats: FactoringStats, runs: Run
 
     with logged_run(runs, "yafu", n, threads) as run:
         result = run_yafu("YAFU", n, f"factor({n})", threads, yafu, "-threads", str(threads), must_split=True)
-        factors, execution_time = result.factors, result.execution_time
-        run.finish(factors, execution_time, result.cpu_time)
+        factors = result.factors
+        run.finish(factors, result.execution_time, result.cpu_time)
 
-    stats.update_probability(len(str(n)), "yafu", threads, execution_time, success=True)
     log_factor_result(["YAFU"], n, factors)
 
     return factors
 
 
 @cache
-def factor_nfs_cado(
-    n: int, cado_nfs_path: Path, work_path: Path, stats: FactoringStats, runs: RunLog | None = None
-) -> list[int]:
+def factor_nfs_cado(n: int, cado_nfs_path: Path, work_path: Path, runs: RunLog | None = None) -> list[int]:
     """Factor a number using CADO-NFS, with as many threads as the current job's CPUs.
 
     Returns:
@@ -417,8 +399,7 @@ def factor_nfs_cado(
     Raises:
         ValueError: If the number is too small for CADO-NFS.
     """
-    factors, execution_time, threads = run_nfs_cado(n, cado_nfs_path, work_path, runs)
-    stats.update_final("nfs_cado", len(str(n)), threads, execution_time)
+    factors = run_nfs_cado(n, cado_nfs_path, work_path, runs).factors
     log_factor_result([FINAL_METHOD_NAMES["nfs_cado"]], n, factors)
 
     return factors
@@ -427,7 +408,7 @@ def factor_nfs_cado(
 def run_nfs_cado(n: int, cado_nfs_path: Path, work_path: Path, runs: RunLog | None) -> MethodRun:
     """Run CADO-NFS on a number, with as many threads as the current job's CPUs.
 
-    The run is recorded in the run log, if any, along with the CADO-NFS revision, but not in the statistics.
+    The run is recorded in the run log, if any, along with the CADO-NFS revision.
 
     Returns:
         MethodRun: The factors found, the time taken and the threads used.
@@ -460,18 +441,16 @@ def run_nfs_cado(n: int, cado_nfs_path: Path, work_path: Path, runs: RunLog | No
 
 
 @cache
-def factor_tf(n: int, stats: FactoringStats, runs: RunLog | None = None) -> list[int]:
+def factor_tf(n: int, runs: RunLog | None = None) -> list[int]:
     """Factor a number using trial factoring.
 
     Returns:
         list[int]: List of factors found.
     """
-    factors, execution_time, _ = run_tf(n, runs)
+    factors = run_tf(n, runs).factors
 
     if len(factors) > 1:
         log_factor_result(["TF"], n, factors)
-
-    stats.update_probability(len(str(n)), "tf", 1, execution_time, success=len(factors) > 1)
 
     return factors
 
@@ -479,7 +458,7 @@ def factor_tf(n: int, stats: FactoringStats, runs: RunLog | None = None) -> list
 def run_tf(n: int, runs: RunLog | None) -> MethodRun:
     """Run trial factoring on a number, dividing it by every small prime.
 
-    The run is recorded in the run log, if any, but not in the statistics.
+    The run is recorded in the run log, if any.
 
     Returns:
         MethodRun: The factors found, the time taken and the threads used, always one.
@@ -538,12 +517,12 @@ class Number:
     tool_failed: bool
 
     _progress: dict[int, CompositeProgress]
-    _ecm_finished: set[int]
 
     # The composites and ECM levels already run on them. A level is run only once per composite, as ECM's runs are
-    # cached, so running it again would only count the same curves twice.
+    # cached, so running it again would only count the same curves twice, and a composite that would run one again is
+    # finished instead.
     _ecm_runs: set[tuple[int, int]]
-    _stats: FactoringStats
+    _model: FactoringModel
     _config: Config
     _backend: ResultSink | None
     _runs: RunLog | None
@@ -553,7 +532,7 @@ class Number:
         self,
         n: int,
         config: Config,
-        stats: FactoringStats,
+        model: FactoringModel,
         backend: ResultSink | None,
         factors: Sequence[int] = (),
         progress: Iterable[CompositeProgress] = (),
@@ -573,7 +552,7 @@ class Number:
             raise ValueError(msg)
 
         self.n = n
-        self._stats = stats
+        self._model = model
         self._config = config
         self._backend = backend
         self._runs = runs
@@ -582,7 +561,6 @@ class Number:
         self.started = False
         self.tool_failed = False
 
-        self._ecm_finished = set()
         self._ecm_runs = set()
 
         if factors and (math.prod(factors) != n or min(factors) <= 1):
@@ -679,47 +657,48 @@ class Number:
         self._backend.submit([self])
         self._submitted = True
 
-    def ecm_needed(self, level: int | None = None) -> bool:
-        """Whether any remaining composite needs further ECM, based on the latest statistics.
+    def _decision(self, n: int, *, claim: bool = False) -> Decision:
+        """Decide what a remaining composite should run next.
 
-        If a level is given, only a composite that needs ECM and has not yet reached that level counts.
+        A composite whose next level of ECM has already run on it, which YAFU cut short without finding a factor, is
+        finished instead.
+
+        Args:
+            n: The composite.
+            claim: Whether to claim a final method's sample, as the composite is about to run it.
 
         Returns:
-            bool: True if ECM would be run on at least one composite.
+            Decision: The decision.
+        """
+        decision = self._model.decide(self._progress_of(n), claim=claim)
+
+        if (
+            decision.stage is not None
+            and (level := STAGES[decision.stage].level) is not None
+            and (n, level) in self._ecm_runs
+        ):
+            return Decision(final_method=self._model.final_order(len(str(n)))[0])
+
+        return decision
+
+    def needs(self, stage: int) -> bool:
+        """Whether a remaining composite should run a stage, or an earlier one.
+
+        Returns:
+            bool: True if one should.
         """
         return self.active and any(
-            self._ecm_needed(n) and (level is None or self._progress_of(n).ecm_level < level)
+            (decision := self._decision(n)).stage is not None and decision.stage <= stage
             for n in self.composite_factors
         )
 
-    def _ecm_needed(self, n: int) -> bool:
-        """Whether a composite needs further ECM, based on the latest statistics for its own size.
-
-        Once a composite has finished ECM, it stays finished even if the cutoff shifts later, as resuming would skip
-        the levels run on other composites in the meantime.
+    def needs_final(self) -> bool:
+        """Whether a remaining composite should be finished with a final method.
 
         Returns:
-            bool: True if the composite has not yet reached its ECM cutoff.
+            bool: True if one should.
         """
-        if n in self._ecm_finished:
-            return False
-
-        if self._progress_of(n).ecm_level < self._ecm_cutoffs(n).target:
-            return True
-
-        self._ecm_finished.add(n)
-        return False
-
-    def _ecm_cutoffs(self, n: int) -> ECMCutoffs:
-        """The optimal and target ECM cutoffs for a composite of the given size.
-
-        Returns:
-            ECMCutoffs: The cutoffs for the composite.
-        """
-        digits = len(str(n))
-        methods = self._config.final_methods.for_digits(digits)
-
-        return self._stats.get_ecm_cutoffs(digits, JOB_THREADS, methods)
+        return self.active and any(self._decision(n).is_final for n in self.composite_factors)
 
     @property
     def progress(self) -> tuple[CompositeProgress, ...]:
@@ -742,53 +721,58 @@ class Number:
         return len(self.composite_factors) == 0
 
     @property
-    def _yafu_args(self) -> tuple[YafuPaths, FactoringStats, RunLog | None]:
+    def _yafu_args(self) -> tuple[YafuPaths, RunLog | None]:
         """Trailing arguments shared by every YAFU-backed factoring function."""
-        return (self._config.yafu_paths, self._stats, self._runs)
+        return (self._config.yafu_paths, self._runs)
 
     @property
-    def _nfs_cado_args(self) -> tuple[Path, Path, FactoringStats, RunLog | None]:
+    def _nfs_cado_args(self) -> tuple[Path, Path, RunLog | None]:
         """Trailing arguments for the CADO-NFS factoring function."""
         # CADO-NFS is only ever eligible if the path is provided in the configuration.
         cado_nfs_path = cast("Path", self._config.cado_nfs_path)
 
-        return (cado_nfs_path, self._config.work_path, self._stats, self._runs)
+        return (cado_nfs_path, self._config.work_path, self._runs)
 
     def _run_final(self, n: int, method: str, *, sample: bool) -> list[int]:
-        """Factor a composite using the final method with the given statistics key.
+        """Factor a composite using the final method with the given key.
 
-        If the method's sample was claimed for statistics, it runs single-threaded, as the statistics decisions are made
-        from are, and the claim is released once it has run, however it ends.
+        A sample of a method runs single-threaded, as the other runs of the steps it is compared with do.
 
         Returns:
             list[int]: List of factors found.
         """
-        try:
-            with single_threaded() if sample else contextlib.nullcontext():
-                if method == "siqs":
-                    return factor_yafu(n, "siqs", *self._yafu_args)
+        with single_threaded() if sample else contextlib.nullcontext():
+            if method == "siqs":
+                return factor_yafu(n, "siqs", *self._yafu_args)
 
-                if method == "nfs_yafu":
-                    return factor_yafu(n, "nfs", *self._yafu_args)
+            if method == "nfs_yafu":
+                return factor_yafu(n, "nfs", *self._yafu_args)
 
-                return factor_nfs_cado(n, *self._nfs_cado_args)
-        finally:
-            if sample:
-                self._stats.release_sample(method, len(str(n)), JOB_THREADS)
+            return factor_nfs_cado(n, *self._nfs_cado_args)
 
     def _set_aside(self, failure: ToolFailure) -> None:
         """Give up on this number for the rest of the run, after a tool failed on it."""
         logger.warning("{}. Leaving {} unfactored", failure, format_number(self.n))
         self.tool_failed = True
 
-    def _replace_composite(
-        self, n: int, method: str, factors: list[int], progress: CompositeProgress, *, cofactor_only: bool = False
+    def _replace_composite(  # ruff: ignore[too-many-arguments] (The run's outcome, and whose work it is)
+        self,
+        n: int,
+        method: str,
+        factors: list[int],
+        progress: CompositeProgress,
+        *,
+        cofactor_only: bool = False,
+        found: tuple[int, ...] | None = None,
+        run: SplitRun | None = None,
     ) -> list[int]:
         """Replace a composite factor with the factors a method found for it.
 
         Each composite factor found inherits the given progress, or the composite itself takes it if it did not split.
-        If the run's work goes to the cofactor only, the largest factor, a composite factor the run found with it
-        inherits the work from before the run instead, as the run found its prime factors rather than missing them.
+        If the run's work goes to the cofactor only, a composite factor the run found inherits the work from before the
+        run instead, as the run found its prime factors rather than missing them. The factors found are those given,
+        or where they aren't known, every factor but the largest, which is taken as the cofactor. Given the run, the
+        composite factors' depth weights are reweighted by the smallest factor it found (FactoringModel.split_weights).
         Any change to an unfinished number is checkpointed at once.
 
         Returns:
@@ -807,6 +791,11 @@ class Number:
             _ = self._progress.pop(n, None)
 
         composites: list[int] = []
+        weights = None
+
+        if split and run is not None:
+            smallest = min(found) if found else min(factors)
+            weights = self._model.split_weights(before, len(str(smallest)), run)
 
         for factor in factors:
             if is_prime(factor):
@@ -815,8 +804,12 @@ class Number:
                 if not split:
                     inherited = progress
                 else:
-                    source = before if cofactor_only and factor != max(factors) else progress
+                    was_found = factor in found if found is not None else factor != max(factors)
+                    source = before if cofactor_only and was_found else progress
                     inherited = source.for_factor(factor)
+
+                    if weights is not None:
+                        inherited = inherited.model_copy(update={"depth_weights": weights})
 
                     if self._runs is not None:
                         self._runs.note_inherited(factor)
@@ -844,35 +837,29 @@ class Number:
             self._backend.submit([self])
             self._submitted = True
 
-    def _factor_final(self, n: int, first_method: str | None = None) -> None:
-        """Completely factor a composite using the final methods.
+    def _factor_final(self, n: int, first_method: str, *, sample: bool = False) -> None:
+        """Completely factor a composite using the final methods, starting with the given one.
 
-        The fastest eligible method is tried first, unless another is given, whose sample has been claimed for
-        statistics. If a method fails or does not split the composite, the remaining eligible methods are tried in turn,
-        and the number is set aside once none are left. Any factors that are themselves composite, which a final method
-        isn't expected to leave, are logged with a warning and then factored in the same way, starting again from the
-        fastest method.
+        If a method fails or does not split the composite, the ones the model allows in its place are tried in turn,
+        cheapest first (FactoringModel.fallbacks), and the number is set aside once none are left. Any factors that are
+        themselves composite, which a final method isn't expected to leave, are logged with a warning, and left for the
+        steps the model chooses for them.
         """
-        digits = len(str(n))
-        methods = list(self._config.final_methods.for_digits(digits))
-        method = first_method
-        sample = first_method is not None
+        methods = [first_method, *self._model.fallbacks(len(str(n)), first_method, sample=sample)]
+        method_sample = sample
 
-        while self.active and methods:
-            if method is None:
-                method, sample = self._stats.choose_final_method(digits, JOB_THREADS, methods)
-
-            methods.remove(method)
-
+        for index, method in enumerate(methods):
             try:
-                factors = self._run_final(n, method, sample=sample)
+                factors = self._run_final(n, method, sample=method_sample)
             except ToolFailure as e:
                 failure = e
             else:
                 if len(factors) > 1:
                     progress = self._progress_of(n)
 
-                    for composite in self._replace_composite(n, FINAL_METHOD_NAMES[method], factors, progress):
+                    for composite in self._replace_composite(
+                        n, FINAL_METHOD_NAMES[method], factors, progress, run="final"
+                    ):
                         # A final method is expected to split a composite into primes, so a composite factor may
                         # point to a problem with the tool or how it is run.
                         parent = "" if n == self.n else f", a factor of {format_number(self.n)}"
@@ -883,128 +870,152 @@ class Number:
                             format_number(n),
                             parent,
                         )
-                        self._factor_final(composite)
 
                     return
 
                 failure = ToolFailure(f"{FINAL_METHOD_NAMES[method]} did not find a factor of {format_number(n)}")
 
-            if not methods:
+            method_sample = False
+
+            if index == len(methods) - 1:
                 self._set_aside(failure)
                 return
 
             logger.warning("{}. Trying another method", failure)
-            method = None
 
-    def _factor_generic(
+    def _run_method(
         self,
+        n: int,
         method: str,
-        needed: Callable[[CompositeProgress], bool],
-        run: Callable[[int, CompositeProgress], tuple[list[int], CompositeProgress]],
+        run: Callable[[int, CompositeProgress], MethodOutcome],
         *,
         cofactor_only: bool = False,
+        split_run: Callable[[CompositeProgress], SplitRun] | None = None,
     ) -> None:
-        """Run a method on each remaining composite that still needs it, judged from its progress.
+        """Run a method on a remaining composite, setting the number aside if its tool fails.
 
-        The run function factors a composite given its progress, returning the factors found and the composite's
-        progress once the method has run on it, which goes to the cofactor only if cofactor_only is set (as for
-        _replace_composite). A number counts as started only once a method has been run on it, rather than skipped for
-        work a previous run saved.
+        The run function factors the composite given its progress, returning the factors found, the composite's
+        progress once the method has run on it, which goes to the cofactor only if cofactor_only is set, and the factors
+        the run found apart from the cofactor, if known (as for _replace_composite). split_run gives the run, from the
+        progress once it has run, that reweights the depths of a split's factors.
         """
-        for n in list(self.composite_factors):
-            if n not in self.composite_factors or not needed(progress := self._progress_of(n)):
-                continue
+        self.started = True
 
-            self.started = True
+        try:
+            factors, after, found = run(n, self._progress_of(n))
+        except ToolFailure as e:
+            self._set_aside(e)
+        else:
+            _ = self._replace_composite(
+                n,
+                method,
+                factors,
+                after,
+                cofactor_only=cofactor_only,
+                found=found,
+                run=None if split_run is None else split_run(after),
+            )
 
-            try:
-                factors, after = run(n, progress)
-            except FinalMethodNeeded as e:
-                logger.info("Immediately doing {} on {} for statistics", FINAL_METHOD_NAMES[e.method], format_number(n))
-                self._factor_final(n, e.method)
-            except ToolFailure as e:
-                self._set_aside(e)
+    def _run_stage(self, n: int, stage: int) -> None:
+        """Run a stage on a remaining composite."""
+        info = STAGES[stage]
+
+        if info.level is None:
+            method = cast("PretestMethod", info.method)
+            self._run_method(
+                n,
+                PRETEST_METHOD_NAMES[method],
+                lambda n, progress: (self._pretest(n, method), progress.after(method), None),
+                split_run=lambda _: method,
+            )
+            return
+
+        level = info.level
+
+        def run(n: int, progress: CompositeProgress) -> MethodOutcome:
+            self._ecm_runs.add((n, level))
+            factors, work, found = factor_ecm(n, level, *self._yafu_args)
+            after = progress.after_ecm(work)
+
+            if len(factors) == 1 and after.ecm_level < level:
+                logger.warning(
+                    "ECM ran only {} at level {} on {} without finding a factor, so the level is left incomplete",
+                    format_count(work.curves, "curve"),
+                    level,
+                    format_number(n),
+                )
+
+            return factors, after, found
+
+        self._run_method(n, "ECM", run, cofactor_only=True, split_run=lambda after: after.ecm_work[-1])
+
+    def _pretest(self, n: int, method: PretestMethod) -> list[int]:
+        """Run a pretest on a composite.
+
+        Returns:
+            list[int]: The factors found.
+        """
+        if method == "tf":
+            return factor_tf(n, self._runs)
+
+        return factor_yafu(n, method, *self._yafu_args)
+
+    def factor_stage(self, stage: int) -> None:
+        """Run the stages the model chooses, up to the given one, on each remaining composite, until none needs one."""
+        while self.active:
+            for n in list(self.composite_factors):
+                decision = self._decision(n)
+
+                if decision.stage is not None and decision.stage <= stage:
+                    self._run_stage(n, decision.stage)
+                    break
             else:
-                _ = self._replace_composite(n, method, factors, after, cofactor_only=cofactor_only)
-
-            if not self.active:
                 break
 
         self._finish()
-
-    def _factor_pretest(self, method: PretestMethod, factor_func: Callable[[int], list[int]]) -> None:
-        """Run a method that is done once per composite on each remaining composite not yet given it."""
-        self._factor_generic(
-            PRETEST_METHOD_NAMES[method],
-            lambda progress: method not in progress.completed,
-            lambda n, progress: (factor_func(n), progress.after(method)),
-        )
 
     def factor_yafu_direct(self) -> None:
         """Factor using YAFU's automatic method selection.
 
         YAFU does its own pretesting, so the progress recorded by the standard methods is not consulted.
         """
-        self._factor_generic(
-            "YAFU", lambda _: True, lambda n, progress: (factor_yafu_direct(n, *self._yafu_args), progress)
-        )
+        for n in list(self.composite_factors):
+            if not self.active:
+                break
 
-    def factor_tf(self) -> None:
-        """Factor using trial factoring."""
-        self._factor_pretest("tf", lambda n: factor_tf(n, self._stats, self._runs))
+            self._run_method(n, "YAFU", lambda n, progress: (factor_yafu_direct(n, *self._yafu_args), progress, None))
 
-    def factor_rho(self) -> None:
-        """Factor using Pollard's Rho algorithm."""
-        self._factor_pretest("rho", lambda n: factor_yafu(n, "rho", *self._yafu_args))
-
-    def factor_pm1(self) -> None:
-        """Factor using Pollard's P-1 algorithm."""
-        self._factor_pretest("pm1", lambda n: factor_yafu(n, "pm1", *self._yafu_args))
-
-    def factor_ecm(self, level: int) -> None:
-        """Factor using ECM up to the specified level, on each remaining composite that needs it.
-
-        A composite's progress records the curves as they ran, which may complete more than the level, or less if YAFU
-        stopped at a factor. Each composite runs the levels it hasn't completed in turn until it reaches the given one,
-        so that a cofactor left by a factor found partway through a level completes that level and still reaches the
-        given one, as do the composite factors a run finds.
-        """
-
-        def next_level(progress: CompositeProgress) -> int:
-            return max(ECM_MIN_LEVEL, progress.ecm_level + 1)
-
-        def needed(progress: CompositeProgress) -> bool:
-            return (
-                progress.ecm_level < level
-                and self._ecm_needed(progress.n)
-                and (progress.n, next_level(progress)) not in self._ecm_runs
-            )
-
-        def run(n: int, progress: CompositeProgress) -> tuple[list[int], CompositeProgress]:
-            run_level = next_level(progress)
-            self._ecm_runs.add((n, run_level))
-            factors, work = factor_ecm(n, run_level, self._config.final_methods, *self._yafu_args)
-            after = progress.after_ecm(work)
-
-            if len(factors) == 1 and after.ecm_level < run_level:
-                logger.warning(
-                    "ECM ran only {} at level {} on {} without finding a factor, so the level is left incomplete",
-                    format_count(work.curves, "curve"),
-                    run_level,
-                    format_number(n),
-                )
-
-            return factors, after
-
-        while self.active and any(needed(self._progress_of(n)) for n in self.composite_factors):
-            self._factor_generic("ECM", needed, run, cofactor_only=True)
+        self._finish()
 
     def factor_final(self) -> None:
-        """Factor each remaining composite using its own fastest final method, falling back to the others."""
-        self.started = True
+        """Finish each remaining composite the model chooses to finish, with its cheapest final method.
 
-        for n in self.composite_factors.copy():
-            self._factor_final(n)
+        That includes a composite a final method leaves, if the model chooses to finish it too, and each composite is
+        tried once. Where the model chooses to sample a final method with no cost near the size, that runs instead.
+        """
+        tried: set[int] = set()
+
+        while self.active:
+            for n in self.composite_factors:
+                if n in tried:
+                    continue
+
+                decision = self._decision(n, claim=True)
+
+                if decision.is_final and decision.final_method is not None:
+                    if decision.sample:
+                        logger.info(
+                            "Running {} on {} to sample its cost",
+                            FINAL_METHOD_NAMES[decision.final_method],
+                            format_number(n),
+                        )
+
+                    tried.add(n)
+                    self.started = True
+                    self._factor_final(n, decision.final_method, sample=decision.sample)
+                    break
+            else:
+                break
 
         self._finish()
 

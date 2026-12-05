@@ -35,8 +35,8 @@ from factortool.util import format_count, format_number, is_prime, pluralize
 if TYPE_CHECKING:
     from factortool.config import Config
     from factortool.database import StateDatabase
+    from factortool.model import FactoringModel
     from factortool.runs import RunLog
-    from factortool.stats import FactoringStats
 
 # The longest a partial batch of submissions is held before submission.
 SUBMIT_MAX_HOLD = 30.0
@@ -231,7 +231,7 @@ class BaseBackend(ABC):
     def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (State and service details)
         self,
         config: Config,
-        stats: FactoringStats,
+        model: FactoringModel,
         database: StateDatabase,
         request_interval: float,
         identity: str,
@@ -242,7 +242,7 @@ class BaseBackend(ABC):
 
         Args:
             config (Config): Application configuration.
-            stats (FactoringStats): Factoring statistics.
+            model (FactoringModel): The model choosing each step of standard mode.
             database (StateDatabase): The state database, which holds the unsent results, rate limits and assignments.
             request_interval (float): The minimum time between the starts of consecutive requests, in seconds.
             identity (str): Account name used with the service, included in the User-Agent. May be empty.
@@ -253,7 +253,7 @@ class BaseBackend(ABC):
             DatabaseError: If the state left by previous runs cannot be read.
         """
         self._config: Config = config
-        self._stats: FactoringStats = stats
+        self._model: FactoringModel = model
         self._interrupts: InterruptState = interrupts if interrupts is not None else InterruptState()
         self._runs: RunLog | None = runs
         self._submissions: SubmissionStore = SubmissionStore(database, config.backend)
@@ -465,7 +465,7 @@ class BaseBackend(ABC):
         in_range = [n for n in composites if criteria.max_digits is None or len(str(n)) <= criteria.max_digits]
 
         return {
-            Number(n, self._config, self._stats, self, runs=self._runs) for n in self._discard_non_composites(in_range)
+            Number(n, self._config, self._model, self, runs=self._runs) for n in self._discard_non_composites(in_range)
         }
 
     def _raise_if_refused(self) -> None:
@@ -497,7 +497,7 @@ class BaseBackend(ABC):
             number = Number(
                 assignment.n,
                 self._config,
-                self._stats,
+                self._model,
                 self,
                 assignment.factors,
                 assignment.progress,

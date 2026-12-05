@@ -1,0 +1,456 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""Tests for choosing each step by the expected cost of completing a composite."""
+
+from __future__ import annotations
+
+import math
+import random
+
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from factortool.database import StateDatabase
+    from factortool.progress import PretestMethod
+
+import numpy as np
+import pytest
+
+from loguru import logger
+
+from factortool.chances import ecm_chance
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
+from factortool.costs import ECM_BATCH_CURVES, ECM_STARTUP, CostRun, Step, Versions, ecm_run_curves
+from factortool.model import (
+    DEFAULT_NFS_DIGITS,
+    FIRST_ECM_STAGE,
+    NEAR_DIGITS,
+    STAGES,
+    CostSource,
+    Decision,
+    FactoringModel,
+    default_ecm_level,
+    load_ecm_bounds,
+    stage_position,
+)
+from factortool.pretesting import DEPTHS, theoretical_weights
+from factortool.progress import CompositeProgress, EcmWork, schedule_work
+
+from .helpers import make_config
+
+PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
+
+# The curves YAFU runs at once in the synthetic costs.
+AT_ONCE = 8
+
+
+def log_n(digits: int) -> float:
+    """Give the log of a number in the middle of a size.
+
+    Returns:
+        float: The log.
+    """
+    return (digits - 0.5) * math.log(10)
+
+
+def siqs_cost(digits: int) -> float:
+    """Give SIQS's synthetic cost: 3 seconds at 60 digits, 3000 at 100.
+
+    Returns:
+        float: The cost, in seconds of a CPU.
+    """
+    x = log_n(digits)
+
+    return math.exp(-18.14 + 0.741 * math.sqrt(x * math.log(x)))
+
+
+# The sizes realistic_runs gives runs at.
+REALISTIC_SIZES = range(40, 121, 5)
+
+
+def realistic_runs() -> list[CostRun]:
+    """Make tuning runs whose costs are about those of a modern CPU, for every step.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    rng = random.Random(1)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+    runs: list[CostRun] = []
+
+    for digits in REALISTIC_SIZES:
+        scale = (digits / 60) ** 2
+
+        for _ in range(4):
+            jitter = math.exp(rng.gauss(0, 0.05))
+            runs.extend(
+                (
+                    CostRun(Step("tf"), digits, log_n(digits), None, 0.002 * jitter),
+                    CostRun(Step("rho"), digits, log_n(digits), None, 0.03 * scale * jitter),
+                    CostRun(Step("pm1"), digits, log_n(digits), None, 0.08 * scale * jitter),
+                    CostRun(ECM_STARTUP, digits, log_n(digits), None, 0.04 * scale * jitter, units=AT_ONCE),
+                    CostRun(Step("siqs"), digits, log_n(digits), None, siqs_cost(digits) * jitter),
+                )
+            )
+
+            for level, (curves, b1) in ECM_CURVES.items():
+                if level > digits // 2 + 10:
+                    break
+
+                batch = ecm_run_curves(min(curves, ECM_BATCH_CURVES), AT_ONCE)
+                cost = (0.04 + batch * b1 * 2.5e-6) * scale * jitter
+                runs.append(CostRun(Step("ecm", b1), digits, log_n(digits), None, cost, units=batch))
+
+    return runs
+
+
+@pytest.fixture(scope="module")
+def costs() -> CostSource:
+    """Provide realistic costs, fitted once for the module.
+
+    Returns:
+        CostSource: The costs.
+    """
+    return CostSource.from_runs(realistic_runs(), [])
+
+
+def plan(model: FactoringModel, digits: int, progress: CompositeProgress | None = None) -> list[str]:
+    """Follow a composite's decisions through stages that never find a factor, until it is finished.
+
+    Returns:
+        list[str]: The stages run, then the final method.
+    """
+    progress = progress or CompositeProgress(n=int("1" + "0" * (digits - 2) + "1"))
+    steps: list[str] = []
+
+    for _ in range(len(STAGES) + 1):
+        decision = model.decide(progress)
+
+        if decision.stage is None:
+            steps.append(f"final:{decision.final_method}")
+            break
+
+        stage = STAGES[decision.stage]
+
+        if stage.level is None:
+            steps.append(stage.method)
+            progress = progress.after(cast("PretestMethod", stage.method))
+        else:
+            steps.append(f"ecm{stage.level}")
+            curves, b1 = ECM_CURVES[stage.level]
+            progress = progress.after_ecm(EcmWork(b1=b1, curves=ecm_run_curves(curves, AT_ONCE)))
+
+    return steps
+
+
+def test_a_composites_position_follows_the_last_stage_it_ran() -> None:
+    """Test that a composite may run only the stages after the last one it ran, skipped ones staying skipped."""
+    n = 10**40 + 1
+
+    assert stage_position(CompositeProgress(n=n)) == 0
+    assert stage_position(CompositeProgress(n=n, completed=frozenset({"tf", "pm1"}))) == FIRST_ECM_STAGE
+    assert stage_position(CompositeProgress(n=n, ecm_work=schedule_work(4))) == FIRST_ECM_STAGE + 5 - ECM_MIN_LEVEL
+    assert stage_position(CompositeProgress(n=n, ecm_work=(EcmWork(b1=11000, curves=1),))) == FIRST_ECM_STAGE
+
+
+def test_without_costs_the_built_in_policy_decides() -> None:
+    """Test that a model with no costs runs every pretest, ECM to a third of the digits, then the built-in method."""
+    model = FactoringModel(make_config(use_nfs_yafu=True))
+    n = 10**99 + 1
+
+    assert model.decide(CompositeProgress(n=n)) == Decision(stage=0)
+    assert model.decide(CompositeProgress(n=n, completed=frozenset({"tf"}))) == Decision(stage=1)
+    assert default_ecm_level(100) == 33
+    assert model.decide(CompositeProgress(n=n, completed=PRETESTED)) == Decision(stage=FIRST_ECM_STAGE)
+    assert model.decide(CompositeProgress(n=n, completed=PRETESTED, ecm_work=schedule_work(33))) == Decision(
+        final_method="nfs_yafu"
+    )
+
+
+def test_the_built_in_final_method_is_nfs_above_its_size() -> None:
+    """Test that the built-in policy finishes with NFS above DEFAULT_NFS_DIGITS, CADO-NFS first, and SIQS below."""
+    both = FactoringModel(make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True, use_nfs_yafu=True))
+
+    assert both.default_final(DEFAULT_NFS_DIGITS) == "siqs"
+    assert both.default_final(DEFAULT_NFS_DIGITS + 1) == "nfs_cado"
+    assert FactoringModel(make_config()).default_final(150) == "siqs"
+
+
+def test_costs_choose_the_steps_worth_running(costs: CostSource) -> None:
+    """Test that a composite runs ECM up to where finishing it costs less, more of it the larger it is."""
+    model = FactoringModel(make_config(), costs)
+    small, large = plan(model, 60), plan(model, 90)
+
+    assert small[-1] == large[-1] == "final:siqs"
+    assert "tf" in small
+    assert 0 < sum(step.startswith("ecm") for step in small) < sum(step.startswith("ecm") for step in large)
+
+
+def test_pretesting_elsewhere_makes_ecm_less_worthwhile(costs: CostSource) -> None:
+    """Test that a backend whose composites are mostly pretested gets less ECM than theory gives."""
+    weights = np.zeros(len(DEPTHS), dtype=np.float64)
+    weights[DEPTHS.index("full")] = 0.9
+    weights[DEPTHS.index("none")] = 0.1
+    theory = plan(FactoringModel(make_config(), costs), 80)
+    pretested = plan(FactoringModel(make_config(), costs, weights=weights), 80)
+
+    assert sum(step.startswith("ecm") for step in pretested) < sum(step.startswith("ecm") for step in theory)
+
+
+def test_a_split_reweights_the_depths_by_the_factor_found() -> None:
+    """Test that a factor trial factoring found rules out every depth that had trial factoring, for the factors left."""
+    weights = np.zeros(len(DEPTHS), dtype=np.float64)
+    weights[DEPTHS.index("none")] = 0.5
+    weights[DEPTHS.index("full")] = 0.5
+    model = FactoringModel(make_config(), weights=weights)
+    before = CompositeProgress(n=10**59 + 1)
+
+    split = model.split_weights(before, 3, "tf")
+
+    assert split[DEPTHS.index("none")] == pytest.approx(1.0)
+    assert split[DEPTHS.index("full")] == pytest.approx(0.0)
+
+
+def test_a_factor_found_deep_makes_deep_pretesting_no_less_likely() -> None:
+    """Test that a factor ECM finds beyond a depth's reach leaves that depth in play, and one within it rules it out."""
+    weights = np.zeros(len(DEPTHS), dtype=np.float64)
+    weights[DEPTHS.index("none")] = 0.5
+    weights[DEPTHS.index("t20")] = 0.5
+    model = FactoringModel(make_config(), weights=weights)
+    before = CompositeProgress(n=10**79 + 1, completed=PRETESTED)
+    curves, b1 = ECM_CURVES[30]
+    work = EcmWork(b1=b1, curves=curves)
+
+    shallow = model.split_weights(before, 12, work)
+    deep = model.split_weights(before, 30, work)
+
+    assert shallow[DEPTHS.index("t20")] < 0.01
+    assert deep[DEPTHS.index("t20")] == pytest.approx(0.5, abs=0.05)
+
+
+def test_a_cofactor_takes_the_depth_weights_kept_with_it(costs: CostSource) -> None:
+    """Test that a composite that inherited its work is decided by its own depth weights, not the backend's."""
+    weights = np.zeros(len(DEPTHS), dtype=np.float64)
+    weights[DEPTHS.index("full")] = 1.0
+    model = FactoringModel(make_config(), costs, weights=weights)
+    n = 10**79 + 1
+    fresh = CompositeProgress(n=n, completed=PRETESTED)
+    untouched = tuple(cast("list[float]", theoretical_weights().tolist()))
+
+    assert model.decide(fresh).is_final
+    assert model.decide(fresh.for_factor(n).model_copy(update={"depth_weights": untouched})) == Decision(
+        stage=FIRST_ECM_STAGE
+    )
+
+
+def test_a_step_that_costs_more_than_it_saves_is_skipped() -> None:
+    """Test that a pretest costing more than it saves is skipped, while the later ones still run."""
+    runs = [
+        run if run.step != Step("rho") else CostRun(run.step, run.digits, run.log_n, None, 1000.0)
+        for run in realistic_runs()
+    ]
+    model = FactoringModel(make_config(), CostSource.from_runs(runs, []))
+
+    steps = plan(model, 70)
+
+    assert steps[:2] == ["tf", "pm1"]
+    assert "rho" not in steps
+
+
+def test_a_final_method_is_sampled_near_its_runs_or_up_to_its_start(costs: CostSource) -> None:
+    """Test that an eligible final method with no cost near a size is sampled only within reach of its runs."""
+    config = make_config(use_nfs_yafu=True)
+    model = FactoringModel(config, costs)
+
+    assert model._sample(90, claim=False) == "nfs_yafu"
+    assert model.sample_reach("nfs_yafu", DEFAULT_NFS_DIGITS, None)
+    assert not model.sample_reach("nfs_yafu", DEFAULT_NFS_DIGITS + 1, None)
+
+    nfs = CostSource.from_runs(
+        [*realistic_runs(), *(CostRun(Step("nfs_yafu"), 90, log_n(90), None, 1e6) for _ in range(2))], []
+    )
+    model = FactoringModel(config, nfs)
+
+    assert model.sample_reach("nfs_yafu", 90 + NEAR_DIGITS, None)
+    assert not model.sample_reach("nfs_yafu", 91 + NEAR_DIGITS, None)
+
+
+def test_a_method_is_sampled_once_at_a_size_in_a_session() -> None:
+    """Test that a claimed sample isn't given to another composite of the size, even once it has run."""
+    model = FactoringModel(make_config())
+    ecm = schedule_work(default_ecm_level(60))
+    progress = CompositeProgress(n=10**59 + 1, completed=PRETESTED, ecm_work=ecm)
+
+    assert model.decide(progress, claim=True) == Decision(final_method="siqs", sample=True)
+    assert not model.decide(progress, claim=True).sample
+    assert model.decide(CompositeProgress(n=10**60 + 1, completed=PRETESTED, ecm_work=ecm)).sample
+
+
+def test_a_sample_waits_until_the_composite_is_to_be_finished() -> None:
+    """Test that a final method to be sampled doesn't replace the steps before the final one."""
+    model = FactoringModel(make_config())
+
+    assert model.decide(CompositeProgress(n=10**59 + 1, completed=PRETESTED)) == Decision(stage=FIRST_ECM_STAGE)
+    assert model.decide(CompositeProgress(n=10**129 + 1, completed=PRETESTED)) == Decision(stage=FIRST_ECM_STAGE)
+
+
+def test_a_method_isnt_sampled_at_a_size_it_has_runs_at() -> None:
+    """Test that a method with runs at a size, too few to fit, isn't sampled there again, but is near it."""
+    runs = [CostRun(Step("siqs"), 60, log_n(60), None, 3.0)]
+    model = FactoringModel(make_config(use_nfs_yafu=True), CostSource.from_runs([], runs))
+
+    assert not model.sample_reach("siqs", 60, None)
+    assert model.sample_reach("siqs", 61, None)
+
+
+def test_a_method_far_dearer_than_the_cheapest_is_not_sampled() -> None:
+    """Test that a final method whose extrapolated cost is far above the cheapest's isn't sampled."""
+    runs = [CostRun(Step(m), d, log_n(d), None, c) for m, c in (("siqs", 10.0), ("nfs_cado", 1e6)) for d in (60, 62)]
+    model = FactoringModel(make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True), CostSource.from_runs(runs, []))
+
+    assert not model.sample_reach("nfs_cado", 70, 10.0)
+    assert model.final_order(62) == ["siqs", "nfs_cado"]
+
+
+def test_production_runs_stand_in_where_tuning_has_none_near(costs: CostSource) -> None:
+    """Test that a step's cost comes from production runs only where tuning has none near, and says so once."""
+    production = [CostRun(Step("siqs"), d, log_n(d), None, 7.0) for d in (140, 145) for _ in range(2)]
+    model = FactoringModel(make_config(), CostSource(costs.tuned, CostSource.from_runs([], production).production, {}))
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="INFO")
+
+    try:
+        tuned = model.step_estimate(Step("siqs"), 100)
+        untuned = model.step_estimate(Step("siqs"), 140)
+        again = model.step_estimate(Step("siqs"), 145)
+    finally:
+        logger.remove(sink)
+
+    assert tuned is not None
+    assert not tuned.untuned
+    assert untuned is not None
+    assert untuned.untuned
+    assert untuned.cost == pytest.approx(7.0)
+    assert again is not None
+    assert len(messages) == 1
+    assert "from production runs" in messages[0]
+    assert model.step_estimate(Step("siqs"), 200) is None
+
+
+def test_children_cost_more_the_larger_they_are(costs: CostSource) -> None:
+    """Test that the expected cost of completing a cofactor grows with its size."""
+    model = FactoringModel(make_config(), costs)
+
+    assert model.children_values(40)[0] < model.children_values(60)[0] < model.children_values(80)[0]
+    assert model.children_values(1)[0] == 0
+
+
+def test_the_model_is_loaded_from_the_runs_recorded(database: StateDatabase) -> None:
+    """Test that the model fits its costs from the database, and keeps theory alone when asked to."""
+    with database.transaction() as db:
+        _ = db.execute(
+            "INSERT INTO sessions (id, started_at, backend, factoring_mode, cpu_model, yafu_version) "
+            "VALUES (1, 0, 'tune', 'standard', 'CPU', '3')"
+        )
+        _ = db.executemany(
+            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, outcome) "
+            "VALUES (1, 'siqs', ?, ?, 0, ?, 1, 1, 1, 'split')",
+            [(str(10 ** (d - 1) + 1), d, siqs_cost(d)) for d in (50, 55, 60) for _ in range(2)],
+        )
+
+    versions = Versions(cpu_model="CPU", yafu="3", cado_nfs=None)
+    model = FactoringModel.load(make_config(), database, versions)
+    theory = FactoringModel.load(make_config(theoretical_chances=True), database, versions)
+    estimate = model.step_estimate(Step("siqs"), 55)
+
+    assert estimate is not None
+    assert estimate.cost == pytest.approx(siqs_cost(55), rel=0.25)
+    assert list(theory.weights) == [1.0] + [0.0] * (len(DEPTHS) - 1)
+    assert theory.efficiency.pooled == pytest.approx(1.0)
+
+
+def ecm_runs_up_to(level: int) -> list[CostRun]:
+    """Give the realistic runs, but ECM only up to a level, as tuning that hasn't reached the levels above has.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    top = ECM_CURVES[level][1]
+
+    return [run for run in realistic_runs() if run.step.method != "ecm" or (run.step.b1 or 0) <= top]
+
+
+def test_a_stage_with_no_cost_is_never_free() -> None:
+    """Test that levels of ECM with no fit at any size aren't run on a cofactor, rather than being run for nothing.
+
+    A random 90-digit composite's second-largest factor is often within ECM's reach, which leaves its largest prime,
+    but often not, so it costs a fair share of what finishing it outright does, not next to nothing.
+    """
+    model = FactoringModel(make_config(), CostSource.from_runs(ecm_runs_up_to(25), []))
+    final = model.step_estimate(Step("siqs"), 90)
+
+    assert final is not None
+    assert 0.02 * final.cost < model.children_values(90)[0] < final.cost
+
+
+def test_a_stage_with_no_cost_near_the_size_follows_the_built_in_policy() -> None:
+    """Test that an untuned stage the built-in policy runs is run without being valued, and isn't planned past."""
+    runs = [run for run in realistic_runs() if run.step.method != "rho"]
+    model = FactoringModel(make_config(), CostSource.from_runs(runs, []))
+    after_tf = CompositeProgress(n=10**69 + 1, completed=frozenset({"tf"}))
+
+    assert model.decide(after_tf) == Decision(stage=1)
+    assert model.decide(after_tf.after("rho")) != Decision(stage=1)
+
+
+def test_planned_ecm_uses_the_b2_and_engines_runs_had(database: StateDatabase) -> None:
+    """Test that planned curves of a B1 are taken to have the B2 and engines of its runs nearest the size."""
+    curves, b1 = ECM_CURVES[10]
+    with database.transaction() as db:
+        _ = db.execute(
+            "INSERT INTO sessions (id, started_at, backend, factoring_mode, cpu_model, yafu_version) "
+            "VALUES (1, 0, 'tune', 'standard', 'CPU', '3')"
+        )
+        _ = db.executemany(
+            "INSERT INTO runs (session_id, method, n, digits, started_at, threads, tuning, outcome, ecm_b1, ecm_b2, "
+            "ecm_curves, ecm_stage1_engine, ecm_stage2_engine) "
+            "VALUES (1, 'ecm', '1001', ?, 0, 1, 1, 'no_factor', ?, ?, 8, 'avx-ecm', 'avx-ecm')",
+            [(50, b1, 100 * b1), (90, b1, 200 * b1), (90, b1, 150 * b1)],
+        )
+
+    bounds = load_ecm_bounds(database, Versions(cpu_model="CPU", yafu="3", cado_nfs=None))
+    model = FactoringModel(make_config(), ecm_bounds=bounds)
+    stage = FIRST_ECM_STAGE + 10 - ECM_MIN_LEVEL
+
+    assert sorted((x.digits, x.b2) for x in bounds[b1]) == [(50, 100 * b1), (90, 150 * b1)]
+    assert model._detect(stage, 85) == pytest.approx(ecm_chance(b1, 150 * b1, curves))
+    assert model._detect(stage, 55) == pytest.approx(ecm_chance(b1, 100 * b1, curves))
+
+
+def test_decisions_are_cached_by_the_depth_weights_too(costs: CostSource) -> None:
+    """Test that two composites with the same work but different depth weights are decided apart."""
+    n = 10**79 + 1
+    base = CompositeProgress(n=n, completed=PRETESTED)
+    untouched = base.model_copy(update={"depth_weights": tuple(float(x == "none") for x in DEPTHS)})
+    pretested = base.model_copy(update={"depth_weights": tuple(float(x == "full") for x in DEPTHS)})
+    model = FactoringModel(make_config(), costs)
+
+    assert model.decide(untouched) == Decision(stage=FIRST_ECM_STAGE)
+    assert model.decide(pretested).is_final
+
+
+def test_depth_weights_for_other_depths_are_ignored(costs: CostSource) -> None:
+    """Test that weights kept for a different set of depths give way to the backend's, rather than failing."""
+    model = FactoringModel(make_config(), costs)
+    progress = CompositeProgress(n=10**79 + 1, completed=PRETESTED)
+
+    assert model.decide(progress.model_copy(update={"depth_weights": (0.5, 0.5)})) == model.decide(progress)
+
+
+def test_costs_below_the_runs_are_those_of_the_smallest_size_run() -> None:
+    """Test that a fit isn't extrapolated below the sizes it has runs at, where it can bend either way."""
+    runs = [CostRun(Step("siqs"), d, log_n(d), None, siqs_cost(d)) for d in (40, 50, 60, 70) for _ in range(2)]
+    model = FactoringModel(make_config(), CostSource.from_runs(runs, []))
+    smallest = model.step_estimate(Step("siqs"), 40)
+
+    assert smallest is not None
+    assert model.step_estimate(Step("siqs"), 10, strict=False) == smallest

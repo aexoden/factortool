@@ -605,6 +605,20 @@ def parse_yafu_factors(output: str) -> list[int]:
     return sorted(factors)
 
 
+# YAFU's report of each factor ECM's curves found, prime or composite, as opposed to the cofactor they leave, which it
+# reports apart, if at all. YAFU prints it unless yafu.ini silences it.
+YAFU_ECM_FOUND_PATTERN = re.compile(r"^ecm: found (?:prp|c)[0-9]+ factor = (?P<factor>[0-9]+)", re.MULTILINE)
+
+
+def parse_yafu_ecm_found(output: str) -> tuple[int, ...] | None:
+    """Read the factors YAFU's ECM reports its curves found, apart from the cofactor they leave.
+
+    Returns:
+        tuple[int, ...] | None: The factors, or None if it reported none, as when yafu.ini silences it.
+    """
+    return tuple(int(match["factor"]) for match in YAFU_ECM_FOUND_PATTERN.finditer(output)) or None
+
+
 # YAFU's report of its progress through the curves of ECM, which it rewrites in place as each batch finishes.
 YAFU_ECM_CURVES_PATTERN = re.compile(r"ecm: (?P<curves>[0-9]+)/[0-9]+ curves")
 

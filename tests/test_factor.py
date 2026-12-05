@@ -16,16 +16,19 @@ from unittest.mock import Mock
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from factortool.config import Config
+    from factortool.progress import PretestMethod
+
 import pytest
 
 from loguru import logger
 
-from factortool.constants import ECM_CURVES, JOB_THREADS, MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.constants import ECM_CURVES, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.interrupt import Interrupted
 from factortool.jobs import CpuPool
+from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, default_ecm_level, stage_position
 from factortool.number import (
     EcmRun,
-    FinalMethodNeeded,
     Number,
     Outcome,
     check_yafu_nfs_output,
@@ -34,12 +37,30 @@ from factortool.number import (
     factor_tf,
     factor_yafu,
     factor_yafu_direct,
+    run_tf,
 )
+from factortool.pretesting import theoretical_weights
 from factortool.progress import CompositeProgress, EcmWork, schedule_work
-from factortool.stats import ECMCutoffs, FactoringStats, ProbabilityStats
 from factortool.tools import CadoNfsError, CompletedTool, ToolError, ToolFailure, ToolResult, YafuError, run_tool
 
-from .helpers import NO_STATS_PATH, ecm_run, fake_time, make_config, make_number
+from .helpers import (
+    FinishingModel,
+    ScriptedModel,
+    ecm_run,
+    ecm_to,
+    fake_time,
+    flat_costs,
+    make_config,
+    make_model,
+    make_number,
+)
+
+# The depth weights of theory alone, which a split leaves unchanged, as it says nothing of pretesting no one did.
+THEORY = tuple(cast("list[float]", theoretical_weights().tolist()))
+
+# The stages that run rho and P-1.
+RHO = 1
+PM1 = 2
 
 # A composite below the CADO-NFS minimum.
 C56 = 10**55 + 1
@@ -86,8 +107,7 @@ def yafu_output(factors: list[int], *, nfs: bool = False) -> str:
 def test_tf() -> None:
     """Test trial factoring."""
     n = 15825810
-    stats = FactoringStats(NO_STATS_PATH, read_only=True)
-    assert factor_tf(n, stats) == [2, 3, 5, 7, 11, 13, 17, 31]
+    assert factor_tf(n) == [2, 3, 5, 7, 11, 13, 17, 31]
 
 
 def test_tf_time_excludes_generating_the_primes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,20 +121,18 @@ def test_tf_time_excludes_generating_the_primes(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr("factortool.number.small_primes", small_primes)
     monkeypatch.setattr("factortool.number.time", fake_time(perf_counter_ns=lambda: clock))
-    update_probability = Mock()
-    stats = Mock(update_probability=update_probability)
 
-    assert factor_tf(2 * 3 * 5 * 7 * 11, stats) == [2, 3, 5, 77]
+    run = run_tf(2 * 3 * 5 * 7 * 11, None)
 
-    update_probability.assert_called_once_with(4, "tf", 1, 0.0, success=True)
+    assert run.factors == [2, 3, 5, 77]
+    assert run.execution_time == pytest.approx(0.0)
 
 
 def test_tf_splits_a_square_of_a_prime_above_its_bound() -> None:
     """Test that a cofactor that is the square of a prime too large to trial divide is split into both primes."""
     p = 1_000_003
-    stats = FactoringStats(NO_STATS_PATH, read_only=True)
 
-    assert factor_tf(2 * p * p, stats) == [2, p, p]
+    assert factor_tf(2 * p * p) == [2, p, p]
 
 
 def resumed_number(n: int, factors: list[int]) -> Number:
@@ -123,7 +141,7 @@ def resumed_number(n: int, factors: list[int]) -> Number:
     Returns:
         Number: The resumed number.
     """
-    return Number(n, make_config(), FactoringStats(NO_STATS_PATH, read_only=True), None, factors)
+    return Number(n, make_config(), make_model(), None, factors)
 
 
 def test_a_number_resumes_from_saved_factors() -> None:
@@ -159,8 +177,7 @@ def test_a_number_split_into_composites_is_partially_factored() -> None:
 def test_a_partial_result_is_reported_only_once() -> None:
     """Test that reporting a partial factorization again does not submit it a second time."""
     submit = Mock()
-    stats = FactoringStats(NO_STATS_PATH, read_only=True)
-    number = Number(2 * 1001, make_config(), stats, Mock(submit=submit), [2, 1001])
+    number = Number(2 * 1001, make_config(), make_model(), Mock(submit=submit), [2, 1001])
 
     number.report_partial()
     number.report_partial()
@@ -171,69 +188,54 @@ def test_a_partial_result_is_reported_only_once() -> None:
 def test_a_partial_result_without_a_prime_factor_is_not_reported() -> None:
     """Test that a number split only into composites has nothing worth reporting yet."""
     submit = Mock()
-    stats = FactoringStats(NO_STATS_PATH, read_only=True)
-    number = Number(1001 * 1003, make_config(), stats, Mock(submit=submit), [1001, 1003])
+    number = Number(1001 * 1003, make_config(), make_model(), Mock(submit=submit), [1001, 1003])
 
     number.report_partial()
 
     submit.assert_not_called()
 
 
-def test_small_cofactors_use_statistical_ecm_cutoffs() -> None:
-    """Test that a composite too small for CADO-NFS stops ECM at the learned cutoff rather than the maximum level."""
-    number = make_number(15 * 10**50 + 7)
-    get_ecm_cutoffs = Mock(return_value=ECMCutoffs(2, 5))
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=get_ecm_cutoffs)
-    number.composite_factors = [10**40 + 1]
-    number._progress = {10**40 + 1: CompositeProgress(n=10**40 + 1, ecm_work=schedule_work(4))}
+def test_each_composite_follows_its_own_decisions() -> None:
+    """Test that a number needs a stage while any composite's model chooses it, or one before it."""
+    small, large = 10**30 + 1, 10**50 + 1
+    number = make_number(small * large)
+    number._model = ecm_to(lambda digits: 3 if digits < 40 else 5)
+    number.composite_factors = [small, large]
+    number._progress = {
+        small: CompositeProgress(n=small, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(3)),
+        large: CompositeProgress(n=large, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(4)),
+    }
 
-    assert number.ecm_needed()
-
-    get_ecm_cutoffs.assert_called_once_with(41, JOB_THREADS, ("siqs",))
-
-    number._progress = {10**40 + 1: CompositeProgress(n=10**40 + 1, ecm_work=schedule_work(5))}
-    assert not number.ecm_needed()
-
-
-def test_no_ecm_is_needed_when_the_cutoff_is_none() -> None:
-    """Test that a number that has done no ECM does none when the cutoff says none is worthwhile."""
-    number = make_number(10**59 + 1)
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(0, 0)))
-
-    assert not number.ecm_needed()
+    assert not number.needs(FIRST_ECM_STAGE + 2)
+    assert number.needs(FIRST_ECM_STAGE + 3)
+    assert number.needs_final()
 
 
-def test_ecm_cutoff_follows_the_latest_statistics() -> None:
-    """Test that the ECM cutoff is reevaluated as statistics arrive, and that a finished number stays finished."""
-    number = make_number(10**59 + 1)
-    get_ecm_cutoffs = Mock()
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=get_ecm_cutoffs)
-    number._progress = {number.n: CompositeProgress(n=number.n, ecm_work=schedule_work(10))}
+def test_a_level_ecm_left_incomplete_is_not_run_again() -> None:
+    """Test that a composite whose next level already ran on it, cut short, is finished instead of running it again."""
+    n = 10**40 + 1
+    number = make_number(n)
+    number._model = ecm_to(5)
+    number._progress = {n: CompositeProgress(n=n, completed=frozenset({"tf", "rho", "pm1"}))}
 
-    # Each reading is collected rather than asserted in turn, which type checkers would narrow as if it couldn't change.
-    # In the last case, resuming would skip the levels the engine ran in the meantime.
-    needed: list[bool] = []
-    for cutoffs in (ECMCutoffs(None, 20), ECMCutoffs(8, 10), ECMCutoffs(8, 20)):
-        get_ecm_cutoffs.return_value = cutoffs
-        needed.append(number.ecm_needed())
+    assert number._decision(n).stage == FIRST_ECM_STAGE
 
-    assert needed == [True, False, False]
+    number._ecm_runs.add((n, 2))
+
+    assert number._decision(n) == Decision(final_method="siqs")
 
 
-def test_yafu_nfs_forces_nfs_and_records_its_own_statistics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that YAFU NFS is forced below YAFU's QS/NFS crossover and recorded separately from CADO-NFS."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+def test_yafu_nfs_forces_nfs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that YAFU NFS is forced below YAFU's QS/NFS crossover."""
     run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT, nfs=True), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
-    factors = factor_yafu(C90, "nfs", make_config(work_path=tmp_path).yafu_paths, stats)
+    factors = factor_yafu(C90, "nfs", make_config(work_path=tmp_path).yafu_paths)
 
     cmd = cast("list[str]", run_tool.call_args.args[0])
     assert factors == C90_SPLIT
     assert cmd[1] == f"nfs({C90})"
     assert cmd[cmd.index("-xover") + 1] == "1"
-    assert stats.get_final_stats("nfs_yafu", 90, 1)[0] == 1
-    assert stats.get_final_stats("nfs_cado", 90, 1)[0] == 0
 
 
 STARTED = "nfs: commencing nfs on c90: 1\n"
@@ -267,9 +269,8 @@ def test_yafu_nfs_falling_back_to_siqs_counts_as_a_failure_of_yafu(
 ) -> None:
     """Test that YAFU running SIQS instead of NFS, as it does without GGNFS's sievers, fails as YAFU failing does.
 
-    Nothing is recorded, and three runs in a row say that YAFU's NFS is broken.
+    Three runs in a row say that YAFU's NFS is broken.
     """
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
     output = f"WARNING: could not find ggnfs sievers, reverting to siqs!\nstarting SIQS on c90: {C90}\n"
     run_tool = Mock(return_value=CompletedTool([], 0, output + yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
@@ -277,13 +278,10 @@ def test_yafu_nfs_falling_back_to_siqs_counts_as_a_failure_of_yafu(
 
     for _ in range(2):
         with pytest.raises(ToolFailure, match="couldn't find GGNFS's sievers"):
-            _ = factor_yafu(C90, "nfs", yafu, stats)
+            _ = factor_yafu(C90, "nfs", yafu)
 
     with pytest.raises(YafuError, match="3 times in a row"):
-        _ = factor_yafu(C90, "nfs", yafu, stats)
-
-    assert stats.get_final_stats("nfs_yafu", 90, 1)[0] == 0
-    assert stats.get_final_stats("siqs", 90, 1)[0] == 0
+        _ = factor_yafu(C90, "nfs", yafu)
 
 
 @pytest.mark.parametrize("tool", ["nfs_yafu", "nfs_cado"])
@@ -292,11 +290,9 @@ def test_nfs_is_not_run_below_its_minimum(monkeypatch: pytest.MonkeyPatch, tmp_p
     run_tool = Mock()
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-
     calls: dict[str, Callable[[], object]] = {
-        "nfs_yafu": lambda: factor_yafu(C84, "nfs", make_config().yafu_paths, stats),
-        "nfs_cado": lambda: factor_nfs_cado(C56, Path("cado-nfs.py"), tmp_path, stats),
+        "nfs_yafu": lambda: factor_yafu(C84, "nfs", make_config().yafu_paths),
+        "nfs_cado": lambda: factor_nfs_cado(C56, Path("cado-nfs.py"), tmp_path),
     }
 
     with pytest.raises(ValueError, match="needs at least"):
@@ -305,16 +301,11 @@ def test_nfs_is_not_run_below_its_minimum(monkeypatch: pytest.MonkeyPatch, tmp_p
     run_tool.assert_not_called()
 
 
-def test_final_factoring_chooses_a_method_for_each_composite(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that each remaining composite is factored with the fastest final method eligible for its own size."""
-    config = make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True, use_nfs_yafu=True)
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-
-    for method, execution_time in (("siqs", 100.0), ("nfs_yafu", 50.0), ("nfs_cado", 80.0)):
-        stats.update_final(method, 84, 1, execution_time)
-        stats.update_final(method, 90, 1, execution_time)
-
-    number = Number(C84 * C90, config, stats, None)
+def test_final_factoring_chooses_a_method_for_each_composite(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that each remaining composite is factored with the cheapest final method eligible for its own size."""
+    settings = {"cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True, "use_nfs_yafu": True}
+    model = FinishingModel({"siqs": 100.0, "nfs_yafu": 50.0, "nfs_cado": 80.0}, **settings)
+    number = Number(C84 * C90, make_config(**settings), model, None)
     number.composite_factors = [C84, C90]
     calls: list[tuple[int, str]] = []
 
@@ -342,18 +333,19 @@ def test_final_factoring_chooses_a_method_for_each_composite(monkeypatch: pytest
     assert calls == [(C84, "nfs_cado"), (C90, "nfs_yafu")]
 
 
-def test_ecm_runs_yafu_nfs_immediately_without_statistics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that ECM gives way to an immediate YAFU NFS run while YAFU NFS has no data for the composite's size."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("nfs_cado", 90, 1, 80.0)
-    number = Number(C90, make_config(use_nfs_yafu=True, max_siqs_digits=80), stats, None)
-    factor_yafu = Mock(return_value=C90_SPLIT)
-    monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
+def test_a_sample_of_a_final_method_runs_as_the_final_method(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite whose model chooses to sample a final method runs it in the final step, as a sample."""
+    number = make_number(C90)
+    number._model = ScriptedModel(lambda _: Decision(final_method="nfs_yafu", sample=True), use_nfs_yafu=True)
+    run_final = Mock(return_value=C90_SPLIT)
+    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 
-    number.factor_ecm(2)
+    number.factor_stage(FIRST_ECM_STAGE)
+    run_final.assert_not_called()
+    number.factor_final()
 
-    factor_yafu.assert_called_once_with(C90, "nfs", *number._yafu_args)
+    run_final.assert_called_once_with(C90, "nfs_yafu", sample=True)
     assert number.factored
 
 
@@ -397,8 +389,6 @@ def test_tools_are_given_the_threads_their_method_can_use(
 
     The tool's own thread option has to agree with the budget, as OMP_NUM_THREADS only limits what uses OpenMP.
     """
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, JOB_THREADS, 1.0)
     output = " ".join(map(str, C90_SPLIT)) if tool == "nfs_cado" else yafu_output(C90_SPLIT, nfs=tool == "nfs")
     run_tool = Mock(return_value=CompletedTool([], 0, output, ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
@@ -407,13 +397,13 @@ def test_tools_are_given_the_threads_their_method_can_use(
 
     with CpuPool(4).job(4):
         if tool == "ecm":
-            _ = factor_ecm(C90, 2, config.final_methods, yafu, stats)
+            _ = factor_ecm(C90, 2, yafu)
         elif tool == "yafu_direct":
-            _ = factor_yafu_direct(C90, yafu, stats)
+            _ = factor_yafu_direct(C90, yafu)
         elif tool == "nfs_cado":
-            _ = factor_nfs_cado(C90, Path("cado-nfs.py"), tmp_path, stats)
+            _ = factor_nfs_cado(C90, Path("cado-nfs.py"), tmp_path)
         else:
-            _ = factor_yafu(C90, tool, yafu, stats)
+            _ = factor_yafu(C90, tool, yafu)
 
     cmd = cast("list[str]", run_tool.call_args.args[0])
     option = "-t" if tool == "nfs_cado" else "-threads"
@@ -427,7 +417,7 @@ def test_tools_are_given_the_threads_their_method_can_use(
         assert cmd[cmd.index("-B1ecm") + 1] == str(ECM_CURVES[2][1])
 
 
-def failing_tools(tmp_path: Path, stats: FactoringStats) -> dict[str, tuple[Callable[[], object], type[ToolError]]]:
+def failing_tools(tmp_path: Path) -> dict[str, tuple[Callable[[], object], type[ToolError]]]:
     """Build a call to each tool-backed factoring function, with the error its repeated failure should give.
 
     Returns:
@@ -437,63 +427,32 @@ def failing_tools(tmp_path: Path, stats: FactoringStats) -> dict[str, tuple[Call
     yafu = config.yafu_paths
 
     return {
-        "ecm": (lambda: factor_ecm(C90, 2, config.final_methods, yafu, stats), YafuError),
-        "rho": (lambda: factor_yafu(C90, "rho", yafu, stats), YafuError),
-        "siqs": (lambda: factor_yafu(C90, "siqs", yafu, stats), YafuError),
-        "yafu_direct": (lambda: factor_yafu_direct(C90, yafu, stats), YafuError),
-        "nfs_cado": (lambda: factor_nfs_cado(C90, tmp_path / "missing", tmp_path, stats), CadoNfsError),
+        "ecm": (lambda: factor_ecm(C90, 2, yafu), YafuError),
+        "rho": (lambda: factor_yafu(C90, "rho", yafu), YafuError),
+        "siqs": (lambda: factor_yafu(C90, "siqs", yafu), YafuError),
+        "yafu_direct": (lambda: factor_yafu_direct(C90, yafu), YafuError),
+        "nfs_cado": (lambda: factor_nfs_cado(C90, tmp_path / "missing", tmp_path), CadoNfsError),
     }
 
 
 TOOLS = ["ecm", "rho", "siqs", "yafu_direct", "nfs_cado"]
 
 
-def run_count(method_stats: ProbabilityStats | None) -> int:
-    """Count the runs averaged in probabilistic method statistics.
-
-    Returns:
-        int: The number of runs, or zero if there are none.
-    """
-    return method_stats.run_count if method_stats is not None else 0
-
-
-def recorded_runs(stats: FactoringStats) -> int:
-    """Count the runs recorded in the statistics for a 90-digit composite.
-
-    Returns:
-        int: The number of recorded runs of any method.
-    """
-    return (
-        sum(stats.get_final_stats(method, 90, 1)[0] for method in ("siqs", "nfs_yafu", "nfs_cado"))
-        + sum(run_count(stats.get_probability_stats(90, method, 1)) for method in ("rho", "pm1", "yafu"))
-        + run_count(stats.get_ecm_stats(90, 2, 1))
-    )
-
-
 @pytest.mark.parametrize("tool", TOOLS)
-def test_tool_exiting_with_an_error_fails_without_recording_statistics(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str
-) -> None:
-    """Test that a tool exiting with an error is a failure carrying its output, with no statistics recorded."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, 1, 1.0)
+def test_tool_exiting_with_an_error_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str) -> None:
+    """Test that a tool exiting with an error is a failure carrying its output."""
     failure = subprocess.CalledProcessError(1, [], "", "something broke\n")
     monkeypatch.setattr("factortool.tools.run_tool", Mock(side_effect=failure), raising=True)
 
     with pytest.raises(ToolFailure, match=r"something broke$"):
-        _ = failing_tools(tmp_path, stats)[tool][0]()
-
-    assert recorded_runs(stats) == 1
+        _ = failing_tools(tmp_path)[tool][0]()
 
 
 @pytest.mark.parametrize("tool", TOOLS)
 def test_tool_that_cannot_be_started_fails(tmp_path: Path, tool: str) -> None:
     """Test that a missing tool binary is a failure rather than an unhandled OSError."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, 1, 1.0)
-
     with pytest.raises(ToolFailure, match="missing"):
-        _ = failing_tools(tmp_path, stats)[tool][0]()
+        _ = failing_tools(tmp_path)[tool][0]()
 
     assert list(tmp_path.glob("*-*/")) == []
 
@@ -513,27 +472,21 @@ def test_tool_that_cannot_be_started_fails(tmp_path: Path, tool: str) -> None:
         ("nfs_cado", str(C90), "did not find a factor"),
     ],
 )
-def test_tool_returning_an_unusable_result_fails_without_recording_statistics(
+def test_tool_returning_an_unusable_result_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str, output: str, problem: str
 ) -> None:
-    """Test that output that isn't a factorization of the number is a failure, with no statistics recorded."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, 1, 1.0)
+    """Test that output that isn't a factorization of the number is a failure."""
     run_tool = Mock(return_value=CompletedTool([], 0, output, ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
     with pytest.raises(ToolFailure, match=problem):
-        _ = failing_tools(tmp_path, stats)[tool][0]()
-
-    assert recorded_runs(stats) == 1
+        _ = failing_tools(tmp_path)[tool][0]()
 
 
 @pytest.mark.parametrize("tool", TOOLS)
 def test_tool_failing_repeatedly_raises_its_tool_error(tmp_path: Path, tool: str) -> None:
     """Test that a tool that keeps failing raises that tool's error, carrying its exit status."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, 1, 1.0)
-    call, error_type = failing_tools(tmp_path, stats)[tool]
+    call, error_type = failing_tools(tmp_path)[tool]
 
     for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES - 1):
         with pytest.raises(ToolFailure):
@@ -560,11 +513,11 @@ def test_a_tool_failure_sets_the_number_aside(monkeypatch: pytest.MonkeyPatch) -
     factor_yafu = Mock(side_effect=ToolFailure("YAFU failed"))
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
 
-    number.factor_rho()
+    number._run_stage(C90, RHO)
 
     assert number.tool_failed
     assert not number.active
-    assert not number.ecm_needed()
+    assert not number.needs(len(STAGES) - 1)
     assert number.composite_factors == [C90]
     assert number.started
     assert number.outcome is Outcome.FAILED
@@ -583,7 +536,7 @@ def test_a_method_that_finds_nothing_still_starts_the_number(monkeypatch: pytest
     number = make_number(C90)
     monkeypatch.setattr("factortool.number.factor_yafu", Mock(return_value=[C90]), raising=True)
 
-    number.factor_rho()
+    number._run_stage(C90, RHO)
 
     assert number.methods == []
     assert number.outcome is Outcome.UNFINISHED
@@ -595,7 +548,7 @@ def test_a_factored_number_is_factored_whatever_else_happened(monkeypatch: pytes
     monkeypatch.setattr("factortool.number.factor_yafu", Mock(return_value=C90_SPLIT), raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 
-    number.factor_rho()
+    number._run_stage(C90, RHO)
     number.expires_at = 0.0
 
     assert number.outcome is Outcome.FACTORED
@@ -620,16 +573,16 @@ def test_an_expired_assignment_outranks_everything_but_a_tool_failure(
     assert number.outcome is outcome
 
 
-def final_number(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, results: dict[str, list[int] | Exception]) -> Number:
-    """Build a 90-digit number whose final methods give the supplied results, slowest first by statistics key.
+def final_number(monkeypatch: pytest.MonkeyPatch, results: dict[str, list[int] | Exception]) -> Number:
+    """Build a 90-digit number whose final methods give the supplied results, the cheapest last by key.
+
+    Each costs within twice the cheapest, so that each may stand in for another that fails.
 
     Returns:
-        Number: The number, with every final method enabled and holding statistics.
+        Number: The number, with every final method enabled and costed.
     """
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-
-    for execution_time, method in enumerate(sorted(results, reverse=True)):
-        stats.update_final(method, 90, 1, float(execution_time + 1))
+    settings = {"cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True, "use_nfs_yafu": True}
+    costs = {method: 1.0 + 0.4 * cost for cost, method in enumerate(sorted(results, reverse=True))}
 
     def run_final(_self: Number, _n: int, method: str, **_kwargs: object) -> list[int]:
         if isinstance(result := results[method], Exception):
@@ -640,17 +593,17 @@ def final_number(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, results: dict[
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 
-    return Number(C90, make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True, use_nfs_yafu=True), stats, None)
+    return Number(C90, make_config(**settings), FinishingModel(costs, **settings), None)
 
 
-def test_a_failed_final_method_falls_back_to_the_next_fastest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_a_failed_final_method_falls_back_to_the_next_fastest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a composite a final method fails on is finished with another eligible method."""
     results: dict[str, list[int] | Exception] = {
         "siqs": ToolFailure("SIQS failed"),
         "nfs_yafu": [C90],
         "nfs_cado": C90_SPLIT,
     }
-    number = final_number(monkeypatch, tmp_path, results)
+    number = final_number(monkeypatch, results)
 
     number.factor_final()
 
@@ -660,16 +613,14 @@ def test_a_failed_final_method_falls_back_to_the_next_fastest(monkeypatch: pytes
     assert sorted(number.prime_factors) == C90_SPLIT
 
 
-def test_a_number_is_set_aside_once_every_final_method_has_failed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_a_number_is_set_aside_once_every_final_method_has_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a composite is left unfactored only after each eligible final method has failed on it."""
     attempted: list[str] = []
 
     def fail(method: str) -> ToolFailure:
         return ToolFailure(f"{method} failed")
 
-    number = final_number(monkeypatch, tmp_path, {x: fail(x) for x in ("siqs", "nfs_yafu", "nfs_cado")})
+    number = final_number(monkeypatch, {x: fail(x) for x in ("siqs", "nfs_yafu", "nfs_cado")})
     run_final = Number._run_final
 
     def record(self: Number, n: int, method: str, *, sample: bool) -> list[int]:
@@ -685,9 +636,9 @@ def test_a_number_is_set_aside_once_every_final_method_has_failed(
     assert number.composite_factors == [C90]
 
 
-def test_a_number_is_set_aside_when_no_final_method_splits_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_a_number_is_set_aside_when_no_final_method_splits_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a composite every final method hands back whole is set aside, rather than silently left as it was."""
-    number = final_number(monkeypatch, tmp_path, {x: [C90] for x in ("siqs", "nfs_yafu", "nfs_cado")})
+    number = final_number(monkeypatch, {x: [C90] for x in ("siqs", "nfs_yafu", "nfs_cado")})
 
     number.factor_final()
 
@@ -698,9 +649,9 @@ def test_a_number_is_set_aside_when_no_final_method_splits_it(monkeypatch: pytes
     assert number.outcome is Outcome.FAILED
 
 
-def test_composite_cofactors_left_by_a_final_method_are_finished(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a composite cofactor a final method returns is itself factored with a final method."""
-    number = make_number(3 * 5 * 7)
+def test_composite_cofactors_left_by_a_final_method_get_their_own_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite cofactor a final method returns is warned about, and finished too if its model says so."""
+    number = Number(3 * 5 * 7, make_config(), FinishingModel({"siqs": 1.0}), None)
     calls: list[int] = []
 
     def run_final(_self: Number, n: int, _method: str, **_kwargs: object) -> list[int]:
@@ -732,11 +683,13 @@ def final_warnings(number: Number, results: dict[int, list[int]], monkeypatch: p
         return results[n]
 
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+    number._model = FinishingModel({"siqs": 1.0})
     messages: list[str] = []
     sink = logger.add(messages.append, format="{message}", level="WARNING")
 
     try:
-        number.factor_final()
+        while number.active:
+            number.factor_final()
     finally:
         logger.remove(sink)
 
@@ -760,19 +713,20 @@ def test_a_final_method_splitting_into_primes_logs_no_warning(monkeypatch: pytes
     assert final_warnings(make_number(3 * 5 * 7), {105: [3, 5, 7]}, monkeypatch) == []
 
 
-def test_an_immediate_final_run_does_not_rename_the_method_for_later_composites(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test that a composite split by ECM is credited to ECM, even after another was finished for statistics."""
+def test_a_sample_does_not_rename_the_method_for_later_composites(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite split by ECM is credited to ECM, even after another was finished to sample a method."""
     number = make_number(15 * 77)
     number.composite_factors = [15, 77]
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 5)))
 
-    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
-        if n == 15:
-            method = "siqs"
-            raise FinalMethodNeeded(method)
+    def script(progress: CompositeProgress) -> Decision:
+        if progress.n == 15:
+            return Decision(final_method="siqs", sample=True)
 
+        return Decision(stage=FIRST_ECM_STAGE) if not progress.ecm_work else Decision(final_method="siqs")
+
+    number._model = ScriptedModel(script)
+
+    def factor_ecm(_n: int, level: int, *_args: object) -> EcmRun:
         return ecm_run([7, 11], level)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
@@ -782,9 +736,10 @@ def test_an_immediate_final_run_does_not_rename_the_method_for_later_composites(
 
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
 
-    number.factor_ecm(2)
+    number.factor_stage(FIRST_ECM_STAGE)
+    number.factor_final()
 
-    assert number.methods == ["SIQS", "ECM"]
+    assert number.methods == ["ECM", "SIQS"]
     assert sorted(number.prime_factors) == [3, 5, 7, 11]
 
 
@@ -798,12 +753,12 @@ def test_a_factor_equal_to_another_composite_keeps_the_progress_of_both(monkeypa
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
 
-    number.factor_pm1()
+    number._run_stage(a * b, PM1)
 
     factor_yafu.assert_called_once_with(a * b, "pm1", *number._yafu_args)
     assert sorted(number.composite_factors) == [a, b, b]
     assert number._progress_of(b) == CompositeProgress(
-        n=b, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)
+        n=b, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3), depth_weights=THEORY
     )
 
 
@@ -821,17 +776,25 @@ def test_factors_found_by_yafu_inherit_the_progress(monkeypatch: pytest.MonkeyPa
     assert [number._progress_of(n) for n in (a, b)] == [progress.for_factor(a), progress.for_factor(b)]
 
 
-def test_ecm_runs_each_composite_up_to_its_own_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a small composite stops ECM at its own cutoff rather than following the largest one."""
+PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
+
+
+def ecm_stage(level: int) -> int:
+    """Give the stage of a level of ECM.
+
+    Returns:
+        int: The stage.
+    """
+    return FIRST_ECM_STAGE + level - min(ECM_CURVES)
+
+
+def test_ecm_runs_each_composite_up_to_its_own_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a small composite stops ECM where its model says rather than following the largest one."""
     small, large = 10**30 + 1, 10**50 + 1
     number = make_number(small * large)
     number.composite_factors = [small, large]
-    targets = {31: 3, 51: 5}
-
-    def get_ecm_cutoffs(digits: int, *_args: object) -> ECMCutoffs:
-        return ECMCutoffs(None, targets[digits])
-
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(side_effect=get_ecm_cutoffs))
+    number._progress = {n: CompositeProgress(n=n, completed=PRETESTED) for n in (small, large)}
+    number._model = ecm_to(lambda digits: 3 if digits < 40 else 5)
     calls: list[tuple[int, int]] = []
 
     def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
@@ -840,13 +803,15 @@ def test_ecm_runs_each_composite_up_to_its_own_cutoff(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
+    needed: list[bool] = []
 
     for level in range(2, 7):
-        assert number.ecm_needed(level) == (level <= max(targets.values()))
-        number.factor_ecm(level)
+        needed.append(number.needs(ecm_stage(level)))
+        number.factor_stage(ecm_stage(level))
 
+    assert needed == [True, True, True, True, False]
     assert calls == [(small, 2), (large, 2), (small, 3), (large, 3), (large, 4), (large, 5)]
-    assert not number.ecm_needed()
+    assert number.needs_final()
     assert [number._progress_of(n).ecm_level for n in (small, large)] == [3, 5]
 
 
@@ -869,16 +834,19 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
         calls.append((f"ecm{level}", n))
         return ecm_run(splits.get(n, [n]), level)
 
+    def script(progress: CompositeProgress) -> Decision:
+        if "rho" not in progress.completed:
+            return Decision(stage=RHO)
+
+        return Decision(stage=max(PM1, stage_position(progress))) if progress.ecm_level < 3 else Decision()
+
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 3)))
+    number._model = ScriptedModel(script)
 
-    number.factor_rho()
-    number.factor_rho()
-    number.factor_pm1()
-    number.factor_ecm(2)
-    number.factor_ecm(3)
+    for stage in (RHO, RHO, PM1, ecm_stage(2), ecm_stage(3)):
+        number.factor_stage(stage)
 
     assert calls == [
         ("rho", a * b * c),
@@ -892,33 +860,34 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
         ("ecm3", b),
     ]
     assert {n: number._progress_of(n) for n in number.composite_factors} == {
-        a: CompositeProgress(n=a, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)),
-        b: CompositeProgress(n=b, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)),
-        c: CompositeProgress(n=c, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3)),
+        a: CompositeProgress(n=a, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3), depth_weights=THEORY),
+        b: CompositeProgress(n=b, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3), depth_weights=THEORY),
+        c: CompositeProgress(n=c, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3), depth_weights=THEORY),
     }
 
 
 def test_yafu_mode_ignores_but_keeps_the_saved_progress(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that YAFU's factor() runs on composites whatever standard mode did, keeping the progress if it fails."""
     progress = (CompositeProgress(n=1001, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(10)),)
-    number = Number(15015, make_config(), FactoringStats(NO_STATS_PATH, read_only=True), None, (3, 5, 1001), progress)
+    number = Number(15015, make_config(), make_model(), None, (3, 5, 1001), progress)
     factor_yafu_direct = Mock(side_effect=ToolFailure("YAFU failed"))
     monkeypatch.setattr("factortool.number.factor_yafu_direct", factor_yafu_direct, raising=True)
 
     number.factor_yafu_direct()
 
     factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args)
-    assert number.progress == (progress[0].model_copy(update={"inherited": True}),)
+    assert number.progress == progress
 
 
 def test_progress_without_a_new_factor_is_checkpointed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a method finding nothing still records that it ran, while a skipped method records nothing."""
+    """Test that a method finding nothing still records that it ran, while a stage not chosen records nothing."""
     checkpoint = Mock()
-    number = Number(1001, make_config(), FactoringStats(NO_STATS_PATH, read_only=True), Mock(checkpoint=checkpoint))
+    model = ScriptedModel(lambda p: Decision(stage=RHO) if "rho" not in p.completed else Decision(final_method="siqs"))
+    number = Number(1001, make_config(), model, Mock(checkpoint=checkpoint))
     monkeypatch.setattr("factortool.number.factor_yafu", Mock(return_value=[1001]), raising=True)
 
-    number.factor_rho()
-    number.factor_rho()
+    number.factor_stage(RHO)
+    number.factor_stage(RHO)
 
     checkpoint.assert_called_once_with(number)
     assert number.progress == (CompositeProgress(n=1001, completed=frozenset({"rho"})),)
@@ -950,13 +919,11 @@ def test_ecm_records_the_work_as_it_ran(
 
     GMP-ECM's default B2, which YAFU doesn't report, is the one GMP-ECM chooses for the B1.
     """
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, 1, 1.0)
     output = report + yafu_output([C90])
     monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "")), raising=True)
     config = make_config(work_path=tmp_path)
 
-    run = factor_ecm(C90, 2, config.final_methods, config.yafu_paths, stats)
+    run = factor_ecm(C90, 2, config.yafu_paths)
 
     assert run == EcmRun([C90], expected)
 
@@ -966,8 +933,8 @@ def test_a_composite_left_partway_through_a_level_catches_up(monkeypatch: pytest
     number = make_number(10**40 + 1)
     curves, b1 = ECM_CURVES[13]
     partial = (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))
-    number._progress = {number.n: CompositeProgress(n=number.n, ecm_work=partial)}
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 15)))
+    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=partial)}
+    number._model = ecm_to(15)
     levels: list[int] = []
 
     def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
@@ -976,8 +943,7 @@ def test_a_composite_left_partway_through_a_level_catches_up(monkeypatch: pytest
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
-    number.factor_ecm(14)
-    number.factor_ecm(14)
+    number.factor_stage(ecm_stage(14))
 
     assert levels == [13, 14]
     assert number._progress_of(number.n).ecm_level == 14
@@ -987,8 +953,8 @@ def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monke
     """Test that a cofactor left by ECM stopping at a factor completes the level in the same pass."""
     p, cofactor = 1009, 10**40 + 1
     number = make_number(p * cofactor)
-    number._progress = {number.n: CompositeProgress(n=number.n, ecm_work=schedule_work(12))}
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 15)))
+    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
+    number._model = ecm_to(15)
     calls: list[tuple[int, int]] = []
 
     def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
@@ -1007,7 +973,7 @@ def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monke
 
     monkeypatch.setattr("factortool.number.is_prime", is_prime, raising=True)
 
-    number.factor_ecm(13)
+    number.factor_stage(ecm_stage(13))
 
     assert calls == [(number.n, 13), (cofactor, 13)]
     assert number._progress_of(cofactor).ecm_level == 13
@@ -1016,99 +982,75 @@ def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monke
 def test_a_level_that_ran_short_without_a_factor_is_not_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a level ECM ran too few curves of without a factor isn't run again, as the run is cached."""
     number = make_number(10**40 + 1)
-    number._progress = {number.n: CompositeProgress(n=number.n, ecm_work=schedule_work(12))}
-    number._stats = Mock(spec_set=FactoringStats, get_ecm_cutoffs=Mock(return_value=ECMCutoffs(None, 15)))
+    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
+    number._model = ecm_to(15)
     curves, b1 = ECM_CURVES[13]
     factor_ecm = Mock(return_value=EcmRun([number.n], EcmWork(b1=b1, curves=curves - 1)))
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
-    number.factor_ecm(13)
-    number.factor_ecm(14)
+    number.factor_stage(ecm_stage(13))
+    number.factor_stage(ecm_stage(14))
 
     factor_ecm.assert_called_once()
     assert number._progress_of(number.n).ecm_work == (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))
+    assert number.needs_final()
 
 
-def test_decisions_use_single_threaded_statistics_whatever_max_threads_is(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Test that the final method and ECM cutoffs come from single-threaded runs, the layout jobs run in."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, JOB_THREADS, 10.0)
-    stats.update_final("nfs_yafu", 90, JOB_THREADS, 50.0)
-    stats.update_final("siqs", 90, 4, 50.0)
-    stats.update_final("nfs_yafu", 90, 4, 10.0)
-    number = Number(C90, make_config(max_threads=4, use_nfs_yafu=True), stats, None)
-    methods: list[str] = []
-
-    def run_final(_self: Number, _n: int, method: str, **_kwargs: object) -> list[int]:
-        methods.append(method)
-        return C90_SPLIT
-
-    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
-    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
-
-    number.factor_final()
-
-    assert methods == ["siqs"]
-    assert number._ecm_cutoffs(C90) == stats.get_ecm_cutoffs(90, JOB_THREADS, ("siqs", "nfs_yafu"))
+# A 90-digit composite's progress once it has had every pretest, and the ECM the built-in policy gives it.
+FINISHED = CompositeProgress(n=C90, completed=PRETESTED, ecm_work=schedule_work(default_ecm_level(90)))
 
 
-def test_statistics_are_kept_under_the_threads_a_run_had(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that a run given spare CPUs is recorded apart from the single-threaded runs decisions are made from."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
-    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+def finished_number(config: Config, model: FactoringModel) -> Number:
+    """Build a 90-digit number whose composite has had every step but its final method.
 
-    with CpuPool(4).job(3):
-        _ = factor_yafu(C90, "siqs", make_config(work_path=tmp_path).yafu_paths, stats)
+    Returns:
+        Number: The number.
+    """
+    number = Number(C90, config, model, None)
+    number._progress = {C90: FINISHED}
 
-    assert stats.get_final_stats("siqs", 90, 3)[0] == 1
-    assert stats.get_final_stats("siqs", 90, JOB_THREADS)[0] == 0
+    return number
 
 
-def test_ecm_runs_while_another_job_collects_the_sample(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that ECM goes ahead, rather than running a final method too, while another job collects its sample."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    number = Number(C90, make_config(work_path=tmp_path), stats, None)
+def test_a_sample_waits_for_the_final_step(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a final method to be sampled doesn't replace ECM, but the final method once ECM is done."""
+    config = make_config(work_path=tmp_path)
+    model = FactoringModel(config)
+    number = Number(C90, config, model, None)
+    number._progress = {C90: CompositeProgress(n=C90, completed=PRETESTED)}
     factor_yafu = Mock(return_value=C90_SPLIT)
     run_yafu = Mock(return_value=ToolResult([C90], 1.0, ""))
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.run_yafu", run_yafu, raising=True)
 
-    assert stats.claim_sample("siqs", 90, JOB_THREADS)
-
-    number.factor_ecm(2)
+    number.factor_stage(FIRST_ECM_STAGE)
 
     factor_yafu.assert_not_called()
     run_yafu.assert_called_once()
-    assert number.composite_factors == [C90]
+    assert model.decide(FINISHED) == Decision(final_method="siqs", sample=True)
 
 
 @pytest.mark.parametrize("result", [C90_SPLIT, ToolFailure("SIQS failed")])
-def test_an_immediate_final_run_releases_its_sample(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, result: list[int] | ToolFailure
-) -> None:
-    """Test that the sample ECM claimed is released once its final method has run, whether or not it succeeded."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    number = Number(C90, make_config(), stats, None)
+def test_a_sample_runs_once_at_a_size(monkeypatch: pytest.MonkeyPatch, result: list[int] | ToolFailure) -> None:
+    """Test that once a sample has run, whether or not it succeeded, the method isn't sampled at the size again."""
+    config = make_config()
+    model = FactoringModel(config)
+    number = finished_number(config, model)
     monkeypatch.setattr("factortool.number.factor_yafu", Mock(side_effect=[result]), raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 
-    number.factor_ecm(2)
+    number.factor_final()
 
     assert number.factored == isinstance(result, list)
-    assert stats.claim_sample("siqs", 90, JOB_THREADS)
+    assert not model.decide(FINISHED, claim=True).sample
 
 
 @pytest.mark.parametrize("error", [ToolFailure("CADO-NFS failed"), Interrupted()])
-def test_a_final_method_chosen_for_its_sample_releases_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
-) -> None:
-    """Test that a final method chosen for its first sample releases the claim once it has run, however it ends."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, JOB_THREADS, 10.0)
-    number = Number(C90, make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True), stats, None)
+def test_a_failed_sample_falls_back_and_isnt_repeated(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    """Test that a final method sampled falls back to the others if it fails, and isn't sampled at the size again."""
+    config = make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
+    model = FactoringModel(config, flat_costs({"siqs": 10.0}))
+    number = finished_number(config, model)
     factor_nfs_cado = Mock(side_effect=error)
     monkeypatch.setattr("factortool.number.factor_nfs_cado", factor_nfs_cado, raising=True)
     monkeypatch.setattr("factortool.number.factor_yafu", Mock(return_value=C90_SPLIT), raising=True)
@@ -1122,15 +1064,15 @@ def test_a_final_method_chosen_for_its_sample_releases_it(
         assert number.factored
 
     factor_nfs_cado.assert_called_once()
-    assert stats.claim_sample("nfs_cado", 90, JOB_THREADS)
+    assert not model.decide(FINISHED, claim=True).sample
 
 
 def test_a_sample_runs_single_threaded_in_a_job_given_spare_cpus(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that a final method's first sample is single-threaded, so it adds the statistics decisions are made from."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    number = Number(C90, make_config(work_path=tmp_path), stats, None)
+    """Test that a final method's sample is single-threaded, as the runs it is compared with are."""
+    config = make_config(work_path=tmp_path)
+    number = finished_number(config, FactoringModel(config))
     run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
@@ -1140,14 +1082,13 @@ def test_a_sample_runs_single_threaded_in_a_job_given_spare_cpus(
 
     assert number.factored
     assert run_tool.call_args.args[2] == 1
-    assert stats.get_final_stats("siqs", 90, JOB_THREADS)[0] == 1
 
 
-def test_a_final_method_with_data_uses_every_cpu_its_job_holds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_a_final_method_with_a_cost_uses_every_cpu_its_job_holds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Test that a final method that needs no sample is given all of its job's CPUs."""
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
-    stats.update_final("siqs", 90, JOB_THREADS, 10.0)
-    number = Number(C90, make_config(work_path=tmp_path), stats, None)
+    number = Number(C90, make_config(work_path=tmp_path), FinishingModel({"siqs": 10.0}, work_path=tmp_path), None)
     run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
@@ -1156,4 +1097,58 @@ def test_a_final_method_with_data_uses_every_cpu_its_job_holds(monkeypatch: pyte
         number.factor_final()
 
     assert run_tool.call_args.args[2] == 3
-    assert stats.get_final_stats("siqs", 90, 3)[0] == 1
+
+
+def test_the_factors_ecm_reports_finding_tell_them_from_the_cofactor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the composite ECM's curves found keeps the work from before, and the cofactor gets the run's.
+
+    The composite found is larger than the cofactor here, so the largest factor isn't taken as the cofactor.
+    """
+    found, cofactor = 1009 * 1013 * 1019, 1001
+    number = make_number(found * cofactor)
+    number._model = ecm_to(15)
+    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
+    curves, b1 = ECM_CURVES[13]
+
+    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
+        if n == number.n:
+            return EcmRun([cofactor, found], EcmWork(b1=b1, curves=curves), (found,))
+
+        return ecm_run([n], level)
+
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
+
+    number._run_stage(number.n, ecm_stage(13))
+
+    assert number._progress_of(found).ecm_level == 12
+    assert number._progress_of(cofactor).ecm_level == 13
+
+
+def test_a_failed_method_doesnt_fall_back_to_one_far_dearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a number whose final method fails is set aside rather than run with one costing far more."""
+    c140 = 10**139 + 1
+    settings = {"cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True}
+    number = Number(c140, make_config(**settings), FinishingModel({"nfs_cado": 10.0, "siqs": 1000.0}, **settings), None)
+    attempted: list[str] = []
+
+    def run_final(_self: Number, _n: int, method: str, **_kwargs: object) -> list[int]:
+        attempted.append(method)
+        msg = f"{method} failed"
+        raise ToolFailure(msg)
+
+    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+
+    number.factor_final()
+
+    assert attempted == ["nfs_cado"]
+    assert number.tool_failed
+
+
+def test_with_no_costs_a_failed_method_falls_back_only_to_the_built_in_choice() -> None:
+    """Test that without costs, a failed method falls back only to the built-in policy's choice, if not itself."""
+    model = FactoringModel(make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True, use_nfs_yafu=True))
+
+    assert model.fallbacks(140, "nfs_cado") == []
+    assert model.fallbacks(140, "nfs_yafu") == ["nfs_cado"]
+    assert model.fallbacks(60, "siqs") == []

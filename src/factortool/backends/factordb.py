@@ -27,8 +27,8 @@ if TYPE_CHECKING:
     from factortool.config import Config
     from factortool.database import StateDatabase
     from factortool.interrupt import InterruptState
+    from factortool.model import FactoringModel
     from factortool.runs import RunLog
-    from factortool.stats import FactoringStats
     from factortool.submissions import Submission
 
 API_URL = "https://factordb.com/rpc"
@@ -244,7 +244,7 @@ class FactorDB(BaseBackend):
     def __init__(
         self,
         config: Config,
-        stats: FactoringStats,
+        model: FactoringModel,
         database: StateDatabase,
         interrupts: InterruptState | None = None,
         runs: RunLog | None = None,
@@ -256,7 +256,7 @@ class FactorDB(BaseBackend):
             PermanentHttpError: If FactorDB does not recognize the configured API token, or refuses to verify it.
             DatabaseError: If the state left by previous runs cannot be read.
         """
-        super().__init__(config, stats, database, config.factordb_request_interval, "", interrupts, runs)
+        super().__init__(config, model, database, config.factordb_request_interval, "", interrupts, runs)
 
         self._signed_in: bool = False
 

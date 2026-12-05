@@ -26,6 +26,7 @@ from factortool.backends.base import Backend, FetchCriteria
 from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
 from factortool.config import BackendName, FactoringMode, load_config
+from factortool.costs import session_versions
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.exit_status import ExitStatus
@@ -33,9 +34,9 @@ from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.legacy import import_legacy_state
 from factortool.lock import DirectoryInUseError, lock_directories
+from factortool.model import FactoringModel
 from factortool.number import Number, Outcome
 from factortool.runs import RunLog, SessionInfo, start_session
-from factortool.stats import FactoringStats, InvalidStatsError
 from factortool.tools import ToolError, tool_failures, yafu_version
 from factortool.util import format_count, format_number, remove_stale_work_dirs, setup_logger
 
@@ -181,7 +182,7 @@ class Session:
     """State that lasts for a factoring session, rather than a single batch."""
 
     config: Config
-    stats: FactoringStats
+    model: FactoringModel
     database: StateDatabase
     backend: Backend
     interrupts: InterruptState
@@ -280,7 +281,7 @@ def acquire_numbers(backend: Backend, criteria: FetchCriteria, *, fetch: bool = 
 
 def start_backend(
     config: Config,
-    stats: FactoringStats,
+    model: FactoringModel,
     database: StateDatabase,
     interrupts: InterruptState,
     runs: RunLog | None = None,
@@ -291,7 +292,7 @@ def start_backend(
         Backend: The configured backend.
     """
     try:
-        return create_backend(config, stats, database, interrupts, runs)
+        return create_backend(config, model, database, interrupts, runs)
     except Interrupted:
         logger.warning("Interrupted while starting the {} backend", config.backend)
         sys.exit(ExitStatus.INTERRUPTED)
@@ -412,7 +413,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
     Returns:
         ExitStatus: The exit status for the batch, not counting any cleanup failure.
     """
-    config, stats, backend = session.config, session.stats, session.backend
+    config, backend = session.config, session.backend
     limits = get_time_limits(args, backend)
 
     max_digits = args.max_digits if args.max_digits > 0 else None
@@ -484,7 +485,6 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
         cleanup.run("report unfinished work", report_unfinished, backend, numbers)
         cleanup.run("report summary", report_summary, numbers)
-        cleanup.run("save statistics", stats.save_data)
         cleanup.run("save tool state", tool_failures.save, session.database)
 
         if session.runs is not None:
@@ -523,6 +523,30 @@ def record_session(args: Arguments, config: Config, database: StateDatabase) -> 
         sys.exit(ExitStatus.INVALID_INPUT)
 
 
+def load_model(config: Config, database: StateDatabase, session_id: int) -> FactoringModel:
+    """Build the model choosing each step of standard mode from the runs recorded, exiting if they can't be read.
+
+    If they can't be fitted, the built-in policy decides every step, so that the run can go on.
+
+    Returns:
+        FactoringModel: The model, which in yafu mode chooses nothing.
+    """
+    if config.factoring_mode == "yafu":
+        return FactoringModel(config)
+
+    try:
+        return FactoringModel.load(config, database, session_versions(database, session_id))
+    except OSError as e:
+        logger.error("Unable to read the runs in {}: {}", config.state_path, e)
+        sys.exit(ExitStatus.INVALID_INPUT)
+    except ValueError as e:
+        # Numpy's LinAlgError among them, from fitting runs that don't fit.
+        logger.error(
+            "Unable to fit the costs of the runs in {}, so the built-in policy decides: {}", config.state_path, e
+        )
+        return FactoringModel(config)
+
+
 def open_state(config: Config) -> StateDatabase:
     """Open the state database, importing any state files a previous version left, and load the tool state.
 
@@ -554,32 +578,27 @@ def run_session(args: Arguments, config: Config) -> ExitStatus:
     """
     interrupts = InterruptState()
     interrupts.install()
-
-    try:
-        stats = FactoringStats(config.stats_path)
-    except InvalidStatsError as e:
-        logger.error("{}", e)
-        sys.exit(ExitStatus.INVALID_INPUT)
-
     database = open_state(config)
 
     try:
-        return run_session_with_state(args, config, stats, database, interrupts)
+        return run_session_with_state(args, config, database, interrupts)
     finally:
         database.close()
 
 
 def run_session_with_state(
-    args: Arguments, config: Config, stats: FactoringStats, database: StateDatabase, interrupts: InterruptState
+    args: Arguments, config: Config, database: StateDatabase, interrupts: InterruptState
 ) -> ExitStatus:
     """Run a factoring session once its state is open.
 
     Returns:
         ExitStatus: The exit status for the session.
     """
-    runs = RunLog(database, record_session(args, config, database))
-    backend = start_backend(config, stats, database, interrupts, runs)
-    session = Session(config, stats, database, backend, interrupts, runs)
+    session_id = record_session(args, config, database)
+    runs = RunLog(database, session_id)
+    model = load_model(config, database, session_id)
+    backend = start_backend(config, model, database, interrupts, runs)
+    session = Session(config, model, database, backend, interrupts, runs)
 
     logger.info("Using backend: {}", config.backend)
     logger.info("Using factoring mode: {}", config.factoring_mode)

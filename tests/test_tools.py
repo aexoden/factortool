@@ -23,6 +23,7 @@ from factortool.tools import (
     ToolFailure,
     ToolFailures,
     YafuError,
+    parse_yafu_ecm_found,
     parse_yafu_factors,
     parse_yafu_version,
     read_cado_nfs_revision,
@@ -476,3 +477,16 @@ def test_a_tool_whose_job_cannot_be_ended_is_killed_by_its_process_tree(
 
     terminate.assert_called_once_with(42, 1)
     assert run.called == taskkill_runs
+
+
+def test_the_factors_ecm_found_are_read_apart_from_the_cofactor() -> None:
+    """Test that the factors YAFU says ECM's curves found are read, but not the cofactor it reports apart."""
+    output = (
+        "ecm: 3/8 curves on C40 @ B1=11000, B2=1100000\n"
+        "ecm: found prp5 factor = 10007\n"
+        "ecm: found c10 factor = 1000300009\n"
+        "ecm: found prp20 (co)factor = 12345678901234567891\n"
+    )
+
+    assert parse_yafu_ecm_found(output) == (10007, 1000300009)
+    assert parse_yafu_ecm_found("") is None

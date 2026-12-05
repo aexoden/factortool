@@ -72,7 +72,7 @@ def test_progress_on_each_composite_round_trips(database: StateDatabase) -> None
     avx = EcmWork(b1=11000, curves=16, b2=1784474)
     progress = (
         CompositeProgress(n=1001, completed=frozenset({"tf", "rho"}), ecm_work=(*schedule_work(12), avx)),
-        CompositeProgress(n=1003, completed=frozenset({"tf"})),
+        CompositeProgress(n=1003, completed=frozenset({"tf"}), depth_weights=(0.25, 0.75)),
     )
     assignment = Assignment(
         n=15015 * 1003, expires_at=time.time() + LIFETIME, factors=(3, 5, 1001, 1003), progress=progress

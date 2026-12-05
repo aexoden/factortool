@@ -72,8 +72,8 @@ from factortool.tune.planner import (
 
 from .helpers import make_config
 
-SIQS_ONLY = FinalMethods(max_siqs_digits=100, use_nfs_cado=False, use_nfs_yafu=False)
-WITH_CADO = FinalMethods(max_siqs_digits=100, use_nfs_cado=True, use_nfs_yafu=False)
+SIQS_ONLY = FinalMethods(use_nfs_cado=False, use_nfs_yafu=False)
+WITH_CADO = FinalMethods(use_nfs_cado=True, use_nfs_yafu=False)
 
 # The true cost of each method in the tests, as the log of its cost against the feature of ln N it is fitted in.
 TRUE_COSTS: dict[str, tuple[float, float]] = {
@@ -414,7 +414,7 @@ def test_a_level_of_ecm_is_out_of_reach_wherever_a_lower_level_is() -> None:
 def test_a_step_whose_first_sizes_each_use_a_set_of_their_own_is_fitted() -> None:
     """Test that a step whose parameter set changes every five digits, as CADO-NFS's does, is fitted in the end."""
     cado = Step("nfs_cado")
-    planner = Planner(60, 100, ["nfs_cado"], FinalMethods(max_siqs_digits=1, use_nfs_cado=True, use_nfs_yafu=False))
+    planner = Planner(60, 100, ["nfs_cado"], FinalMethods(use_nfs_cado=True, use_nfs_yafu=False))
     runs: list[CostRun] = []
 
     for _ in range(12):

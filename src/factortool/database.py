@@ -170,6 +170,10 @@ SCHEMA: tuple[str, ...] = (
     -- own work split, which leaves what was done on it elsewhere unknown. NULL for tuning runs and earlier runs.
     ALTER TABLE runs ADD COLUMN fresh INTEGER CHECK (fresh IN (0, 1));
 
+    -- For a composite that inherited its work, the weights of the depths of pretesting its factors may have had, as a
+    -- JSON list, or NULL for the backend's.
+    ALTER TABLE composite_progress ADD COLUMN depth_weights TEXT;
+
     -- The runs of a composite, as the fit of a backend's pretesting reads them.
     CREATE INDEX runs_n ON runs (n);
     """,

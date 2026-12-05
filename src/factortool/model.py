@@ -1,0 +1,864 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""Choosing each step of standard mode by the expected cost of completing a composite.
+
+A composite's steps run in a fixed order: trial factoring, rho, P-1, each level of ECM, and a final method that finishes
+it. From a composite's state, its size and the work run on it, each step can be run or skipped for good, and a final
+method can finish it at any point. A step costs its fitted cost, and if it finds a factor, the cost of completing the
+cofactor it leaves, which inherits its work, and otherwise the cost of going on from the state it leaves. Its chance of
+finding a factor comes from what is known of the composite's factors (pretesting.FactorPosterior). The step chosen is
+the first of the plan with the lowest expected cost: the remaining pretests, each run or skipped, then ECM level by
+level from the next until a final method is cheaper.
+
+Costs come from tuning runs near a size, and failing those from production runs near it, which is logged. Where a
+step has no cost near a size, the built-in policy decides: every pretest, ECM up to a third of the composite's digits,
+and NFS above DEFAULT_NFS_DIGITS. A final method with no cost near a size may be run to sample it, within reach of
+its runs (sample_reach).
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import threading
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, cast
+
+import numpy as np
+
+from loguru import logger
+
+from factortool.chances import MAX_FACTOR_DIGITS, FloatArray, ecm_chance, miss_chance, pretest_chance
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, FINAL_METHOD_NAMES, NFS_YAFU_MIN_DIGITS
+from factortool.costs import (
+    ECM_STARTUP,
+    CostFit,
+    CostRun,
+    Step,
+    Versions,
+    ecm_estimate,
+    ecm_run_curves,
+    fit_costs,
+    load_production_runs,
+    load_tuning_runs,
+)
+from factortool.efficiency import EcmEfficiency, Engines, fit_ecm_efficiency, load_ecm_trials
+from factortool.pretesting import (
+    DEPTHS,
+    FactorPosterior,
+    factor_bins,
+    fit_depth_weights,
+    load_outcomes,
+    theoretical_weights,
+)
+from factortool.progress import EcmWork
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from factortool.config import Config
+    from factortool.database import StateDatabase
+    from factortool.progress import CompositeProgress, PretestMethod
+
+# A run that split a composite, as split_weights takes it: a pretest, curves of ECM, or a final method.
+type SplitRun = PretestMethod | EcmWork | Literal["final"]
+
+StageMethod = Literal["tf", "rho", "pm1", "ecm"]
+
+
+@dataclass(frozen=True)
+class Stage:
+    """A step run before the final method: a pretest, or a level of ECM."""
+
+    method: StageMethod
+    level: int | None = None
+
+    @property
+    def step(self) -> Step:
+        """The step whose cost is fitted for the stage."""
+        return Step(self.method, None if self.level is None else ECM_CURVES[self.level][1])
+
+
+STAGES: tuple[Stage, ...] = (
+    Stage("tf"),
+    Stage("rho"),
+    Stage("pm1"),
+    *(Stage("ecm", level) for level in sorted(ECM_CURVES)),
+)
+
+FIRST_ECM_STAGE = 3
+
+# How far beyond the sizes a step has runs at its cost is still estimated from them, in digits, and how far beyond them
+# a final method with no cost near a size may be sampled.
+NEAR_DIGITS = 5
+
+# A final method is never sampled where its cost, extrapolated from its runs, is more than this multiple of the
+# cheapest known one.
+SAMPLE_COST_LIMIT = 2.0
+
+# Above this size, the built-in policy finishes a composite with NFS if a method of it is enabled.
+DEFAULT_NFS_DIGITS = 95
+
+# The size up to which a final method with no runs anywhere may be sampled: SIQS up to the smallest YAFU NFS takes, when
+# an NFS method is eligible, and the NFS methods up to where the built-in policy turns to them.
+SAMPLE_START_DIGITS: dict[str, int] = {
+    "siqs": NFS_YAFU_MIN_DIGITS,
+    "nfs_yafu": DEFAULT_NFS_DIGITS,
+    "nfs_cado": DEFAULT_NFS_DIGITS,
+}
+
+# A step is run only if the plan it begins is cheaper than finishing the composite by at least this share.
+_RUN_MARGIN = 1e-9
+
+
+def ecm_max_level(digits: int) -> int:
+    """Give the highest level of ECM worth considering at a size.
+
+    A composite's smallest factor has at most half its digits, and a few levels beyond that are allowed, as ECM may
+    miss a factor.
+
+    Returns:
+        int: The level.
+    """
+    return min(digits // 2 + 10, max(ECM_CURVES))
+
+
+def default_ecm_level(digits: int) -> int:
+    """Give the level the built-in policy runs ECM to: a third of the digits, or none below the first level.
+
+    Returns:
+        int: The level, or 0 for none.
+    """
+    return digits // 3 if digits // 3 >= ECM_MIN_LEVEL else 0
+
+
+def stage_position(progress: CompositeProgress) -> int:
+    """Give the first stage a composite may still run: the one after the last it has run.
+
+    Returns:
+        int: The stage's index into STAGES.
+    """
+    position = max((i + 1 for i, x in enumerate(STAGES[:FIRST_ECM_STAGE]) if x.method in progress.completed), default=0)
+
+    if progress.ecm_work:
+        level = max(ECM_MIN_LEVEL, progress.ecm_level + 1)
+        position = max(position, FIRST_ECM_STAGE + level - ECM_MIN_LEVEL)
+
+    return position
+
+
+@dataclass(frozen=True)
+class Decision:
+    """What a composite should run next: a stage, or a final method, possibly to sample its cost."""
+
+    stage: int | None = None
+    final_method: str | None = None
+    sample: bool = False
+
+    @property
+    def is_final(self) -> bool:
+        """Whether the composite should be finished now."""
+        return self.stage is None
+
+
+@dataclass(frozen=True)
+class CostSource:
+    """The costs to estimate steps from: the fits of tuning runs and of production runs, and the sizes each has runs."""
+
+    tuned: Mapping[Step, CostFit]
+    production: Mapping[Step, CostFit]
+    sizes: Mapping[Step, frozenset[int]]
+
+    @classmethod
+    def from_runs(cls, tuning: Sequence[CostRun], production: Sequence[CostRun]) -> CostSource:
+        """Fit the costs of tuning and production runs.
+
+        Returns:
+            CostSource: The costs.
+        """
+        sizes: dict[Step, set[int]] = {}
+
+        for run in [*tuning, *production]:
+            sizes.setdefault(run.step, set()).add(run.digits)
+
+        return cls(
+            fit_costs(tuning),
+            fit_costs(production, tuning=False),
+            {step: frozenset(digits) for step, digits in sizes.items()},
+        )
+
+
+def _near(fit: CostFit, digits: int) -> bool:
+    """Whether a size is near enough the sizes a fit has runs at for its estimate there to stand.
+
+    Returns:
+        bool: True if it is.
+    """
+    return fit.observed[0].digits - NEAR_DIGITS <= digits <= fit.observed[-1].digits + NEAR_DIGITS
+
+
+@dataclass(frozen=True)
+class EcmBound:
+    """The B2 and engines a run of ECM with a B1 had on a composite of a size."""
+
+    digits: int
+    b2: int
+    engines: Engines
+
+
+def load_ecm_bounds(database: StateDatabase, versions: Versions) -> dict[int, list[EcmBound]]:
+    """Read the B2 and engines runs of ECM had on the given CPU with the given YAFU, the latest at each B1 and size.
+
+    YAFU's AVX-ECM chooses its own B2, which differs from GMP-ECM's default and with the size of the composite.
+
+    Returns:
+        dict[int, list[EcmBound]]: The bounds, by B1.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
+    with database.transaction() as db:
+        rows = cast(
+            "list[tuple[int, int, int, str | None, str | None]]",
+            db.execute(
+                "SELECT runs.ecm_b1, runs.digits, runs.ecm_b2, runs.ecm_stage1_engine, runs.ecm_stage2_engine "
+                "FROM runs JOIN sessions ON sessions.id = runs.session_id WHERE runs.method = 'ecm' "
+                "AND runs.ecm_b1 IS NOT NULL AND runs.ecm_b2 IS NOT NULL AND sessions.cpu_model IS ? "
+                "AND sessions.yafu_version IS ? ORDER BY runs.id",
+                (versions.cpu_model, versions.yafu),
+            ).fetchall(),
+        )
+
+    latest = {(b1, digits): EcmBound(digits, b2, (stage1, stage2)) for b1, digits, b2, stage1, stage2 in rows}
+    bounds: dict[int, list[EcmBound]] = {}
+
+    for (b1, _), bound in latest.items():
+        bounds.setdefault(b1, []).append(bound)
+
+    return bounds
+
+
+def _clamp(fits: Mapping[Step, CostFit], steps: Sequence[Step], digits: int) -> int:
+    """Give the size to estimate steps' costs at: the given one, or the smallest any of them has runs at, if larger.
+
+    A fit extrapolated below its runs, as for a small cofactor, can bend up as easily as down, and a smaller composite
+    costs no more than a larger one, so the cost there is taken as at the smallest size run.
+
+    Returns:
+        int: The size.
+    """
+    return max([digits, *(fit.observed[0].digits for step in steps if (fit := fits.get(step)) is not None)])
+
+
+@dataclass(frozen=True)
+class Estimate:
+    """A step's estimated cost at a size, in seconds of a CPU, and whether it is from production runs."""
+
+    cost: float
+    untuned: bool = False
+
+
+class FactoringModel:
+    """Decides each composite's next step from its costs and chances, shared by every number of a batch."""
+
+    def __init__(
+        self,
+        config: Config,
+        costs: CostSource | None = None,
+        efficiency: EcmEfficiency | None = None,
+        weights: FloatArray | None = None,
+        ecm_bounds: Mapping[int, Sequence[EcmBound]] | None = None,
+    ) -> None:
+        """Initialize the model.
+
+        Args:
+            config: The configuration, which decides the eligible final methods.
+            costs: The costs, or none for the built-in policy everywhere.
+            efficiency: The efficiency of ECM's engines, or theory's.
+            weights: The weights of the depths of pretesting the backend's composites may have had, or theory's.
+            ecm_bounds: The B2 and engines runs of ECM had, by B1, which planned ECM is taken to have too.
+        """
+        self._config: Config = config
+        self._costs: CostSource = costs or CostSource({}, {}, {})
+        self._efficiency: EcmEfficiency = efficiency or EcmEfficiency()
+        self._weights: FloatArray = theoretical_weights() if weights is None else weights
+        self._ecm_bounds: Mapping[int, Sequence[EcmBound]] = ecm_bounds or {}
+        self._lock: threading.Lock = threading.Lock()
+        # The final methods sampled at each size in this session, or being sampled.
+        self._samples: set[tuple[str, int]] = set()
+        self._logged_untuned: set[Step] = set()
+        self._children: dict[int, FloatArray] = {}
+        self._decisions: dict[tuple[object, ...], Decision] = {}
+
+    @classmethod
+    def load(cls, config: Config, database: StateDatabase, versions: Versions) -> FactoringModel:
+        """Build the model from the runs in the state database made on the given CPU with the given YAFU.
+
+        Returns:
+            FactoringModel: The model.
+
+        Raises:
+            DatabaseError: If the database cannot be read.
+        """
+        costs = CostSource.from_runs(load_tuning_runs(database, versions), load_production_runs(database, versions))
+        bounds = load_ecm_bounds(database, versions)
+
+        if config.theoretical_chances:
+            return cls(config, costs, ecm_bounds=bounds)
+
+        efficiency = fit_ecm_efficiency(load_ecm_trials(database, versions))
+        weights = fit_depth_weights(load_outcomes(database, config.backend, efficiency))
+
+        return cls(config, costs, efficiency, weights, bounds)
+
+    @property
+    def weights(self) -> FloatArray:
+        """The weights of the depths of pretesting the backend's composites may have had."""
+        return self._weights
+
+    @property
+    def efficiency(self) -> EcmEfficiency:
+        """The efficiency of ECM's engines."""
+        return self._efficiency
+
+    #
+    # Costs
+    #
+
+    def stage_estimate(self, stage: Stage, digits: int, *, strict: bool = True) -> Estimate | None:
+        """Estimate a stage's cost at a size.
+
+        Args:
+            stage: The stage.
+            digits: The size.
+            strict: Whether to estimate only from runs near the size, rather than from any fit.
+
+        Returns:
+            Estimate | None: The estimate, or None if there is none.
+        """
+        if stage.level is not None:
+            curves, b1 = ECM_CURVES[stage.level]
+            tuned = self._costs.tuned
+
+            if (
+                all(
+                    (fit := tuned.get(step)) is not None and (not strict or _near(fit, digits))
+                    for step in (stage.step, ECM_STARTUP)
+                )
+                and (estimate := ecm_estimate(tuned, b1, curves, _clamp(tuned, (stage.step, ECM_STARTUP), digits)))
+                is not None
+            ):
+                return Estimate(estimate.cost)
+
+            return self._production_estimate(stage.step, digits, strict=strict)
+
+        return self.step_estimate(stage.step, digits, strict=strict)
+
+    def step_estimate(self, step: Step, digits: int, *, strict: bool = True) -> Estimate | None:
+        """Estimate a pretest's or a final method's cost at a size.
+
+        Returns:
+            Estimate | None: The estimate, or None if there is none.
+        """
+        if (fit := self._costs.tuned.get(step)) is not None and (not strict or _near(fit, digits)):
+            return Estimate(fit.estimate(_clamp(self._costs.tuned, (step,), digits)).cost)
+
+        return self._production_estimate(step, digits, strict=strict)
+
+    def _production_estimate(self, step: Step, digits: int, *, strict: bool) -> Estimate | None:
+        """Estimate a step's cost from production runs, logging the first time a step's is used.
+
+        Returns:
+            Estimate | None: The estimate, or None if there is none.
+        """
+        if (fit := self._costs.production.get(step)) is None or (strict and not _near(fit, digits)):
+            return None
+
+        if strict:
+            with self._lock:
+                log = step not in self._logged_untuned
+                self._logged_untuned.add(step)
+
+            if log:
+                logger.info(
+                    "Estimating the cost of {} at {} digits from production runs, as tuning has no runs near it",
+                    _step_name(step),
+                    digits,
+                )
+
+        return Estimate(fit.estimate(_clamp(self._costs.production, (step,), digits)).cost, untuned=True)
+
+    #
+    # Final methods
+    #
+
+    def eligible_final_methods(self, digits: int) -> tuple[str, ...]:
+        """Give the final methods eligible at a size.
+
+        Returns:
+            tuple[str, ...]: The methods.
+        """
+        return self._config.final_methods.for_digits(digits)
+
+    def final_estimates(self, digits: int) -> dict[str, Estimate | None]:
+        """Estimate each eligible final method's cost at a size.
+
+        Returns:
+            dict[str, Estimate | None]: The estimates, None for a method with no cost near the size.
+        """
+        return {method: self.step_estimate(Step(method), digits) for method in self.eligible_final_methods(digits)}
+
+    def final_order(self, digits: int) -> list[str]:
+        """Order the eligible final methods for a size, cheapest first, then those with no cost by the built-in policy.
+
+        Returns:
+            list[str]: The methods.
+        """
+        estimates = self.final_estimates(digits)
+        default = self.default_final(digits)
+
+        return sorted(
+            estimates,
+            key=lambda method: (
+                (0, estimate.cost, "")
+                if (estimate := estimates[method]) is not None
+                else (1, 0.0 if method == default else 1.0, method)
+            ),
+        )
+
+    def fallbacks(self, digits: int, failed: str, *, sample: bool = False) -> list[str]:
+        """Give the final methods to try, cheapest first, after one fails on a composite of a size.
+
+        A method with a cost near the size is tried if it is estimated to cost at most SAMPLE_COST_LIMIT times the one
+        that failed, or for a failed sample, the cheapest known, which the sample stood in for. A method with none is
+        tried only if the built-in policy would choose it. So a failed NFS run on a large composite doesn't fall back
+        to SIQS, far dearer there, and the number is set aside instead.
+
+        Returns:
+            list[str]: The methods.
+        """
+        estimates = self.final_estimates(digits)
+        known = [x.cost for x in estimates.values() if x is not None]
+        reference = estimates.get(failed)
+        limit = (
+            SAMPLE_COST_LIMIT * reference.cost
+            if reference is not None
+            else (SAMPLE_COST_LIMIT * min(known) if sample and known else None)
+        )
+        default = self.default_final(digits)
+
+        def allowed(method: str) -> bool:
+            if (estimate := estimates[method]) is None:
+                return method == default
+
+            return limit is not None and estimate.cost <= limit
+
+        return [method for method in self.final_order(digits) if method != failed and allowed(method)]
+
+    def default_final(self, digits: int) -> str:
+        """Give the final method the built-in policy runs at a size: NFS above DEFAULT_NFS_DIGITS, CADO-NFS first.
+
+        Returns:
+            str: The method.
+        """
+        eligible = self.eligible_final_methods(digits)
+
+        if digits > DEFAULT_NFS_DIGITS:
+            for method in ("nfs_cado", "nfs_yafu"):
+                if method in eligible:
+                    return method
+
+        return "siqs" if "siqs" in eligible else eligible[0]
+
+    def sample_reach(self, method: str, digits: int, best: float | None) -> bool:
+        """Whether a final method with no cost near a size may be sampled there.
+
+        It may within NEAR_DIGITS of the sizes it has runs at, but not at one of them, as a sample there adds nothing
+        toward a fit, or, with none anywhere, up to its SAMPLE_START_DIGITS (for SIQS only while an NFS method is
+        eligible), unless its cost extrapolated from a fit is beyond SAMPLE_COST_LIMIT times the cheapest known.
+
+        Returns:
+            bool: True if it may.
+        """
+        step = Step(method)
+
+        if (sizes := self._costs.sizes.get(step)) is not None:
+            reach = digits not in sizes and min(sizes) - NEAR_DIGITS <= digits <= max(sizes) + NEAR_DIGITS
+        elif method == "siqs" and self.eligible_final_methods(digits) == ("siqs",):
+            reach = True
+        else:
+            reach = digits <= SAMPLE_START_DIGITS[method]
+
+        if not reach:
+            return False
+
+        extrapolated = self.step_estimate(step, digits, strict=False)
+
+        return best is None or extrapolated is None or extrapolated.cost <= SAMPLE_COST_LIMIT * best
+
+    def _sample(self, digits: int, *, claim: bool) -> str | None:
+        """Find a final method to sample at a size, claiming it if asked.
+
+        A method is sampled at a size once in a session, as the costs aren't refitted until the next, and a sample at a
+        size the method has runs at already adds nothing (sample_reach).
+
+        Returns:
+            str | None: The method, or None if none is to be sampled.
+        """
+        estimates = self.final_estimates(digits)
+        best = min((x.cost for x in estimates.values() if x is not None), default=None)
+
+        for method, estimate in estimates.items():
+            if estimate is not None or not self.sample_reach(method, digits, best):
+                continue
+
+            with self._lock:
+                if (method, digits) in self._samples:
+                    continue
+
+                if claim:
+                    self._samples.add((method, digits))
+
+            return method
+
+        return None
+
+    def decide(self, progress: CompositeProgress, *, claim: bool = False) -> Decision:
+        """Decide what a composite should run next.
+
+        A final method to be sampled runs in place of the final method chosen, once the composite is to be finished.
+
+        Args:
+            progress: The composite's work.
+            claim: Whether to claim a final method's sample, as the composite is about to run it.
+
+        Returns:
+            Decision: The decision.
+        """
+        digits = len(str(progress.n))
+        decision = self._cached_decision(progress, digits)
+
+        if decision.is_final and (sample := self._sample(digits, claim=claim)) is not None:
+            return Decision(final_method=sample, sample=True)
+
+        return decision
+
+    def _cached_decision(self, progress: CompositeProgress, digits: int) -> Decision:
+        """Decide what a composite should run next, apart from sampling, from the cache if it has been decided before.
+
+        Returns:
+            Decision: The decision.
+        """
+        position = stage_position(progress)
+        key = (digits, position, progress.completed, progress.ecm_work, progress.depth_weights)
+
+        with self._lock:
+            cached = self._decisions.get(key)
+
+        if cached is None:
+            cached = self._decide(progress, digits, position)
+
+            with self._lock:
+                self._decisions[key] = cached
+
+        return cached
+
+    def _decide(self, progress: CompositeProgress, digits: int, position: int) -> Decision:
+        """Decide what a composite should run next, apart from sampling.
+
+        Returns:
+            Decision: The decision.
+        """
+        final = self.final_order(digits)[0]
+        final_cost = self.step_estimate(Step(final), digits)
+
+        default = self._default_decision(digits, position, final)
+
+        # Without a final cost, or where the built-in policy runs the next stage and it has no cost, the built-in
+        # policy decides, as nothing can be compared with it.
+        if final_cost is None or (
+            default.stage is not None and self.stage_estimate(STAGES[default.stage], digits) is None
+        ):
+            return default
+
+        posterior = self.posterior(progress, digits)
+        best_cost, best_stage = final_cost.cost, None
+
+        for plan in self._plans(digits, position):
+            cost = self._chain_values(posterior, plan, final_cost.cost, digits, strict=True)[0]
+
+            if cost < best_cost * (1 - _RUN_MARGIN):
+                best_cost, best_stage = cost, plan[0]
+
+        return Decision(stage=best_stage, final_method=None if best_stage is not None else final)
+
+    @staticmethod
+    def _default_decision(digits: int, position: int, final: str) -> Decision:
+        """Decide by the built-in policy: every pretest, then ECM up to default_ecm_level, then the final method.
+
+        Returns:
+            Decision: The decision.
+        """
+        if position < FIRST_ECM_STAGE:
+            return Decision(stage=position)
+
+        level = ECM_MIN_LEVEL + position - FIRST_ECM_STAGE
+
+        if level <= default_ecm_level(digits) and position < len(STAGES):
+            return Decision(stage=position)
+
+        return Decision(final_method=final)
+
+    def posterior(self, progress: CompositeProgress, digits: int | None = None) -> FactorPosterior:
+        """Describe what is known of a composite's factors from its work.
+
+        A composite that inherited its work from one factortool split takes the depth weights kept with it, which the
+        factor found reweighted (split_weights), or failing those, the backend's.
+
+        Returns:
+            FactorPosterior: The posterior.
+        """
+        digits = len(str(progress.n)) if digits is None else digits
+        weights = self._depth_weights(progress)
+        miss = miss_chance(progress.completed)
+
+        for work in progress.ecm_work:
+            efficiency = self._efficiency.of((work.stage1_engine, work.stage2_engine))
+            miss *= 1 - ecm_chance(work.b1, work.b2, work.curves, efficiency)
+
+        return FactorPosterior.fresh(digits, weights).after_miss(miss)
+
+    def split_weights(self, before: CompositeProgress, found_digits: int, run: SplitRun) -> tuple[float, ...]:
+        """Give the depth weights of the factors of a composite a run split, reweighted by the factor it found.
+
+        The factor found must have escaped the work run before, and been found by the run: each depth's weight is taken
+        times the chance of that, 1 - exp(-E q r) for the factors E expected of its size, the chance q the work before
+        missed them, and the chance r the run found them. The rest of the work bears on the factors that are left,
+        which their own posterior takes into account.
+
+        Args:
+            before: The composite's progress before the run.
+            found_digits: The size of the smallest factor the run found.
+            run: The run: a pretest, curves of ECM, or a final method, which finds every factor.
+
+        Returns:
+            tuple[float, ...]: The weights, by depth.
+        """
+        digits = len(str(before.n))
+        prior = self._depth_weights(before)
+        earlier = self.posterior(before.model_copy(update={"depth_weights": None}), digits).expected
+        found_bin = np.zeros(factor_bins(digits), dtype=np.float64)
+        found_bin[min(found_digits, len(found_bin)) - 1] = 1.0
+        weights = prior * -np.expm1(-(earlier @ (found_bin * self._run_detect(run)[: len(found_bin)])))
+        values = cast("list[float]", weights.tolist())
+
+        if not sum(values) > 0:
+            values = cast("list[float]", prior.tolist())
+
+        return tuple(x / sum(values) for x in values)
+
+    def _depth_weights(self, progress: CompositeProgress) -> FloatArray:
+        """Give the depth weights kept with a composite's progress, or the backend's if there are none.
+
+        Weights kept for other depths than DEPTHS, as by a version with another set of them, are ignored.
+
+        Returns:
+            FloatArray: The weights.
+        """
+        if progress.depth_weights is None or len(progress.depth_weights) != len(DEPTHS):
+            return self._weights
+
+        return np.array(progress.depth_weights, dtype=np.float64)
+
+    def _run_detect(self, run: SplitRun) -> FloatArray:
+        """Give the chance a run finds a factor of each size bin.
+
+        Returns:
+            FloatArray: The chances.
+        """
+        if run == "final":
+            return np.ones(MAX_FACTOR_DIGITS, dtype=np.float64)
+
+        if isinstance(run, EcmWork):
+            return ecm_chance(run.b1, run.b2, run.curves, self._efficiency.of((run.stage1_engine, run.stage2_engine)))
+
+        return pretest_chance(run)
+
+    def _plans(self, digits: int, position: int) -> list[list[int]]:
+        """List the plans from a position: each subset of the remaining pretests, then ECM from the next level.
+
+        Only stages with a cost near the size are planned, as one without can't be valued: the pretests without are
+        left out, and ECM runs up to the highest level worth considering, stopping at the first level without.
+
+        Returns:
+            list[list[int]]: The plans, each a list of stages.
+        """
+        pretests = [x for x in range(position, FIRST_ECM_STAGE) if self.stage_estimate(STAGES[x], digits) is not None]
+        ecm: list[int] = []
+
+        for stage in range(max(position, FIRST_ECM_STAGE), FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1):
+            if self.stage_estimate(STAGES[stage], digits) is None:
+                break
+
+            ecm.append(stage)
+
+        plans = [
+            [*subset, *ecm]
+            for count in range(len(pretests), -1, -1)
+            for subset in itertools.combinations(pretests, count)
+        ]
+
+        return [plan for plan in plans if plan]
+
+    def _stage_cost(self, stage: int, digits: int, *, strict: bool) -> float:
+        """Give a stage's cost at a size, or infinity if it has none, so that it is never run.
+
+        Returns:
+            float: The cost, in seconds of a CPU.
+        """
+        estimate = self.stage_estimate(STAGES[stage], digits, strict=strict)
+
+        return math.inf if estimate is None else estimate.cost
+
+    def _detect(self, stage: int, digits: int) -> FloatArray:
+        """Give the chance a stage finds a factor of each size bin of a composite of a size.
+
+        A level of ECM is taken to run the curves planned_work gives.
+
+        Returns:
+            FloatArray: The chances.
+        """
+        stage_info = STAGES[stage]
+
+        if stage_info.level is None:
+            return pretest_chance(cast("PretestMethod", stage_info.method))
+
+        work = self.planned_work(stage_info.level, digits)
+
+        return ecm_chance(work.b1, work.b2, work.curves, self._efficiency.of((work.stage1_engine, work.stage2_engine)))
+
+    def planned_work(self, level: int, digits: int) -> EcmWork:
+        """Give the curves a level of ECM is taken to run on a composite of a size, as production would record them.
+
+        They are the level's curves as YAFU rounds them, with the B2 and engines the runs of its B1 nearest the size
+        had, or failing any, GMP-ECM's default B2 and unknown engines, whose efficiency is that of every engine.
+
+        Returns:
+            EcmWork: The curves.
+        """
+        curves, b1 = ECM_CURVES[level]
+
+        if (startup := self._costs.tuned.get(ECM_STARTUP)) is not None:
+            curves = ecm_run_curves(curves, startup.units)
+
+        if bounds := self._ecm_bounds.get(b1):
+            bound = min(bounds, key=lambda x: abs(x.digits - digits))
+            return EcmWork(
+                b1=b1, curves=curves, b2=bound.b2, stage1_engine=bound.engines[0], stage2_engine=bound.engines[1]
+            )
+
+        return EcmWork(b1=b1, curves=curves)
+
+    def _chain_values(
+        self, posterior: FactorPosterior, plan: Sequence[int], final_cost: float, digits: int, *, strict: bool
+    ) -> list[float]:
+        """Give the expected cost of completing a composite from each point of a plan, by backward induction.
+
+        At each point, the composite either runs the plan's next stage, or is finished, whichever is cheaper, or where
+        strict is unset, as for a cofactor's chain, which has no plans to choose among, skips the stage, taken as
+        costing what going on from the next point does. A stage that finds a factor leaves a cofactor to complete, from
+        the stage after it (_child_cost).
+
+        Returns:
+            list[float]: The cost from each point, the last being the final method's.
+        """
+        posteriors = [posterior]
+        detects = [self._detect(stage, digits) for stage in plan]
+
+        for detect in detects[:-1]:
+            posteriors.append(posteriors[-1].after_miss(1 - detect))
+
+        values = [final_cost] * (len(plan) + 1)
+
+        for i in range(len(plan) - 1, -1, -1):
+            current, detect = posteriors[i], detects[i]
+            split = current.split_chance(detect)
+            run = self._stage_cost(plan[i], digits, strict=strict)
+            run += self._child_cost(current, detect, plan[i] + 1, digits) + (1 - split) * values[i + 1]
+            values[i] = min(final_cost, run) if strict else min(final_cost, run, values[i + 1])
+
+        return values
+
+    def _child_cost(self, posterior: FactorPosterior, detect: FloatArray, next_stage: int, digits: int) -> float:
+        """Give the expected cost of completing what a stage's factor leaves, times the chance it finds one.
+
+        A factor found is taken as prime, and the cofactor is composite unless none of the factors still expected lie
+        below half its size. A composite cofactor costs what one of its size does from the stage after the one that
+        found the factor (children_values).
+
+        Returns:
+            float: The cost, in seconds of a CPU.
+        """
+        found = posterior.found(detect)
+        bins = factor_bins(digits)
+        cofactor_digits = [max(1, digits - s) for s in range(1, bins + 1)]
+        values = np.array([self.children_values(d)[next_stage] for d in cofactor_digits], dtype=np.float64)
+        left = np.cumsum(posterior.expected * (1 - detect[:bins]), axis=1)
+        cofactor_bins = np.array([min(bins, max(1, -(-d // 2))) for d in cofactor_digits]) - 1
+        composite = -np.expm1(-left[:, cofactor_bins])
+
+        return float(np.sum(found * composite * values))
+
+    def children_values(self, digits: int) -> FloatArray:
+        """Give the expected cost of completing a composite cofactor of a size from each stage.
+
+        It is taken to have had no pretesting elsewhere and every stage before, to skip any stage not worth running, and
+        costs are estimated from any fit, as a cofactor may be smaller than any size run. A stage with no fit at all
+        isn't run (_stage_cost).
+
+        Returns:
+            FloatArray: The cost from each stage, by index into STAGES, and from past them all.
+        """
+        with self._lock:
+            cached = self._children.get(digits)
+
+        if cached is not None:
+            return cached
+
+        values = np.zeros(len(STAGES) + 1, dtype=np.float64)
+
+        if digits >= 2:  # ruff: ignore[magic-value-comparison] (The smallest composite has a digit)
+            for smaller in range(2, digits):
+                _ = self.children_values(smaller)
+
+            final_cost = min(
+                (
+                    estimate.cost
+                    for method in self.eligible_final_methods(digits)
+                    if (estimate := self.step_estimate(Step(method), digits, strict=False)) is not None
+                ),
+                default=0.0,
+            )
+            plan = list(range(FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1))
+            posterior = FactorPosterior.fresh(digits, theoretical_weights())
+            chain = self._chain_values(posterior, plan, final_cost, digits, strict=False)
+            values[: len(plan)] = chain[: len(plan)]
+            values[len(plan) :] = final_cost
+
+        with self._lock:
+            self._children[digits] = values
+
+        return values
+
+
+def _step_name(step: Step) -> str:
+    """Name a step for the log.
+
+    Returns:
+        str: The name.
+    """
+    if step.method == "ecm":
+        return f"ECM at B1 = {step.b1}"
+
+    return FINAL_METHOD_NAMES.get(step.method) or {"tf": "trial factoring", "rho": "rho", "pm1": "P-1"}[step.method]

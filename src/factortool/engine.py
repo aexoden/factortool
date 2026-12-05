@@ -20,6 +20,7 @@ from loguru import logger
 from factortool.constants import ECM_CURVES
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool
+from factortool.model import STAGES
 from factortool.number import Number
 from factortool.tools import ToolDeadlineExceeded, abandon_tools, tool_deadline
 from factortool.util import format_count, format_number
@@ -59,44 +60,48 @@ class Step:
     # What the log calls the step when its first job starts.
     description: str
 
-    # Whether a number needs the step, judged from its progress and the latest statistics.
+    # Whether a number needs the step, as the model decides for its composites.
     needed: Callable[[Number], bool]
 
     factor: Callable[[Number], None]
 
 
-def _is_active(number: Number) -> bool:
-    """Whether a number is still being factored, and so needs any step that is done once on each of its composites.
+def _stage_description(stage: int) -> str:
+    """Describe a stage for the log.
 
     Returns:
-        bool: True if the number is active.
+        str: The description.
     """
-    return number.active
+    info = STAGES[stage]
+
+    if info.level is None:
+        return {"tf": "trial factoring", "rho": "rho factoring", "pm1": "P-1 factoring"}[info.method]
+
+    curves, b1 = ECM_CURVES[info.level]
+
+    return f"ECM at t-level {info.level} with {format_count(curves, 'curve')} of B1 = {b1}"
 
 
-def _ecm_step(level: int) -> Step:
-    """The step running ECM up to a level on each composite of a number that needs it.
+def _stage_step(stage: int) -> Step:
+    """The step running a stage, or an earlier one, on each composite of a number whose model chooses it.
 
     Returns:
         Step: The step.
     """
-    curves, b1 = ECM_CURVES[level]
-
     return Step(
-        f"ECM at t-level {level} with {format_count(curves, 'curve')} of B1 = {b1}",
-        lambda number: number.ecm_needed(level),
-        lambda number: number.factor_ecm(level),
+        _stage_description(stage),
+        lambda number: number.needs(stage),
+        lambda number: number.factor_stage(stage),
     )
 
 
-# The steps of standard mode after trial factoring, which each number goes through in turn, skipping those it doesn't
-# need. Only the last, the final methods, shares the spare CPUs: the earlier steps are single-threaded, and ECM, which
-# gains the most from that, always runs so, as its statistics are those the cutoffs are decided from.
+# The steps of standard mode after trial factoring, which each number goes through in turn, skipping those its
+# composites don't need. Only the last, the final methods, shares the spare CPUs: the earlier steps are single-threaded,
+# and ECM, which gains the most from that, always runs so, as its costs are those the steps are chosen by. A number
+# that still has composites after its final methods, which they left, goes through them again.
 STEPS: tuple[Step, ...] = (
-    Step("rho factoring", _is_active, lambda number: number.factor_rho()),
-    Step("P-1 factoring", _is_active, lambda number: number.factor_pm1()),
-    *(_ecm_step(level) for level in sorted(ECM_CURVES)),
-    Step("final factoring", _is_active, lambda number: number.factor_final()),
+    *(_stage_step(stage) for stage in range(1, len(STAGES))),
+    Step("final factoring", lambda number: number.needs_final(), lambda number: number.factor_final()),
 )
 
 FINAL_STEP = len(STEPS) - 1
@@ -339,9 +344,9 @@ class FactorEngine:
             if self._interrupts.stop_factoring or self._is_time_limit_exceeded():
                 return self._end_status(numbers)
 
-            if number.active and not self._skip_expired(number):
+            if number.active and not self._skip_expired(number) and number.needs(0):
                 with self._pool.job(1):
-                    self._attempt(number, Number.factor_tf)
+                    self._attempt(number, partial(Number.factor_stage, stage=0))
 
         self._pool.run(
             [pending for number in numbers if (pending := self._next_step(number, 0)) is not None],
@@ -365,7 +370,7 @@ class FactorEngine:
         )
 
     def _run_step(self, pending: PendingStep, numbers: Collection[Number]) -> PendingStep | None:
-        """Run a step on a number, unless it no longer needs it, as statistics may have changed since it was queued.
+        """Run a step on a number, unless it no longer needs it, as its composites' decisions may have changed since.
 
         Returns:
             PendingStep | None: The number's next step, if it needs any.
@@ -375,6 +380,10 @@ class FactorEngine:
         if STEPS[step].needed(number):
             self._log_first_start(step, numbers)
             self._attempt(number, STEPS[step].factor)
+
+        # A final method may leave composites, which go through the steps again if any needs one.
+        if step == FINAL_STEP:
+            return self._next_step(number, 0) if number.needs(len(STAGES) - 1) else None
 
         return self._next_step(number, step + 1)
 

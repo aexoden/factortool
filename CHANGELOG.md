@@ -80,7 +80,30 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   first costing more than finishing the composite outright. ECM runs in
   batches of a few curves, with YAFU's start-up measured apart, so that few
   runs find the factor, and a step that mostly finds it at a size isn't
-  measured there. It can run alongside `factortool` on other CPUs.
+  measured there. A final method estimated to cost more than twice the cheapest
+  isn't measured there either. It can run alongside `factortool` on other CPUs.
+- In `standard` mode, each step is chosen by the expected cost of completing the
+  composite, counting the work any factor it finds leaves, from the costs `tune`
+  measured and the chance, from theory, that the step finds a factor of each
+  size. Trial factoring, rho, P-1 and ECM are each skipped where they aren't
+  worth their cost, ECM stops where finishing the composite costs less, and the
+  final method is the cheapest. Where `tune` has no runs near a size, costs come
+  from production runs, those contended by other work left out, which the log
+  notes. A step with no cost near a size follows a built-in policy, which runs
+  every pretest, ECM to a third of the composite's digits, and NFS, if enabled,
+  on composites of more than 95 digits. A final method with no cost near a size
+  is run in place of the chosen one to sample it, once a run, within a few
+  digits of the sizes it has run at, or with none, up to 85 digits for SIQS
+  while an NFS method is eligible and up to 95 for NFS, and never where it is
+  estimated to cost more than twice the cheapest. A composite a final method
+  leaves gets the same choice of ECM or a final method as any other.
+- How much pretesting a backend's composites have had elsewhere, which isn't
+  reported, is fitted to what `factortool`'s work finds on them, favouring the
+  latest, so that ECM is cut short on composites that are likely pretested
+  already, such as FactorDB's often are, and each composite's own failed steps
+  make that likelier. How much more often ECM's curves find factors than theory
+  says is fitted to `tune`'s runs. The new `theoretical_chances` setting uses
+  theory alone instead.
 - A `benchmark-threads` utility, which finds how best to divide a number of
   CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
   division on the same generated balanced semiprimes and comparing its
@@ -112,19 +135,20 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   requests, retries included, rather than the delay before a retry. Rename the
   setting in `config.json`.
 - **Breaking:** State now lives in the directory set by `state_path` (`state/`
-  by default), and `stats_path` and `batch_state_path` are rejected. Statistics
-  stay in `stats.json`, while the batch sizes, unsent results, rate limits,
-  assignments and tool failure counts are kept in a SQLite database,
-  `factortool.db`, which is updated in transactions so that a run killed at any
-  point leaves it intact. State files written by development versions since
-  0.1.0 are moved into the database on the first run, an assignment's ECM levels
-  becoming the curves the current schedule runs for them. NFS statistics are now
-  kept separately for CADO-NFS and YAFU NFS, so an existing `stats.json` is
-  reported as incompatible. To keep it, rename its `nfs` key to `nfs_cado`, add
-  `"schema_version": 1`, and move it into the state directory; otherwise, delete
-  it to start over. Remove the old settings, and delete 0.1.0's
-  `batch_state.json`: it measured a single rate, which doesn't carry over, so
-  the batch size is measured afresh.
+  by default), and `stats_path` and `batch_state_path` are rejected. The batch
+  sizes, unsent results, rate limits, assignments and tool failure counts are
+  kept in a SQLite database, `factortool.db`, which is updated in transactions
+  so that a run killed at any point leaves it intact. State files written by
+  development versions since 0.1.0 are moved into the database on the first
+  run, an assignment's ECM levels becoming the curves the current schedule runs
+  for them. Remove the old settings, and delete 0.1.0's `batch_state.json`: it
+  measured a single rate, which doesn't carry over, so the batch size is
+  measured afresh.
+- **Breaking:** The statistics in `stats.json` are no longer read or written,
+  as the steps are chosen from the costs `tune` measures instead. Run `tune`
+  over the sizes you factor; until then, the costs come from production runs as
+  they are made. `stats.json` can be deleted. `max_siqs_digits` is rejected, as
+  SIQS is chosen by its cost at any size; remove the setting.
 - **Breaking:** Results files are no longer written, and `result_output_path`
   is rejected, as every factoring run and the factors it found are recorded in
   the state database instead. Remove the setting; existing results files can be
@@ -159,8 +183,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   exiting, though after the third, not if that means waiting out a rate limit.
   SIGTERM, SIGHUP and, on Windows, Ctrl-Break act as the third.
 - A YAFU or CADO-NFS failure on one number is logged and the batch continues,
-  and a failed final method is retried with the other eligible ones. Only three
-  consecutive failures of the same method, counted across runs, end the run.
+  and a failed final method is retried with another eligible one estimated to
+  cost at most twice as much. Only three consecutive failures of the same
+  method, counted across runs, end the run.
 - The time limit counts from the start of factoring rather than from startup,
   and only a `factordb` run with an automatic batch size is limited to twice
   the target duration by default. Any other run, including one with
@@ -169,8 +194,6 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   mode, thread count, digit range, skip count and fetch order, and each keeps
   its own measurement, so a run with different settings no longer starts the
   usual measurement over.
-- ECM cutoffs are reevaluated during a run as the statistics change, rather
-  than fixed at its start.
 - Each ECM level, the final methods and, in `yafu` mode, YAFU's `factor()` run
   on every number at once as single-threaded jobs, up to `max_threads` at a
   time, as rho and P-1 already did, rather than on one number at a time with
@@ -181,15 +204,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   largest number, and the last numbers' final methods, or in `yafu` mode their
   `factor()`, share any CPUs that would otherwise be left idle. The log notes
   when each step starts on its first number, with how many numbers are left, in
-  place of a message for each stage. The ECM cutoffs and the choice of final
-  method are decided from single-threaded runs, which ECM and a final method's
-  first sample at a size always are, so statistics gathered with `max_threads`
-  above 1 are no longer used, and are learned afresh. The analyzer reports the
-  single-threaded statistics too, unless `--threads` says otherwise. A final
-  method's first sample at a size is collected on one composite at a time. Up to
-  `max_threads` NFS jobs may now run at once, so make sure there is memory
-  enough for them. A tool that fails three times in a row ends the run once the
-  other numbers being factored have finished.
+  place of a message for each stage. ECM, and a final method run to sample its
+  cost, always run single-threaded, and a final method is sampled at a size once
+  in a run. Up to `max_threads` NFS jobs may now run at once, so make sure there
+  is memory enough for them. A tool that fails three times in a row ends the run
+  once the other numbers being factored have finished.
 - Rho runs 1,000 iterations and P-1 runs with B1 = 100,000 and B2 = 10^7,
   given to YAFU explicitly so that `yafu.ini` no longer changes them. Rho and
   P-1's B1 are YAFU's defaults, but P-1's B2 was GMP-ECM's default of
@@ -206,18 +225,16 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 - ECM amounts are chosen better: each remaining composite of a number does the
   ECM its own size calls for, rather than all of them doing the amount the
-  largest calls for (which also skewed the statistics for the smaller sizes),
-  cofactors whose digit count was never seen as an input number no longer do
-  far too much ECM, cofactors below the CADO-NFS minimum no longer run ECM until
-  they are factored instead of switching to SIQS, ECM is skipped entirely when
-  the statistics say none is worthwhile, and gaps in the ECM statistics are
-  handled.
+  largest calls for, cofactors below the CADO-NFS minimum no longer run ECM
+  until they are factored instead of switching to SIQS, and ECM is skipped
+  entirely when none is worthwhile. A composite factor that ECM finds along
+  with the cofactor no longer counts the curves that found it as work done on
+  it.
 - The automatic batch size no longer stays at one or two numbers for many runs
   after its measurement starts over. Every number factored now counts equally
   toward the measured rate, whatever the size of its batch, and the batch grows
   to the target duration, at most doubling each run, so that an unusually
   quick first number can't lead to an oversized batch.
-- Statistics updates from concurrent workers are no longer lost.
 - Errors in the rho and P-1 workers are no longer silently ignored.
 - External tools receive the full environment, less factortool's own Python
   virtual environment, rather than only `OMP_NUM_THREADS`, which is now set to
@@ -228,9 +245,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   longer lets the run exit 0.
 - The summary no longer counts numbers that were never started, because of an
   interrupt or the time limit, as failures.
-- A failure in one of the steps that end a run, such as saving the
-  statistics, no longer skips the others or submitting results: it is logged,
-  the remaining steps still run, and the run exits 6.
+- A failure in one of the steps that end a run, such as recording the batch, no
+  longer skips the others or submitting results: it is logged, the remaining
+  steps still run, and the run exits 6.
 - Numbers from the backend that are not composite are discarded instead of
   being worked.
 - A `Retry-After` date in any HTTP-date format is understood, as GMT and

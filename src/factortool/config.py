@@ -39,25 +39,24 @@ class YafuPaths(NamedTuple):
 class FinalMethods(NamedTuple):
     """Settings that decide which final factoring methods (SIQS or NFS) may be used."""
 
-    max_siqs_digits: int
     use_nfs_cado: bool
     use_nfs_yafu: bool
 
     def for_digits(self, digits: int) -> tuple[str, ...]:
         """Determine the final factoring methods eligible for a composite with the given digit count.
 
-        SIQS is used as a last resort if no method is otherwise eligible.
+        SIQS is always eligible, and each NFS method from the smallest composite it takes, if it is enabled.
 
         Returns:
-            tuple[str, ...]: The statistics keys of the eligible methods.
+            tuple[str, ...]: The keys of the eligible methods.
         """
         eligible = {
-            "siqs": digits <= self.max_siqs_digits,
+            "siqs": True,
             "nfs_cado": self.use_nfs_cado and digits >= NFS_CADO_MIN_DIGITS,
             "nfs_yafu": self.use_nfs_yafu and digits >= NFS_YAFU_MIN_DIGITS,
         }
 
-        return tuple(method for method in FINAL_METHOD_NAMES if eligible[method]) or ("siqs",)
+        return tuple(method for method in FINAL_METHOD_NAMES if eligible[method])
 
 
 ASCII_RANGE = range(0x20, 0x7F)
@@ -77,6 +76,9 @@ REMOVED_FACTORDB_SETTINGS = frozenset(
 
 # The setting that named the directory of each run's results file, before runs were recorded in the state database.
 REMOVED_RESULTS_SETTING = "result_output_path"
+
+# The setting that limited SIQS to composites below a size, before the final method was chosen from fitted costs.
+REMOVED_SIQS_SETTING = "max_siqs_digits"
 
 # Settings that were renamed, with their new names.
 RENAMED_SETTINGS = {
@@ -144,9 +146,9 @@ class Config(BaseModel):
     factoring_mode: FactoringMode = "standard"
     gimps_login: str = ""
     log_level: CaseInsensitiveLogLevel = DEFAULT_LOG_LEVEL
-    max_siqs_digits: PositiveInt = 100
     mersenne_ca_request_interval: RequestInterval = 1.0
     state_path: Path = Path("state")
+    theoretical_chances: bool = False
     use_nfs_cado: bool = False
     use_nfs_yafu: bool = False
     user_agent: str = ""
@@ -169,6 +171,13 @@ class Config(BaseModel):
         removed_factordb = sorted(settings & REMOVED_FACTORDB_SETTINGS)
         renamed = sorted(settings & RENAMED_SETTINGS.keys())
         messages: list[str] = []
+
+        if REMOVED_SIQS_SETTING in settings:
+            messages.append(
+                f"no longer supported: {REMOVED_SIQS_SETTING}. The final method is chosen from the costs fitted from "
+                "tuning and production runs, and SIQS is sampled only near the sizes it has run at. Remove the "
+                "setting."
+            )
 
         if REMOVED_RESULTS_SETTING in settings:
             messages.append(
@@ -332,7 +341,7 @@ class Config(BaseModel):
     @property
     def final_methods(self) -> FinalMethods:
         """Settings that decide which final factoring methods may be used."""
-        return FinalMethods(self.max_siqs_digits, self.use_nfs_cado, self.use_nfs_yafu)
+        return FinalMethods(self.use_nfs_cado, self.use_nfs_yafu)
 
     def find_tool_problems(self) -> list[str]:
         """Look for the external tools and files this configuration needs.

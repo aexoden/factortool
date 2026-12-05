@@ -577,7 +577,7 @@ def check_ecm_curves(curves: int, output: str) -> str | None:
 
 
 def run_job(key: RoundKey, n: int, threads: int, config: Config) -> float:
-    """Factor a composite with the method of a round, as factortool would, but without recording statistics.
+    """Factor a composite with the method of a round, as factortool would, but without recording the run.
 
     ECM runs the round's curves with the B1 of its level, and fails if it finds a factor, which may cut its work short.
 

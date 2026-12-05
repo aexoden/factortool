@@ -48,16 +48,16 @@ from factortool.database import DatabaseError
 from factortool.engine import EngineStatus, FactorEngine
 from factortool.http import HttpClient, PermanentHttpError, build_user_agent
 from factortool.interrupt import ABORT, Interrupted, InterruptState
+from factortool.model import FactoringModel
 from factortool.number import EcmRun, Number, Outcome
 from factortool.progress import CompositeProgress, schedule_work
 from factortool.runs import RunLog, SessionInfo, start_session
-from factortool.stats import ECMCutoffs, FactoringStats
 from factortool.submissions import Submission, SubmissionStore
 
 if TYPE_CHECKING:
     from factortool.config import BackendName, Config
 
-from .helpers import ecm_run, fake_time, make_config, state_database
+from .helpers import FinishingModel, ecm_run, ecm_to, fake_time, make_config, state_database
 
 
 class FakeBackend(BaseBackend):
@@ -66,13 +66,13 @@ class FakeBackend(BaseBackend):
     name: ClassVar[str] = "Fake"
     assigns_work: bool = False
 
-    def __init__(self, config: Config, stats: FactoringStats, responses: Iterable[str | Exception]) -> None:
+    def __init__(self, config: Config, model: FactoringModel, responses: Iterable[str | Exception]) -> None:
         """Initialize the fake backend with the fetch responses to return in order."""
         self.responses: Iterator[str | Exception] = iter(responses)
         self.requested: list[int] = []
         self.submitted: list[int] = []
         self.outcomes: dict[int, list[SubmitOutcome]] = {}
-        super().__init__(config, stats, state_database(config), 1.0, "")
+        super().__init__(config, model, state_database(config), 1.0, "")
         self._start_submitting()
 
     @override
@@ -161,7 +161,7 @@ def make_fake_backend(config: Config, responses: Iterable[str | Exception] = ())
     Returns:
         FakeBackend: The fake backend.
     """
-    return FakeBackend(config, FactoringStats(config.stats_path, read_only=True), responses)
+    return FakeBackend(config, FactoringModel(config), responses)
 
 
 @pytest.fixture
@@ -269,7 +269,7 @@ def factordb(config: Config) -> Iterator[FactorDB]:
     Yields:
         FactorDB: The test backend.
     """
-    backend = FactorDB(config, FactoringStats(config.stats_path, read_only=True), state_database(config))
+    backend = FactorDB(config, FactoringModel(config), state_database(config))
     try:
         yield backend
     finally:
@@ -285,15 +285,15 @@ def test_trial_factoring_submits_to_generic_backend_once(config: Config) -> None
 
     submit = Mock(side_effect=record_submission)
     backend = Mock(spec_set=Backend, submit=submit)
-    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), backend)
+    number = Number(15, config, FactoringModel(config), backend)
 
-    number.factor_tf()
+    number.factor_stage(TF)
 
     assert number.factored
     assert submissions == [(number, [3, 5], [])]
     submit.assert_called_once_with([number])
 
-    number.factor_tf()
+    number.factor_stage(TF)
 
     assert submissions == [(number, [3, 5], [])]
     submit.assert_called_once_with([number])
@@ -391,7 +391,7 @@ def test_base_fetch_treats_all_excluded_by_max_digits_as_no_work(config: Config,
 
     try:
         assert backend.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3)) == {
-            Number(15, config, FactoringStats(config.stats_path, read_only=True), backend)
+            Number(15, config, FactoringModel(config), backend)
         }
     finally:
         backend.close()
@@ -446,9 +446,9 @@ def test_base_fetch_is_abandoned_when_the_request_is_interrupted(config: Config,
 def test_base_close_flushes_submissions(config: Config, sleep: Mock) -> None:
     """Test that closing submits every queued number with factors and counts the accepted factorizations."""
     backend = make_fake_backend(config)
-    stats = FactoringStats(config.stats_path, read_only=True)
-    factored = [Number(n, config, stats, backend) for n in (15, 21)]
-    unfactored = Number(35, config, stats, backend)
+    model = FactoringModel(config)
+    factored = [Number(n, config, model, backend) for n in (15, 21)]
+    unfactored = Number(35, config, model, backend)
 
     for number, factors in zip(factored, ([3, 5], [3, 7]), strict=True):
         number.prime_factors = factors
@@ -464,7 +464,7 @@ def test_base_close_flushes_submissions(config: Config, sleep: Mock) -> None:
 def test_base_submit_ignores_numbers_without_factors(config: Config) -> None:
     """Test that submitting only numbers with no factors found records and sends nothing."""
     backend = make_fake_backend(config)
-    unfactored = Number(35, config, FactoringStats(config.stats_path, read_only=True), backend)
+    unfactored = Number(35, config, FactoringModel(config), backend)
 
     backend.submit([unfactored])
     backend.submit([])
@@ -509,8 +509,8 @@ def test_base_submit_records_the_factorization_as_it_stood(config: Config) -> No
             recorded.append(SubmissionStore(state_database(config), config.backend).load())
             return super()._submit_number(submission)
 
-    backend = RecordingBackend(config, FactoringStats(config.stats_path, read_only=True), ())
-    number = Number(15015, config, FactoringStats(config.stats_path, read_only=True), backend)
+    backend = RecordingBackend(config, FactoringModel(config), ())
+    number = Number(15015, config, FactoringModel(config), backend)
     number.prime_factors = [3, 5]
     number.composite_factors = [1001]
     expires_at = time.time() + 600.0
@@ -601,7 +601,7 @@ def test_base_discards_a_failed_result_whose_assignment_expired_before_a_retry(
             clock[0] = submission.expires_at + 1.0
             return SubmitOutcome.FAILED
 
-    backend = ExpiringBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = ExpiringBackend(config, FactoringModel(config), ())
     (number,) = make_factored(config, backend, [3, 5])
     number.expires_at = clock[0] + 600.0
     messages: list[str] = []
@@ -661,7 +661,7 @@ def test_base_refuses_to_fetch_once_a_submission_request_is_refused(config: Conf
     """Test that no work is fetched once the service has refused to accept the results of earlier work."""
     assert SubmissionStore(state_database(config), config.backend).add([make_submission(3, 5)])
 
-    backend = RefusingBackend(config, FactoringStats(config.stats_path, read_only=True), ["21\n"])
+    backend = RefusingBackend(config, FactoringModel(config), ["21\n"])
     backend._submit_thread.join(timeout=5.0)
     assert backend.submissions_refused
 
@@ -691,9 +691,7 @@ def test_base_fetch_stops_retrying_once_a_submission_request_is_refused(
 
             return super()._request_composites(criteria)
 
-    backend = OverlappingBackend(
-        config, FactoringStats(config.stats_path, read_only=True), [requests.RequestException("503"), "21\n"]
-    )
+    backend = OverlappingBackend(config, FactoringModel(config), [requests.RequestException("503"), "21\n"])
     start = time.monotonic()
 
     try:
@@ -722,7 +720,7 @@ def test_base_keeps_the_assignments_fetched_as_a_submission_request_is_refused(c
             self.submitted.append(submission.n)
             return SubmitOutcome.DEFERRED
 
-    backend = InFlightBackend(config, FactoringStats(config.stats_path, read_only=True), ["21\n"])
+    backend = InFlightBackend(config, FactoringModel(config), ["21\n"])
 
     try:
         with pytest.raises(PermanentHttpError, match="refused a submission request"):
@@ -764,7 +762,7 @@ def test_base_honors_a_rate_limit_from_a_previous_run(config: Config) -> None:
 def test_base_close_gives_up_on_an_unresponsive_service(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that closing stops waiting once nothing has been resolved for FLUSH_TIMEOUT, keeping what is unsent."""
     monkeypatch.setattr("factortool.backends.base.FLUSH_TIMEOUT", 0.2)
-    backend = UnreachableBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = UnreachableBackend(config, FactoringModel(config), ())
     backend.submit(make_factored(config, backend, [3, 5], [3, 7]))
     start = time.monotonic()
 
@@ -778,7 +776,7 @@ def test_base_close_gives_up_on_an_unresponsive_service(config: Config, monkeypa
 
 def test_base_close_gives_up_at_once_on_an_interrupt(config: Config) -> None:
     """Test that an interrupt received while closing abandons the remaining submissions without losing them."""
-    backend = UnreachableBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = UnreachableBackend(config, FactoringModel(config), ())
     backend.submit(make_factored(config, backend, [3, 5]))
     timer = threading.Timer(0.2, setattr, (backend._interrupts, "_level", 1))
     timer.start()
@@ -806,7 +804,7 @@ def test_base_close_waits_out_a_rate_limit(config: Config, monkeypatch: pytest.M
 
             return super()._submit_number(submission)
 
-    backend = RateLimitedBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = RateLimitedBackend(config, FactoringModel(config), ())
     backend._http_client._rate_limited_until = time.time() + rate_limit
     backend.submit(make_factored(config, backend, [3, 5]))
     backend._closing_since = time.monotonic()
@@ -822,7 +820,7 @@ def test_base_close_waits_out_a_rate_limit(config: Config, monkeypatch: pytest.M
 
 def test_base_close_does_not_wait_out_a_rate_limit_once_told_to_abandon(config: Config) -> None:
     """Test that a run ended by a termination signal or a third interrupt leaves rather than wait for a rate limit."""
-    backend = UnreachableBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = UnreachableBackend(config, FactoringModel(config), ())
     backend._http_client._rate_limited_until = time.time() + 600.0
     backend._interrupts._level = ABORT
     backend.submit(make_factored(config, backend, [3, 5]))
@@ -859,7 +857,7 @@ def test_base_close_survives_a_failed_worker(config: Config) -> None:
             msg = "bug"
             raise RuntimeError(msg)
 
-    backend = BrokenBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = BrokenBackend(config, FactoringModel(config), ())
     backend.submit(make_factored(config, backend, [3, 5]))
     backend.close()
 
@@ -888,7 +886,7 @@ def test_factordb_submits_distinct_factors_in_one_call(
 ) -> None:
     """Test that FactorDB receives each distinct prime factor, skipping the largest of a complete factorization."""
     http_request.return_value = rpc_response({"id": {"fid": 1, "kind": "stored"}, "status": "CF"})
-    number = Number(n, config, FactoringStats(config.stats_path, read_only=True), factordb)
+    number = Number(n, config, FactoringModel(config), factordb)
     number.prime_factors = prime_factors
     number.composite_factors = composite_factors
 
@@ -910,7 +908,7 @@ def test_factordb_skips_submission_of_a_prime(
     factordb: FactorDB, config: Config, http_request: Mock, sleep: Mock
 ) -> None:
     """Test that a number that turned out to be prime is not submitted."""
-    number = Number(7, config, FactoringStats(config.stats_path, read_only=True), factordb)
+    number = Number(7, config, FactoringModel(config), factordb)
 
     factordb.submit([number])
     factordb.close()
@@ -925,7 +923,7 @@ def test_factordb_counts_rejected_submission_as_failure(
 ) -> None:
     """Test that a factor rejected by FactorDB is logged and not counted or retried."""
     http_request.return_value = rpc_error(*REJECTED_FACTORS_ERROR)
-    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), factordb)
+    number = Number(15, config, FactoringModel(config), factordb)
     number.prime_factors = [3, 5]
     number.composite_factors = []
 
@@ -942,7 +940,7 @@ def test_factordb_leaves_repeated_submission_errors_for_the_next_run(
 ) -> None:
     """Test that a submission still failing after SUBMIT_ATTEMPTS attempts is kept, but not attempted again."""
     http_request.return_value = rpc_error(-32000, "database busy")
-    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), factordb)
+    number = Number(15, config, FactoringModel(config), factordb)
     number.prime_factors = [3, 5]
     number.composite_factors = []
 
@@ -965,7 +963,7 @@ def test_factordb_retries_submission_errors(
         Mock(spec=requests.Response, json=Mock(return_value=[])),
         rpc_response({"status": "FF"}),
     ]
-    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), factordb)
+    number = Number(15, config, FactoringModel(config), factordb)
     number.prime_factors = [3, 5]
     number.composite_factors = []
 
@@ -984,7 +982,7 @@ def test_factordb_does_not_retry_malformed_submissions(
 ) -> None:
     """Test that an error indicating a malformed request is not retried."""
     http_request.return_value = rpc_error(-32602, "invalid params")
-    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), factordb)
+    number = Number(15, config, FactoringModel(config), factordb)
     number.prime_factors = [3, 5]
     number.composite_factors = []
 
@@ -1028,11 +1026,11 @@ def submit_signed_in(config: Config, http_request: Mock, reports: Mapping[str, o
     http_request.side_effect = make_factor_submission_responder(reports)
     backend = FactorDB(
         config.model_copy(update={"factordb_api_token": "secret"}),
-        FactoringStats(config.stats_path),
+        FactoringModel(config),
         state_database(config),
     )
-    stats = FactoringStats(config.stats_path, read_only=True)
-    numbers = [Number(n, config, stats, backend) for n in (15, 21, 35)]
+    model = FactoringModel(config)
+    numbers = [Number(n, config, model, backend) for n in (15, 21, 35)]
 
     for number, factors in zip(numbers, ([3, 5], [3, 7], [5, 7]), strict=True):
         number.prime_factors = factors
@@ -1096,11 +1094,11 @@ def make_factored(config: Config, backend: BaseBackend, *factorizations: list[in
     Returns:
         list[Number]: The factored numbers.
     """
-    stats = FactoringStats(config.stats_path, read_only=True)
+    model = FactoringModel(config)
     numbers: list[Number] = []
 
     for factors in factorizations:
-        number = Number(math.prod(factors), config, stats, backend)
+        number = Number(math.prod(factors), config, model, backend)
         number.prime_factors = factors
         number.composite_factors = []
         numbers.append(number)
@@ -1226,7 +1224,7 @@ def test_base_keeps_a_newer_result_when_an_older_one_is_resolved(config: Config,
         [Submission(n=15015, prime_factors=(3, 5), composite_factors=(1001,), expires_at=time.time() + 600.0)]
     )
 
-    backend = SlowBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = SlowBackend(config, FactoringModel(config), ())
     assert started.wait(timeout=5.0)
     backend.submit(make_factored(config, backend, [3, 5, 7, 11, 13]))
     release.set()
@@ -1269,7 +1267,7 @@ def test_base_worker_submits_a_backlog_in_batches(config: Config, sleep: Mock, m
             batches.append([submission.n for submission in submissions])
             return [SubmitOutcome.ACCEPTED] * len(submissions)
 
-    backend = BatchingBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = BatchingBackend(config, FactoringModel(config), ())
     numbers = make_factored(config, backend, [3, 5], [3, 7], [5, 7], [7, 11])
 
     try:
@@ -1292,7 +1290,7 @@ def test_factordb_counts_unaccepted_submission_as_failure(
     http_request.return_value = rpc_response(
         {"created_ids": [], "id": {"kind": "literal", "text": "15"}, "status": "C"}
     )
-    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), factordb)
+    number = Number(15, config, FactoringModel(config), factordb)
     number.prime_factors = [3, 5]
     number.composite_factors = []
 
@@ -1608,7 +1606,7 @@ def test_factordb_verifies_api_token(config: Config, http_request: Mock) -> None
     http_request.return_value = rpc_response({"found": True, "login": "FactorFinder"})
     backend = FactorDB(
         config.model_copy(update={"factordb_api_token": "secret"}),
-        FactoringStats(config.stats_path),
+        FactoringModel(config),
         state_database(config),
     )
 
@@ -1629,7 +1627,7 @@ def test_factordb_rejects_unrecognized_api_token(config: Config, http_request: M
     with pytest.raises(PermanentHttpError, match="does not recognize"):
         _ = FactorDB(
             config.model_copy(update={"factordb_api_token": "bogus"}),
-            FactoringStats(config.stats_path),
+            FactoringModel(config),
             state_database(config),
         )
 
@@ -1650,7 +1648,7 @@ def test_factordb_retries_until_the_token_is_verified(
     http_request.side_effect = [response, response, rpc_response({"found": True, "login": "FactorFinder"})]
     backend = FactorDB(
         config.model_copy(update={"factordb_api_token": "secret"}),
-        FactoringStats(config.stats_path),
+        FactoringModel(config),
         state_database(config),
     )
 
@@ -1670,7 +1668,7 @@ def test_factordb_stops_verifying_the_token_on_an_interrupt(config: Config, http
     with pytest.raises(Interrupted):
         _ = FactorDB(
             config.model_copy(update={"factordb_api_token": "secret"}),
-            FactoringStats(config.stats_path),
+            FactoringModel(config),
             state_database(config),
         )
 
@@ -1745,7 +1743,7 @@ def test_factordb_stops_if_token_verification_is_invalid(config: Config, http_re
     with pytest.raises(PermanentHttpError, match="invalid params"):
         _ = FactorDB(
             config.model_copy(update={"factordb_api_token": "secret"}),
-            FactoringStats(config.stats_path),
+            FactoringModel(config),
             state_database(config),
         )
 
@@ -1759,7 +1757,7 @@ class RecordingBatchesBackend(FakeBackend):
         """Initialize the backend with no batches submitted."""
         self.batches: list[list[int]] = []
         self.batch_sent: threading.Event = threading.Event()
-        super().__init__(config, FactoringStats(config.stats_path, read_only=True), ())
+        super().__init__(config, FactoringModel(config), ())
 
     @override
     def _submit_numbers(self, submissions: Sequence[Submission]) -> list[SubmitOutcome]:
@@ -1867,7 +1865,7 @@ def test_base_close_does_not_count_request_spacing_as_a_stall(config: Config, mo
             _ = self._service_request("POST", "https://example.invalid/", timeout=1.0, wait=self._submission_wait)
             return super()._submit_number(submission)
 
-    backend = SpacedBackend(config, FactoringStats(config.stats_path, read_only=True), ())
+    backend = SpacedBackend(config, FactoringModel(config), ())
     monkeypatch.setattr(backend._http_client.session, "request", Mock(return_value=response))
 
     # FakeBackend spaces its requests a second apart, well beyond the shortened flush timeout.
@@ -1885,6 +1883,9 @@ class AssigningBackend(FakeBackend):
     assignment_lifetime: float = 3600.0
 
 
+# The stages of the pretests.
+TF, RHO, PM1 = 0, 1, 2
+
 # Products of two primes too large for trial factoring to find.
 HARD_COMPOSITES = (1000003 * 1000033, 1000037 * 1000039)
 
@@ -1895,7 +1896,7 @@ def make_assigning_backend(config: Config, responses: Iterable[str | Exception] 
     Returns:
         AssigningBackend: The fake backend.
     """
-    return AssigningBackend(config, FactoringStats(config.stats_path, read_only=True), responses)
+    return AssigningBackend(config, FactoringModel(config), responses)
 
 
 def retained(config: Config) -> list[Assignment]:
@@ -1936,7 +1937,7 @@ def test_work_that_is_not_assigned_is_not_recorded(config: Config) -> None:
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_tf()
+        number.factor_stage(TF)
 
         assert number.expires_at is None
         assert backend.resume() == set()
@@ -1952,7 +1953,7 @@ def test_progress_on_an_assigned_number_is_recorded_as_it_is_made(config: Config
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_tf()
+        number.factor_stage(TF)
 
         assert [x.factors for x in retained(config)] == [(2, HARD_COMPOSITES[0])]
     finally:
@@ -1975,7 +1976,7 @@ def test_a_finished_number_is_released_once_its_result_is_stored(
 
     try:
         numbers = sorted(backend.fetch(FetchCriteria(count=2, min_digits=1)))
-        numbers[0].factor_tf()
+        numbers[0].factor_stage(TF)
 
         assert [x.n for x in retained(config)] == [21]
     finally:
@@ -2022,7 +2023,7 @@ def test_resumed_work_continues_from_the_factors_already_found(config: Config) -
 def test_resumed_work_continues_from_the_methods_already_run(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
     """Test that a retained number skips the work saved for its composites, and saves the work done since at once."""
     composite = HARD_COMPOSITES[0]
-    saved = CompositeProgress(n=composite, completed=frozenset({"tf", "rho"}), ecm_work=schedule_work(5))
+    saved = CompositeProgress(n=composite, completed=frozenset({"tf", "rho"}))
     retain(
         config, Assignment(n=2 * composite, expires_at=time.time() + 1800.0, factors=(2, composite), progress=(saved,))
     )
@@ -2039,11 +2040,11 @@ def test_resumed_work_continues_from_the_methods_already_run(monkeypatch: pytest
         (number,) = backend.resume()
         assert number.progress == (saved,)
 
-        number.factor_tf()
-        number.factor_rho()
+        number.factor_stage(TF)
+        number.factor_stage(RHO)
         assert retained(config)[0].progress == (saved,)
 
-        number.factor_pm1()
+        number.factor_stage(PM1)
         assert calls == ["pm1"]
         assert retained(config)[0].progress == (saved.after("pm1"),)
     finally:
@@ -2065,7 +2066,7 @@ def test_resumed_work_continues_ecm_from_the_level_reached(monkeypatch: pytest.M
         return ecm_run([n], level)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
-    monkeypatch.setattr("factortool.number.Number._ecm_cutoffs", Mock(return_value=ECMCutoffs(None, 5)), raising=True)
+    backend._model = ecm_to(5)
     monkeypatch.setattr("factortool.number.Number.factor_final", Mock(), raising=True)
 
     try:
@@ -2088,7 +2089,7 @@ def test_a_resumed_number_skipped_entirely_is_not_started(config: Config) -> Non
 
     try:
         (number,) = backend.resume()
-        number.factor_tf()
+        number.factor_stage(TF)
 
         assert number.outcome == Outcome.NOT_STARTED
     finally:
@@ -2162,7 +2163,7 @@ def test_closing_retains_unfinished_work_and_drops_what_has_expired(config: Conf
 def test_progress_is_not_recorded_for_a_number_the_backend_does_not_hold(config: Config) -> None:
     """Test that a number that was never assigned, or has been released, is not added back to the state."""
     backend = make_assigning_backend(config)
-    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), backend)
+    number = Number(15, config, FactoringModel(config), backend)
     number.expires_at = time.time() + 600.0
 
     try:
@@ -2176,7 +2177,7 @@ def test_progress_is_not_recorded_for_a_number_the_backend_does_not_hold(config:
 def test_progress_is_not_recorded_for_a_number_without_an_assignment(config: Config) -> None:
     """Test that a number with no assignment expiry is not recorded, even by a backend that assigns work."""
     backend = make_assigning_backend(config)
-    number = Number(15, config, FactoringStats(config.stats_path, read_only=True), backend)
+    number = Number(15, config, FactoringModel(config), backend)
 
     try:
         backend.checkpoint(number)
@@ -2213,7 +2214,7 @@ def test_factors_found_before_a_method_is_abandoned_are_recorded(
         (number,) = backend.resume()
 
         with pytest.raises(Interrupted):
-            number.factor_rho()
+            number.factor_stage(RHO)
 
         assert [sorted(x.factors) for x in retained(config)] == [[1000003, 1000033, HARD_COMPOSITES[1]]]
     finally:
@@ -2248,11 +2249,11 @@ def break_submission_storage(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_result_that_fails_to_be_stored_keeps_its_assignment(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
     """Test that a result that never reaches the database is kept with its assignment, and submitted when resumed."""
     break_submission_storage(monkeypatch)
-    backend = UnreachableAssigningBackend(config, FactoringStats(config.stats_path, read_only=True), ["15\n"])
+    backend = UnreachableAssigningBackend(config, FactoringModel(config), ["15\n"])
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_tf()
+        number.factor_stage(TF)
 
         assert [(x.n, x.factors) for x in retained(config)] == [(15, (3, 5))]
     finally:
@@ -2282,7 +2283,7 @@ def test_a_result_that_fails_to_be_stored_is_released_once_submitted(
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_tf()
+        number.factor_stage(TF)
     finally:
         backend.close()
 
@@ -2295,11 +2296,11 @@ def test_a_result_that_fails_to_be_stored_is_released_once_stored_at_close(
 ) -> None:
     """Test that the assignment retained for an unstored result is released once closing stores the result."""
     break_submission_storage(monkeypatch)
-    backend = UnreachableAssigningBackend(config, FactoringStats(config.stats_path, read_only=True), ["15\n"])
+    backend = UnreachableAssigningBackend(config, FactoringModel(config), ["15\n"])
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_tf()
+        number.factor_stage(TF)
         monkeypatch.undo()
     finally:
         close_abandoning_submissions(backend)
@@ -2336,7 +2337,7 @@ def test_progress_is_recorded_before_the_next_cofactor_is_factored(
 
     try:
         (number,) = backend.resume()
-        number.factor_rho()
+        number.factor_stage(RHO)
     finally:
         backend.close()
 
@@ -2364,6 +2365,8 @@ def test_progress_is_recorded_before_a_composite_factor_is_factored_further(
 
     monkeypatch.setattr(Number, "_run_final", run_final)
 
+    backend._model = FinishingModel({"siqs": 1.0})
+
     try:
         (number,) = backend.resume()
         number.factor_final()
@@ -2382,9 +2385,7 @@ def test_create_backend_builds_the_configured_backend(
     config = make_config(**(config.model_dump() | {"backend": backend_name, "gimps_login": "tester"}))
     database = state_database(config)
     runs = RunLog(database, start_session(database, SessionInfo(backend=backend_name, factoring_mode="standard")))
-    backend = create_backend(
-        config, FactoringStats(config.stats_path, read_only=True), database, InterruptState(), runs
-    )
+    backend = create_backend(config, FactoringModel(config), database, InterruptState(), runs)
 
     try:
         assert type(backend) is backend_class
@@ -2406,7 +2407,7 @@ def test_fetched_and_resumed_numbers_record_their_runs(config: Config) -> None:
         numbers = backend.resume() | backend.fetch(FetchCriteria(count=1, min_digits=1))
 
         for number in numbers:
-            number.factor_tf()
+            number.factor_stage(TF)
     finally:
         backend.close()
 

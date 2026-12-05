@@ -5,23 +5,27 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import sys
 import time
 
-from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator, Mapping
+    from pathlib import Path
+
+    from factortool.progress import CompositeProgress
 
 from factortool.config import Config
 from factortool.constants import ECM_CURVES
+from factortool.costs import CostRun, Step
 from factortool.database import StateDatabase
 from factortool.interrupt import InterruptState
+from factortool.model import FIRST_ECM_STAGE, STAGES, CostSource, Decision, FactoringModel, stage_position
 from factortool.number import EcmRun, Number
 from factortool.progress import EcmWork
-from factortool.stats import FactoringStats
 
 
 def fake_time(**overrides: object) -> SimpleNamespace:
@@ -42,10 +46,6 @@ def fake_time(**overrides: object) -> SimpleNamespace:
         raise AttributeError(msg)
 
     return SimpleNamespace(**(public | overrides))
-
-
-# Never exists, so that statistics a test doesn't supply are empty.
-NO_STATS_PATH = Path("nonexistent") / "stats.json"
 
 
 def make_config(**overrides: object) -> Config:
@@ -94,13 +94,105 @@ def ecm_run(factors: list[int], level: int) -> EcmRun:
     return EcmRun(factors, EcmWork(b1=b1, curves=curves))
 
 
+def make_model(**overrides: object) -> FactoringModel:
+    """Build a model with no costs, which decides by the built-in policy.
+
+    Returns:
+        FactoringModel: The model.
+    """
+    return FactoringModel(make_config(**overrides))
+
+
+# The sizes flat_costs gives steps runs at.
+FLAT_COST_SIZES = range(40, 121, 5)
+
+
+def flat_costs(costs: Mapping[str, float]) -> CostSource:
+    """Give steps tuned costs that are the same at every size of FLAT_COST_SIZES, and near them.
+
+    Args:
+        costs: The cost of each step, in seconds of a CPU, by method.
+
+    Returns:
+        CostSource: The costs.
+    """
+    runs = [
+        CostRun(Step(method), digits, (digits - 0.5) * math.log(10), None, cost)
+        for method, cost in costs.items()
+        for digits in FLAT_COST_SIZES
+        for _ in range(2)
+    ]
+
+    return CostSource.from_runs(runs, [])
+
+
+class ScriptedModel(FactoringModel):
+    """A model whose decisions a test gives, as a function of a composite's work."""
+
+    def __init__(
+        self, script: Callable[[CompositeProgress], Decision], costs: CostSource | None = None, **overrides: object
+    ) -> None:
+        """Initialize the model with the function deciding each composite's next step, and any costs."""
+        super().__init__(make_config(**overrides), costs)
+        self._script: Callable[[CompositeProgress], Decision] = script
+
+    @override
+    def decide(self, progress: CompositeProgress, *, claim: bool = False) -> Decision:
+        """Decide by the script.
+
+        Returns:
+            Decision: The decision.
+        """
+        return self._script(progress)
+
+
+def ecm_to(target: int | Callable[[int], int], final_method: str = "siqs") -> ScriptedModel:
+    """Build a model that runs every pretest, then ECM up to a level, then a final method.
+
+    Args:
+        target: The last level of ECM, or a function giving it from the composite's digits.
+        final_method: The final method.
+
+    Returns:
+        ScriptedModel: The model.
+    """
+
+    def script(progress: CompositeProgress) -> Decision:
+        position = stage_position(progress)
+        level = target if isinstance(target, int) else target(len(str(progress.n)))
+
+        if position < FIRST_ECM_STAGE or (position < len(STAGES) and (STAGES[position].level or 0) <= level):
+            return Decision(stage=position)
+
+        return Decision(final_method=final_method)
+
+    return ScriptedModel(script)
+
+
+class FinishingModel(FactoringModel):
+    """A model that finishes every composite with its cheapest final method, given the methods' costs."""
+
+    def __init__(self, costs: Mapping[str, float], **overrides: object) -> None:
+        """Initialize the model with the cost of each final method."""
+        super().__init__(make_config(**overrides), flat_costs(costs))
+
+    @override
+    def decide(self, progress: CompositeProgress, *, claim: bool = False) -> Decision:
+        """Finish the composite.
+
+        Returns:
+            Decision: The decision.
+        """
+        return Decision(final_method=self.final_order(len(str(progress.n)))[0])
+
+
 def make_number(n: int) -> Number:
     """Build a Number detached from any backend.
 
     Returns:
         Number: The constructed Number instance.
     """
-    return Number(n, make_config(), FactoringStats(NO_STATS_PATH, read_only=True), None)
+    return Number(n, make_config(), make_model(), None)
 
 
 @contextlib.contextmanager

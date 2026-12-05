@@ -74,35 +74,43 @@ tells a wrapping shell loop whether it is safe to run again.
 args and tools → `lock_instance` (filelock on state and work dirs) →
 `run_session` (`open_state` opens the database, imports old state files and
 loads the tool failure streaks; `record_session` starts the session the runs
-belong to) → `run_batch`. A batch: `BatchController` picks a size (adapted
-toward `--target-duration`, persisted per backend/mode/threads/digit range/skip
+belong to, and `load_model` builds the `FactoringModel` from the runs recorded)
+→ `run_batch`. A batch: `BatchController` picks a size (adapted toward
+`--target-duration`, persisted per backend/mode/threads/digit range/skip
 count/fetch order) → `acquire_numbers` (retained work, then a fetch) →
 `FactorEngine.run` → cleanup steps through `Cleanup.run`, each attempted even if
-another fails (batch measurement, stats, tool state, and reporting runs that
-couldn't be recorded). `backend.close()` runs last, as it flushes pending
-submissions.
+another fails (batch measurement, tool state, and reporting runs that couldn't
+be recorded). `backend.close()` runs last, as it flushes pending submissions.
 
 **Engine** (`engine.py`): two modes. `yafu` runs YAFU's `factor()` on each
 number. `standard` trial factors each number in turn (pure Python, so not
 concurrently), then takes each through `STEPS`: rho → P-1 → each ECM level → a
-final method (SIQS, YAFU NFS or CADO-NFS), skipping the steps it doesn't need.
-Both modes run their numbers as concurrent jobs in a `CpuPool` (`jobs.py`) of
-`max_threads` CPUs. `standard` is pipelined: each step is a job, which queues
-the number's next step once it ends, and the earliest step queued starts first,
-then the largest number. A step's first job logs its start with how many numbers
-are left. Each job holds one CPU, and a final method or `yafu` mode's job shares
-any spare ones with the numbers yet to reach theirs (ECM is always
-single-threaded, as are final-method samples, inside `single_threaded`). A job's
-tools read their thread count from `job_cpus()`, and `logged_run` records each
-run's layout through `watch_run`. Interrupts, time limits and assignment expiry
-are checked before each job starts.
+final method (SIQS, YAFU NFS or CADO-NFS). A step is needed by a number while
+the model chooses it, or an earlier stage, for one of its composites
+(`Number.needs`), and a number its final methods leave composites in goes
+through the steps again. Both modes run their numbers as concurrent jobs in a
+`CpuPool` (`jobs.py`) of `max_threads` CPUs. `standard` is pipelined: each step
+is a job, which queues the number's next step once it ends, and the earliest
+step queued starts first, then the largest number. A step's first job logs its
+start with how many numbers are left. Each job holds one CPU, and a final method
+or `yafu` mode's job shares any spare ones with the numbers yet to reach theirs
+(ECM is always single-threaded, as are final-method samples, inside
+`single_threaded`). A job's tools read their thread count from `job_cpus()`, and
+`logged_run` records each run's layout through `watch_run`. Interrupts, time
+limits and assignment expiry are checked before each job starts.
 
 **Number** (`number.py`): holds `prime_factors` and `composite_factors` for one
 input and runs each method over its remaining composites. It reports progress
 through the `ResultSink` protocol (`checkpoint` for partial progress, `submit`
 when complete), which backends implement; this keeps `number` from importing the
-backends. `FinalMethodNeeded` lets ECM jump straight to a final method to gather
-statistics, and a failed final method falls back to the other eligible ones.
+backends. Each composite's next step is `FactoringModel.decide`'s; a final
+method the model samples runs in the final step in place of the one chosen, and
+a failed final method falls back to those `FactoringModel.fallbacks` allows. A
+composite found with the cofactor by a run of ECM inherits only the work from
+before it (`cofactor_only`): the factors YAFU reports the curves found
+(`parse_yafu_ecm_found`), or failing that, all but the largest, and every
+composite but the number itself is noted as inherited, which `RunLog` records as
+not fresh.
 
 **Statistics** (`stats.py`): `FactoringStats` records time and success per
 method, keyed by digit count and the thread count each run had, and from the
@@ -113,7 +121,7 @@ it). The `analyzer` CLI reports on the same data.
 
 **Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times ECM,
 SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs` directly, so
-no statistics are recorded, on seeded balanced semiprimes from `composites.py`.
+no runs are recorded, on seeded balanced semiprimes from `composites.py`.
 ECM runs a fixed number of curves at a level's B1, and its `check_output`
 rejects a run whose curves differ (AVX-ECM rounds them up to 8 a thread). YAFU
 NFS uses `run_yafu`'s `check_tool` with `number.check_yafu_nfs_output`, as
@@ -126,24 +134,54 @@ work. It keeps its measurements apart from real work
 
 **Tuning** (`tune/`, `costs.py`): `tune` (`tune/main.py`) runs the steps on
 generated balanced semiprimes through the `run_*` functions of `number.py`,
-which record a run without updating the statistics, as one-CPU jobs of a
-`CpuPool`, recording them in the database as tuning runs
-(`RunLog(tuning=True)`). A level of ECM runs in batches of up to
-`ECM_BATCH_CURVES` curves, each B1 fitted by a batch's cost, and YAFU's start-up
-is its own step (`ECM_STARTUP`, runs at `ECM_STARTUP_B1`): a level costs its
-batches less the start-ups they don't pay again (`EcmParts`). Runs of rho, P-1
-and ECM that found a factor stopped early, so they count as made but aren't
-fitted, and a step whose runs mostly find it at a size isn't needed there or
-below (`REACH_RUNS`). After each run it refits every step's cost (`costs.py`:
+which record a run, as one-CPU jobs of a `CpuPool`, recording them in the
+database as tuning runs (`RunLog(tuning=True)`). A level of ECM runs in batches
+of up to `ECM_BATCH_CURVES` curves, each B1 fitted by a batch's cost, and YAFU's
+start-up is its own step (`ECM_STARTUP`, runs at `ECM_STARTUP_B1`): a level
+costs its batches less the start-ups they don't pay again (`EcmParts`). Runs of
+rho, P-1 and ECM that found a factor stopped early, so they count as made but
+aren't fitted, and a step whose runs mostly find it at a size isn't needed there
+or below (`REACH_RUNS`). After each run it refits every step's cost (`costs.py`:
 wall time × CPUs held of tuning runs on the same CPU model and tool versions,
 least squares in the log against a feature of ln N, quadratic once runs cover
 three sizes, with an intercept per parameter set) and asks the `Planner`
 (`tune/planner.py`) for the run needed next, until every 95% interval of the
 mean is within the precision (`--precision`, 10% by default) from a fit with
 `MIN_SETTLED_DOF` degrees of freedom. A fitted step may run on several CPUs at
-once, up to the runs it is estimated to need. Final-method selection is to use
+once, up to the runs it is estimated to need. Production chooses its steps from
 the same fits. The refit runs in a process of its own (`refit`), as holding the
 GIL here would delay the threads timing the runs.
+
+**Model** (`model.py`): `FactoringModel` decides each composite's next stage
+(`STAGES`: TF, rho, P-1, each ECM level) or final method from its state, its
+size and its `CompositeProgress`. Its position is the stage after the last it
+ran (`stage_position`), so a skipped stage stays skipped. The plans from there
+are each subset of the remaining pretests, then ECM level by level, and each is
+valued by backward induction along the path where no step finds a factor
+(`_chain_values`): a stage costs its fitted cost, plus, when it finds a factor,
+the cost of completing the cofactor (`children_values`, a table by size and
+stage for untouched composites, which may skip stages), and otherwise the cost
+from the next point, stopping where the final method is cheaper. A stage with no
+cost is never valued as free: plans stop at the first without a cost near the
+size, a cofactor's chain doesn't run one without a fit (`_stage_cost` is
+infinite), and where the built-in policy runs the next stage and it has no cost,
+the policy decides. Planned ECM takes the B2 and engines of its B1's runs
+(`load_ecm_bounds`, `planned_work`). A fit isn't extrapolated below its runs
+(`_clamp`). Decisions are cached by state, depth weights included. A step's
+chance comes from `pretesting.FactorPosterior`: prime factors as a Poisson
+process over digit bins (Mertens), up to half the composite's size, conditioned
+on its being composite, thinned by the miss chances of `chances.py` (Dickman's
+rho, as GMP-ECM's model, for P-1 and ECM) for the work run on it and for each
+`DEPTHS` of pretesting elsewhere, whose weights `fit_depth_weights` fits per
+backend by EM to the outcomes of fresh composites (`load_outcomes`). A composite
+that inherited its work takes the depth weights kept with its progress, which
+`split_weights` reweights at each split by the factor found. `efficiency.py`
+fits each ECM engine pair's curves against theory from tuning's runs. Costs come
+from tuning fits near a size (`NEAR_DIGITS`), then production fits
+(`load_production_runs`, contended runs left out), logged once per step; without
+a final cost, `_default_decision` is the built-in policy. A final method with no
+cost near a size is sampled within `sample_reach`, in place of the final method
+chosen, once per size in a session, as the costs aren't refitted until the next.
 
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a
 temporary directory under `work_path` (`util.get_work_dir`, which copies and

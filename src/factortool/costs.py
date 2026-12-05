@@ -167,6 +167,26 @@ def latest_cado_nfs_version(database: StateDatabase) -> str | None:
     return None if row is None else row[0]
 
 
+def session_versions(database: StateDatabase, session_id: int) -> Versions:
+    """Give the CPU and YAFU a session recorded, with the CADO-NFS most recently recorded.
+
+    Returns:
+        Versions: The versions.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
+    with database.transaction() as db:
+        row = cast(
+            "tuple[str | None, str | None] | None",
+            db.execute("SELECT cpu_model, yafu_version FROM sessions WHERE id = ?", (session_id,)).fetchone(),
+        )
+
+    cpu, yafu = row or (None, None)
+
+    return Versions(cpu, yafu, latest_cado_nfs_version(database))
+
+
 def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRun]:
     """Read the tuning runs that finished, made on the given CPU with the given tools, as costs to fit.
 

@@ -261,18 +261,8 @@ def test_an_invalid_statistics_file_is_rejected(
                 "YAFU NFS         0        N/A  not used (below minimum of 85 digits)",
             ],
         ),
-        (
-            90,
-            {"cado_nfs_path": "cado-nfs.py", "max_siqs_digits": 80, "use_nfs_cado": True, "use_nfs_yafu": True},
-            {"nfs_cado": 100.0, "nfs_yafu": 50.0},
-            [
-                "SIQS             0        N/A  not used (above max_siqs_digits of 80)",
-                "CADO-NFS         1   100.000s  eligible",
-                "YAFU NFS         1    50.000s  selected",
-            ],
-        ),
     ],
-    ids=["nfs_too_small", "siqs_too_large"],
+    ids=["nfs_too_small"],
 )
 def test_each_final_method_is_shown_with_whether_it_is_used(
     monkeypatch: pytest.MonkeyPatch,

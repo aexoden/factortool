@@ -30,8 +30,8 @@ if TYPE_CHECKING:
     from factortool.config import Config
     from factortool.database import StateDatabase
     from factortool.interrupt import InterruptState
+    from factortool.model import FactoringModel
     from factortool.runs import RunLog
-    from factortool.stats import FactoringStats
     from factortool.submissions import Submission
 
 API_URL = "https://www.mersenne.ca/aliquot/index.php"
@@ -64,7 +64,7 @@ class MersenneCA(BaseBackend):
     def __init__(
         self,
         config: Config,
-        stats: FactoringStats,
+        model: FactoringModel,
         database: StateDatabase,
         interrupts: InterruptState | None = None,
         runs: RunLog | None = None,
@@ -76,7 +76,7 @@ class MersenneCA(BaseBackend):
             DatabaseError: If the state left by previous runs cannot be read.
         """
         super().__init__(
-            config, stats, database, config.mersenne_ca_request_interval, config.gimps_login, interrupts, runs
+            config, model, database, config.mersenne_ca_request_interval, config.gimps_login, interrupts, runs
         )
 
         # In theory, this should never happen because the configuration would be rejected, but this is provides a

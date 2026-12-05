@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
 """Import of the state files written before the state database, each deleted once its contents are in the database.
 
-The statistics file is not imported, as it holds totals rather than runs, and is still read and written where it is.
+The statistics file is not imported, as it holds totals rather than runs, and is left where it is, unread.
 """
 
 from __future__ import annotations

@@ -161,14 +161,15 @@ about it unless `--hard-time-limit` is set.
 
 If YAFU or CADO-NFS fail on a number (by exiting with an error or returning an
 incomplete factorization), the failure is logged and the batch continues. A
-final factoring method that fails is first retried with the other eligible final
-methods. If the same method fails three times in a row, the installation is
-assumed to be broken and `factortool` exits with status 4, once the other
-numbers being factored at the time have finished (a third Ctrl-C abandons them
-instead). The count carries over from one run to the next, and only resets once
-that method succeeds. A final method that leaves a composite factor, rather than
-only primes, is warned about, and the composite is finished with a final method
-of its own.
+final factoring method that fails is first retried with another eligible final
+method estimated to cost at most twice as much, as described under [Final
+Factoring Methods](#final-factoring-methods). If the same method fails three
+times in a row, the installation is assumed to be broken and `factortool` exits
+with status 4, once the other numbers being factored at the time have finished
+(a third Ctrl-C abandons them instead). The count carries over from one run to
+the next, and only resets once that method succeeds. A final method that leaves
+a composite factor, rather than only primes, is warned about, and the composite
+is finished with a final method of its own.
 
 If you are using direct YAFU support (by setting `factoring_mode` to `yafu` in
 config.json), I recommend ensuring YAFU's NFS functionality is correctly
@@ -204,19 +205,21 @@ the configuration file.
 - `log_level`: The minimum level of log messages to show. One of `TRACE`,
   `DEBUG`, `INFO` (the default), `SUCCESS`, `WARNING`, `ERROR` or `CRITICAL`, in
   any case.
-- `max_siqs_digits`: The largest composite, in digits, that may be finished with
-  SIQS. Must be at least 1. Default 100. SIQS is still used for a larger
-  composite if no NFS method is eligible for it.
 - `mersenne_ca_request_interval`: The minimum number of seconds between the
   starts of consecutive requests to mersenne.ca. Must be at least 0. Default
   1.0.
 - `state_path`: The directory holding the state kept between runs, along with
-  the lock that keeps a second instance out. Statistics are kept in
-  `stats.json`, and the rest (automatic batch sizes, unsent results, rate limits
-  imposed by the backends, mersenne.ca assignments, tool failure counts, and a
-  record of every factoring run with the factors it found) in the SQLite
-  database `factortool.db`. The [thread benchmark](#thread-benchmark) also keeps
-  its measurements here by default. Default `state`.
+  the lock that keeps a second instance out. It is kept in the SQLite database
+  `factortool.db`: automatic batch sizes, unsent results, rate limits imposed by
+  the backends, mersenne.ca assignments, tool failure counts, and a record of
+  every factoring run with the factors it found, which the steps are chosen
+  from. The [thread benchmark](#thread-benchmark) also keeps its measurements
+  here by default. The `stats.json` earlier versions kept here is no longer
+  used, and can be deleted. Default `state`.
+- `theoretical_chances`: Whether to take the chance of each step finding a
+  factor from theory alone, as for composites with no pretesting elsewhere,
+  rather than fitting it to what factortool's work has found, as described
+  under [Choosing the Steps](#choosing-the-steps). Default `false`.
 - `use_nfs_cado`: Whether CADO-NFS may be used as a final factoring method.
   Default `false`.
 - `use_nfs_yafu`: Whether YAFU's built-in NFS may be used as a final factoring
@@ -241,8 +244,9 @@ every thread. When fewer numbers are left than CPUs, the final methods and
 
 In `standard` mode, trial factoring, which takes milliseconds, runs first on
 each number in turn. Then each number goes through rho, P-1, ECM level by level,
-and a final method, skipping the steps it doesn't need. Rho and P-1 run with
-fixed parameters, whatever `yafu.ini` sets. Each step is a job of its own, and a
+and a final method, skipping the steps it doesn't need, as described under
+[Choosing the Steps](#choosing-the-steps). Rho and P-1 run with fixed
+parameters, whatever `yafu.ini` sets. Each step is a job of its own, and a
 number goes on to its next step as soon as one ends, without waiting for the
 rest of the batch, so CPUs are left idle only near the end of a batch. The
 earliest step waiting starts first, and among numbers waiting at the same step,
@@ -252,15 +256,47 @@ many numbers are left.
 Up to `max_threads` YAFU NFS or CADO-NFS jobs may run at once, each needing its
 own memory, so make sure the machine has enough for that many.
 
-The ECM cutoffs and the choice of final method are learned from single-threaded
-runs, so they carry over when `max_threads` changes.
+## Choosing the Steps
+
+In `standard` mode, each composite's next step is the one that completes it at
+the lowest expected cost, counting the work any factor a step finds leaves,
+until finishing it with a final method costs less. Trial factoring, rho, P-1
+and ECM can each be skipped where they aren't worth their cost, and once a step
+is skipped, it isn't run on that composite later.
+
+A step's cost is the CPU time it holds, as measured by [`tune`](#tuning), so
+tune over the sizes you factor, and again after upgrading YAFU or CADO-NFS or
+moving to another CPU. Where `tune` has no runs near a size, the cost comes from
+the runs `factortool` itself made, leaving out any that other work slowed down,
+and the log says so. A step with no cost near a size isn't weighed against the
+others: where the built-in policy runs it, it is run, and otherwise it isn't.
+The built-in policy runs every pretest, ECM to a third of the composite's
+digits, and finishes composites of more than 95 digits with NFS, if a method of
+it is enabled, and otherwise with SIQS. Where no final method has a cost near a
+size, it decides every step. The costs are read at the start of each run, so new
+runs count from the next one.
+
+A step's chance of finding a factor of each size comes from theory, with ECM's
+curves adjusted by how often they found factors in `tune`'s runs. Composites a
+backend hands out may already have been pretested elsewhere, as FactorDB's
+often are, which isn't reported, so how much each backend's composites have had
+is fitted to what `factortool`'s work finds on them, favouring the latest
+thousand or so. A composite whose cheap steps find nothing is then taken as
+likelier pretested, and given less ECM. Set `theoretical_chances` to use theory
+alone, as for composites no one has worked on, which is also how a backend
+starts before it has any results.
+
+A composite factor or cofactor that a split leaves keeps the work done on the
+composite it came from, and goes on from there with the same choice of steps,
+even when a final method left it. How much pretesting it may have had elsewhere
+is its parent's, less what the factor found rules out.
 
 ## Final Factoring Methods
 
 In `standard` mode, once an appropriate amount of ECM is done, each remaining
 composite is finished with one of three methods:
 
-- SIQS, via YAFU, for composites of up to `max_siqs_digits` digits.
+- SIQS, via YAFU, for composites of any size.
 - YAFU's built-in NFS, if `use_nfs_yafu` is `true`, for composites of at least
   85 digits. Configure YAFU via the `yafu.ini` configuration file, and make sure
   `nfs()` works in YAFU, including its GGNFS sievers (`ggnfs_dir`). A run in
@@ -271,9 +307,16 @@ composite is finished with one of three methods:
   (`silent`, or a negative `v`), as YAFU then doesn't report whether it ran NFS.
 - CADO-NFS, if `use_nfs_cado` is `true`, for composites of at least 57 digits.
 
-Among the eligible methods, `factortool` picks the one with the lowest average
-time for that digit count. A method without any data is run first to collect a
-sample.
+Among the eligible methods, `factortool` picks the one with the lowest estimated
+cost for the composite's size. If it fails, another is tried if it is estimated
+to cost at most twice as much, or, with no cost near the size, if the built-in
+policy would choose it; otherwise the number is set aside. A method with no cost
+near a size is run instead, single-threaded and once a run, to sample it there,
+once the composite has had its other steps, as long as it has run within five
+digits of that size but not at it, or, never having run, the size is at most 85
+digits for SIQS while an NFS method is eligible, or 95 for NFS. It isn't sampled
+where its cost, worked out from its runs further away, is more than twice the
+cheapest method's.
 
 ## Backends
 
@@ -445,7 +488,8 @@ another, in the opposite order in every other round and rotated every two
 rounds, so that a change in the machine's load falls on all of them alike. A
 layout's jobs each take the next of the round's composites as they finish the
 last, as a long batch would. If one fails, the others are abandoned. The tools
-are run with the options `factortool` uses, but no statistics are recorded.
+are run with the options `factortool` uses, but aren't recorded as runs, so they
+don't count towards the costs the steps are chosen from.
 
 Every layout's round is kept as soon as it finishes in `benchmark/threads.json`
 under `state_path`, or in the file given with `--results-path`, and one already
@@ -489,8 +533,8 @@ next run, and the third abandons those too.
 ## Tuning
 
 `tune` measures how long each step of `standard` mode takes over a range of
-sizes, which the choice of final method and the ECM cutoffs are to be decided
-from:
+sizes, which the steps are chosen from, as described under [Choosing the
+Steps](#choosing-the-steps):
 
 ```sh
 taskset -c 12-15 uv run tune --min-digits 60 --max-digits 100
@@ -512,11 +556,11 @@ cores differ, such as one with performance and efficiency cores or with cache on
 only some, tune on the cores `factortool` uses. A warning that a run spent less
 than 80% of its time on a CPU means other work may be competing for the CPUs.
 
-The runs are recorded in the state database, without touching `stats.json`, so
-running `tune` again carries on where it left off. They count only on the same
-CPU model with the same versions of YAFU and CADO-NFS, so tuning starts afresh
-after an upgrade or on another machine. `tune` therefore needs YAFU's version,
-which it can't get if `yafu.ini` silences YAFU.
+The runs are recorded in the state database as tuning runs, so running `tune`
+again carries on where it left off. They count only on the same CPU model with
+the same versions of YAFU and CADO-NFS, so tuning starts afresh after an upgrade
+or on another machine. `tune` therefore needs YAFU's version, which it can't get
+if `yafu.ini` silences YAFU.
 
 Tuning sizes that NFS factors takes a long time: each step needs a dozen or more
 runs, many of them at the largest sizes. A `--precision` of 5 needs about four
@@ -536,8 +580,8 @@ memory.
 - 0: The run completed, including a run that ended due to reaching the time
   limit
 - 1: An unexpected error, reported with a traceback
-- 2: Invalid arguments, configuration or statistics data, or state or working
-  directories that can't be used
+- 2: Invalid arguments or configuration, or state or working directories that
+  can't be used
 - 3: Another instance is using the state or working directory
 - 4: YAFU or CADO-NFS failed repeatedly
 - 5: The backend refused a request with a permanent HTTP error

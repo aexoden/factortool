@@ -77,9 +77,7 @@ def _ineligible_reason(method: str, config: Config) -> str:
     Returns:
         str: A short description of the reason.
     """
-    if method == "siqs":
-        return f"above max_siqs_digits of {config.max_siqs_digits}"
-
+    # SIQS is always eligible.
     enabled, setting, min_digits = {
         "nfs_cado": (config.use_nfs_cado, "use_nfs_cado", NFS_CADO_MIN_DIGITS),
         "nfs_yafu": (config.use_nfs_yafu, "use_nfs_yafu", NFS_YAFU_MIN_DIGITS),

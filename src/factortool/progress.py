@@ -73,6 +73,10 @@ class CompositeProgress(BaseModel):
     # The ECM work run on the composite, in the order it ran.
     ecm_work: tuple[EcmWork, ...] = ()
 
+    # For a composite that inherited its work, the weights of the depths of pretesting elsewhere its factors may have
+    # had, as the factor found when its composite was split reweighted them, or None for the backend's.
+    depth_weights: tuple[float, ...] | None = None
+
     @property
     def ecm_level(self) -> int:
         """The highest ECM level the work run on the composite completes, or zero if it completes none."""
@@ -115,4 +119,10 @@ class CompositeProgress(BaseModel):
             self.ecm_work, other.ecm_work, key=lambda work: (ecm_level_reached(work), sum(x.curves for x in work))
         )
 
-        return self.model_copy(update={"completed": self.completed | other.completed, "ecm_work": ecm_work})
+        return self.model_copy(
+            update={
+                "completed": self.completed | other.completed,
+                "ecm_work": ecm_work,
+                "depth_weights": self.depth_weights if self.depth_weights is not None else other.depth_weights,
+            }
+        )

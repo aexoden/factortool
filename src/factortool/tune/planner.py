@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES
 from factortool.costs import ECM_BATCH_CURVES, ECM_STARTUP, Step, ecm_parts
+from factortool.model import SAMPLE_COST_LIMIT, ecm_max_level
 from factortool.util import format_count
 
 TuneMethod = Literal["tf", "rho", "pm1", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
@@ -58,18 +59,6 @@ FIRST_SIZE_SPACING = 0.1
 # than half of them found one. Its cost there can't be measured, as too few of its runs go in full, and the composite's
 # factor is within its reach there, so its cost run in full doesn't matter.
 REACH_RUNS = 8
-
-
-def ecm_max_level(digits: int) -> int:
-    """Give the highest level of ECM worth considering at a size.
-
-    A composite's smallest factor has at most half its digits, and a few levels beyond that are allowed, as ECM may
-    miss a factor.
-
-    Returns:
-        int: The level.
-    """
-    return min(digits // 2 + 10, max(ECM_CURVES))
 
 
 @dataclass(frozen=True)
@@ -324,11 +313,19 @@ class Planner:
     def _unsettled_final_methods(self, estimates: Mapping[str, CostEstimate]) -> list[str]:
         """Give the final methods at a size that may be the cheapest but aren't yet known closely.
 
+        A method estimated to cost more than SAMPLE_COST_LIMIT times the cheapest isn't one, however wide its interval,
+        as where it is extrapolated far from its runs, it can be wide enough to reach the cheapest, and a run there
+        could take far longer than any other.
+
         Returns:
             list[str]: The methods, none if the size is settled.
         """
         cheapest = min(estimates.values(), key=lambda x: x.log_cost)
-        contenders = [method for method, estimate in estimates.items() if estimate.low <= cheapest.high]
+        contenders = [
+            method
+            for method, estimate in estimates.items()
+            if estimate.low <= cheapest.high and estimate.cost <= SAMPLE_COST_LIMIT * cheapest.cost
+        ]
 
         return [method for method in contenders if not self._settled(estimates[method])]
 

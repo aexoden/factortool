@@ -56,3 +56,11 @@ def test_merging_keeps_the_greater_ecm_work_rather_than_adding_it() -> None:
     assert merged.ecm_work == schedule_work(12)
     assert higher.merged(lower).ecm_work == schedule_work(12)
     assert lower.merged(lower).ecm_work == shared
+
+
+def test_merging_keeps_the_depth_weights_either_has() -> None:
+    """Test that merged progress keeps the depth weights a split gave either record."""
+    weighted = CompositeProgress(n=77, depth_weights=(0.5, 0.5))
+
+    assert CompositeProgress(n=77).merged(weighted).depth_weights == (0.5, 0.5)
+    assert weighted.merged(CompositeProgress(n=77)).depth_weights == (0.5, 0.5)

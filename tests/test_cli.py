@@ -32,6 +32,7 @@ from factortool.cli.main import (
     acquire_numbers,
     get_sizing_duration,
     get_time_limits,
+    load_model,
     main,
     parse_arguments,
     report_summary,
@@ -47,13 +48,17 @@ from factortool.exit_status import ExitStatus
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import lock_directories
+from factortool.model import Decision, FactoringModel
 from factortool.number import Number
+from factortool.progress import CompositeProgress
 from factortool.runs import RunLog
-from factortool.stats import FactoringStats
 from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuError, tool_failures
 from factortool.util import WORK_DIR_MARKER
 
-from .helpers import NO_STATS_PATH, make_config, make_number, state_database
+from .helpers import make_config, make_model, make_number, state_database
+
+# The stage that runs trial factoring.
+TF = 0
 
 CRITERIA = FetchCriteria(count=3, min_digits=1, max_digits=100)
 
@@ -109,9 +114,9 @@ class FakeBackend:
         self.requested.append(criteria.count)
         self.criteria.append(criteria)
         config = make_config()
-        stats = FactoringStats(NO_STATS_PATH, read_only=True)
+        model = make_model()
 
-        return {Number(n, config, stats, None) for n in FETCHED[: criteria.count]}
+        return {Number(n, config, model, None) for n in FETCHED[: criteria.count]}
 
     def submit(self, numbers: Collection[Number]) -> None:
         """Record a factorization instead of reporting it anywhere."""
@@ -141,7 +146,7 @@ def factoring(outcome: EngineStatus | Exception = EngineStatus.SUCCESS) -> Mock:
 
     def run(numbers: Collection[Number], _limits: TimeLimits) -> EngineStatus:
         for number in numbers:
-            number.factor_tf()
+            number.factor_stage(TF)
 
         if isinstance(outcome, Exception):
             raise outcome
@@ -181,15 +186,15 @@ def test_no_new_work_with_nothing_carried_over_finds_no_work() -> None:
     assert numbers == set()
 
 
-def test_an_early_exit_reports_partial_progress_without_an_assignment(tmp_path: Path) -> None:
+def test_an_early_exit_reports_partial_progress_without_an_assignment() -> None:
     """Test that an early exit reports partial progress for a backend that does not assign work."""
     backend = FakeBackend(assigns_work=False)
-    stats = FactoringStats(tmp_path / "stats.json", read_only=True)
+    model = make_model()
 
-    partially_factored = Number(200, make_config(), stats, backend)
+    partially_factored = Number(200, make_config(), model, backend)
     partially_factored.prime_factors = [2, 2]
     partially_factored.composite_factors = [50]
-    untouched = Number(300, make_config(), stats, backend)
+    untouched = Number(300, make_config(), model, backend)
 
     report_unfinished(backend, [partially_factored, untouched])
 
@@ -486,7 +491,7 @@ def test_a_tool_failure_exits_with_the_tool_failure_status_after_cleaning_up(
         main()
 
     assert raised.value.code == ExitStatus.TOOL_FAILURE
-    assert (tmp_path / "state" / "stats.json").exists()
+    assert not (tmp_path / "state" / "stats.json").exists()
     assert batch_recorded(tmp_path)
 
 
@@ -502,7 +507,7 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
 
     def run(_self: FactorEngine, numbers: Collection[Number], _limits: TimeLimits) -> EngineStatus:
         for number in numbers:
-            number.factor_tf()
+            number.factor_stage(TF)
 
         signal.raise_signal(signal.SIGTERM)
         time.sleep(0.5)
@@ -523,7 +528,7 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
         interrupts.uninstall()
 
     assert raised.value.code == ExitStatus.INTERRUPTED
-    assert (tmp_path / "state" / "stats.json").exists()
+    assert not (tmp_path / "state" / "stats.json").exists()
     assert batch_recorded(tmp_path)
     close.assert_called_once()
 
@@ -796,7 +801,7 @@ def test_a_failed_cleanup_step_still_saves_the_rest_and_closes_the_backend(
     status, close = run_main(monkeypatch, tmp_path, Mock(return_value=EngineStatus.SUCCESS))
 
     assert status == ExitStatus.CLEANUP_FAILED
-    assert (tmp_path / "state" / "stats.json").exists()
+    assert not (tmp_path / "state" / "stats.json").exists()
     close.assert_called_once_with()
 
 
@@ -849,7 +854,7 @@ def test_a_failure_to_close_the_backend_is_reported_by_the_exit_status(
     status, _ = run_main(monkeypatch, tmp_path, factoring(), close=close)
 
     assert status == ExitStatus.CLEANUP_FAILED
-    assert (tmp_path / "state" / "stats.json").exists()
+    assert not (tmp_path / "state" / "stats.json").exists()
     assert batch_recorded(tmp_path)
 
 
@@ -956,7 +961,7 @@ def test_an_unexpected_engine_failure_still_cleans_up(monkeypatch: pytest.Monkey
     with pytest.raises(RuntimeError, match="bug"):
         _ = run_main(monkeypatch, tmp_path, factoring(RuntimeError("bug")), close=close)
 
-    assert (tmp_path / "state" / "stats.json").exists()
+    assert not (tmp_path / "state" / "stats.json").exists()
     assert batch_recorded(tmp_path)
     close.assert_called_once_with()
 
@@ -1031,9 +1036,7 @@ def test_a_backend_that_cannot_start_ends_the_run(
     monkeypatch.setattr("factortool.cli.main.create_backend", Mock(side_effect=error))
 
     with pytest.raises(SystemExit) as raised:
-        _ = start_backend(
-            config, FactoringStats(config.stats_path, read_only=True), state_database(config), InterruptState()
-        )
+        _ = start_backend(config, FactoringModel(config), state_database(config), InterruptState())
 
     assert raised.value.code == exit_status
 
@@ -1089,21 +1092,21 @@ def test_a_run_with_no_numbers_to_factor_ends_without_factoring(
     close.assert_called_once_with()
 
 
-def test_an_invalid_statistics_file_ends_the_run_as_a_configuration_error(
+def test_a_statistics_file_from_an_earlier_version_is_left_alone(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that unreadable statistics end the run before the backend is started, leaving the file as it was."""
+    """Test that the statistics file earlier versions kept is neither read nor written, but left for the user."""
     stats_path = tmp_path / "state" / "stats.json"
     stats_path.parent.mkdir()
     _ = stats_path.write_text("not statistics", encoding="utf-8")
-    run = Mock()
+    run = Mock(return_value=EngineStatus.SUCCESS)
 
     status, close = run_main(monkeypatch, tmp_path, run)
 
-    assert status == ExitStatus.INVALID_INPUT
+    assert status == ExitStatus.SUCCESS
     assert stats_path.read_text(encoding="utf-8") == "not statistics"
-    run.assert_not_called()
-    close.assert_not_called()
+    run.assert_called_once()
+    close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("argv", [["--version"], ["--min-digits", "0", "--version"]], ids=["alone", "with-invalid"])
@@ -1247,3 +1250,15 @@ def test_runs_that_cannot_be_recorded_end_the_run_as_a_cleanup_failure(
 
     assert status == ExitStatus.CLEANUP_FAILED
     close.assert_called_once_with()
+
+
+def test_runs_that_cant_be_fitted_leave_the_built_in_policy_to_decide(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a failure to fit the costs is logged, and the run goes on with the built-in policy."""
+    monkeypatch.setattr("factortool.cli.main.FactoringModel.load", Mock(side_effect=ValueError("singular")))
+    database = state_database(make_config(state_path=tmp_path))
+
+    model = load_model(make_config(state_path=tmp_path), database, 1)
+
+    assert model.decide(CompositeProgress(n=10**59 + 1)) == Decision(stage=0)
