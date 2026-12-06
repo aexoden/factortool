@@ -18,8 +18,8 @@ if TYPE_CHECKING:
     from factortool.costs import CostEstimate, CostFit
 
 from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES
-from factortool.costs import ECM_BATCH_CURVES, ECM_STARTUP, Step, ecm_parts
-from factortool.model import NEAR_DIGITS, SAMPLE_COST_LIMIT, ecm_max_level, near_runs
+from factortool.costs import ECM_BATCH_CURVES, ECM_STARTUP, NEAR_DIGITS, Step, ecm_parts
+from factortool.model import SAMPLE_COST_LIMIT, ecm_max_level
 from factortool.util import format_count
 
 TuneMethod = Literal["tf", "rho", "pm1", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
@@ -42,8 +42,9 @@ METHOD_NAMES: dict[str, str] = {
 # the same size, as their time depends on the number, so knowing their means more closely chooses little better.
 DEFAULT_PRECISION = 0.1
 
-# The fewest degrees of freedom a fit may have for its estimates to count as known closely. With fewer, a few runs that
-# happen to agree give a residual variance too small, and so an interval too narrow, to rely on.
+# The fewest effective degrees of freedom a fit near a size may have for its estimate there to count as known closely,
+# its noise prior's included. With fewer, a few runs that happen to agree give a residual variance too small, and so an
+# interval too narrow, to rely on.
 MIN_SETTLED_DOF = 10
 
 # A level of ECM costing more than this multiple of the cheapest final method at a size is never worth running there,
@@ -131,11 +132,13 @@ def ecm_batch(level: int) -> int:
 def ecm_level_estimate(fits: Mapping[Step, CostFit], level: int, digits: int) -> CostEstimate | None:
     """Estimate the cost of a level of ECM run in full at a size, as factortool runs it, YAFU's start-up included.
 
+    Where the start-up or the level has no runs near the size, its estimate is projected there (CostFit.project).
+
     Returns:
         CostEstimate | None: The estimate, or None if the start-up or the level isn't fitted.
     """
     curves, b1 = ECM_CURVES[level]
-    parts = ecm_parts(fits, b1, curves, digits)
+    parts = ecm_parts(fits, b1, curves, digits, extrapolate=True)
 
     return None if parts is None else parts.total()
 
@@ -154,7 +157,8 @@ class Planner:
     below, once it is out of reach there (REACH_RUNS). A cost is known closely once the interval for its mean is
     within the precision asked for, from a fit with at least MIN_SETTLED_DOF degrees of freedom. A step goes no more
     than NEAR_DIGITS beyond its runs at a time, and once every run needed is being made, the CPUs left over make runs
-    that may be needed once those end (next_need).
+    that may be needed once those end (next_need). A step's cost at a size with no runs near it, which the model leaves
+    unknown, is projected there from the nearest that has (CostFit.project), to decide where its runs go next.
     """
 
     def __init__(
@@ -311,7 +315,7 @@ class Planner:
             return sample not in running or sum(r.step == sample.step for r in running) < need.count
 
         def within(digits: int) -> bool:
-            return fit.observed[0].digits <= digits <= fit.observed[-1].digits
+            return fit.sizes[0] <= digits <= fit.sizes[-1]
 
         made = sum(r.step == sample.step and within(r.digits) == within(sample.digits) for r in running)
 
@@ -354,12 +358,12 @@ class Planner:
     def _near_estimates(
         fits: Mapping[Step, CostFit], digits: int, estimates: Mapping[str, CostEstimate]
     ) -> dict[str, CostEstimate]:
-        """Give the final methods' estimates at a size from fits with runs near it (near_runs), which the model uses.
+        """Give the final methods' estimates at a size from fits with runs near it, which the model uses.
 
         Returns:
             dict[str, CostEstimate]: The estimates.
         """
-        return {method: x for method, x in estimates.items() if near_runs(fits[Step(method)], digits)}
+        return {method: x for method, x in estimates.items() if fits[Step(method)].reaches(digits)}
 
     def _cheapest(
         self, fits: Mapping[Step, CostFit], digits: int, estimates: Mapping[str, CostEstimate]
@@ -376,7 +380,7 @@ class Planner:
         return min(candidates.items(), key=lambda x: x[1].log_cost)
 
     def _final_estimates(self, fits: Mapping[Step, CostFit], digits: int) -> dict[str, CostEstimate] | None:
-        """Estimate each eligible final method's cost at a size.
+        """Estimate each eligible final method's cost at a size, projected there if it has no runs near it.
 
         Returns:
             dict[str, CostEstimate] | None: The estimates, or None if an eligible method has no fit.
@@ -387,7 +391,7 @@ class Planner:
             if (fit := fits.get(Step(method))) is None:
                 return None
 
-            estimates[method] = fit.estimate(digits)
+            estimates[method] = fit.project(digits)
 
         return estimates
 
@@ -496,9 +500,9 @@ class Planner:
         At each size whose final methods are settled, the start-up is needed, and once it is fitted there, the levels
         in turn from the lowest, up to and including the first not yet fitted there, and otherwise until one run in
         full costs more than the cheapest final method by ECM_FINAL_MARGIN even at the low end of its estimate, or one
-        is out of reach (_ecm_reach). A step counts as fitted at a size only near the sizes it has runs at (near_runs),
-        as the model costs a level there only then: a fit extrapolated further can be far out, and stop the levels at
-        one the model, with no cost for it, leaves to the built-in policy, which runs it. With unsettled, the sizes
+        is out of reach (_ecm_reach). A step counts as fitted at a size only if it has runs near it, as the model costs
+        a level there only then: a projection further can be far out, and stop the levels at one the model, with no
+        cost for it, leaves to the built-in policy, which runs it. With unsettled, the sizes
         whose final methods aren't settled are walked too (_ecm_limits).
 
         Returns:
@@ -512,15 +516,15 @@ class Planner:
             if digits in self._within_reach(ECM_STARTUP, [digits], sampled, split):
                 startup_sizes.append(digits)
 
-            if ECM_STARTUP not in fits or not near_runs(fits[ECM_STARTUP], digits):
+            if ECM_STARTUP not in fits or not fits[ECM_STARTUP].reaches(digits):
                 continue
 
             for level in range(min(ECM_CURVES), ecm_max_level(digits) + 1):
                 if digits <= reach[level]:
                     break
 
-                if (estimate := ecm_level_estimate(fits, level, digits)) is None or not near_runs(
-                    fits[ecm_step(level)], digits
+                if (estimate := ecm_level_estimate(fits, level, digits)) is None or not fits[ecm_step(level)].reaches(
+                    digits
                 ):
                     needed.setdefault(level, []).append(digits)
                     break
@@ -649,11 +653,13 @@ class Planner:
 
         needs: list[Need] = []
 
-        if beyond := [d for d, estimate in unsettled.items() if estimate.extrapolated]:
+        # Sizes beyond those the step has runs at are reached a few digits at a time, while those between them, even
+        # with runs near them on one side only, are run where they are least known.
+        if beyond := [d for d in unsettled if not fit.sizes[0] <= d <= fit.sizes[-1]]:
             digits = self._extension(fit, beyond, unsettled, usable, (reached or {}).get(step, ()))
             needs.append(self._fitted_need(fits, step, digits, level))
 
-        if inside := [d for d, estimate in unsettled.items() if not estimate.extrapolated]:
+        if inside := [d for d in unsettled if fit.sizes[0] <= d <= fit.sizes[-1]]:
             digits = max(inside, key=lambda d: (unsettled[d].relative_width, -d))
             needs.append(self._fitted_need(fits, step, digits, level))
 
@@ -672,15 +678,15 @@ class Planner:
 
         if level is not None:
             curves, b1 = ECM_CURVES[level]
-            parts = ecm_parts(fits, b1, curves, digits)
+            parts = ecm_parts(fits, b1, curves, digits, extrapolate=True)
 
             if parts is not None and parts.startup_dominates:
                 return Need(Sample(ECM_STARTUP, digits), parts.startup.cost, cost=parts.startup.cost)
 
         estimate = self._estimate(fits, fit, digits, level)
-        cost = fit.estimate(digits).cost
+        cost = fit.project(digits).cost
 
-        return Need(Sample(step, digits, level), cost, self._runs_needed(fit, estimate), cost=cost)
+        return Need(Sample(step, digits, level), cost, self._runs_needed(estimate), cost=cost)
 
     @staticmethod
     def _extension(
@@ -707,8 +713,8 @@ class Planner:
         Returns:
             int: The size.
         """
-        low = min([fit.observed[0].digits, *reached])
-        high = max([fit.observed[-1].digits, *reached])
+        low = min([fit.sizes[0], *reached])
+        high = max([fit.sizes[-1], *reached])
 
         if near := [d for d in beyond if low - NEAR_DIGITS <= d <= high + NEAR_DIGITS]:
             return max(near, key=lambda d: (unsettled[d].relative_width, -d))
@@ -722,7 +728,7 @@ class Planner:
 
     @staticmethod
     def _estimate(fits: Mapping[Step, CostFit], fit: CostFit, digits: int, level: int | None) -> CostEstimate:
-        """Estimate a fitted step's cost at a size: for a level of ECM, of running it in full.
+        """Estimate a fitted step's cost at a size, projected there if it has no runs near it: for ECM, of a level.
 
         Args:
             fits: The fit of each step that has one.
@@ -734,18 +740,19 @@ class Planner:
             CostEstimate: The estimate.
         """
         if level is None:
-            return fit.estimate(digits)
+            return fit.project(digits)
 
         # A level is needed only once the start-up is fitted, so it can always be estimated.
         estimate = ecm_level_estimate(fits, level, digits)
 
-        return fit.estimate(digits) if estimate is None else estimate
+        return fit.project(digits) if estimate is None else estimate
 
-    def _runs_needed(self, fit: CostFit, estimate: CostEstimate) -> int:
+    def _runs_needed(self, estimate: CostEstimate) -> int:
         """Estimate how many more runs a fitted step needs for an estimate to be known closely.
 
-        An interval narrows with the square root of the runs, and a fit needs MIN_SETTLED_DOF degrees of freedom. An
-        estimate beyond the sizes the step has runs at needs one run there first, which changes what is known.
+        An interval narrows with the square root of the runs near the size, taken as the estimate's effective degrees
+        of freedom, and the fit there needs MIN_SETTLED_DOF of them. An estimate beyond the sizes the step has runs at
+        needs one run there first, which changes what is known.
 
         Returns:
             int: The runs, at least one.
@@ -753,20 +760,19 @@ class Planner:
         if estimate.extrapolated:
             return 1
 
-        runs = fit.dof + len(fit.coefficients)
         target = math.log1p(self._precision)
-        narrowing = runs * ((estimate.half_width / target) ** 2 - 1)
+        narrowing = estimate.dof * ((estimate.half_width / target) ** 2 - 1)
 
         if not math.isfinite(narrowing):
             return 1
 
-        return max(1, math.ceil(narrowing), MIN_SETTLED_DOF - fit.dof)
+        return max(1, math.ceil(narrowing), math.ceil(MIN_SETTLED_DOF - estimate.dof))
 
     def _settled(self, estimate: CostEstimate) -> bool:
         """Whether an estimate is known closely.
 
-        It is once its interval is within the precision, from a fit with MIN_SETTLED_DOF degrees of freedom or more,
-        at a size within those the step has runs at.
+        It is once its interval is within the precision, from a fit with MIN_SETTLED_DOF effective degrees of freedom
+        or more, at a size within those the step has runs at near it.
 
         Returns:
             bool: True if it is.

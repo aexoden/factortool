@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
     from pathlib import Path
 
 import pytest
@@ -45,10 +45,17 @@ def write_config(tmp_path: Path, settings: Mapping[str, object] | None = None) -
     return path
 
 
-def record_tuning(tmp_path: Path, *, siqs: bool = True, sizes: range = REALISTIC_SIZES) -> None:
+def record_tuning(
+    tmp_path: Path, *, siqs: bool = True, sizes: range = REALISTIC_SIZES, siqs_sizes: Collection[int] | None = None
+) -> None:
     """Record realistic tuning runs of each step, but SIQS only if asked, at the given sizes, made on this machine."""
     database = StateDatabase(tmp_path / "factortool.db")
-    runs = [run for run in realistic_runs() if run.digits in sizes and (siqs or run.step.method != "siqs")]
+    runs = [
+        run
+        for run in realistic_runs()
+        if run.digits in sizes
+        and (run.step.method != "siqs" or (siqs and (siqs_sizes is None or run.digits in siqs_sizes)))
+    ]
 
     try:
         with database.transaction() as db:
@@ -154,16 +161,17 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
 
     assert lines[0] == f"Factoring a {DIGITS}-digit composite from factordb:"
     steps = lines[lines.index("Steps, for a fresh composite whose earlier steps found nothing:") + 2 :]
-    assert steps[0].split()[:3] == ["TF", "0.002s", "tuned"]
+    assert steps[0].split()[:4] == ["TF", "0.002s", "12", "runs"]
     assert steps[0].endswith("run")
     assert any(line.startswith("ECM t2") for line in steps)
 
     finals = lines[lines.index("Final factoring methods:") + 2 :]
-    assert finals[0].split()[2::2] == ["tuned", "selected"]
+    assert finals[0].split()[2:4] == ["12", "runs"]
+    assert finals[0].endswith("selected")
     assert float(finals[0].split()[1].removesuffix("s")) == pytest.approx(siqs_cost(DIGITS), rel=0.25)
     assert finals[1] == f"CADO-NFS          N/A  none        {'-':<23}  sampled once a run (no cost near this size)"
     assert finals[2] == f"YAFU NFS          N/A  none        {'-':<23}  not used (use_nfs_yafu is disabled)"
-    low, high = (float(x.removesuffix("s")) for x in finals[0].split()[3].split("-"))
+    low, high = (float(x.removesuffix("s")) for x in finals[0].split()[4].split("-"))
     assert low < float(finals[0].split()[1].removesuffix("s")) < high
     assert any(line.startswith("Expected cost of completing a fresh composite:") for line in lines)
     assert "Pretesting elsewhere, fitted to factordb's composites: none 100.0%" in lines
@@ -180,6 +188,36 @@ def test_a_final_method_to_be_sampled_is_shown_as_such(
     assert f"SIQS              N/A  none        {'-':<23}  sampled once a run (no cost near this size)" in lines
     assert any(line.startswith("ECM t2") and line.endswith("run") for line in lines)
     assert "No final method has a cost near this size, so the built-in policy decides the steps." in lines
+
+
+def test_a_cofactor_with_no_final_cost_is_given_as_the_reason_for_the_built_in_policy(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that the analyzer names a cofactor with no final method's cost as why the built-in policy decides.
+
+    CADO-NFS has runs near the size, but SIQS, the only method for a cofactor below CADO-NFS's minimum, has none at or
+    above such a cofactor.
+    """
+    record_tuning(tmp_path, siqs_sizes={40})
+    database = StateDatabase(tmp_path / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            _ = db.execute("UPDATE sessions SET cado_nfs_version = 'abc'")
+            _ = db.executemany(
+                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, "
+                "outcome) VALUES (1, 'nfs_cado', ?, ?, 0, 30.0, 1, 1, 1, 'split')",
+                [("1" + "0" * (d - 2) + "1", d) for d in (58, 60, 62) for _ in range(2)],
+            )
+    finally:
+        database.close()
+
+    lines = analyze(monkeypatch, capsys, tmp_path, settings={"cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True})
+
+    assert (
+        "A cofactor its steps may leave has no final method's cost near its size, so the built-in policy decides "
+        "the steps." in lines
+    )
 
 
 def test_theory_alone_is_noted(
@@ -292,7 +330,7 @@ def test_yafu_modes_cost_is_shown_alongside(
 
     lines = analyze(monkeypatch, capsys, tmp_path)
 
-    assert any(line.startswith("YAFU's factor() in yafu mode, from production runs: 4.000s") for line in lines)
+    assert any(line.startswith("YAFU's factor() in yafu mode, from production runs: 4.0") for line in lines)
 
     # Its runs include composites with no reported pretest, which YAFU's -work would let it skip.
     pretested = analyze(monkeypatch, capsys, tmp_path, "--pretest-ratio", "0.25")

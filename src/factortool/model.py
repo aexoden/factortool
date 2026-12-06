@@ -10,10 +10,10 @@ finding a factor comes from what is known of the composite's factors (pretesting
 the first of the plan with the lowest expected cost: the remaining pretests, each run or skipped, then ECM level by
 level from the next until a final method is cheaper.
 
-Costs come from tuning runs near a size, and failing those from production runs near it, which is logged. Where a
-step has no cost near a size, the built-in policy decides: every pretest, ECM up to a third of the composite's digits,
-and NFS above DEFAULT_NFS_DIGITS. A final method with no cost near a size may be run to sample it, within reach of
-its runs (sample_reach).
+Costs come from the runs near a size, tuning and production runs alike (costs.CostFit). Where a step has no cost
+near a size, the built-in policy decides: every pretest, ECM up to a third of the composite's digits, and NFS above
+DEFAULT_NFS_DIGITS. A final method with no cost near a size may be run to sample it, within reach of its runs
+(sample_reach).
 """
 
 from __future__ import annotations
@@ -27,21 +27,19 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
-from loguru import logger
-
 from factortool.chances import MAX_FACTOR_DIGITS, FloatArray, ecm_chance, miss_chance, pretest_chance
-from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, FINAL_METHOD_NAMES, NFS_YAFU_MIN_DIGITS
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, NFS_YAFU_MIN_DIGITS
 from factortool.costs import (
     ECM_STARTUP,
+    NEAR_DIGITS,
     CostFit,
     CostRun,
     Step,
     Versions,
-    ecm_estimate,
+    ecm_parts,
     ecm_run_curves,
     fit_costs,
-    load_production_runs,
-    load_tuning_runs,
+    load_cost_runs,
 )
 from factortool.efficiency import EcmEfficiency, Engines, fit_ecm_efficiency, load_ecm_trials
 from factortool.pretesting import (
@@ -91,12 +89,8 @@ STAGES: tuple[Stage, ...] = (
 
 FIRST_ECM_STAGE = 3
 
-# How far beyond the sizes a step has runs at its cost is still estimated from them, in digits, and how far beyond them
-# a final method with no cost near a size may be sampled.
-NEAR_DIGITS = 5
-
-# A final method is never sampled where its cost, extrapolated from its runs, is more than this multiple of the
-# cheapest known one.
+# A final method that fails falls back only to one estimated to cost at most this multiple of it, and one is neither
+# sampled nor measured by tuning where estimated to cost more than this multiple of the cheapest.
 SAMPLE_COST_LIMIT = 2.0
 
 # Above this size, the built-in policy finishes a composite with NFS if a method of it is enabled.
@@ -183,38 +177,33 @@ class Decision:
 
 @dataclass(frozen=True)
 class CostSource:
-    """The costs to estimate steps from: the fits of tuning runs and of production runs, and the sizes each has runs."""
+    """The costs to estimate steps from: the fit of each step's runs, tuning and production alike, and their sizes.
 
-    tuned: Mapping[Step, CostFit]
-    production: Mapping[Step, CostFit]
+    Production runs of whole levels of ECM are fitted apart from tuning's runs of batches of their curves
+    (CostRun.level), and stand in for a level where the batches or YAFU's start-up have no runs near a size.
+    """
+
+    fits: Mapping[Step, CostFit]
+    ecm_levels: Mapping[Step, CostFit]
     sizes: Mapping[Step, frozenset[int]]
 
     @classmethod
-    def from_runs(cls, tuning: Sequence[CostRun], production: Sequence[CostRun]) -> CostSource:
-        """Fit the costs of tuning and production runs.
+    def from_runs(cls, runs: Sequence[CostRun]) -> CostSource:
+        """Fit the costs of runs.
 
         Returns:
             CostSource: The costs.
         """
         sizes: dict[Step, set[int]] = {}
 
-        for run in [*tuning, *production]:
+        for run in runs:
             sizes.setdefault(run.step, set()).add(run.digits)
 
         return cls(
-            fit_costs(tuning),
-            fit_costs(production, tuning=False),
+            fit_costs([run for run in runs if not run.level]),
+            fit_costs([run for run in runs if run.level]),
             {step: frozenset(digits) for step, digits in sizes.items()},
         )
-
-
-def near_runs(fit: CostFit, digits: int) -> bool:
-    """Whether a size is near enough the sizes a fit has runs at for its estimate there to stand.
-
-    Returns:
-        bool: True if it is.
-    """
-    return fit.observed[0].digits - NEAR_DIGITS <= digits <= fit.observed[-1].digits + NEAR_DIGITS
 
 
 @dataclass(frozen=True)
@@ -261,13 +250,13 @@ def load_ecm_bounds(database: StateDatabase, versions: Versions) -> dict[int, li
 def _clamp(fits: Mapping[Step, CostFit], steps: Sequence[Step], digits: int) -> int:
     """Give the size to estimate steps' costs at: the given one, or the smallest any of them has runs at, if larger.
 
-    A fit extrapolated below its runs, as for a small cofactor, can bend up as easily as down, and a smaller composite
+    A fit extrapolated below its runs, as for a small cofactor, rests on its slope's prior, and a smaller composite
     costs no more than a larger one, so the cost there is taken as at the smallest size run.
 
     Returns:
         int: The size.
     """
-    return max([digits, *(fit.observed[0].digits for step in steps if (fit := fits.get(step)) is not None)])
+    return max([digits, *(fit.sizes[0] for step in steps if (fit := fits.get(step)) is not None)])
 
 
 @dataclass(frozen=True)
@@ -287,7 +276,8 @@ class Report:
     stages: tuple[StageReport, ...]
     final: Decision
 
-    # The expected cost of completing such a composite, or None where the built-in policy decides.
+    # The expected cost of completing such a composite, or None where the built-in policy decides: where a step it runs
+    # or its final method has no cost near the size, or a cofactor a step may leave has no final method's cost.
     cost: float | None
 
     # The final method one composite of the size samples in a run instead of following the plan, if any.
@@ -296,13 +286,13 @@ class Report:
 
 @dataclass(frozen=True)
 class Estimate:
-    """A step's estimated cost at a size, in seconds of a CPU, and whether it is from production runs.
+    """A step's estimated cost at a size, in seconds of a CPU, and how many runs near the size it is from.
 
     The range a single run's cost lies in is given where the fit gives it.
     """
 
     cost: float
-    untuned: bool = False
+    runs: int = 0
     run_range: tuple[float, float] | None = None
 
 
@@ -334,7 +324,6 @@ class FactoringModel:
         self._lock: threading.Lock = threading.Lock()
         # The final methods sampled at each size in this session, or being sampled.
         self._samples: set[tuple[str, int]] = set()
-        self._logged_untuned: set[Step] = set()
         self._children: dict[int, FloatArray] = {}
         self._decisions: dict[tuple[object, ...], Decision] = {}
 
@@ -356,7 +345,7 @@ class FactoringModel:
         Raises:
             DatabaseError: If the database cannot be read.
         """
-        costs = CostSource.from_runs(load_tuning_runs(database, versions), load_production_runs(database, versions))
+        costs = CostSource.from_runs(load_cost_runs(database, versions))
         bounds = load_ecm_bounds(database, versions)
 
         if config.theoretical_chances:
@@ -384,69 +373,57 @@ class FactoringModel:
     def stage_estimate(self, stage: Stage, digits: int, *, strict: bool = True) -> Estimate | None:
         """Estimate a stage's cost at a size.
 
+        A level of ECM costs its tuning runs' batches with YAFU's start-up (costs.EcmParts), or failing those, its
+        production runs of whole levels.
+
         Args:
             stage: The stage.
             digits: The size.
-            strict: Whether to estimate only from runs near the size, rather than from any fit.
+            strict: Whether the size is a composite's own, whose cost is estimated only from runs near it, rather than
+                a cofactor's, which may lie below every size run, where it is taken at the smallest (_clamp).
 
         Returns:
             Estimate | None: The estimate, or None if there is none.
         """
         if stage.level is not None:
             curves, b1 = ECM_CURVES[stage.level]
-            tuned = self._costs.tuned
+            fits = self._costs.fits
+            steps = (stage.step, ECM_STARTUP)
 
             if (
-                all(
-                    (fit := tuned.get(step)) is not None and (not strict or near_runs(fit, digits))
-                    for step in (stage.step, ECM_STARTUP)
-                )
-                and (estimate := ecm_estimate(tuned, b1, curves, _clamp(tuned, (stage.step, ECM_STARTUP), digits)))
-                is not None
+                all((fit := fits.get(step)) is not None and (not strict or fit.reaches(digits)) for step in steps)
+                and (parts := ecm_parts(fits, b1, curves, _clamp(fits, steps, digits))) is not None
             ):
-                return Estimate(estimate.cost)
+                return Estimate(parts.total().cost, parts.batch.runs)
 
-            return self._production_estimate(stage.step, digits, strict=strict)
+            return self._estimate(self._costs.ecm_levels, stage.step, digits, strict=strict)
 
         return self.step_estimate(stage.step, digits, strict=strict)
 
-    def step_estimate(self, step: Step, digits: int, *, strict: bool = True) -> Estimate | None:
-        """Estimate a pretest's or a final method's cost at a size.
+    def step_estimate(self, step: Step, digits: int, *, strict: bool = True, threads: int = 1) -> Estimate | None:
+        """Estimate a pretest's or a final method's cost at a size, by default on one thread.
 
         Returns:
             Estimate | None: The estimate, or None if there is none.
         """
-        if (fit := self._costs.tuned.get(step)) is not None and (not strict or near_runs(fit, digits)):
-            estimate = fit.estimate(_clamp(self._costs.tuned, (step,), digits))
+        return self._estimate(self._costs.fits, step, digits, strict=strict, threads=threads)
 
-            return Estimate(estimate.cost, run_range=estimate.run_range)
-
-        return self._production_estimate(step, digits, strict=strict)
-
-    def _production_estimate(self, step: Step, digits: int, *, strict: bool) -> Estimate | None:
-        """Estimate a step's cost from production runs, logging the first time a step's is used.
+    @staticmethod
+    def _estimate(
+        fits: Mapping[Step, CostFit], step: Step, digits: int, *, strict: bool, threads: int = 1
+    ) -> Estimate | None:
+        """Estimate a step's cost at a size from its fit, as stage_estimate does.
 
         Returns:
             Estimate | None: The estimate, or None if there is none.
         """
-        if (fit := self._costs.production.get(step)) is None or (strict and not near_runs(fit, digits)):
+        if (fit := fits.get(step)) is None or (strict and not fit.reaches(digits)):
             return None
 
-        if strict:
-            with self._lock:
-                log = step not in self._logged_untuned
-                self._logged_untuned.add(step)
+        if (estimate := fit.estimate(_clamp(fits, (step,), digits), threads=threads)) is None:
+            return None
 
-            if log:
-                logger.info(
-                    "Estimating the cost of {} at {} digits from production runs, as tuning has no runs near it",
-                    _step_name(step),
-                    digits,
-                )
-
-        estimate = fit.estimate(_clamp(self._costs.production, (step,), digits))
-
-        return Estimate(estimate.cost, untuned=True, run_range=estimate.run_range)
+        return Estimate(estimate.cost, estimate.runs, estimate.run_range)
 
     def has_costs(self, digits: int) -> bool:
         """Whether any step has a cost near a size.
@@ -543,9 +520,15 @@ class FactoringModel:
     def sample_reach(self, method: str, digits: int, best: float | None) -> bool:
         """Whether a final method with no cost near a size may be sampled there.
 
-        It may within NEAR_DIGITS of the sizes it has runs at, but not at one of them, as a sample there adds nothing
-        toward a fit, or, with none anywhere, up to its SAMPLE_START_DIGITS (for SIQS only while an NFS method is
-        eligible), unless its cost extrapolated from a fit is beyond SAMPLE_COST_LIMIT times the cheapest known.
+        It may within NEAR_DIGITS of the range of sizes it has runs at, but not at one of them, so that with runs near
+        a size giving it a cost there, it is sampled only between runs further apart, or, with none anywhere, up to its
+        SAMPLE_START_DIGITS (for SIQS only while an NFS method is eligible). It isn't where its cost projected from its
+        runs (CostFit.project) is more than SAMPLE_COST_LIMIT times the cheapest known.
+
+        Args:
+            method: The method.
+            digits: The size.
+            best: The cheapest final method's cost at the size, if any has one.
 
         Returns:
             bool: True if it may.
@@ -559,12 +542,10 @@ class FactoringModel:
         else:
             reach = digits <= SAMPLE_START_DIGITS[method]
 
-        if not reach:
-            return False
+        if not reach or best is None or (fit := self._costs.fits.get(step)) is None:
+            return reach
 
-        extrapolated = self.step_estimate(step, digits, strict=False)
-
-        return best is None or extrapolated is None or extrapolated.cost <= SAMPLE_COST_LIMIT * best
+        return fit.project(digits).cost <= SAMPLE_COST_LIMIT * best
 
     def _sample(self, digits: int, *, claim: bool) -> str | None:
         """Find a final method to sample at a size, claiming it if asked.
@@ -664,6 +645,11 @@ class FactoringModel:
 
         for plan in self._plans(digits, position):
             cost = self._chain_values(posterior, plan, final_cost.cost, digits, strict=True)[0]
+
+            # A cofactor a stage of the plan may leave has no final method's cost near its size, so finding a factor
+            # can't be valued, and rather than take it as free, the built-in policy decides.
+            if math.isnan(cost):
+                return default, None
 
             if cost < best_cost * (1 - _RUN_MARGIN):
                 best_cost, best_stage = cost, plan[0]
@@ -888,7 +874,7 @@ class FactoringModel:
         """
         curves, b1 = ECM_CURVES[level]
 
-        if (startup := self._costs.tuned.get(ECM_STARTUP)) is not None:
+        if (startup := self._costs.fits.get(ECM_STARTUP)) is not None:
             curves = ecm_run_curves(curves, startup.units)
 
         if bounds := self._ecm_bounds.get(b1):
@@ -907,10 +893,11 @@ class FactoringModel:
         At each point, the composite either runs the plan's next stage, or is finished, whichever is cheaper, or where
         strict is unset, as for a cofactor's chain, which has no plans to choose among, skips the stage, taken as
         costing what going on from the next point does. A stage that finds a factor leaves a cofactor to complete, from
-        the stage after it (_child_cost).
+        the stage after it (_child_cost). Where that cofactor's cost isn't known, a cofactor's chain skips the stage,
+        and otherwise the cost from that point on isn't known either.
 
         Returns:
-            list[float]: The cost from each point, the last being the final method's.
+            list[float]: The cost from each point, the last being the final method's, NaN where it isn't known.
         """
         posteriors = [posterior]
         detects = [self._detect(stage, digits) for stage in plan]
@@ -925,7 +912,11 @@ class FactoringModel:
             split = current.split_chance(detect)
             run = self._stage_cost(plan[i], digits, strict=strict)
             run += self._child_cost(current, detect, plan[i] + 1, digits) + (1 - split) * values[i + 1]
-            values[i] = min(final_cost, run) if strict else min(final_cost, run, values[i + 1])
+
+            if math.isnan(run):
+                values[i] = math.nan if strict else min(final_cost, values[i + 1])
+            else:
+                values[i] = min(final_cost, run) if strict else min(final_cost, run, values[i + 1])
 
         return values
 
@@ -937,7 +928,7 @@ class FactoringModel:
         found the factor (children_values).
 
         Returns:
-            float: The cost, in seconds of a CPU.
+            float: The cost, in seconds of a CPU, or NaN if a cofactor the stage may leave has no cost.
         """
         found = posterior.found(detect)
         bins = factor_bins(digits)
@@ -946,18 +937,25 @@ class FactoringModel:
         left = np.cumsum(posterior.expected * (1 - detect[:bins]), axis=1)
         cofactor_bins = np.array([min(bins, max(1, -(-d // 2))) for d in cofactor_digits]) - 1
         composite = -np.expm1(-left[:, cofactor_bins])
+        weights = found * composite
+        unknown = np.isnan(values)
 
-        return float(np.sum(found * composite * values))
+        if bool(np.any((weights > 0) & unknown)):
+            return math.nan
+
+        return float(np.sum(weights * np.where(unknown, 0.0, values)))
 
     def children_values(self, digits: int) -> FloatArray:
         """Give the expected cost of completing a composite cofactor of a size from each stage.
 
         It is taken to have had no pretesting elsewhere and every stage before, to skip any stage not worth running, and
-        costs are estimated from any fit, as a cofactor may be smaller than any size run. A stage with no fit at all
-        isn't run (_stage_cost).
+        a cost below every size a step has runs at is taken at the smallest, as a cofactor may be smaller than any size
+        run (_clamp). A stage with no cost isn't run (_stage_cost). Its final method's cost is bounded by that of a
+        larger size where none is near its own (_cofactor_final_cost), and with none there either, the cofactor's cost
+        isn't known: it is never taken as free, which would make finding a factor seem to finish the composite.
 
         Returns:
-            FloatArray: The cost from each stage, by index into STAGES, and from past them all.
+            FloatArray: The cost from each stage, by index into STAGES, and from past them all, NaN where unknown.
         """
         with self._lock:
             cached = self._children.get(digits)
@@ -971,35 +969,43 @@ class FactoringModel:
             for smaller in range(2, digits):
                 _ = self.children_values(smaller)
 
-            final_cost = min(
-                (
-                    estimate.cost
-                    for method in self.eligible_final_methods(digits)
-                    if (estimate := self.step_estimate(Step(method), digits, strict=False)) is not None
-                ),
-                default=0.0,
-            )
-            plan = list(range(FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1))
-            posterior = FactorPosterior.fresh(digits, theoretical_weights())
-            chain = self._chain_values(posterior, plan, final_cost, digits, strict=False)
-            values[: len(plan)] = chain[: len(plan)]
-            values[len(plan) :] = final_cost
+            final_cost = self._cofactor_final_cost(digits)
+
+            if math.isnan(final_cost):
+                values[:] = math.nan
+            else:
+                plan = list(range(FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1))
+                posterior = FactorPosterior.fresh(digits, theoretical_weights())
+                chain = self._chain_values(posterior, plan, final_cost, digits, strict=False)
+                values[: len(plan)] = chain[: len(plan)]
+                values[len(plan) :] = final_cost
 
         with self._lock:
             self._children[digits] = values
 
         return values
 
+    def _cofactor_final_cost(self, digits: int) -> float:
+        """Give the cost of finishing a cofactor of a size with the cheapest final method eligible at it.
 
-def _step_name(step: Step) -> str:
-    """Name a step for the log.
+        Where none has a cost near the size, as between runs far apart, it is bounded from above by their cheapest at
+        the nearest larger size where one has, as a smaller composite costs no more.
 
-    Returns:
-        str: The name.
-    """
-    if step.method == "ecm":
-        return f"ECM at B1 = {step.b1}"
+        Returns:
+            float: The cost, in seconds of a CPU, or NaN if no larger size has one either.
+        """
+        methods = self.eligible_final_methods(digits)
+        fits = [fit for method in methods if (fit := self._costs.fits.get(Step(method))) is not None]
+        top = max((fit.sizes[-1] + NEAR_DIGITS for fit in fits), default=digits)
 
-    names = {"tf": "trial factoring", "rho": "rho", "pm1": "P-1", "yafu": "YAFU's factor()"}
+        for size in range(digits, top + 1):
+            costs = [
+                estimate.cost
+                for method in methods
+                if (estimate := self.step_estimate(Step(method), size, strict=False)) is not None
+            ]
 
-    return FINAL_METHOD_NAMES.get(step.method) or names[step.method]
+            if costs:
+                return min(costs)
+
+        return math.nan

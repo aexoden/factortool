@@ -142,14 +142,15 @@ start-up is its own step (`ECM_STARTUP`, runs at `ECM_STARTUP_B1`): a level
 costs its batches less the start-ups they don't pay again (`EcmParts`). Runs of
 rho, P-1 and ECM that found a factor stopped early, so they count as made but
 aren't fitted, and a step whose runs mostly find it at a size isn't needed there
-or below (`REACH_RUNS`). After each run it refits every step's cost (`costs.py`:
-wall time × CPUs held of tuning runs on the same CPU model and tool versions,
-least squares in the log against a feature of ln N, quadratic once runs cover
-three sizes, with an intercept per parameter set) and asks the `Planner`
-(`tune/planner.py`) for the run needed next, until every 95% interval of the
-mean is within the precision (`--precision`, 10% by default) from a fit with
-`MIN_SETTLED_DOF` degrees of freedom. A fitted step may run on several CPUs at
-once, up to the runs it is estimated to need, and goes no more than
+or below (`REACH_RUNS`). After each run it refits every step's cost from the
+tuning runs (`costs.py`, below) and asks the `Planner` (`tune/planner.py`) for
+the run needed next, until every 95% interval of the mean is within the
+precision (`--precision`, 10% by default) from a fit with `MIN_SETTLED_DOF`
+effective degrees of freedom and runs near the size on both sides of it (not
+`extrapolated`). Where a step has no runs near a size, the planner projects its
+cost there along the slope (`CostFit.project`), which the model never does. A
+fitted step may run on several CPUs at once, up to the runs it is estimated to
+need, and goes no more than
 `NEAR_DIGITS` beyond its runs at a time, so it may need a run within its runs
 and one beyond them. Once every run needed is running, a spare CPU makes a run
 that may be needed once they end (`Need.provisional`: a step one `NEAR_DIGITS`
@@ -159,6 +160,33 @@ dearest needed, which counts towards a need only if it is at its size.
 Production chooses its steps from the same fits. The refit runs in a process of
 its own (`refit`), as holding the GIL here would delay the threads timing the
 runs.
+
+**Costs** (`costs.py`, `scaling.py`): `load_cost_runs` reads tuning and
+production runs alike on the same CPU model and tool versions, each costing wall
+time × threads, leaving out contended runs (`_contended`: CPU time under
+`CONTENDED_SHARE` of wall time × t / (1 + `CONTENDED_SERIAL_SHARE` (t − 1)),
+allowing for Amdahl serial phases) and, as `usable_runs`, those that stopped
+early. A production run of a whole ECM level (`CostRun.level`) is fitted apart
+from tuning's batches. `CostFit` estimates a step at a size only from its runs
+within `NEAR_DIGITS` (tricube weights): weighted least squares of log cost on
+digits, an intercept per parameter set drawn toward a common one
+(`SET_OFFSET_SD`), the slope's Gaussian prior (`slope_prior`) centred on the
+same fit over `SLOPE_WINDOW` × `NEAR_DIGITS` (`slope_centre`, itself drawn
+toward `law_slope` of `COST_FEATURES`, and that law with fewer than two sizes),
+its deviation `slope_sd` (the method's share of the larger of the centre and the
+law, combined with the centre's own deviation), and a prior on the noise worth
+`NOISE_PRIOR_RUNS` runs. So a run changes estimates only within `SLOPE_WINDOW` ×
+`NEAR_DIGITS` of it, beyond `NEAR_DIGITS` only through the slope prior (a tested
+property), and one size's runs give estimates within reach. The one non-local
+input left is ECM's: the curves YAFU runs at once, the most `units` of any
+`ECM_STARTUP` run, which decides which batches `usable_runs` keeps and how
+`ecm_parts` counts them, until ECM gets its own model. The final methods' fits
+add ln(1 + s (t − 1)) for a run on t threads, the serial share s
+(`ThreadScaling`) fitted only where the window's runs had different threads,
+with a fixed prior N(`DEFAULT_SERIAL_FRACTION`, `SERIAL_PRIOR_SD`²); `estimate`
+takes the threads (one by default). The mean is the log-median plus half the
+variance, with 95% intervals of the mean and of one run, and a size with no runs
+within reach has no estimate. Estimates are cached on the fit.
 
 **Model** (`model.py`): `FactoringModel` decides each composite's next stage
 (`STAGES`: TF, rho, P-1, each ECM level) or final method from its state, its
@@ -189,11 +217,18 @@ backend by EM to the outcomes of fresh composites (`load_outcomes`). A composite
 that inherited its work takes the depth weights kept with its progress, which
 `split_weights` reweights at each split by the factor found. `efficiency.py`
 fits each ECM engine pair's curves against theory from tuning's runs. Costs come
-from tuning fits near a size (`NEAR_DIGITS`), then production fits
-(`load_production_runs`, contended runs left out), logged once per step; without
-a final cost, `_default_decision` is the built-in policy. A final method with no
-cost near a size is sampled within `sample_reach`, in place of the final method
-chosen, once per size in a session, as the costs aren't refitted until the next.
+from one fit per step over tuning and production runs (`CostSource`), a level of
+ECM from tuning's batches and start-up, or failing those, production's whole
+levels; a composite's own size needs runs within reach (`strict`), while a
+cofactor's below every run is clamped up. Without a final cost,
+`_default_decision` is the built-in policy. A cofactor with no final cost near
+its size is bounded by the cheapest at the nearest larger size with one
+(`_cofactor_final_cost`), and with none, `children_values` is NaN there and the
+policy decides, rather than valuing finding a factor as free. A final method
+with no cost near a size is sampled within `sample_reach` (between runs too far
+apart, or up to its start with none, and not where projected at over
+`SAMPLE_COST_LIMIT` times the cheapest), in place of the final method chosen,
+once per size in a session, as the costs aren't refitted until the next.
 
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a
 temporary directory under `work_path` (`util.get_work_dir`, which copies and

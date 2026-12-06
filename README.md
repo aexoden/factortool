@@ -268,17 +268,22 @@ until finishing it with a final method costs less. Trial factoring, rho, P-1
 and ECM can each be skipped where they aren't worth their cost, and once a step
 is skipped, it isn't run on that composite later.
 
-A step's cost is the CPU time it holds, as measured by [`tune`](#tuning), so
-tune over the sizes you factor, and again after upgrading YAFU or CADO-NFS or
-moving to another CPU. Where `tune` has no runs near a size, the cost comes from
-the runs `factortool` itself made, leaving out any that other work slowed down,
-and the log says so. A step with no cost near a size isn't weighed against the
-others: where the built-in policy runs it, it is run, and otherwise it isn't.
-The built-in policy runs every pretest, ECM to a third of the composite's
-digits, and finishes composites of more than 95 digits with NFS, if a method of
-it is enabled, and otherwise with SIQS. Where no final method has a cost near a
-size, it decides every step. The costs are read at the start of each run, so new
-runs count from the next one.
+A step's cost is the CPU time it holds, its wall time times its threads,
+estimated at each size from the runs within five digits of it, nearer ones
+counting more: those of [`tune`](#tuning) and those `factortool` itself made
+alike, leaving out any that other work slowed down. So tune over the sizes you
+factor, and again after upgrading YAFU or CADO-NFS or moving to another CPU. How
+a final method's cost changes with its threads is fitted from runs on different
+numbers of threads near the size. A step with no cost near a size isn't weighed
+against the others: where the built-in policy runs it, it is run, and otherwise
+it isn't. The built-in policy runs every pretest, ECM to a third of the
+composite's digits, and finishes composites of more than 95 digits with NFS, if
+a method of it is enabled, and otherwise with SIQS. Where no final method has a
+cost near a size, it decides every step. A cofactor a step may leave with no
+final method's cost near its size is taken to cost what the nearest larger size
+with one does, and where there is none, the built-in policy decides, rather than
+take finishing that cofactor as free. The costs are read at the start of
+each run, so new runs count from the next one.
 
 A step's chance of finding a factor of each size comes from theory, with ECM's
 curves adjusted by how often they found factors in `tune`'s runs. Composites a
@@ -316,11 +321,12 @@ cost for the composite's size. If it fails, another is tried if it is estimated
 to cost at most twice as much, or, with no cost near the size, if the built-in
 policy would choose it; otherwise the number is set aside. A method with no cost
 near a size is run instead, single-threaded and once a run, to sample it there,
-once the composite has had its other steps, as long as it has run within five
-digits of that size but not at it, or, never having run, the size is at most 85
-digits for SIQS while an NFS method is eligible, or 95 for NFS. It isn't sampled
-where its cost, worked out from its runs further away, is more than twice the
-cheapest method's.
+once the composite has had its other steps, as long as the size is within five
+digits of the range of sizes it has run at but not one of them, which leaves
+sizes between runs too far apart to give it a cost, or, never having run, the
+size is at most 85 digits for SIQS while an NFS method is eligible, or 95 for
+NFS. It isn't sampled where its cost, projected from its runs further away, is
+more than twice the cheapest method's.
 
 ## Backends
 
@@ -432,7 +438,7 @@ uv run analyzer --digits 90
 ```
 
 For a composite fresh from the backend whose steps each find nothing, it shows
-each step's cost, where the cost comes from (tuning, production runs, or none),
+each step's cost, how many runs near the size the cost comes from (or none),
 its chance of finding a factor at that point, and whether it is run or skipped,
 up to the first step skipped after the last one run. A step run with no cost
 near the size is shown as run by the built-in policy. It then shows each final
@@ -574,11 +580,13 @@ known, which the log marks as provisional, none expected to take more than
 twice as long as the longest run needed (and none of a step not yet measured).
 Once no run is needed, tuning waits for any such runs to end before it stops.
 
-Time lost to other work counts towards a step's cost, so tune on the CPUs
-`factortool` uses, with as little else running as you can manage. On a CPU whose
+Time lost to other work slows the runs, and only those slowed down a lot are
+left out of the costs, so tune on the CPUs `factortool` uses, with as little
+else running as you can manage. On a CPU whose
 cores differ, such as one with performance and efficiency cores or with cache on
 only some, tune on the cores `factortool` uses. A warning that a run spent less
-than 80% of its time on a CPU means other work may be competing for the CPUs.
+than 80% of its time on a CPU means other work may be competing for the CPUs,
+and the run is left out of the costs.
 
 The runs are recorded in the state database as tuning runs, so running `tune`
 again carries on where it left off. They count only on the same CPU model with

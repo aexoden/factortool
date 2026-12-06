@@ -76,33 +76,41 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - A `tune` utility, which measures how long each step of `standard` mode takes
   over a range of sizes on generated balanced semiprimes, running one
   single-threaded job on each CPU as `factortool` does, and records the runs in
-  the state database as tuning runs. It fits each step's cost as a smooth
-  function of size, and keeps choosing the most informative runs until every
-  cost that decides how numbers are factored is known to within 10%, or a
-  precision given with `--precision`: the pretests across the range, the final
-  methods wherever each may be the cheapest, and then each ECM level up to the
-  first costing more than finishing the composite outright. ECM runs in batches
-  of a few curves, with YAFU's start-up measured apart, so that few runs find
-  the factor, and a step that mostly finds it at a size isn't measured there. A
-  final method that costs over twice as much as another at a size, even
+  the state database as tuning runs. It estimates each step's cost at a size
+  from its runs within a few digits of it, so that runs at some sizes leave the
+  estimates elsewhere as they were, and keeps choosing the most informative runs
+  until every cost that decides how numbers are factored is known to within 10%,
+  or a precision given with `--precision`: the pretests across the range, the
+  final methods wherever each may be the cheapest, and then each ECM level up to
+  the first costing more than finishing the composite outright. ECM runs in
+  batches of a few curves, with YAFU's start-up measured apart, so that few runs
+  find the factor, and a step that mostly finds it at a size isn't measured
+  there. A final method that costs over twice as much as another at a size, even
   allowing for the uncertainty of the other's cost there, isn't measured there
   either. A step goes only a few digits beyond the sizes it has run at at a
   time, and CPUs that no needed run is left for make runs likely to be needed
-  next. It can run alongside `factortool` on other CPUs.
+  next. A run that spent too little of its time on its CPUs, as other work
+  competed for them, is warned about and left out of the costs. It can run
+  alongside `factortool` on other CPUs.
 - In `standard` mode, each step is chosen by the expected cost of completing the
-  composite, counting the work any factor it finds leaves, from the costs `tune`
+  composite, counting the work any factor it finds leaves, from the costs
   measured and the chance, from theory, that the step finds a factor of each
   size. Trial factoring, rho, P-1 and ECM are each skipped where they aren't
   worth their cost, ECM stops where finishing the composite costs less, and the
-  final method is the cheapest. Where `tune` has no runs near a size, costs come
-  from production runs, those contended by other work left out, which the log
-  notes. A step with no cost near a size follows a built-in policy, which runs
-  every pretest, ECM to a third of the composite's digits, and NFS, if enabled,
-  on composites of more than 95 digits. A final method with no cost near a size
-  is run in place of the chosen one to sample it, once a run, within a few
-  digits of the sizes it has run at, or with none, up to 85 digits for SIQS
+  final method is the cheapest. A step's cost at a size is estimated from the
+  runs within a few digits of it, `tune`'s and `factortool`'s own alike, each
+  costing its wall time times its threads, and those that other work slowed down
+  left out. How a final method scales with threads is fitted from runs on
+  different numbers of threads near a size. A step with no cost near a size
+  follows a built-in policy, which runs every pretest, ECM to a third of the
+  composite's digits, and NFS, if enabled, on composites of more than 95 digits.
+  A cofactor with no final cost near its size is taken to cost what the nearest
+  larger size with one does, and with none, the built-in policy decides the
+  composite's steps. A final method with no cost near a size is run in place of
+  the chosen one to sample it, once a run, between sizes it has run at that are
+  too far apart to give it a cost there, or with none, up to 85 digits for SIQS
   while an NFS method is eligible and up to 95 for NFS, and never where it is
-  estimated to cost more than twice the cheapest. A composite a final method
+  projected to cost more than twice the cheapest. A composite a final method
   leaves gets the same choice of ECM or a final method as any other.
 - How much pretesting a backend's composites have had elsewhere, which isn't
   reported, is fitted to what `factortool`'s work finds on them, favouring the
@@ -226,13 +234,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.
 - The analyzer reports how `factortool` chooses the steps for a composite of the
-  size asked about, from the same costs and chances: each step's cost and where
-  it comes from, its chance of finding a factor and whether it is run, each
-  final method's cost, the range one run's cost lies in, and its status, and the
-  expected cost of completing the composite, a complete factorization, with
-  YAFU's own in `yafu` mode to compare. `--pretest-ratio` reports a composite
-  the backend says had ECM to that share of its digits, as mersenne.ca reports.
-  It leaves the state as it is, and exits 1 without runs near the size.
+  size asked about, from the same costs and chances: each step's cost and how
+  many runs near the size it comes from, its chance of finding a factor and
+  whether it is run, each final method's cost, the range one run's cost lies in,
+  and its status, and the expected cost of completing the composite, a complete
+  factorization, with YAFU's own in `yafu` mode to compare. `--pretest-ratio`
+  reports a composite the backend says had ECM to that share of its digits, as
+  mersenne.ca reports. It leaves the state as it is, and exits 1 without runs
+  near the size.
 
 ### Fixed
 

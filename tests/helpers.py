@@ -123,7 +123,7 @@ def flat_costs(costs: Mapping[str, float]) -> CostSource:
         for _ in range(2)
     ]
 
-    return CostSource.from_runs(runs, [])
+    return CostSource.from_runs(runs)
 
 
 class ScriptedModel(FactoringModel):

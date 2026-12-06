@@ -125,12 +125,12 @@ def _format_cost(estimate: Estimate | None) -> tuple[str, str]:
     """Format a cost and where it comes from, for a table.
 
     Returns:
-        tuple[str, str]: The cost, and its source: tuned, production, or none.
+        tuple[str, str]: The cost, and its source: the runs near the size it is estimated from, or none.
     """
     if estimate is None:
         return f"{'N/A':>11}", "none"
 
-    return f"{_format_seconds(estimate.cost):>10}s", "production" if estimate.untuned else "tuned"
+    return f"{_format_seconds(estimate.cost):>10}s", format_count(estimate.runs, "run")
 
 
 def _format_seconds(seconds: float) -> str:
@@ -175,7 +175,7 @@ def _stage_name(stage: int) -> str:
 def _print_stages(report: Report, composite: str) -> None:
     """Print each stage's cost and chance, and whether it is run."""
     print(f"Steps, for a {composite} whose earlier steps found nothing:")
-    print(f"  {'Step':<28}  {'Cost':>11}  {'Source':<10}  {'P(factor)':>9}  Decision")
+    print(f"  {'Step':<28}  {'Cost':>11}  {'Runs near':<10}  {'P(factor)':>9}  Decision")
 
     for stage in report.stages:
         cost, source = _format_cost(stage.estimate)
@@ -194,7 +194,7 @@ def _print_final_methods(
     eligible = model.eligible_final_methods(digits)
 
     print("Final factoring methods:")
-    print(f"  {'Method':<8}  {'Cost':>11}  {'Source':<10}  {'One run (95%)':<23}  Status")
+    print(f"  {'Method':<8}  {'Cost':>11}  {'Runs near':<10}  {'One run (95%)':<23}  Status")
 
     for method, method_name in FINAL_METHOD_NAMES.items():
         estimate = model.step_estimate(Step(method), digits) if method in eligible else None
@@ -225,8 +225,10 @@ def _print_model(  # ruff: ignore[too-many-arguments] (The report and how it was
     if report.cost is None:
         uncosted = next((x.stage for x in report.stages if x.run and x.estimate is None), None)
 
-        if uncosted is None or model.step_estimate(Step(model.final_order(digits)[0]), digits) is None:
+        if model.step_estimate(Step(model.final_order(digits)[0]), digits) is None:
             reason = "No final method has a cost near this size"
+        elif uncosted is None:
+            reason = "A cofactor its steps may leave has no final method's cost near its size"
         else:
             reason = f"{_stage_name(uncosted)} has no cost near this size"
 

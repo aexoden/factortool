@@ -32,6 +32,7 @@ from factortool.costs import (
     ECM_BATCH_CURVES,
     ECM_STARTUP,
     ECM_STARTUP_B1,
+    NEAR_DIGITS,
     CostEstimate,
     CostFit,
     CostRun,
@@ -44,7 +45,7 @@ from factortool.database import DatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import FINISH_BATCH, InterruptState
 from factortool.jobs import job_cpus
-from factortool.model import NEAR_DIGITS, SAMPLE_COST_LIMIT
+from factortool.model import SAMPLE_COST_LIMIT
 from factortool.number import MethodRun
 from factortool.progress import EcmWork
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
@@ -232,9 +233,9 @@ def test_a_fitted_step_is_run_where_its_estimate_is_widest_until_it_is_close_eno
     rho = Step("rho")
     planner = Planner(60, 80, ["rho"], SIQS_ONLY)
     few = fitted(make_runs(rho, [60, 70, 70, 80], noise=0.05))
-    many = fitted(make_runs(rho, [60, 70, 80] * 30, noise=0.02))
+    many = fitted(make_runs(rho, [60, 64, 68, 72, 76, 80] * 15, noise=0.02))
 
-    widest = max(range(60, 81), key=lambda d: few[rho].estimate(d).relative_width)
+    widest = max(range(60, 81), key=lambda d: few[rho].project(d).relative_width)
 
     assert next_sample(planner, few, {}, []) == Sample(rho, widest)
     assert planner.needs(many, {}) == []
@@ -245,9 +246,9 @@ def test_a_fitted_step_is_run_a_few_digits_beyond_its_runs_at_a_time() -> None:
     rho = Step("rho")
     planner = Planner(60, 100, ["rho"], SIQS_ONLY)
     fits = fitted(make_runs(rho, [60, 62, 65] * 3, noise=0.05))
-    widest = max(range(66, 66 + NEAR_DIGITS), key=lambda d: fits[rho].estimate(d).relative_width)
+    widest = max(range(66, 66 + NEAR_DIGITS), key=lambda d: fits[rho].project(d).relative_width)
 
-    assert fits[rho].estimate(100).relative_width > fits[rho].estimate(widest).relative_width
+    assert fits[rho].project(100).relative_width > fits[rho].project(widest).relative_width
     assert [x.sample for x in planner.needs(fits, {}) if x.sample.digits > 65] == [Sample(rho, widest)]
 
 
@@ -256,7 +257,7 @@ def test_a_fitted_step_is_run_a_few_digits_below_its_runs_at_a_time() -> None:
     rho = Step("rho")
     planner = Planner(60, 100, ["rho"], SIQS_ONLY)
     fits = fitted(make_runs(rho, [95, 97, 100] * 3, noise=0.05))
-    widest = max(range(95 - NEAR_DIGITS, 95), key=lambda d: fits[rho].estimate(d).relative_width)
+    widest = max(range(95 - NEAR_DIGITS, 95), key=lambda d: fits[rho].project(d).relative_width)
 
     assert [x.sample for x in planner.needs(fits, {}) if x.sample.digits < 95] == [Sample(rho, widest)]
 
@@ -377,7 +378,7 @@ def test_ecm_is_run_provisionally_while_the_final_methods_are_being_run() -> Non
     """Test that ECM is run at sizes whose final methods aren't known closely once every run needed is running."""
     siqs, level = Step("siqs"), min(ECM_CURVES)
     planner = Planner(60, 70, ["siqs", "ecm"], SIQS_ONLY)
-    siqs_sizes = list(range(60, 69)) * 2
+    siqs_sizes = list(range(60, 69)) * 3
     fits = fitted(
         make_runs(siqs, siqs_sizes, noise=0.01),
         ecm_startup_runs(list(range(60, 71)) * 4),
@@ -404,8 +405,9 @@ def test_a_provisional_run_takes_no_cpu_from_a_run_needed() -> None:
     assert not Planner._running_short(within, fits, [Sample(rho, 62)] * 2, [Sample(rho, 62)])
 
 
-def test_the_provisional_cost_limit_is_from_the_dearest_run_needed() -> None:
+def test_the_provisional_cost_limit_is_from_the_dearest_run_needed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a provisional run may cost up to the limit times the dearest run needed, not the cheapest."""
+    monkeypatch.setattr(planner_module, "PROVISIONAL_COST_LIMIT", 1.5)
     rho = Step("rho")
     planner = Planner(60, 100, ["rho"], SIQS_ONLY)
     sizes = [60, 62, 65] * 2
@@ -415,7 +417,7 @@ def test_the_provisional_cost_limit_is_from_the_dearest_run_needed() -> None:
     provisional = [x.cost for x in started if x.provisional and x.cost is not None]
 
     assert [x.sample for x in started if x.provisional] == [Sample(rho, 65 + 2 * NEAR_DIGITS)]
-    assert PROVISIONAL_COST_LIMIT * min(needed) < provisional[0] <= PROVISIONAL_COST_LIMIT * max(needed)
+    assert 1.5 * min(needed) < provisional[0] <= 1.5 * max(needed)
 
 
 def test_a_step_not_yet_fitted_is_not_run_provisionally() -> None:
@@ -466,19 +468,22 @@ def test_a_run_already_being_made_is_not_started_again() -> None:
 
 
 def test_a_close_fit_from_few_runs_is_not_settled() -> None:
-    """Test that a fit too few runs leave few degrees of freedom isn't settled, however narrow its interval."""
+    """Test that a fit few runs near a size leave few degrees of freedom isn't settled, however narrow its interval."""
     rho = Step("rho")
     planner = Planner(60, 80, ["rho"], SIQS_ONLY)
-    fits = fitted(make_runs(rho, [60, 70, 80, 60, 70], noise=0.001))
+    fits = fitted(make_runs(rho, list(range(60, 81)), noise=0.001))
+    (need,) = planner.needs(fits, {})
+    estimate = fits[rho].project(need.sample.digits)
 
-    assert fits[rho].estimate(70).relative_width < DEFAULT_PRECISION
-    assert [(x.sample.step, x.count) for x in planner.needs(fits, {})] == [(rho, MIN_SETTLED_DOF - fits[rho].dof)]
+    assert all(fits[rho].project(d).relative_width < DEFAULT_PRECISION for d in range(62, 79))
+    assert need.sample.step == rho
+    assert need.count == math.ceil(MIN_SETTLED_DOF - estimate.dof)
 
 
 def test_a_looser_precision_settles_with_fewer_runs() -> None:
     """Test that the precision asked for decides how closely a cost must be known."""
     rho = Step("rho")
-    fits = fitted(make_runs(rho, [60, 70, 80] * 10, noise=0.1))
+    fits = fitted(make_runs(rho, [60, 64, 68, 72, 76, 80] * 10, noise=0.1))
 
     assert Planner(60, 80, ["rho"], SIQS_ONLY, precision=0.02).needs(fits, {}) != []
     assert Planner(60, 80, ["rho"], SIQS_ONLY, precision=0.5).needs(fits, {}) == []
@@ -488,7 +493,7 @@ def test_a_step_needing_many_more_runs_makes_them_at_once() -> None:
     """Test that a fitted step is run on as many CPUs at once as it is estimated to need more runs, and no more."""
     rho = Step("rho")
     planner = Planner(60, 80, ["rho"], SIQS_ONLY)
-    fits = fitted(make_runs(rho, [60, 70, 80] * 5, noise=0.3))
+    fits = fitted(make_runs(rho, [60, 64, 68, 72, 76, 80] * 3, noise=0.3))
     (need,) = planner.needs(fits, {})
 
     assert need.count > 1
@@ -519,7 +524,7 @@ def test_a_size_with_a_clearly_cheapest_final_method_is_settled() -> None:
         ],
     )
 
-    assert fits[cado].estimate(65).relative_width > DEFAULT_PRECISION
+    assert fits[cado].project(65).relative_width > DEFAULT_PRECISION
     assert planner.needs(fits, {}) == []
 
 
@@ -541,8 +546,8 @@ def test_final_methods_that_may_be_cheapest_are_run_until_close_enough() -> None
 def cheap_cado_fits(siqs_sizes: list[int], siqs_noise: float, *, wide: bool) -> dict[Step, CostFit]:
     """Fit SIQS at the given sizes, and CADO-NFS from runs at 60-65 digits, costing far less than SIQS.
 
-    CADO-NFS costs a fifth of SIQS at 60 digits, and less still beyond, as SIQS grows faster. A few noisy runs of it
-    leave its estimate beyond them wide, and many close ones narrow.
+    CADO-NFS costs a fiftieth of SIQS at 60 digits, and less still beyond, as SIQS grows faster. A few noisy runs of it
+    leave its estimate beyond them wide, and many close ones narrower.
 
     Returns:
         dict[Step, CostFit]: The fits.
@@ -550,7 +555,7 @@ def cheap_cado_fits(siqs_sizes: list[int], siqs_noise: float, *, wide: bool) -> 
     siqs, cado = Step("siqs"), Step("nfs_cado")
     sizes, noise = ([60, 65] * 3, 0.5) if wide else (list(range(60, 66)) * 10, 0.02)
     runs = [
-        CostRun(cado, run.digits, run.log_n, None, run.cost / 5 * 2 ** (-(run.digits - 60) / 10))
+        CostRun(cado, run.digits, run.log_n, None, run.cost / 50 * 2 ** (-(run.digits - 60) / 10))
         for run in make_runs(siqs, sizes, noise=noise, seed=1)
     ]
 
@@ -565,9 +570,9 @@ def test_a_final_method_is_ruled_out_only_by_the_top_of_an_extrapolated_estimate
     wide = cheap_cado_fits(list(range(60, 81)) * 3, 0.05, wide=True)
     narrow = cheap_cado_fits(list(range(60, 81)) * 3, 0.05, wide=False)
 
-    assert all(SAMPLE_COST_LIMIT * wide[cado].estimate(d).cost < wide[siqs].estimate(d).cost for d in far)
+    assert all(SAMPLE_COST_LIMIT * wide[cado].project(d).cost < wide[siqs].project(d).cost for d in far)
     assert set(far) <= set(planner._final_sizes(wide)["siqs"])
-    assert all(SAMPLE_COST_LIMIT * narrow[cado].estimate(d).high < narrow[siqs].estimate(d).cost for d in far)
+    assert all(SAMPLE_COST_LIMIT * narrow[cado].project(d).high < narrow[siqs].project(d).cost for d in far)
     assert not set(far) & set(planner._final_sizes(narrow).get("siqs", []))
 
 
@@ -578,8 +583,8 @@ def test_a_final_method_with_runs_near_a_size_is_ruled_out_by_the_top_of_an_extr
     fits = cheap_cado_fits(list(range(60, 81)) * 3, 0.05, wide=False)
     near = range(81, 81 + NEAR_DIGITS)
 
-    assert all(fits[siqs].estimate(d).extrapolated for d in near)
-    assert all(SAMPLE_COST_LIMIT * fits[cado].estimate(d).high < fits[siqs].estimate(d).cost for d in near)
+    assert all(fits[siqs].project(d).extrapolated for d in near)
+    assert all(SAMPLE_COST_LIMIT * fits[cado].project(d).high < fits[siqs].project(d).cost for d in near)
     assert not set(near) & set(planner._final_sizes(fits).get("siqs", []))
 
 
@@ -590,9 +595,9 @@ def test_the_cheapest_final_method_is_of_those_with_runs_near_the_size() -> None
     fits = cheap_cado_fits(list(range(60, 81)) * 3, 0.05, wide=False)
     far = 65 + NEAR_DIGITS + 1
 
-    assert fits[cado].estimate(far).cost < fits[siqs].estimate(far).cost
-    assert planner.cheapest_final(fits, far) == ("siqs", fits[siqs].estimate(far))
-    assert planner.cheapest_final(fits, 60) == ("nfs_cado", fits[cado].estimate(60))
+    assert fits[cado].project(far).cost < fits[siqs].project(far).cost
+    assert planner.cheapest_final(fits, far) == ("siqs", fits[siqs].project(far))
+    assert planner.cheapest_final(fits, 60) == ("nfs_cado", fits[cado].project(60))
 
 
 def test_a_final_method_is_weighed_against_the_cheapest_with_runs_near_the_size() -> None:
@@ -603,7 +608,7 @@ def test_a_final_method_is_weighed_against_the_cheapest_with_runs_near_the_size(
     sizes = [
         d
         for d in range(65 + NEAR_DIGITS + 1, 81)
-        if SAMPLE_COST_LIMIT * fits[cado].estimate(d).cost < fits[siqs].estimate(d).cost
+        if SAMPLE_COST_LIMIT * fits[cado].project(d).cost < fits[siqs].project(d).cost
     ]
 
     assert sizes
@@ -648,7 +653,7 @@ def test_ecm_levels_are_needed_up_to_the_first_costing_more_than_finishing_outri
     final = make_runs(siqs, [60, 61] * 20, noise=0.001)
     ecm_runs = [run for level in range(min(ECM_CURVES), 40) for run in ecm_batch_runs(level, [60, 61, 60])]
     fits = fitted(final, ecm_startup_runs([60, 61, 60]), ecm_runs)
-    limit = 1.25 * fits[siqs].estimate(60).high
+    limit = 1.25 * fits[siqs].project(60).high
     levels = planner.ecm_sizes(fits)
 
     in_use = [level for level in levels if 60 in levels[level]]
@@ -668,22 +673,26 @@ def test_the_first_level_of_ecm_not_yet_fitted_is_needed_and_the_rest_wait() -> 
     assert sorted(planner.ecm_sizes(fits)) == [min(ECM_CURVES)]
 
 
-def test_a_level_of_ecm_far_from_its_runs_is_needed_however_its_fit_extrapolates() -> None:
-    """Test that a level's fit far from its runs doesn't stop the levels, as the model doesn't cost it there."""
+def test_a_level_of_ecm_far_from_its_runs_is_needed_however_its_fit_extrapolates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a level's projection far from its runs doesn't stop the levels, as the model doesn't cost it there."""
+    # The slope is left free to follow the runs, rather than be drawn toward a nearly flat one.
+    monkeypatch.setattr("factortool.costs.MIN_SLOPE_SD", 1.0)
     siqs = Step("siqs")
     level = min(ECM_CURVES)
     planner = Planner(60, 70, ["ecm"], SIQS_ONLY)
     startup = ecm_startup_runs([60, 65, 70] * 4)
 
-    # The level's runs, at three sizes, cost more steeply at each, so its quadratic fit soars beyond them.
+    # The level's runs, at three sizes, cost ten times more at each, so its cost projected beyond them soars.
     steep = [
         CostRun(ecm_step(level), d, log_n(d), None, ECM_STARTUP_COST + cost, ECM_BATCH_CURVES)
-        for d, cost in [(60, 0.01), (61, 0.02), (62, 0.2)] * 4
+        for d, cost in [(60, 0.01), (61, 0.1), (62, 1.0)] * 4
     ]
     fits = fitted(make_runs(siqs, list(range(60, 71)) * 4, noise=0.001), startup, steep)
     far = ecm_level_estimate(fits, level, 70)
     assert far is not None
-    assert far.low > ECM_FINAL_MARGIN * fits[siqs].estimate(70).high
+    assert far.cost > ECM_FINAL_MARGIN * fits[siqs].project(70).high
 
     sizes = planner.ecm_sizes(fits)[level]
 

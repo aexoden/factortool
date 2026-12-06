@@ -39,6 +39,7 @@ from factortool.config import load_config
 from factortool.constants import ECM_CURVES
 from factortool.costs import (
     CONTENDED_MIN_TIME,
+    CONTENDED_SERIAL_SHARE,
     CONTENDED_SHARE,
     ECM_STARTUP_B1,
     Step,
@@ -490,9 +491,10 @@ class Tuner:
         """Check the runs that have finished, stopping new runs if their costs can't be used.
 
         A run of CADO-NFS whose revision couldn't be read can't be costed, as it can't be told apart from runs of other
-        revisions. A single-threaded run that spent much of its time off the CPU is warned about, as other work may be
-        competing for the CPUs, which inflates costs. Trial factoring, which takes milliseconds, isn't checked, nor is a
-        run whose CPU time isn't known, as CADO-NFS's isn't on POSIX systems other than Linux.
+        revisions. A run that spent much of its time off the CPUs its threads could use is warned about, as other work
+        may be competing for the CPUs, which inflates costs, and its cost is left out (costs._contended). Trial
+        factoring, which takes milliseconds, isn't checked, nor is a run whose CPU time isn't known, as CADO-NFS's isn't
+        on POSIX systems other than Linux.
 
         Raises:
             DatabaseError: If the runs cannot be read, or a run could not be recorded.
@@ -511,10 +513,16 @@ class Tuner:
             contended = cast(
                 "list[tuple[int, str, int, float, float]]",
                 db.execute(
-                    "SELECT id, method, digits, cpu_time, wall_time FROM runs WHERE session_id = ? AND id > ? "
-                    "AND threads = 1 AND method != 'tf' AND wall_time >= ? "
-                    "AND cpu_time < ? * wall_time ORDER BY id",
-                    (self._runs.session_id, self._last_checked, CONTENDED_MIN_TIME, CONTENDED_SHARE),
+                    "SELECT id, method, digits, cpu_time, wall_time * threads FROM runs WHERE session_id = ? "
+                    "AND id > ? AND method != 'tf' AND wall_time >= ? "
+                    "AND cpu_time < ? * wall_time * threads / (1 + ? * (threads - 1)) ORDER BY id",
+                    (
+                        self._runs.session_id,
+                        self._last_checked,
+                        CONTENDED_MIN_TIME,
+                        CONTENDED_SHARE,
+                        CONTENDED_SERIAL_SHARE,
+                    ),
                 ).fetchall(),
             )
             (last,) = cast(
@@ -524,12 +532,12 @@ class Tuner:
 
         self._last_checked = last or self._last_checked
 
-        for _, method, digits, cpu_time, wall_time in contended:
+        for _, method, digits, cpu_time, capacity in contended:
             logger.warning(
                 "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for the CPUs",
                 METHOD_NAMES.get(method, method),
                 digits,
-                cpu_time / wall_time,
+                cpu_time / capacity,
             )
 
         if unversioned and not self._unversioned:
@@ -586,7 +594,7 @@ def step_name(step: Step) -> str:
 
 
 def step_estimate(fits: Mapping[Step, CostFit], step: Step, digits: int) -> CostEstimate:
-    """Estimate a fitted step's cost at a size for the report: for a level of ECM, of running it in full.
+    """Estimate a fitted step's cost at a size for the report, projected if needed: for ECM, of running a level in full.
 
     Returns:
         CostEstimate: The estimate.
@@ -597,7 +605,7 @@ def step_estimate(fits: Mapping[Step, CostFit], step: Step, digits: int) -> Cost
         if estimate is not None:  # pragma: no branch (levels are given only where the start-up is fitted)
             return estimate
 
-    return fits[step].estimate(digits)
+    return fits[step].project(digits)
 
 
 def step_order(step: Step) -> tuple[int, int]:
