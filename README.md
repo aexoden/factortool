@@ -566,7 +566,13 @@ step's cost across the range and the cheapest final method. `--methods` limits
 the methods run (by default every one the configuration enables), and
 `--time-limit` stops it starting runs after that many seconds. A step that the
 range lets run at only one size, such as YAFU NFS at 85 digits with
-`--max-digits 85`, isn't measured.
+`--max-digits 85`, isn't measured. A step goes only a few digits beyond the
+sizes it has run at at a time, as its cost further out can't be told. While
+every run needed is under way, the CPUs left over make runs likely to be needed
+next, such as the next few digits up or ECM where the final method isn't yet
+known, which the log marks as provisional, none expected to take more than
+twice as long as the longest run needed (and none of a step not yet measured).
+Once no run is needed, tuning waits for any such runs to end before it stops.
 
 Time lost to other work counts towards a step's cost, so tune on the CPUs
 `factortool` uses, with as little else running as you can manage. On a CPU whose

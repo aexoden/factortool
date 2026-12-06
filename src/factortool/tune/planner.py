@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 from collections import Counter
@@ -55,6 +56,10 @@ FIRST_SIZES = 3
 # The share of the sizes a step is needed at between the sizes it is first run at.
 FIRST_SIZE_SPACING = 0.1
 
+# The most a provisional run may be estimated to cost, as a multiple of the dearest run needed whose cost is known, so
+# that it doesn't hold a CPU much longer than the runs needed do.
+PROVISIONAL_COST_LIMIT = 2.0
+
 # The runs a step that stops once it finds a factor needs at a size before it can be found out of reach there, as more
 # than half of them found one. Its cost there can't be measured, as too few of its runs go in full, and the composite's
 # factor is within its reach there, so its cost run in full doesn't matter.
@@ -97,6 +102,12 @@ class Need:
 
     # How many runs of the step may be made at once: about as many as it still needs.
     count: int = 1
+
+    # The run's estimated cost, in seconds of a CPU, if its step is fitted.
+    cost: float | None = None
+
+    # Whether the run may be needed only once the runs being made end, and is made on a CPU those leave idle.
+    provisional: bool = False
 
 
 def ecm_step(level: int) -> Step:
@@ -141,7 +152,9 @@ class Planner:
     fitted apart, comes before them. Where the start-up's error is most of a level's, it is run rather than the level.
     A step that stops once it finds a factor is fitted only from runs that didn't, and isn't needed at a size, or any
     below, once it is out of reach there (REACH_RUNS). A cost is known closely once the interval for its mean is
-    within the precision asked for, from a fit with at least MIN_SETTLED_DOF degrees of freedom.
+    within the precision asked for, from a fit with at least MIN_SETTLED_DOF degrees of freedom. A step goes no more
+    than NEAR_DIGITS beyond its runs at a time, and once every run needed is being made, the CPUs left over make runs
+    that may be needed once those end (next_need).
     """
 
     def __init__(
@@ -171,6 +184,9 @@ class Planner:
         fits: Mapping[Step, CostFit],
         sampled: Mapping[Step, Collection[int]],
         split: Mapping[Step, Collection[int]] | None = None,
+        *,
+        reached: Mapping[Step, Collection[int]] | None = None,
+        unsettled_ecm: bool = False,
     ) -> list[Need]:
         """List the runs still needed, one or two for each step that needs any, soonest first.
 
@@ -178,66 +194,118 @@ class Planner:
             fits: The fit of each step that has one.
             sampled: The sizes each step has been run at, or is being run at, with repeats.
             split: The sizes at which each step's runs found a factor and stopped early, with repeats.
+            reached: Further sizes to take each step as having runs at, when it is needed beyond its runs, as those
+                of runs being made.
+            unsettled_ecm: Whether ECM's levels are needed at sizes whose final methods aren't known closely too
+                (_ecm_limits).
 
         Returns:
             list[Need]: The runs.
         """
         needs: list[Need] = []
         split = split or {}
+        reached = reached or {}
 
         every_size = list(self._sizes)
 
         for pretest in PRETESTS:
             if pretest in self._methods:
                 sizes = self._within_reach(Step(pretest), every_size, sampled, split)
-                needs.extend(self._step_need(Step(pretest), sizes, sizes, fits, sampled))
+                needs.extend(self._step_need(Step(pretest), sizes, sizes, fits, sampled, reached=reached))
 
         for final, sizes in self._final_sizes(fits).items():
             if final in self._methods:
                 usable = [d for d in self._sizes if final in self.eligible_final_methods(d)]
-                needs.extend(self._step_need(Step(final), sizes, usable, fits, sampled))
+                needs.extend(self._step_need(Step(final), sizes, usable, fits, sampled, reached=reached))
 
         if "ecm" in self._methods:
-            levels, startup_sizes = self._ecm_walk(fits, sampled, split)
+            levels, startup_sizes = self._ecm_walk(fits, sampled, split, unsettled=unsettled_ecm)
             usable = self._within_reach(ECM_STARTUP, every_size, sampled, split)
-            needs.extend(self._step_need(ECM_STARTUP, startup_sizes, usable, fits, sampled))
+            needs.extend(self._step_need(ECM_STARTUP, startup_sizes, usable, fits, sampled, reached=reached))
             reach = self._ecm_reach(sampled, split)
 
             for level, sizes in levels.items():
                 usable = [d for d in self._sizes if ecm_max_level(d) >= level and d > reach[level]]
-                needs.extend(self._step_need(ecm_step(level), sizes, usable, fits, sampled, level=level))
+                needs.extend(
+                    self._step_need(ecm_step(level), sizes, usable, fits, sampled, level=level, reached=reached)
+                )
 
         return sorted(needs, key=lambda need: (need.priority, need.sample.digits, str(need.sample)))
 
-    def next_sample(
+    def next_need(
         self,
         fits: Mapping[Step, CostFit],
         sampled: Mapping[Step, Collection[int]],
         running: Collection[Sample],
         split: Mapping[Step, Collection[int]] | None = None,
-    ) -> Sample | None:
+        provisional: Collection[Sample] = (),
+    ) -> Need | None:
         """Choose the next run to make: the soonest needed that isn't already running as often as it is needed.
 
-        A step's runs aren't started beyond the number it still needs, so a CPU is left idle rather than making a run
-        that the runs already being made may make unneeded, such as one of NFS that takes hours (_running_short).
+        A step's runs aren't started beyond the number it still needs, counting its provisional runs only where they
+        are at the size it is needed at, so that they never take a CPU from a run needed (_running_short).
+
+        Once every run needed is being made, a run that may be needed once they end is made provisionally, the soonest
+        first, rather than leave a CPU idle, so that a series of runs each needed only once the one before it ends
+        isn't made one at a time: a step needed beyond its runs is run beyond its run needed there too, but no further,
+        as each run further is estimated from a fit further from its runs, and ECM is run where the final methods
+        aren't yet known closely. It mustn't be estimated to cost more than PROVISIONAL_COST_LIMIT times the dearest
+        run needed whose cost is known, so that it doesn't hold a CPU long after those end, and a run whose cost isn't
+        known, of a step not yet fitted, isn't made provisionally. Nothing is made once no run is needed.
+
+        Args:
+            fits: The fit of each step that has one.
+            sampled: The sizes each step has been run at, or is being run at, with repeats.
+            running: The runs being made.
+            split: The sizes at which each step's runs found a factor and stopped early, with repeats.
+            provisional: Those of the runs being made that were made provisionally, with repeats.
 
         Returns:
-            Sample | None: The run, or None if none is needed that isn't already running.
+            Need | None: The run, or None if none is to be made.
         """
-        return next((x.sample for x in self.needs(fits, sampled, split) if self._running_short(x, fits, running)), None)
+        needs = self.needs(fits, sampled, split)
+        need = next((x for x in needs if self._running_short(x, fits, running, provisional)), None)
+
+        if need is not None or not (costs := [x.cost for x in needs if x.cost is not None]):
+            return need
+
+        limit = PROVISIONAL_COST_LIMIT * max(costs)
+        needed = {x.sample for x in needs}
+        reached: dict[Step, list[int]] = {}
+
+        for x in needs:
+            reached.setdefault(x.sample.step, []).append(x.sample.digits)
+
+        return next(
+            (
+                dataclasses.replace(x, provisional=True)
+                for x in self.needs(fits, sampled, split, reached=reached, unsettled_ecm=True)
+                if x.sample not in needed
+                and x.cost is not None
+                and x.cost <= limit
+                and sum(r == x.sample for r in running) < x.count
+            ),
+            None,
+        )
 
     @staticmethod
-    def _running_short(need: Need, fits: Mapping[Step, CostFit], running: Collection[Sample]) -> bool:
+    def _running_short(
+        need: Need, fits: Mapping[Step, CostFit], running: Collection[Sample], provisional: Collection[Sample] = ()
+    ) -> bool:
         """Whether a run needed isn't being made as often as its step needs.
 
         A fitted step's runs being made beyond the sizes it has runs at count towards its need beyond them, which is
         made once at a time wherever it moves to, and those within them towards its need within them, which is made at
-        a size it moves to at once. All of a step's runs count towards the need of a step not yet fitted.
+        a size it moves to at once. All of a step's runs count towards the need of a step not yet fitted. A provisional
+        run counts only if it is of the run needed itself.
 
         Returns:
             bool: True if it isn't.
         """
         sample = need.sample
+        counted = Counter(running)
+        counted.subtract(r for r in provisional if r != sample)
+        running = list(counted.elements())
 
         if (fit := fits.get(sample.step)) is None:
             return sample not in running or sum(r.step == sample.step for r in running) < need.count
@@ -377,13 +445,14 @@ class Planner:
 
         return [method for method in contenders if not self._settled(estimates[method])]
 
-    def _ecm_limits(self, fits: Mapping[Step, CostFit]) -> dict[int, float]:
+    def _ecm_limits(self, fits: Mapping[Step, CostFit], *, unsettled: bool = False) -> dict[int, float]:
         """Find the most a level of ECM may cost at each size where it may be worth running.
 
         Those are the sizes whose final methods are settled, every one that may be the cheapest known closely, and a
         level may cost the cheapest final method's cost there by ECM_FINAL_MARGIN, at the high end of its estimate.
         Until a size is settled, the cheapest's interval may be so wide that its high end calls for levels costing far
-        more than the method does.
+        more than the method does. With unsettled, the sizes not yet settled are given too, where a level may cost the
+        cheapest's estimate itself by the margin (_cheapest).
 
         Returns:
             dict[int, float]: The most a level may cost, in seconds of a CPU, by size.
@@ -391,10 +460,13 @@ class Planner:
         limits: dict[int, float] = {}
 
         for digits in self._sizes:
-            estimates = self._final_estimates(fits, digits)
+            if (estimates := self._final_estimates(fits, digits)) is None:
+                continue
 
-            if estimates is not None and not self._unsettled_final_methods(fits, digits, estimates):
+            if not self._unsettled_final_methods(fits, digits, estimates):
                 limits[digits] = ECM_FINAL_MARGIN * self._cheapest(fits, digits, estimates)[1].high
+            elif unsettled:
+                limits[digits] = ECM_FINAL_MARGIN * self._cheapest(fits, digits, estimates)[1].cost
 
         return limits
 
@@ -416,6 +488,8 @@ class Planner:
         fits: Mapping[Step, CostFit],
         sampled: Mapping[Step, Collection[int]],
         split: Mapping[Step, Collection[int]],
+        *,
+        unsettled: bool = False,
     ) -> tuple[dict[int, list[int]], list[int]]:
         """Find the sizes each level of ECM is needed at, and those YAFU's start-up is needed at.
 
@@ -424,7 +498,8 @@ class Planner:
         full costs more than the cheapest final method by ECM_FINAL_MARGIN even at the low end of its estimate, or one
         is out of reach (_ecm_reach). A step counts as fitted at a size only near the sizes it has runs at (near_runs),
         as the model costs a level there only then: a fit extrapolated further can be far out, and stop the levels at
-        one the model, with no cost for it, leaves to the built-in policy, which runs it.
+        one the model, with no cost for it, leaves to the built-in policy, which runs it. With unsettled, the sizes
+        whose final methods aren't settled are walked too (_ecm_limits).
 
         Returns:
             tuple[dict[int, list[int]], list[int]]: The sizes of each level needed at any, and the start-up's sizes.
@@ -433,7 +508,7 @@ class Planner:
         startup_sizes: list[int] = []
         reach = self._ecm_reach(sampled, split)
 
-        for digits, limit in self._ecm_limits(fits).items():
+        for digits, limit in self._ecm_limits(fits, unsettled=unsettled).items():
             if digits in self._within_reach(ECM_STARTUP, [digits], sampled, split):
                 startup_sizes.append(digits)
 
@@ -518,6 +593,7 @@ class Planner:
         sampled: Mapping[Step, Collection[int]],
         *,
         level: int | None = None,
+        reached: Mapping[Step, Collection[int]] | None = None,
     ) -> list[Need]:
         """Find the run a step needs next, if any, at the sizes it is needed at.
 
@@ -536,6 +612,7 @@ class Planner:
             sampled: The sizes each step has been run at, or is being run at, with repeats.
             level: The level of ECM the step runs, for ECM, whose cost run in full must be known closely, and whose
                 runs are of ecm_batch(level) curves.
+            reached: Further sizes to take each step as having runs at, when it is needed beyond its runs.
 
         Returns:
             list[Need]: The runs needed, if any.
@@ -573,7 +650,8 @@ class Planner:
         needs: list[Need] = []
 
         if beyond := [d for d, estimate in unsettled.items() if estimate.extrapolated]:
-            needs.append(self._fitted_need(fits, step, self._extension(fit, beyond, unsettled, usable), level))
+            digits = self._extension(fit, beyond, unsettled, usable, (reached or {}).get(step, ()))
+            needs.append(self._fitted_need(fits, step, digits, level))
 
         if inside := [d for d, estimate in unsettled.items() if not estimate.extrapolated]:
             digits = max(inside, key=lambda d: (unsettled[d].relative_width, -d))
@@ -597,15 +675,20 @@ class Planner:
             parts = ecm_parts(fits, b1, curves, digits)
 
             if parts is not None and parts.startup_dominates:
-                return Need(Sample(ECM_STARTUP, digits), parts.startup.cost)
+                return Need(Sample(ECM_STARTUP, digits), parts.startup.cost, cost=parts.startup.cost)
 
         estimate = self._estimate(fits, fit, digits, level)
+        cost = fit.estimate(digits).cost
 
-        return Need(Sample(step, digits, level), fit.estimate(digits).cost, self._runs_needed(fit, estimate))
+        return Need(Sample(step, digits, level), cost, self._runs_needed(fit, estimate), cost=cost)
 
     @staticmethod
     def _extension(
-        fit: CostFit, beyond: Collection[int], unsettled: Mapping[int, CostEstimate], usable: list[int]
+        fit: CostFit,
+        beyond: Collection[int],
+        unsettled: Mapping[int, CostEstimate],
+        usable: list[int],
+        reached: Collection[int] = (),
     ) -> int:
         """Choose the size a fitted step needed beyond the sizes it has runs at is run at next.
 
@@ -619,11 +702,13 @@ class Planner:
             beyond: The sizes beyond its runs it is needed at, at least one.
             unsettled: The estimate at each size it is needed at, those included.
             usable: The sizes it can be run at, which include those.
+            reached: Further sizes to take it as having runs at.
 
         Returns:
             int: The size.
         """
-        low, high = fit.observed[0].digits, fit.observed[-1].digits
+        low = min([fit.observed[0].digits, *reached])
+        high = max([fit.observed[-1].digits, *reached])
 
         if near := [d for d in beyond if low - NEAR_DIGITS <= d <= high + NEAR_DIGITS]:
             return max(near, key=lambda d: (unsettled[d].relative_width, -d))

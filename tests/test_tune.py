@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import math
 import random
@@ -49,6 +50,7 @@ from factortool.progress import EcmWork
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
 from factortool.tools import ToolFailure, YafuError
 from factortool.tune import main as tune_main
+from factortool.tune import planner as planner_module
 from factortool.tune.main import (
     Arguments,
     Tuner,
@@ -63,6 +65,7 @@ from factortool.tune.planner import (
     DEFAULT_PRECISION,
     ECM_FINAL_MARGIN,
     MIN_SETTLED_DOF,
+    PROVISIONAL_COST_LIMIT,
     REACH_RUNS,
     Need,
     Planner,
@@ -156,6 +159,46 @@ def fitted(*runs: list[CostRun]) -> dict[Step, CostFit]:
     return fit_costs([run for group in runs for run in group])
 
 
+def next_sample(
+    planner: Planner,
+    fits: dict[Step, CostFit],
+    sampled: dict[Step, list[int]],
+    running: list[Sample],
+    split: dict[Step, list[int]] | None = None,
+) -> Sample | None:
+    """Give the run the planner chooses next.
+
+    Returns:
+        Sample | None: The run, or None if none is to be made.
+    """
+    need = planner.next_need(fits, sampled, running, split)
+
+    return None if need is None else need.sample
+
+
+def fill_cpus(planner: Planner, fits: dict[Step, CostFit], sizes: dict[Step, list[int]], cpus: int) -> list[Need]:
+    """Start runs on free CPUs as tuning does, given the sizes each step has runs at.
+
+    Returns:
+        list[Need]: The runs started, in turn.
+    """
+    started: list[Need] = []
+
+    while len(started) < cpus:
+        running = [x.sample for x in started]
+        sampled = {step: list(digits) for step, digits in sizes.items()}
+
+        for sample in running:
+            sampled.setdefault(sample.step, []).append(sample.digits)
+
+        if (need := planner.next_need(fits, sampled, running)) is None:
+            break
+
+        started.append(need)
+
+    return started
+
+
 def test_a_step_not_yet_fitted_is_first_run_at_spread_sizes_from_the_smallest() -> None:
     """Test that a new step is run at three sizes a tenth of the range apart, then at those nearest the smallest."""
     planner = Planner(60, 80, ["rho"], SIQS_ONLY)
@@ -163,7 +206,7 @@ def test_a_step_not_yet_fitted_is_first_run_at_spread_sizes_from_the_smallest() 
     chosen: list[int] = []
 
     for _ in range(5):
-        sample = planner.next_sample({}, {rho: chosen}, [])
+        sample = next_sample(planner, {}, {rho: chosen}, [])
         assert sample is not None
         chosen.append(sample.digits)
 
@@ -174,7 +217,7 @@ def test_a_step_needed_at_one_size_is_run_at_the_nearest_other() -> None:
     """Test that a step needed at a single size is also run at the nearest size it can run at, so it can be fitted."""
     planner = Planner(60, 61, ["rho"], SIQS_ONLY)
 
-    assert planner.next_sample({}, {Step("rho"): [60, 60, 60]}, []) == Sample(Step("rho"), 61)
+    assert next_sample(planner, {}, {Step("rho"): [60, 60, 60]}, []) == Sample(Step("rho"), 61)
 
 
 def test_a_step_that_can_run_at_one_size_is_not_run() -> None:
@@ -193,7 +236,7 @@ def test_a_fitted_step_is_run_where_its_estimate_is_widest_until_it_is_close_eno
 
     widest = max(range(60, 81), key=lambda d: few[rho].estimate(d).relative_width)
 
-    assert planner.next_sample(few, {}, []) == Sample(rho, widest)
+    assert next_sample(planner, few, {}, []) == Sample(rho, widest)
     assert planner.needs(many, {}) == []
 
 
@@ -250,7 +293,7 @@ def test_a_step_needed_beyond_its_runs_and_within_them_is_run_at_both() -> None:
     fits = fitted(make_runs(rho, sizes, noise=0.3))
     running: list[Sample] = []
 
-    while (sample := planner.next_sample(fits, {rho: [*sizes, *(x.digits for x in running)]}, running)) is not None:
+    while (sample := next_sample(planner, fits, {rho: [*sizes, *(x.digits for x in running)]}, running)) is not None:
         running.append(sample)
         assert len(running) <= 100
 
@@ -275,17 +318,151 @@ def test_a_step_needed_only_far_beyond_its_runs_is_run_towards_the_sizes() -> No
     fits = fitted(make_runs(siqs, list(range(60, 101)) * 3, noise=0.001), cado_runs)
 
     assert min(planner._final_sizes(fits)["nfs_cado"]) > 65 + NEAR_DIGITS
-    assert planner.next_sample(fits, {}, []) == Sample(cado, 65 + NEAR_DIGITS)
+    assert next_sample(planner, fits, {}, []) == Sample(cado, 65 + NEAR_DIGITS)
+
+
+def gently_rising_rho() -> tuple[dict[Step, CostFit], dict[Step, list[int]]]:
+    """Fit rho closely from runs at 60-65 digits costing a tenth more with each digit.
+
+    A run NEAR_DIGITS further costs less than twice as much as one at the size before, and none is needed within them.
+
+    Returns:
+        tuple[dict[Step, CostFit], dict[Step, list[int]]]: The fits, and the sizes of the runs.
+    """
+    rho = Step("rho")
+    sizes = list(range(60, 66)) * 4
+    runs = [CostRun(rho, d, log_n(d), None, 1.1 ** (d - 60) * (1 + 0.01 * (i % 3 - 1))) for i, d in enumerate(sizes)]
+
+    return fitted(runs), {rho: sizes}
+
+
+def test_spare_cpus_run_a_step_one_step_beyond_its_run_needed_beyond_its_runs() -> None:
+    """Test that spare CPUs run a step provisionally beyond its run needed beyond its runs, but no further."""
+    rho = Step("rho")
+    planner = Planner(60, 100, ["rho"], SIQS_ONLY)
+    fits, sizes = gently_rising_rho()
+    started = fill_cpus(planner, fits, sizes, 8)
+
+    assert [(x.sample, x.provisional) for x in started] == [
+        (Sample(rho, 65 + NEAR_DIGITS), False),
+        (Sample(rho, 65 + 2 * NEAR_DIGITS), True),
+    ]
+    assert started[1].cost is not None
+    assert started[0].cost is not None
+    assert started[1].cost <= PROVISIONAL_COST_LIMIT * started[0].cost
+
+
+def test_nothing_is_run_provisionally_once_nothing_is_needed() -> None:
+    """Test that spare CPUs are left idle once no run is needed."""
+    rho = Step("rho")
+    planner = Planner(60, 65, ["rho"], SIQS_ONLY)
+    fits, sizes = gently_rising_rho()
+
+    assert planner.needs(fits, sizes) == []
+    assert fill_cpus(planner, fits, sizes, 8) == []
+    assert rho in fits
+
+
+def test_a_provisional_run_costing_far_more_than_those_needed_is_not_made(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that no provisional run is made that is estimated to cost more than the dearest run needed by the limit."""
+    planner = Planner(60, 100, ["rho"], SIQS_ONLY)
+    fits, sizes = gently_rising_rho()
+
+    monkeypatch.setattr(planner_module, "PROVISIONAL_COST_LIMIT", 1.0)
+
+    assert [x.provisional for x in fill_cpus(planner, fits, sizes, 8)] == [False]
+
+
+def test_ecm_is_run_provisionally_while_the_final_methods_are_being_run() -> None:
+    """Test that ECM is run at sizes whose final methods aren't known closely once every run needed is running."""
+    siqs, level = Step("siqs"), min(ECM_CURVES)
+    planner = Planner(60, 70, ["siqs", "ecm"], SIQS_ONLY)
+    siqs_sizes = list(range(60, 69)) * 2
+    fits = fitted(
+        make_runs(siqs, siqs_sizes, noise=0.01),
+        ecm_startup_runs(list(range(60, 71)) * 4),
+        ecm_batch_runs(level, [60, 62, 64] * 2),
+    )
+    started = fill_cpus(planner, fits, {siqs: siqs_sizes}, 64)
+    provisional = [x for x in started if x.provisional]
+
+    assert set(planner.ecm_sizes(fits)[level]) <= set(range(60, 69))
+    assert provisional
+    assert all(x.sample.step == ecm_step(level) and x.cost is not None for x in provisional)
+    assert all(x.sample.digits > 68 for x in provisional)
+
+
+def test_a_provisional_run_takes_no_cpu_from_a_run_needed() -> None:
+    """Test that a step's provisional run elsewhere doesn't count towards its runs needed, but one there does."""
+    rho = Step("rho")
+    fits, _ = gently_rising_rho()
+    within = Need(Sample(rho, 62), 1.0, count=2)
+    elsewhere = Sample(rho, 63)
+
+    assert Planner._running_short(within, fits, [Sample(rho, 62), elsewhere], [elsewhere])
+    assert not Planner._running_short(within, fits, [Sample(rho, 62), elsewhere])
+    assert not Planner._running_short(within, fits, [Sample(rho, 62)] * 2, [Sample(rho, 62)])
+
+
+def test_the_provisional_cost_limit_is_from_the_dearest_run_needed() -> None:
+    """Test that a provisional run may cost up to the limit times the dearest run needed, not the cheapest."""
+    rho = Step("rho")
+    planner = Planner(60, 100, ["rho"], SIQS_ONLY)
+    sizes = [60, 62, 65] * 2
+    runs = [CostRun(rho, d, log_n(d), None, 1.1 ** (d - 60) * (1 + 0.05 * (i % 3 - 1))) for i, d in enumerate(sizes)]
+    started = fill_cpus(planner, fitted(runs), {rho: sizes}, 1000)
+    needed = [x.cost for x in started if not x.provisional and x.cost is not None]
+    provisional = [x.cost for x in started if x.provisional and x.cost is not None]
+
+    assert [x.sample for x in started if x.provisional] == [Sample(rho, 65 + 2 * NEAR_DIGITS)]
+    assert PROVISIONAL_COST_LIMIT * min(needed) < provisional[0] <= PROVISIONAL_COST_LIMIT * max(needed)
+
+
+def test_a_step_not_yet_fitted_is_not_run_provisionally() -> None:
+    """Test that a spare CPU isn't given a run whose cost is unknown, as it could take far longer than those needed."""
+    siqs = Step("siqs")
+    planner = Planner(60, 70, ["siqs", "ecm"], SIQS_ONLY)
+    fits = fitted(make_runs(siqs, [60, 65, 68], noise=0.2))
+    started = fill_cpus(planner, fits, {siqs: [60, 65, 68]}, 64)
+
+    assert any(x.sample.step == ECM_STARTUP for x in planner.needs(fits, {}, unsettled_ecm=True))
+    assert started
+    assert not any(x.provisional for x in started)
+
+
+def test_tuning_logs_the_runs_it_makes_provisionally(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that tuning starts a provisional run on a CPU the runs needed leave free, and logs it as provisional."""
+    info = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments(min_digits=60, max_digits=100, methods=("rho",)))
+    tuner.fits, tuner.sizes = gently_rising_rho()
+
+    def make_no_run(sample: Sample, n: int) -> None:
+        """Stand in for a run, making none."""
+        del sample, n
+
+    monkeypatch.setattr(tuner, "_run", make_no_run)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        tuner._start_runs(executor)
+
+    assert [call.args for call in info.call_args_list] == [
+        ("Running {}{}", Sample(Step("rho"), 65 + NEAR_DIGITS), ""),
+        ("Running {}{}", Sample(Step("rho"), 65 + 2 * NEAR_DIGITS), ", provisionally"),
+    ]
+    assert sorted(x.sample.digits for x in tuner._running.values()) == [65 + NEAR_DIGITS, 65 + 2 * NEAR_DIGITS]
 
 
 def test_a_run_already_being_made_is_not_started_again() -> None:
     """Test that a run already being made is passed over for the next needed, leaving a CPU idle if none is left."""
     planner = Planner(60, 80, ["tf", "rho"], SIQS_ONLY)
-    first = planner.next_sample({}, {}, [])
+    first = next_sample(planner, {}, {}, [])
 
     assert first is not None
-    assert planner.next_sample({}, {}, [first]) not in {first, None}
-    assert planner.next_sample({}, {}, [x.sample for x in planner.needs({}, {})]) is None
+    assert next_sample(planner, {}, {}, [first]) not in {first, None}
+    assert next_sample(planner, {}, {}, [x.sample for x in planner.needs({}, {})]) is None
 
 
 def test_a_close_fit_from_few_runs_is_not_settled() -> None:
@@ -315,8 +492,8 @@ def test_a_step_needing_many_more_runs_makes_them_at_once() -> None:
     (need,) = planner.needs(fits, {})
 
     assert need.count > 1
-    assert planner.next_sample(fits, {}, [need.sample] * (need.count - 1)) == need.sample
-    assert planner.next_sample(fits, {}, [need.sample] * need.count) is None
+    assert next_sample(planner, fits, {}, [need.sample] * (need.count - 1)) == need.sample
+    assert next_sample(planner, fits, {}, [need.sample] * need.count) is None
 
 
 def test_the_cheapest_runs_come_first_once_every_step_is_fitted() -> None:
@@ -324,7 +501,7 @@ def test_the_cheapest_runs_come_first_once_every_step_is_fitted() -> None:
     tf, rho = Step("tf"), Step("rho")
     planner = Planner(60, 80, ["tf", "rho"], SIQS_ONLY)
     fits = fitted(make_runs(tf, [60, 70, 80], noise=0.2), make_runs(rho, [60, 70, 80], noise=0.2, seed=1))
-    sample = planner.next_sample(fits, {}, [])
+    sample = next_sample(planner, fits, {}, [])
 
     assert sample is not None
     assert sample.step == tf
@@ -571,7 +748,7 @@ def test_a_level_whose_interval_is_mostly_the_start_ups_runs_the_start_up() -> N
     assert parts is not None
     assert parts.startup_dominates
     assert planner._step_need(ecm_step(level), [60], [60, 61], fits, {}, level=level) == [
-        Need(Sample(ECM_STARTUP, 60), parts.startup.cost)
+        Need(Sample(ECM_STARTUP, 60), parts.startup.cost, cost=parts.startup.cost)
     ]
 
 
@@ -617,7 +794,7 @@ def test_a_step_whose_first_sizes_each_use_a_set_of_their_own_is_fitted() -> Non
         if (fits := fitted(runs)).get(cado) is not None:
             break
 
-        sample = planner.next_sample(fits, {cado: [run.digits for run in runs]}, [])
+        sample = next_sample(planner, fits, {cado: [run.digits for run in runs]}, [])
         assert sample is not None
         digits = sample.digits
         runs.append(CostRun(cado, digits, log_n(digits), f"c{5 * round(digits / 5)}", true_cost(cado, digits)))

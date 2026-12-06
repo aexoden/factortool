@@ -149,9 +149,16 @@ three sizes, with an intercept per parameter set) and asks the `Planner`
 (`tune/planner.py`) for the run needed next, until every 95% interval of the
 mean is within the precision (`--precision`, 10% by default) from a fit with
 `MIN_SETTLED_DOF` degrees of freedom. A fitted step may run on several CPUs at
-once, up to the runs it is estimated to need. Production chooses its steps from
-the same fits. The refit runs in a process of its own (`refit`), as holding the
-GIL here would delay the threads timing the runs.
+once, up to the runs it is estimated to need, and goes no more than
+`NEAR_DIGITS` beyond its runs at a time, so it may need a run within its runs
+and one beyond them. Once every run needed is running, a spare CPU makes a run
+that may be needed once they end (`Need.provisional`: a step one `NEAR_DIGITS`
+beyond its run needed beyond its runs, or ECM where the final methods aren't
+settled), estimated to cost no more than `PROVISIONAL_COST_LIMIT` times the
+dearest needed, which counts towards a need only if it is at its size.
+Production chooses its steps from the same fits. The refit runs in a process of
+its own (`refit`), as holding the GIL here would delay the threads timing the
+runs.
 
 **Model** (`model.py`): `FactoringModel` decides each composite's next stage
 (`STAGES`: TF, rho, P-1, each ECM level) or final method from its state, its

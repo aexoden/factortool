@@ -77,17 +77,18 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   over a range of sizes on generated balanced semiprimes, running one
   single-threaded job on each CPU as `factortool` does, and records the runs in
   the state database as tuning runs. It fits each step's cost as a smooth
-  function of size, and keeps choosing the most informative run, no more than a
-  few digits beyond the sizes a step has run at, where its fit can't be relied
-  on, until every cost that decides how numbers are factored is known to within
-  10%, or a precision given with `--precision`: the pretests across the range,
-  the final methods wherever each may be the cheapest, and then each ECM level
-  up to the first costing more than finishing the composite outright. ECM runs
-  in batches of a few curves, with YAFU's start-up measured apart, so that few
-  runs find the factor, and a step that mostly finds it at a size isn't
-  measured there. A final method that costs over twice as much as another at a
-  size, even allowing for the uncertainty of the other's cost there, isn't
-  measured there either. It can run alongside `factortool` on other CPUs.
+  function of size, and keeps choosing the most informative runs until every
+  cost that decides how numbers are factored is known to within 10%, or a
+  precision given with `--precision`: the pretests across the range, the final
+  methods wherever each may be the cheapest, and then each ECM level up to the
+  first costing more than finishing the composite outright. ECM runs in batches
+  of a few curves, with YAFU's start-up measured apart, so that few runs find
+  the factor, and a step that mostly finds it at a size isn't measured there. A
+  final method that costs over twice as much as another at a size, even
+  allowing for the uncertainty of the other's cost there, isn't measured there
+  either. A step goes only a few digits beyond the sizes it has run at at a
+  time, and CPUs that no needed run is left for make runs likely to be needed
+  next. It can run alongside `factortool` on other CPUs.
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs `tune`
   measured and the chance, from theory, that the step finds a factor of each

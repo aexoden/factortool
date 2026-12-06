@@ -61,6 +61,7 @@ from factortool.tune.planner import (
     METHOD_NAMES,
     PRETESTS,
     TUNE_METHODS,
+    Need,
     Planner,
     Sample,
     TuneMethod,
@@ -278,7 +279,7 @@ class Tuner:
         self._lock: threading.Lock = threading.Lock()
         self._next_index: dict[int, int] = {}
         self._start: float = time.monotonic()
-        self._running: dict[concurrent.futures.Future[None], Sample] = {}
+        self._running: dict[concurrent.futures.Future[None], Need] = {}
         self._tool_error: ToolError | None = None
         self._interrupted: bool = False
         self._unversioned: bool = False
@@ -536,24 +537,27 @@ class Tuner:
             self._unversioned = True
 
     def _start_runs(self, executor: concurrent.futures.Executor) -> None:
-        """Start the runs needed on the CPUs that are free, unless runs are to stop.
+        """Start the runs needed on the CPUs that are free, or those that may be needed next, unless runs are to stop.
 
         Raises:
             DatabaseError: If the runs cannot be read.
         """
         while len(self._running) < self._config.max_threads and not self._stopping():
-            running = list(self._running.values())
+            running = [x.sample for x in self._running.values()]
+            provisional = [x.sample for x in self._running.values() if x.provisional]
+            need = self.planner.next_need(self.fits, self.sampled(running), running, self.split, provisional)
 
-            if (sample := self.planner.next_sample(self.fits, self.sampled(running), running, self.split)) is None:
+            if need is None:
                 return
 
+            sample = need.sample
             n = self._composite(sample.digits)
-            logger.info("Running {}", sample)
-            self._running[executor.submit(self._run, sample, n)] = sample
+            logger.info("Running {}{}", sample, ", provisionally" if need.provisional else "")
+            self._running[executor.submit(self._run, sample, n)] = need
 
     def _finish_run(self, future: concurrent.futures.Future[None]) -> None:
         """Note how a run ended, logging a failure, and keeping a tool's repeated failure or an interrupt for later."""
-        sample = self._running.pop(future)
+        sample = self._running.pop(future).sample
 
         try:
             future.result()
