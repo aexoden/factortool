@@ -196,6 +196,9 @@ the configuration file.
 - `cado_nfs_path`: The CADO-NFS script, `cado-nfs.py`. Required, and must be an
   executable file, if `use_nfs_cado` is enabled. If it is set, `use_nfs_cado`
   must be set as well, to `true` or `false`. Default `null`.
+- `explore_share`: The share of a batch's expected CPU time that may be spent
+  measuring costs that are still uncertain, as described under [Exploring
+  Costs](#exploring-costs). From 0, which explores nothing, to 1. Default 0.05.
 - `factordb_api_token`: The API token to submit FactorDB results as your
   account. Results are submitted anonymously if it is empty (the default). The
   token is checked when the run starts, and one FactorDB refuses ends the run
@@ -310,12 +313,12 @@ before may split it into composites that can be finished in time. Its assignment
 is then given up, so that later runs don't resume it, and mersenne.ca hands it
 out again once it expires.
 
-A job's CPUs are sized for the final method it is to run, a sample included. A
-method tried after that one fails, or the method chosen in place of a sample
-another number claimed first, runs on no more threads than it needs itself, up
-to those its job holds. The job limit isn't among the settings the automatic
-batch size is measured apart for: after it changes, the measurement follows
-within the hour.
+A job's CPUs are sized for the final method it is to run, one explored in place
+of the chosen one included. A method tried after that one fails, or the method
+chosen where the exploration it was sized for could no longer be made, runs on
+no more threads than it needs itself, up to those its job holds. The job limit
+isn't among the settings the automatic batch size is measured apart for: after
+it changes, the measurement follows within the hour.
 
 ## Choosing the Steps
 
@@ -381,14 +384,54 @@ composite is finished with one of three methods:
 Among the eligible methods, `factortool` picks the one with the lowest estimated
 cost for the composite's size. If it fails, another is tried if it is estimated
 to cost at most twice as much, or, with no cost near the size, if the built-in
-policy would choose it; otherwise the number is set aside. A method with no cost
-near a size is run instead, once a run, to sample it there, on the CPUs its job
-is sized for, as under [Long Jobs](#long-jobs), once the composite has had its
-other steps, as long as the size is within five digits of the range of sizes it
-has run at but not one of them, which leaves sizes between runs too far apart to
-give it a cost, or, never having run, the size is at most 85 digits for SIQS
-while an NFS method is eligible, or 95 for NFS. It isn't sampled where its cost,
-projected from its runs further away, is more than twice the cheapest method's.
+policy would choose it; otherwise the number is set aside. Another method may
+be run in place of the cheapest to measure its cost, as described next.
+
+## Exploring Costs
+
+`factortool` needs no tuning to run: every run it makes counts towards the costs
+the steps are chosen from, which are read again at the start of each run. It
+also measures some of what its sizes still lack itself, as real work that may
+still find factors. At the start of a batch, the sizes of its composites are
+assessed as [`tune`](#tuning) assesses its range, at its default precision of
+10%. Where a size isn't settled, a composite of that size that is to be finished
+may run:
+
+- another final method in place of the cheapest, where that method may be the
+  cheapest but its cost is uncertain there, or it has never run at all; or
+- the next level of ECM beyond those chosen for a composite of its size, once it
+  has had them, where that level's cost is uncertain.
+
+Each is valued by how much it brings the batch's sizes closer to being settled
+per second of CPU time it costs beyond the work chosen: a final method's cost
+less the cheapest's, or a level of ECM's cost. A final method with no cost near
+the size is charged the most it plausibly costs, ten times its rough or
+projected cost, as that may be far too low, and is run at most once at a size in
+a batch. The most valuable is run, and counts as made for the rest of the batch
+once it succeeds, so the same thing is valued less each time it is run, and not
+at all once its sizes are settled. One that fails isn't counted, and its method
+isn't explored again in that batch. Unlike a single sample a run, a method is
+measured for as long as its cost is uncertain, even where it has runs nearby.
+
+On average across batches, what is charged for exploring is at most
+`explore_share` (5% by default) of what the batch's composites would cost if
+their steps before the final method all found nothing. Within a batch, a
+measurement charged more than what is left of that is still made with a chance
+of what is left over its charge, so that small batches explore in proportion.
+The first time a batch explores a final method with no cost near the size, it
+may also go over, so that a method that has never run gets measured, unless that
+method's recent runs near the size failed or were slowed by other work. A
+final method is never explored where it is expected to cost more than twice the
+cheapest, nor where it may not end before the number's assignment expires or
+`--hard-time-limit`, judged on the CPUs its job would get, nor in a job already
+holding fewer CPUs than it needs. The log says why each exploration is run.
+`yafu` mode chooses nothing, so it explores nothing.
+
+When the batch's sizes aren't settled, the log says so once, with what they lack
+and the `tune` command that would measure it all (`--plan` shows how long it
+would take). `tune` is still needed for what real work can't measure, such as
+YAFU's start-up, the efficiency of ECM's curves and how a final method scales
+with threads, for sizes ahead of those you factor, and to measure them quickly.
 
 ## Backends
 
@@ -508,19 +551,19 @@ method's cost and the range one run's cost lies in 95% of the time, on the
 threads the job limit gives it, the threads and how long a run takes on them
 (shown, with the limit, as described under [Long Jobs](#long-jobs), and for a
 method with no cost, the threads it would get), and whether it is selected,
-sampled by one composite a run, eligible or not used, the expected cost of
-completing the composite, and the pretesting elsewhere and the efficiency of
-ECM's curves that the chances were fitted with. Its costs are complete
-factorizations, so they can be compared with YAFU's own in `yafu` mode, which it
-shows too where it has runs near the size. It reads the same configuration file
-and state, without changing the state, and accepts `--config-path`,
-`--log-level` and `--max-job-duration` as `factortool` does (and the same job
-limit), and `--backend` to analyze another backend's composites, whose
-pretesting is fitted apart, without needing that backend's settings.
-`--pretest-ratio` analyzes a composite the backend reports had ECM run on it to
-that share of its digits as a t-level, as mersenne.ca reports for most of its
-composites (0.31 is YAFU's default), with its steps from the first that the
-reported pretest leaves.
+explored (with why), eligible or not used, what production explores at the size
+and why, or why nothing, the expected cost of completing the composite, and the
+pretesting elsewhere and the efficiency of ECM's curves that the chances were
+fitted with. Its costs are complete factorizations, so they can be compared with
+YAFU's own in `yafu` mode, which it shows too where it has runs near the size.
+It reads the same configuration file and state, without changing the state, and
+accepts `--config-path`, `--log-level` and `--max-job-duration` as `factortool`
+does (and the same job limit), and `--backend` to analyze another backend's
+composites, whose pretesting is fitted apart, without needing that backend's
+settings. `--pretest-ratio` analyzes a composite the backend reports had ECM run
+on it to that share of its digits as a t-level, as mersenne.ca reports for most
+of its composites (0.31 is YAFU's default), with its steps from the first that
+the reported pretest leaves.
 
 ## Thread Benchmark
 

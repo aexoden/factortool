@@ -27,10 +27,11 @@ from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
 from factortool.config import BackendName, FactoringMode, load_config
 from factortool.constants import DEFAULT_TARGET_DURATION
-from factortool.costs import session_versions
+from factortool.costs import Versions, session_versions
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.exit_status import ExitStatus
+from factortool.explore import explorer_for, load_troubled, notice
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.legacy import import_legacy_state
@@ -39,6 +40,7 @@ from factortool.model import FactoringModel
 from factortool.number import Number, Outcome
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import ToolError, tool_failures, yafu_version
+from factortool.tune.planner import load_tuning
 from factortool.util import format_count, format_number, remove_stale_work_dirs, setup_logger
 
 if TYPE_CHECKING:
@@ -198,6 +200,7 @@ class Session:
     backend: Backend
     interrupts: InterruptState
     runs: RunLog | None = None
+    session_id: int | None = None
     cleanup: Cleanup = field(default_factory=Cleanup)
 
 
@@ -471,6 +474,8 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
         logger.warning("No numbers to factor")
         return ExitStatus.SUCCESS
 
+    start_exploring(session, numbers)
+
     status = EngineStatus.SUCCESS
     tool_failed = False
     start_time = time.monotonic()
@@ -509,6 +514,44 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
     # Reaching the time limit is the expected end of a batch that overran its target, and it's not an error.
     return ExitStatus.SUCCESS
+
+
+def start_exploring(session: Session, numbers: Collection[Number]) -> None:
+    """Assess the sizes of a batch's composites and have the model explore what they lack (explore.explorer_for).
+
+    Where its sizes aren't settled, it says so once, with what they lack and the tune command that would measure it.
+    If tuning's runs can't be read or the costs assessed, the batch is factored without exploring.
+    """
+    config = session.config
+
+    if config.factoring_mode != "standard" or config.explore_share <= 0:
+        return
+
+    sizes = [len(str(n)) for number in numbers for n in number.composite_factors]
+    start = time.monotonic()
+
+    try:
+        versions = (
+            Versions(None, None, None)
+            if session.session_id is None
+            else session_versions(session.database, session.session_id)
+        )
+        explorer = explorer_for(
+            session.model,
+            config,
+            sizes,
+            load_tuning(session.database, versions),
+            troubled=load_troubled(session.database, versions),
+            seed=session.session_id,
+        )
+    except (OSError, ValueError) as e:
+        logger.warning("Not exploring costs, as they couldn't be assessed: {}", e)
+        return
+
+    logger.debug("Assessed the costs at the batch's sizes in {:.2f}s", time.monotonic() - start)
+
+    if explorer is not None and (text := notice(explorer)) is not None:
+        logger.info("{}", text)
 
 
 def record_session(args: Arguments, config: Config, database: StateDatabase) -> int:
@@ -615,7 +658,7 @@ def run_session_with_state(
     runs = RunLog(database, session_id)
     model = load_model(config, database, session_id)
     backend = start_backend(config, model, database, interrupts, runs)
-    session = Session(config, model, database, backend, interrupts, runs)
+    session = Session(config, model, database, backend, interrupts, runs, session_id)
 
     logger.info("Using backend: {}", config.backend)
     logger.info("Using factoring mode: {}", config.factoring_mode)

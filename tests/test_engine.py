@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from factortool.database import StateDatabase
+    from factortool.model import ExploreKind
     from factortool.progress import PretestMethod
 
 import pytest
@@ -92,8 +93,16 @@ def stub_steps(
     attempted: list[tuple[str, int]] = []
     model = ecm_to(ecm_level)
 
-    def decision(self: Number, n: int, *, claim: bool = False) -> Decision:
-        return model.decide(self._progress_of(n), claim=claim)
+    def decision(
+        self: Number,
+        n: int,
+        *,
+        claim: bool = False,
+        time_left: float | None = None,
+        only: ExploreKind = None,
+        job: tuple[int, str | None] | None = None,
+    ) -> Decision:
+        return model.decide(self._progress_of(n), claim=claim, time_left=time_left, only=only, job=job)
 
     def run_stage(self: Number, n: int, stage: int) -> None:
         info = STAGES[stage]

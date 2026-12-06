@@ -42,7 +42,6 @@ from factortool.tune.main import (
     Tuner,
     format_duration,
     format_table,
-    load_tuning,
     print_forecast,
     report,
     validate_arguments,
@@ -65,6 +64,7 @@ from factortool.tune.planner import (
     collapse_levels,
     ecm_batch,
     ecm_step,
+    load_tuning,
     simulate,
 )
 

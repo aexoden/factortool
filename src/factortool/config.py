@@ -87,8 +87,8 @@ REMOVED_SETTINGS = {
     ),
     # It limited SIQS to composites below a size, before the final method was chosen from fitted costs.
     "max_siqs_digits": (
-        "The final method is chosen from the costs fitted from tuning and production runs, and SIQS is sampled only "
-        "near the sizes it has run at. Remove the setting."
+        "The final method is chosen from the costs fitted from tuning and production runs, and production explores "
+        "another where it may be cheaper. Remove the setting."
     ),
 }
 
@@ -107,6 +107,8 @@ FactoringMode = Literal["standard", "yafu"]
 RequestInterval = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 JobDuration = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+Share = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
 
 def _upper_if_str(value: object) -> object:
@@ -155,6 +157,8 @@ class Config(BaseModel):
 
     # Optional settings with defaults
     cado_nfs_path: Path | None = None
+    # The share of a batch's expected CPU time that may be spent exploring uncertain costs (explore.Explorer).
+    explore_share: Share = 0.05
     factordb_api_token: str = ""
     factordb_request_interval: RequestInterval = 1.0
     factoring_mode: FactoringMode = "standard"

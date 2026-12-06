@@ -13,8 +13,8 @@ level from the next until a final method is cheaper.
 Costs come from the runs near a size, tuning and production runs alike (costs.CostFit), and for a level of ECM, from
 the runs of ECM near its B1 and the size (costs.EcmFit). Where a step has no cost near a size, the built-in policy
 decides: every pretest, ECM up to a third of the composite's digits, and NFS above
-DEFAULT_NFS_DIGITS. A final method with no cost near a size may be run to sample it, within reach of its runs
-(sample_reach).
+DEFAULT_NFS_DIGITS. Production may explore, running another final method or a further level of ECM than the one chosen
+where its costs are uncertain (explore.Explorer, attached by explore_with).
 
 A final method's job runs on the fewest threads on which it is estimated to take no longer than the job limit
 (Config.job_limit, scaling.JobSizing), and wherever final methods' costs are compared, each is costed on those threads
@@ -28,12 +28,12 @@ import math
 import threading
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import numpy as np
 
 from factortool.chances import MAX_FACTOR_DIGITS, FloatArray, ecm_chance, miss_chance, pretest_chance
-from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, NFS_YAFU_MIN_DIGITS
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     NEAR_DIGITS,
     CostEstimate,
@@ -73,6 +73,9 @@ if TYPE_CHECKING:
 # A run that split a composite, as split_weights takes it: a pretest, curves of ECM, or a final method.
 type SplitRun = PretestMethod | EcmWork | Literal["final"]
 
+# The explorations a decision may make: a level of ECM ("stage"), another final method ("final"), or either (None).
+type ExploreKind = Literal["stage", "final"] | None
+
 StageMethod = Literal["tf", "rho", "pm1", "ecm"]
 
 
@@ -101,19 +104,14 @@ FIRST_ECM_STAGE = 3
 _STAGE_INDEX: dict[Stage, int] = {stage: i for i, stage in enumerate(STAGES)}
 
 # A final method that fails falls back only to one estimated to cost at most this multiple of it, and one is neither
-# sampled nor measured by tuning where estimated to cost more than this multiple of the cheapest.
+# explored by production nor measured by tuning where estimated to cost more than this multiple of the cheapest.
 SAMPLE_COST_LIMIT = 2.0
 
 # Above this size, the built-in policy finishes a composite with NFS if a method of it is enabled.
 DEFAULT_NFS_DIGITS = 95
 
-# The size up to which a final method with no runs anywhere may be sampled: SIQS up to the smallest YAFU NFS takes, when
-# an NFS method is eligible, and the NFS methods up to where the built-in policy turns to them.
-SAMPLE_START_DIGITS: dict[str, int] = {
-    "siqs": NFS_YAFU_MIN_DIGITS,
-    "nfs_yafu": DEFAULT_NFS_DIGITS,
-    "nfs_cado": DEFAULT_NFS_DIGITS,
-}
+# How many times its rough cost the first run of a step with no runs is taken to take at most, against a deadline.
+PROBE_SAFETY = 3.0
 
 # The fewest runs near a size from which a final method may be judged sure to outlast an assignment, so that a number's
 # assignment is never given up on the strength of one or two runs (FactoringModel.cannot_finish).
@@ -178,16 +176,60 @@ def stage_position(progress: CompositeProgress) -> int:
 
 @dataclass(frozen=True)
 class Decision:
-    """What a composite should run next: a stage, or a final method, possibly to sample its cost."""
+    """What a composite should run next: a stage, or a final method, either possibly to explore its cost."""
 
     stage: int | None = None
     final_method: str | None = None
-    sample: bool = False
+    explore: bool = False
 
     @property
     def is_final(self) -> bool:
         """Whether the composite should be finished now."""
         return self.stage is None
+
+
+class Explorer(Protocol):
+    """What production explores in place of the decision the model makes (explore.Explorer)."""
+
+    def explore(  # ruff: ignore[too-many-arguments] (The composite, its decision, and how it may explore)
+        self,
+        progress: CompositeProgress,
+        digits: int,
+        decision: Decision,
+        *,
+        claim: bool,
+        time_left: float | None,
+        only: ExploreKind,
+        job: tuple[int, str | None] | None,
+    ) -> Decision | None:
+        """Give what a composite is to run instead of the model's decision to explore a cost, if anything.
+
+        Args:
+            progress: The composite's work.
+            digits: Its size.
+            decision: The model's decision for it.
+            claim: Whether to claim the exploration, as the composite is about to run it.
+            time_left: The seconds left before the composite's job would be abandoned, if it has a deadline.
+            only: The kind of exploration that may be made, if not either.
+            job: The CPUs the composite's job holds and the final method it was sized for, once it runs, as a final
+                method needing more CPUs than that, unless the job was sized for it, isn't explored.
+
+        Returns:
+            Decision | None: The decision, or None to keep the model's.
+        """
+        ...
+
+    def rough_cost(self, method: str, digits: int) -> float | None:
+        """Give the rough single-threaded cost of a final method with no runs that may be explored at a size.
+
+        Returns:
+            float | None: The cost, in seconds of a CPU, or None if it isn't to be explored there.
+        """
+        ...
+
+    def finished(self, decision: Decision, digits: int, *, succeeded: bool) -> None:
+        """Note that an exploration claimed ended, and whether it succeeded, so counting as a measurement."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -301,9 +343,6 @@ class Report:
     # or its final method has no cost near the size, or a cofactor a step may leave has no final method's cost.
     cost: float | None
 
-    # The final method one composite of the size samples in a run instead of following the plan, if any.
-    sample: str | None = None
-
 
 @dataclass(frozen=True)
 class PlannedStage:
@@ -374,8 +413,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         self._weights: FloatArray = theoretical_weights() if weights is None else weights
         self._ecm_bounds: Mapping[int, Sequence[EcmBound]] = ecm_bounds or {}
         self._lock: threading.Lock = threading.Lock()
-        # The final methods sampled at each size in this session, or being sampled.
-        self._samples: set[tuple[str, int]] = set()
+        self._explorer: Explorer | None = None
         self._children: dict[int, FloatArray] = {}
         self._spreads: dict[tuple[Step, int], tuple[float, float] | None] = {}
         self._decisions: dict[tuple[object, ...], Decision] = {}
@@ -440,6 +478,10 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
     def fits(self) -> Mapping[Step, StepFit]:
         """The fit of each step with runs, which the costs are estimated from."""
         return self._costs.fits
+
+    def explore_with(self, explorer: Explorer | None) -> None:
+        """Have decisions explore costs as an explorer says, or with None, not at all (decide)."""
+        self._explorer = explorer
 
     #
     # Costs
@@ -597,9 +639,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """Estimate a final method's single-threaded run at a size to size its job by, with how far one may stray.
 
         The estimate is from runs near the size, a composite below the sizes run taken at the smallest (_clamp), or
-        failing those, projected there from the nearest size with runs (CostFit.project), as a sample's is, so that it
-        is sized from what is known rather than not at all. How far a run may stray is given only for one from runs near
-        the size (_run_spread).
+        failing those, projected there from the nearest size with runs (CostFit.project), as one explored there may
+        be, so that it is sized from what is known rather than not at all. How far a run may stray is given only for
+        one from runs near the size (_run_spread).
 
         Returns:
             _Sizing | None: The estimate, or None if the method has no runs at all.
@@ -691,7 +733,8 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         Its longest likely time (_longest) is the high end of its interval where that can be trusted, and otherwise the
         estimate itself, rather than demand every CPU for an uninformed bound. A run with no estimate is taken to take
         no time, and needs every CPU above DEFAULT_NFS_DIGITS, where the built-in policy turns to NFS, which on one
-        would take hours, or else one.
+        would take hours, or else one, unless the explorer may explore it, when it is sized by its rough cost, and
+        taken to take at most PROBE_SAFETY times that.
 
         Args:
             runs: Each run's method, "yafu" for YAFU's factor() in yafu mode, and its composite's size.
@@ -702,20 +745,34 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """
         threads = 1
         estimated: list[_Sizing] = []
+        rough: list[float] = []
 
         for method, digits in runs:
-            if (sized := self._sizing_estimate(method, digits)) is None:
+            if (sized := self._sizing_estimate(method, digits)) is not None:
+                scaling = sized.estimate.scaling or ThreadScaling()
+                threads = max(threads, self._sizing.threads(sized.estimate.cost, scaling))
+                estimated.append(sized)
+            elif (cost := self._rough_cost(method, digits)) is not None:
+                threads = max(threads, self._sizing.threads(cost, ThreadScaling()))
+                rough.append(cost)
+            else:
                 threads = max(threads, self._config.max_threads if digits > DEFAULT_NFS_DIGITS else 1)
-                continue
-
-            threads = max(threads, self._sizing.threads(sized.estimate.cost, sized.estimate.scaling or ThreadScaling()))
-            estimated.append(sized)
 
         if time_left is not None:
-            while threads < self._config.max_threads and sum(self._longest(x, threads) for x in estimated) > time_left:
+            while threads < self._config.max_threads and self._longest_job(estimated, rough, threads) > time_left:
                 threads += 1
 
         return threads
+
+    def _longest_job(self, estimated: Sequence[_Sizing], rough: Sequence[float], threads: int) -> float:
+        """Give the longest a job's runs are likely to take, one after another, on some threads, in seconds.
+
+        Returns:
+            float: The time.
+        """
+        factor = ThreadScaling().wall_factor(threads)
+
+        return sum(self._longest(x, threads) for x in estimated) + sum(PROBE_SAFETY * x * factor for x in rough)
 
     def cannot_finish(self, method: str, digits: int, time_left: float) -> bool:
         """Whether a final method's run on a composite of a size is sure to take longer than the time left on any CPUs.
@@ -749,6 +806,29 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return shortest / self._config.max_threads > time_left
 
+    def may_outlast(self, method: str, digits: int, time_left: float) -> bool | None:
+        """Whether a final method's run on a composite of a size may take longer than the time left, on its job's CPUs.
+
+        Unlike cannot_finish, it is cautious: the run is taken to take the longest it is likely to (_longest) on the
+        CPUs its job would be given before the deadline (job_threads), and may outlast it if that is longer.
+
+        A method with no runs that the explorer may explore is taken to take PROBE_SAFETY times its rough cost.
+
+        Returns:
+            bool | None: True if it may, or None if the method has no runs at all to tell from.
+        """
+        sized = self._sizing_estimate(method, digits)
+        rough = None if sized is not None else self._rough_cost(method, digits)
+
+        if sized is None and rough is None:
+            return None
+
+        threads = self.job_threads([(method, digits)], time_left)
+
+        return (
+            self._longest_job([] if sized is None else [sized], [] if rough is None else [rough], threads) > time_left
+        )
+
     def final_order(self, digits: int) -> list[str]:
         """Order the eligible final methods for a size, cheapest first, then those with no cost by the built-in policy.
 
@@ -767,12 +847,12 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             ),
         )
 
-    def fallbacks(self, digits: int, failed: str, *, sample: bool = False) -> list[str]:
+    def fallbacks(self, digits: int, failed: str, *, explored: bool = False) -> list[str]:
         """Give the final methods to try, cheapest first, after one fails on a composite of a size.
 
         A method with a cost near the size is tried if it is estimated to cost at most SAMPLE_COST_LIMIT times the one
-        that failed, or for a failed sample, the cheapest known, which the sample stood in for. A method with none is
-        tried only if the built-in policy would choose it. So a failed NFS run on a large composite doesn't fall back
+        that failed, or for one run to explore its cost, the cheapest known, which it stood in for. A method with none
+        is tried only if the built-in policy would choose it. So a failed NFS run on a large composite doesn't fall back
         to SIQS, far dearer there, and the number is set aside instead.
 
         Returns:
@@ -784,7 +864,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         limit = (
             SAMPLE_COST_LIMIT * reference.cost
             if reference is not None
-            else (SAMPLE_COST_LIMIT * min(known) if sample and known else None)
+            else (SAMPLE_COST_LIMIT * min(known) if explored and known else None)
         )
         default = self.default_final(digits)
 
@@ -811,75 +891,28 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return "siqs" if "siqs" in eligible else eligible[0]
 
-    def sample_reach(self, method: str, digits: int, best: float | None) -> bool:
-        """Whether a final method with no cost near a size may be sampled there.
-
-        It may within NEAR_DIGITS of the range of sizes it has runs at, but not at one of them, so that with runs near
-        a size giving it a cost there, it is sampled only between runs further apart, or, with none anywhere, up to its
-        SAMPLE_START_DIGITS (for SIQS only while an NFS method is eligible). It isn't where its cost projected from its
-        runs (CostFit.project), on the threads the job limit has it run on, is more than SAMPLE_COST_LIMIT times the
-        cheapest known.
-
-        Args:
-            method: The method.
-            digits: The size.
-            best: The cheapest final method's cost at the size, if any has one.
-
-        Returns:
-            bool: True if it may.
-        """
-        step = Step(method)
-
-        if (sizes := self._costs.sizes.get(step)) is not None:
-            reach = digits not in sizes and min(sizes) - NEAR_DIGITS <= digits <= max(sizes) + NEAR_DIGITS
-        elif method == "siqs" and self.eligible_final_methods(digits) == ("siqs",):
-            reach = True
-        else:
-            reach = digits <= SAMPLE_START_DIGITS[method]
-
-        if not reach or best is None or (fit := self._costs.fits.get(step)) is None:
-            return reach
-
-        projected = fit.project(digits)
-        threads = self._sizing.threads(projected.cost, projected.scaling or ThreadScaling())
-
-        return fit.project(digits, threads=threads).cost <= SAMPLE_COST_LIMIT * best
-
-    def _sample(self, digits: int, *, claim: bool) -> str | None:
-        """Find a final method to sample at a size, claiming it if asked.
-
-        A method is sampled at a size once in a session, as the costs aren't refitted until the next, and a sample at a
-        size the method has runs at already adds nothing (sample_reach).
-
-        Returns:
-            str | None: The method, or None if none is to be sampled.
-        """
-        estimates = self.final_estimates(digits)
-        best = min((x.cost for x in estimates.values() if x is not None), default=None)
-
-        for method, estimate in estimates.items():
-            if estimate is not None or not self.sample_reach(method, digits, best):
-                continue
-
-            with self._lock:
-                if (method, digits) in self._samples:
-                    continue
-
-                if claim:
-                    self._samples.add((method, digits))
-
-            return method
-
-        return None
-
-    def decide(self, progress: CompositeProgress, *, claim: bool = False) -> Decision:
+    def decide(
+        self,
+        progress: CompositeProgress,
+        *,
+        claim: bool = False,
+        time_left: float | None = None,
+        only: ExploreKind = None,
+        job: tuple[int, str | None] | None = None,
+    ) -> Decision:
         """Decide what a composite should run next.
 
-        A final method to be sampled runs in place of the final method chosen, once the composite is to be finished.
+        Once a composite is to be finished, the explorer, if any (explore_with), may have it run another final method,
+        or a further level of ECM, to explore its cost instead.
 
         Args:
             progress: The composite's work.
-            claim: Whether to claim a final method's sample, as the composite is about to run it.
+            claim: Whether to claim an exploration, as the composite is about to run it.
+            time_left: The seconds left before the composite's job would be abandoned, if it has a deadline, which an
+                exploration must not outlast.
+            only: The kind of exploration that may be made, if not either: a level of ECM as the stage step decides,
+                or a final method as the final step does.
+            job: The CPUs the composite's job holds and the final method it was sized for, once it runs (Explorer).
 
         Returns:
             Decision: The decision.
@@ -887,13 +920,37 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         digits = len(str(progress.n))
         decision = self._cached_decision(progress, digits)
 
-        if decision.is_final and (sample := self._sample(digits, claim=claim)) is not None:
-            return Decision(final_method=sample, sample=True)
+        if decision.is_final and (explorer := self._explorer) is not None:
+            explored = explorer.explore(
+                progress, digits, decision, claim=claim, time_left=time_left, only=only, job=job
+            )
+            return decision if explored is None else explored
 
         return decision
 
+    def planned(self, progress: CompositeProgress) -> Decision:
+        """Decide what a composite should run next, without exploring.
+
+        Returns:
+            Decision: The decision.
+        """
+        return self._cached_decision(progress, len(str(progress.n)))
+
+    def explored(self, decision: Decision, digits: int, *, succeeded: bool) -> None:
+        """Tell the explorer, if any, that an exploration claimed ended, and whether it succeeded."""
+        if (explorer := self._explorer) is not None:
+            explorer.finished(decision, digits, succeeded=succeeded)
+
+    def _rough_cost(self, method: str, digits: int) -> float | None:
+        """Give the rough cost the explorer, if any, sizes a final method with no runs by, where it may explore it.
+
+        Returns:
+            float | None: The single-threaded cost, in seconds of a CPU, or None if there is none.
+        """
+        return None if (explorer := self._explorer) is None else explorer.rough_cost(method, digits)
+
     def _cached_decision(self, progress: CompositeProgress, digits: int) -> Decision:
-        """Decide what a composite should run next, apart from sampling, from the cache if it has been decided before.
+        """Decide what a composite should run next, apart from exploring, from the cache if it has been decided before.
 
         Returns:
             Decision: The decision.
@@ -920,7 +977,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         return cached
 
     def _decide(self, progress: CompositeProgress, digits: int, position: int) -> tuple[Decision, float | None]:
-        """Decide what a composite should run next, apart from sampling.
+        """Decide what a composite should run next, apart from exploring.
 
         Returns:
             tuple[Decision, float | None]: The decision, and the expected cost of completing the composite by the plan
@@ -933,7 +990,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
     def _best_plan(
         self, progress: CompositeProgress, digits: int, position: int
     ) -> tuple[Decision, float | None, list[int] | None]:
-        """Decide what a composite should run next, apart from sampling, with the stages of the plan it begins.
+        """Decide what a composite should run next, apart from exploring, with the stages of the plan it begins.
 
         Returns:
             tuple[Decision, float | None, list[int] | None]: The decision, the expected cost of completing the
@@ -1018,9 +1075,8 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         Each stage is reported, with its cost and its chance of finding a factor at that point, up to the first that
         isn't run after the last that is, from the first a t-level of ECM the backend reported leaves. The steps are
-        those every composite of the size follows but the one that samples a final method, if any, which is reported
-        apart. The expected cost leaves out the stages the built-in policy runs with no cost near the size, which are
-        reported with no estimate.
+        those the model decides, without exploring. The expected cost leaves out the stages the built-in policy runs
+        with no cost near the size, which are reported with no estimate.
 
         Args:
             digits: The composite's size.
@@ -1033,7 +1089,6 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             n=int("1" + "0" * (digits - 2) + "1") if digits > 1 else 2, reported_t_level=reported_t_level
         )
         cost = self._decide(progress, digits, stage_position(progress))[1]
-        sample = self._sample(digits, claim=False)
         stages: list[StageReport] = []
 
         while True:
@@ -1050,7 +1105,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
                     break
 
             if decision.stage is None:
-                return Report(tuple(stages), decision, cost, sample)
+                return Report(tuple(stages), decision, cost)
 
             stages.append(self._stage_report(decision.stage, digits, posterior, run=True))
             info = STAGES[decision.stage]

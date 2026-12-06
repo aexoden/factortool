@@ -155,7 +155,7 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
 ) -> None:
     """Test that each step is shown with its cost, chance and decision, and each final method with its status.
 
-    CADO-NFS, never run, is sampled at this size by one composite a run, which the other composites' steps don't show.
+    CADO-NFS, never run, isn't explored at this size, where it would cost far more than SIQS.
     """
     record_tuning(tmp_path)
 
@@ -184,9 +184,7 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
     assert float(finals[0].split()[1].removesuffix("s")) == pytest.approx(siqs_cost(DIGITS), rel=0.25)
     assert finals[0].split()[5] == "1"
     assert finals[0].split()[6] == finals[0].split()[1]
-    assert finals[1] == (
-        f"CADO-NFS          N/A  none        {'-':<23}        1  {'-':>11}  sampled once a run (no cost near this size)"
-    )
+    assert finals[1] == f"CADO-NFS          N/A  none        {'-':<23}        1  {'-':>11}  eligible"
     assert finals[2] == (
         f"YAFU NFS          N/A  none        {'-':<23}        -  {'-':>11}  not used (use_nfs_yafu is disabled)"
     )
@@ -200,20 +198,54 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
     assert "Pretesting elsewhere, fitted to factordb's composites: none 100.0%" in lines
 
 
-def test_a_final_method_to_be_sampled_is_shown_as_such(
+def test_a_final_method_with_no_runs_selected_is_measured_as_it_runs(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """Test that a final method with no cost near the size, within reach of a sample, is shown as sampled."""
+    """Test that a final method with no cost near the size, which is selected, isn't explored, as it runs anyway."""
     record_tuning(tmp_path, siqs=False)
 
     lines = analyze(monkeypatch, capsys, tmp_path)
 
-    assert (
-        f"SIQS              N/A  none        {'-':<23}        1  {'-':>11}  sampled once a run (no cost near this size)"
-        in lines
-    )
+    assert f"SIQS              N/A  none        {'-':<23}        1  {'-':>11}  selected" in lines
     assert any(line.startswith("ECM t2") and line.endswith("run") for line in lines)
     assert "No final method has a cost near this size, so the built-in policy decides the steps." in lines
+    assert any(line.startswith("Production explores nothing at this size: what is uncertain there (") for line in lines)
+
+
+def test_a_final_method_to_be_explored_is_shown_with_why(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that a final method production explores at a size is shown as explored, with why."""
+    record_tuning(tmp_path)
+
+    lines = analyze(
+        monkeypatch, capsys, tmp_path, "--digits", "90", settings={"cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True}
+    )
+
+    assert f"CADO-NFS          N/A  none        {'-':<23}        1  {'-':>11}  explored (no runs at all)" in lines
+    assert (
+        "Production explores CADO-NFS at this size in place of the method selected (no runs at all), within 5% of a "
+        "batch's expected CPU time."
+    ) in lines
+
+
+def test_nothing_is_explored_with_no_share(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that the analyzer says production explores nothing where explore_share is zero."""
+    record_tuning(tmp_path)
+
+    lines = analyze(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        "--digits",
+        "90",
+        settings={"cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True, "explore_share": 0.0},
+    )
+
+    assert f"CADO-NFS          N/A  none        {'-':<23}        1  {'-':>11}  eligible" in lines
+    assert "Production explores nothing, as explore_share is 0 or the factoring mode is yafu." in lines
 
 
 def test_a_cofactor_with_no_final_cost_is_given_as_the_reason_for_the_built_in_policy(
@@ -459,12 +491,18 @@ def test_a_final_method_too_long_for_the_job_limit_is_shown_on_more_threads(
 def test_a_final_method_with_no_runs_above_95_digits_is_shown_on_every_cpu(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """Test that a final method that has never run is shown needing every CPU where the built-in policy runs NFS."""
+    """Test that a final method that has never run is shown needing every CPU where the built-in policy runs NFS.
+
+    Production doesn't explore it here, which would size its job by its rough cost.
+    """
     record_tuning(tmp_path)
     monkeypatch.setattr("tests.test_analyzer.DIGITS", 100)
 
     lines = analyze(
-        monkeypatch, capsys, tmp_path, settings={"max_threads": 4, "cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True}
+        monkeypatch,
+        capsys,
+        tmp_path,
+        settings={"max_threads": 4, "cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True, "explore_share": 0.0},
     )
 
     finals = lines[lines.index("Final factoring methods:") + 2 :]

@@ -22,7 +22,6 @@ from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     ECM_BATCH_CURVES,
     ECM_STARTUP,
-    NEAR_DIGITS,
     CostFit,
     CostRun,
     Engines,
@@ -295,76 +294,6 @@ def test_a_step_that_costs_more_than_it_saves_is_skipped() -> None:
     assert "rho" not in steps
 
 
-def test_a_final_method_is_sampled_near_its_runs_or_up_to_its_start(costs: CostSource) -> None:
-    """Test that an eligible final method with no cost near a size is sampled only within reach of its runs."""
-    config = make_config(use_nfs_yafu=True)
-    model = FactoringModel(config, costs)
-
-    assert model._sample(90, claim=False) == "nfs_yafu"
-    assert model.sample_reach("nfs_yafu", DEFAULT_NFS_DIGITS, None)
-    assert not model.sample_reach("nfs_yafu", DEFAULT_NFS_DIGITS + 1, None)
-
-    nfs = CostSource.from_runs(
-        [*realistic_runs(), *(CostRun(Step("nfs_yafu"), 90, log_n(90), None, 1e6) for _ in range(2))]
-    )
-    model = FactoringModel(config, nfs)
-
-    assert model.sample_reach("nfs_yafu", 90 + NEAR_DIGITS, None)
-    assert not model.sample_reach("nfs_yafu", 91 + NEAR_DIGITS, None)
-
-
-def test_a_method_is_sampled_once_at_a_size_in_a_session() -> None:
-    """Test that a claimed sample isn't given to another composite of the size, even once it has run."""
-    model = FactoringModel(make_config())
-    ecm = schedule_work(default_ecm_level(60))
-    progress = CompositeProgress(n=10**59 + 1, completed=PRETESTED, ecm_work=ecm)
-
-    assert model.decide(progress, claim=True) == Decision(final_method="siqs", sample=True)
-    assert not model.decide(progress, claim=True).sample
-    assert model.decide(CompositeProgress(n=10**60 + 1, completed=PRETESTED, ecm_work=ecm)).sample
-
-
-def test_a_sample_waits_until_the_composite_is_to_be_finished() -> None:
-    """Test that a final method to be sampled doesn't replace the steps before the final one."""
-    model = FactoringModel(make_config())
-
-    assert model.decide(CompositeProgress(n=10**59 + 1, completed=PRETESTED)) == Decision(stage=FIRST_ECM_STAGE)
-    assert model.decide(CompositeProgress(n=10**129 + 1, completed=PRETESTED)) == Decision(stage=FIRST_ECM_STAGE)
-
-
-def test_a_method_isnt_sampled_at_a_size_it_has_runs_at() -> None:
-    """Test that a method with runs at a size isn't sampled there again, but may be near it."""
-    runs = [CostRun(Step("siqs"), 60, log_n(60), None, 3.0)]
-    model = FactoringModel(make_config(use_nfs_yafu=True), CostSource.from_runs(runs))
-
-    assert not model.sample_reach("siqs", 60, None)
-    assert model.sample_reach("siqs", 61, None)
-
-
-def test_a_method_with_runs_near_a_size_is_sampled_only_between_runs_far_apart() -> None:
-    """Test that a method with runs is sampled only where none are near enough to give it a cost."""
-    runs = [CostRun(Step("siqs"), d, log_n(d), None, siqs_cost(d)) for d in (60, 72)]
-    model = FactoringModel(make_config(), CostSource.from_runs(runs))
-
-    assert model._sample(66, claim=False) == "siqs"
-    assert model._sample(64, claim=False) is None
-    assert model._sample(72 + NEAR_DIGITS + 1, claim=False) is None
-
-
-def test_a_method_far_dearer_than_the_cheapest_is_not_sampled() -> None:
-    """Test that a final method whose cost projected from its runs is far above the cheapest's isn't sampled."""
-    runs = [
-        *(CostRun(Step("siqs"), d, log_n(d), None, 10.0) for d in range(56, 81, 2)),
-        *(CostRun(Step("nfs_cado"), d, log_n(d), None, c) for d, c in ((60, 1e6), (72, 1e6), (60, 1.0), (72, 1.0))),
-    ]
-    model = FactoringModel(make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True), CostSource.from_runs(runs))
-
-    assert model.step_estimate(Step("nfs_cado"), 66) is None
-    assert not model.sample_reach("nfs_cado", 66, 10.0)
-    assert model.sample_reach("nfs_cado", 66, None)
-    assert model._sample(66, claim=False) is None
-
-
 def test_tuning_and_production_runs_are_one_source() -> None:
     """Test that a step's cost near a size comes from every run near it, tuning's and production's alike."""
     tuning = [CostRun(Step("siqs"), d, log_n(d), None, 2.0) for d in (100, 102) for _ in range(2)]
@@ -620,7 +549,6 @@ def test_the_report_follows_the_plan_through_ecm(costs: CostSource) -> None:
     assert not report.stages[-1].run
     assert report.final == Decision(final_method="siqs")
     assert report.cost is not None
-    assert report.sample is None
     assert all(0 <= x.chance <= 1 for x in report.stages)
 
 
@@ -659,16 +587,6 @@ def test_the_report_starts_after_a_reported_pretest(costs: CostSource) -> None:
     assert pretested.stages[0].stage == start
     assert pretested.stages[0].chance < chance
     assert pretested.cost is not None
-
-
-def test_the_report_names_a_sample_apart_from_the_plan(costs: CostSource) -> None:
-    """Test that a final method one composite samples is reported apart, the plan being every other composite's."""
-    model = FactoringModel(make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True), costs)
-    report = model.report(70)
-
-    assert report.sample == "nfs_cado"
-    assert report.final == Decision(final_method="siqs")
-    assert any(STAGES[x.stage].level is not None and x.run for x in report.stages)
 
 
 def test_any_step_with_a_cost_near_a_size_counts_as_data() -> None:
@@ -801,7 +719,7 @@ def test_a_job_is_given_the_cpus_to_finish_before_its_deadline() -> None:
     assert model.job_threads([], time_left=1.0) == 1
 
 
-def test_a_job_with_no_estimate_needs_every_cpu_where_nfs_is_due_and_a_samples_comes_from_any_fit() -> None:
+def test_a_job_with_no_estimate_needs_every_cpu_where_nfs_is_due_and_one_far_from_runs_is_projected() -> None:
     """Test that a method with no runs needs every CPU above 95 digits, and one with a far fit is sized by it.
 
     Below 95 digits, one with no runs needs one CPU. One with runs only far from the size is sized by its cost there

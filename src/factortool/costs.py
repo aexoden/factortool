@@ -306,7 +306,7 @@ def load_cost_runs(database: StateDatabase, versions: Versions) -> list[CostRun]
     """Read the runs that finished uncontended, tuning and production alike, made on the given CPU with the given tools.
 
     A run's cost is its wall time times its threads. Failed and abandoned runs are left out, as their time says nothing
-    of the method's cost, and so are runs that were contended (_contended). A run of a method that stops once it finds
+    of the method's cost, and so are runs that were contended (contended). A run of a method that stops once it finds
     a factor is marked as stopped if it found one, as its cost is then only part of the step's. A run of ECM at
     ECM_STARTUP_B1 is of ECM_STARTUP, and any other is of its B1, however many curves it ran, tuning's and
     production's alike.
@@ -411,7 +411,7 @@ def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
 
     if (
         method not in COST_FEATURES
-        or _contended(method, row.wall_time, row.cpu_time, row.threads)
+        or contended(method, row.wall_time, row.cpu_time, row.threads)
         or not _same_versions(row, versions)
     ):
         return None
@@ -448,7 +448,7 @@ def _same_versions(row: _RunRow, versions: Versions) -> bool:
     return row.method != "nfs_cado" or (row.cado_nfs is not None and row.cado_nfs == versions.cado_nfs)
 
 
-def _contended(method: str, wall_time: float, cpu_time: float | None, threads: int) -> bool:
+def contended(method: str, wall_time: float, cpu_time: float | None, threads: int) -> bool:
     """Whether a run was contended, using too little of the CPU time its threads could have (CONTENDED_SERIAL_SHARE).
 
     Returns:

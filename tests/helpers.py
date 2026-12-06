@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
     from pathlib import Path
 
+    from factortool.model import ExploreKind
     from factortool.progress import CompositeProgress
 
 from factortool.config import Config
@@ -158,7 +159,15 @@ class ScriptedModel(FactoringModel):
         self._script: Callable[[CompositeProgress], Decision] = script
 
     @override
-    def decide(self, progress: CompositeProgress, *, claim: bool = False) -> Decision:
+    def decide(
+        self,
+        progress: CompositeProgress,
+        *,
+        claim: bool = False,
+        time_left: float | None = None,
+        only: ExploreKind = None,
+        job: tuple[int, str | None] | None = None,
+    ) -> Decision:
         """Decide by the script.
 
         Returns:
@@ -198,7 +207,15 @@ class FinishingModel(FactoringModel):
         super().__init__(make_config(**overrides), flat_costs(costs))
 
     @override
-    def decide(self, progress: CompositeProgress, *, claim: bool = False) -> Decision:
+    def decide(
+        self,
+        progress: CompositeProgress,
+        *,
+        claim: bool = False,
+        time_left: float | None = None,
+        only: ExploreKind = None,
+        job: tuple[int, str | None] | None = None,
+    ) -> Decision:
         """Finish the composite.
 
         Returns:

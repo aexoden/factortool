@@ -26,6 +26,7 @@ from loguru import logger
 
 from factortool.constants import ECM_CURVES, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.costs import Step
+from factortool.explore import explorer_for
 from factortool.interrupt import Interrupted
 from factortool.jobs import CpuPool, job_cpus
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, default_ecm_level, stage_position
@@ -54,6 +55,7 @@ from factortool.tools import (
     run_tool,
     tool_deadline,
 )
+from factortool.tune.planner import TuningRuns
 
 from .helpers import (
     FinishingModel,
@@ -345,10 +347,10 @@ def test_final_factoring_chooses_a_method_for_each_composite(monkeypatch: pytest
     assert calls == [(C84, "nfs_cado"), (C90, "nfs_yafu")]
 
 
-def test_a_sample_of_a_final_method_runs_as_the_final_method(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a composite whose model chooses to sample a final method runs it in the final step, as a sample."""
+def test_an_explored_final_method_runs_as_the_final_method(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite whose model explores a final method runs it in the final step."""
     number = make_number(C90)
-    number._model = ScriptedModel(lambda _: Decision(final_method="nfs_yafu", sample=True), use_nfs_yafu=True)
+    number._model = ScriptedModel(lambda _: Decision(final_method="nfs_yafu", explore=True), use_nfs_yafu=True)
     run_final = Mock(return_value=C90_SPLIT)
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
@@ -725,14 +727,14 @@ def test_a_final_method_splitting_into_primes_logs_no_warning(monkeypatch: pytes
     assert final_warnings(make_number(3 * 5 * 7), {105: [3, 5, 7]}, monkeypatch) == []
 
 
-def test_a_sample_does_not_rename_the_method_for_later_composites(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a composite split by ECM is credited to ECM, even after another was finished to sample a method."""
+def test_an_exploration_does_not_rename_the_method_for_later_composites(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite split by ECM is credited to ECM, even after another was finished to explore a method."""
     number = make_number(15 * 77)
     number.composite_factors = [15, 77]
 
     def script(progress: CompositeProgress) -> Decision:
         if progress.n == 15:
-            return Decision(final_method="siqs", sample=True)
+            return Decision(final_method="siqs", explore=True)
 
         return Decision(stage=FIRST_ECM_STAGE) if not progress.ecm_work else Decision(final_method="siqs")
 
@@ -1054,10 +1056,21 @@ def finished_number(config: Config, model: FactoringModel) -> Number:
     return number
 
 
-def test_a_sample_waits_for_the_final_step(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that a final method to be sampled doesn't replace ECM, but the final method once ECM is done."""
-    config = make_config(work_path=tmp_path)
-    model = FactoringModel(config)
+def exploring(config: Config, model: FactoringModel) -> FactoringModel:
+    """Have a model explore what a batch of 90-digit composites lacks, as production does.
+
+    Returns:
+        FactoringModel: The model.
+    """
+    _ = explorer_for(model, config, [90] * 10, TuningRuns())
+
+    return model
+
+
+def test_an_exploration_waits_for_the_final_step(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a final method to be explored doesn't replace ECM, but the final method once ECM is done."""
+    config = make_config(work_path=tmp_path, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
+    model = exploring(config, FactoringModel(config))
     number = Number(C90, config, model, None)
     number._progress = {C90: CompositeProgress(n=C90, completed=PRETESTED)}
     factor_yafu = Mock(return_value=C90_SPLIT)
@@ -1069,33 +1082,21 @@ def test_a_sample_waits_for_the_final_step(monkeypatch: pytest.MonkeyPatch, tmp_
 
     factor_yafu.assert_not_called()
     run_yafu.assert_called_once()
-    assert model.decide(FINISHED) == Decision(final_method="siqs", sample=True)
+    assert model.decide(FINISHED, only="final") == Decision(final_method="nfs_cado", explore=True)
 
 
-@pytest.mark.parametrize("result", [C90_SPLIT, ToolFailure("SIQS failed")])
-def test_a_sample_runs_once_at_a_size(monkeypatch: pytest.MonkeyPatch, result: list[int] | ToolFailure) -> None:
-    """Test that once a sample has run, whether or not it succeeded, the method isn't sampled at the size again."""
-    config = make_config()
-    model = FactoringModel(config)
-    number = finished_number(config, model)
-    monkeypatch.setattr("factortool.number.factor_yafu", Mock(side_effect=[result]), raising=True)
-    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
-
-    number.factor_final()
-
-    assert number.factored == isinstance(result, list)
-    assert not model.decide(FINISHED, claim=True).sample
-
-
-@pytest.mark.parametrize("error", [ToolFailure("CADO-NFS failed"), Interrupted()])
-def test_a_failed_sample_falls_back_and_isnt_repeated(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
-    """Test that a final method sampled falls back to the others if it fails, and isn't sampled at the size again."""
+@pytest.mark.parametrize("error", [ToolFailure("CADO-NFS failed"), Interrupted(), None])
+def test_an_explored_method_falls_back_if_it_fails_and_isnt_repeated(
+    monkeypatch: pytest.MonkeyPatch, error: Exception | None
+) -> None:
+    """Test that a final method explored falls back to the others if it fails, and its probe isn't made again."""
     config = make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
-    model = FactoringModel(config, flat_costs({"siqs": 10.0}))
+    model = exploring(config, FactoringModel(config, flat_costs({"siqs": 10.0})))
     number = finished_number(config, model)
-    factor_nfs_cado = Mock(side_effect=error)
+    factor_nfs_cado = Mock(side_effect=error, return_value=C90_SPLIT)
+    factor_yafu = Mock(return_value=C90_SPLIT)
     monkeypatch.setattr("factortool.number.factor_nfs_cado", factor_nfs_cado, raising=True)
-    monkeypatch.setattr("factortool.number.factor_yafu", Mock(return_value=C90_SPLIT), raising=True)
+    monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 
     if isinstance(error, Interrupted):
@@ -1106,13 +1107,14 @@ def test_a_failed_sample_falls_back_and_isnt_repeated(monkeypatch: pytest.Monkey
         assert number.factored
 
     factor_nfs_cado.assert_called_once()
-    assert not model.decide(FINISHED, claim=True).sample
+    assert factor_yafu.called == isinstance(error, ToolFailure)
+    assert not model.decide(FINISHED, claim=True, only="final").explore
 
 
-def test_a_sample_its_job_was_sized_for_uses_every_cpu_its_job_holds(
+def test_a_method_its_job_was_sized_for_uses_every_cpu_its_job_holds(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that a final method's sample, which its job was sized for, runs on the spare CPUs the job was given."""
+    """Test that a final method with no cost, which its job was sized for, runs on the spare CPUs the job was given."""
     config = make_config(work_path=tmp_path, max_threads=4)
     number = finished_number(config, FactoringModel(config, job_limit=600.0))
     run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
@@ -1128,38 +1130,42 @@ def test_a_sample_its_job_was_sized_for_uses_every_cpu_its_job_holds(
     assert run_tool.call_args.args[2] == 3
 
 
-def test_a_job_that_may_sample_is_sized_for_the_sample(tmp_path: Path) -> None:
-    """Test that a composite whose final method may be sampled sizes its job by the sample, which it runs.
+def test_a_job_that_may_explore_is_sized_for_the_method_explored(tmp_path: Path) -> None:
+    """Test that a composite whose final method may be explored sizes its job by the method explored, which it runs.
 
-    CADO-NFS, never run, is sampled here, and at 90 digits needs one CPU, where SIQS, at 1000s a run, would need five
-    within the 300s job limit.
+    CADO-NFS, never run, is explored here, and its job is sized by its rough cost, about SIQS's, which needs five CPUs
+    within the 300s job limit, where without exploring it, at 90 digits, it would be given one.
     """
     config = make_config(work_path=tmp_path, max_threads=8, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
     model = FactoringModel(config, flat_costs({"siqs": 1000.0}), job_limit=300.0)
     number = finished_number(config, model)
 
-    assert model.decide(FINISHED) == Decision(final_method="nfs_cado", sample=True)
-    assert number.final_cpus(None) == 1
+    assert model.job_threads([("nfs_cado", 90)]) == 1
+
+    _ = exploring(config, model)
+
+    assert model.decide(FINISHED, only="final") == Decision(final_method="nfs_cado", explore=True)
+    assert number.final_cpus(None) == model.job_threads([("nfs_cado", 90)]) > 1
     assert number._sized == {C90: "nfs_cado"}
 
 
-def test_a_composite_left_to_run_another_method_than_its_sample_runs_on_the_threads_it_needs(
+def test_a_composite_left_to_run_another_method_than_its_exploration_runs_on_the_threads_it_needs(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that a job sized for a sample another number claimed first runs the method chosen on its own threads.
+    """Test that a job sized for an exploration another number claimed first runs the method chosen on its threads.
 
     Its job may hold more CPUs than that method needs, as spare ones, and it runs on no more than the job limit has it
     need: five for SIQS at 1000s a run within 300s.
     """
     config = make_config(work_path=tmp_path, max_threads=8, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
-    model = FactoringModel(config, flat_costs({"siqs": 1000.0}), job_limit=300.0)
+    model = exploring(config, FactoringModel(config, flat_costs({"siqs": 1000.0}), job_limit=300.0))
     number = finished_number(config, model)
     run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 
-    assert number.final_cpus(None) == 1
-    assert model.decide(FINISHED, claim=True).sample
+    assert number.final_cpus(None) == model.job_threads([("nfs_cado", 90)])
+    assert model.decide(FINISHED, claim=True, only="final").explore
 
     with CpuPool(8).job(8):
         number.factor_final()
@@ -1234,7 +1240,7 @@ def test_a_final_job_needs_the_cpus_of_its_longest_composite(tmp_path: Path) -> 
 def test_a_final_method_with_a_cost_uses_every_cpu_its_job_holds(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that a final method that needs no sample is given all of its job's CPUs."""
+    """Test that a final method with a cost, its job sized for it, is given all of its job's CPUs."""
     number = Number(C90, make_config(work_path=tmp_path), FinishingModel({"siqs": 10.0}, work_path=tmp_path), None)
     run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)

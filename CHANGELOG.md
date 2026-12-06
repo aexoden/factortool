@@ -121,12 +121,27 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   composite's digits, and NFS, if enabled, on composites of more than 95 digits.
   A cofactor with no final cost near its size is taken to cost what the nearest
   larger size with one does, and with none, the built-in policy decides the
-  composite's steps. A final method with no cost near a size is run in place of
-  the chosen one to sample it, once a run, between sizes it has run at that are
-  too far apart to give it a cost there, or with none, up to 85 digits for SIQS
-  while an NFS method is eligible and up to 95 for NFS, and never where it is
-  projected to cost more than twice the cheapest. A composite a final method
-  leaves gets the same choice of ECM or a final method as any other.
+  composite's steps. A composite a final method leaves gets the same choice of
+  ECM or a final method as any other.
+- `factortool` measures for itself what its batch's sizes still lack, as real
+  work that may still find factors: once a composite is to be finished, it may
+  run another final method that may be the cheapest but whose cost there is
+  uncertain, or has never run, in place of the cheapest, or the next level of
+  ECM beyond those chosen. The sizes are assessed as `tune` assesses its range,
+  and the measurement that brings them closest to being settled per second of
+  extra CPU time is made, for as long as they are uncertain. On average across
+  batches, exploring is charged at most the new `explore_share` setting's share
+  (5% by default; 0 turns it off) of what the batch's composites would cost if
+  their steps before the final method found nothing; a method with no cost near
+  a size is charged ten times its projection, and run there at most once a
+  batch. The first time a batch measures a final method with no cost near the
+  size, it may go over that, unless the method's recent runs there failed or
+  were slowed by other work. A method is never run expected to cost more than
+  twice the cheapest, where it may not end before its number's assignment
+  expires or `--hard-time-limit`, or in a job holding too few CPUs for it, and
+  one that fails isn't tried again in the batch. When the batch's sizes aren't
+  settled, the log says once what they lack and the `tune` command that would
+  measure it. The analyzer shows what is measured at its size and why.
 - How much pretesting a backend's composites have had elsewhere, which isn't
   reported, is fitted to what `factortool`'s work finds on them, favouring the
   latest, so that ECM is cut short on composites that are likely pretested
@@ -143,12 +158,12 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   every CPU above 95 digits. In `standard` mode, a final method needing several
   threads is costed on them, allowing for the efficiency threading loses, so
   that the method chosen, and the ECM before it, account for it. A job is sized
-  for the method it runs, a sample included, and a method tried in another's
-  place runs on no more threads than it needs. A number sure to outlast its
-  assignment's expiry even on every CPU isn't finished, as its work would be
-  thrown away, and its assignment is given up so that later runs don't resume
-  it. The analyzer shows the threads each final method runs on and how long it
-  takes, and takes `--max-job-duration` too.
+  for the method it runs, one measured in place of the cheapest included, and a
+  method tried in another's place runs on no more threads than it needs. A
+  number sure to outlast its assignment's expiry even on every CPU isn't
+  finished, as its work would be thrown away, and its assignment is given up so
+  that later runs don't resume it. The analyzer shows the threads each final
+  method runs on and how long it takes, and takes `--max-job-duration` too.
 - A `benchmark-threads` utility, which finds how best to divide a number of
   CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
   division on the same generated balanced semiprimes and comparing its
@@ -252,10 +267,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   the last numbers' final methods, or in `yafu` mode their `factor()`, share any
   CPUs that would otherwise be left idle. The log notes when each step starts on
   its first number, with how many numbers are left, in place of a message for
-  each stage. ECM always runs single-threaded, and a final method is sampled at
-  a size once in a run. Up to `max_threads` NFS jobs may now run at once, so
-  make sure there is memory enough for them. A tool that fails three times in a
-  row ends the run once the other numbers being factored have finished.
+  each stage. ECM always runs single-threaded. Up to `max_threads` NFS jobs may
+  now run at once, so make sure there is memory enough for them. A tool that
+  fails three times in a row ends the run once the other numbers being factored
+  have finished.
 - Rho runs 1,000 iterations and P-1 runs with B1 = 100,000 and B2 = 10^7,
   given to YAFU explicitly so that `yafu.ini` no longer changes them. Rho and
   P-1's B1 are YAFU's defaults, but P-1's B2 was GMP-ECM's default of

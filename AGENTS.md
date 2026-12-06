@@ -78,9 +78,13 @@ belong to, and `load_model` builds the `FactoringModel` from the runs recorded)
 → `run_batch`. A batch: `BatchController` picks a size (adapted toward
 `--target-duration`, persisted per backend/mode/threads/digit range/skip
 count/fetch order) → `acquire_numbers` (retained work, then a fetch) →
-`FactorEngine.run` → cleanup steps through `Cleanup.run`, each attempted even if
-another fails (batch measurement, tool state, and reporting runs that couldn't
-be recorded). `backend.close()` runs last, as it flushes pending submissions.
+`start_exploring` (in `standard` mode, `explore.explorer_for` assesses the sizes
+of the batch's composites and attaches an `Explorer` to the model, logging once
+what unsettled sizes lack; it costs about two seconds, nearly all of it the
+model's own caches, which the batch would fill anyway) → `FactorEngine.run` →
+cleanup steps through `Cleanup.run`, each attempted even if another fails (batch
+measurement, tool state, and reporting runs that couldn't be recorded).
+`backend.close()` runs last, as it flushes pending submissions.
 
 **Engine** (`engine.py`): two modes. `yafu` runs YAFU's `factor()` on each
 number. `standard` trial factors each number in turn (pure Python, so not
@@ -96,24 +100,26 @@ start with how many numbers are left. Each job holds one CPU, and a final method
 or `yafu` mode's job shares any spare ones with the numbers yet to reach theirs
 (ECM is always single-threaded). A final method or `yafu` mode's job also holds
 at least the CPUs the model says it needs (`Number.final_cpus`, the pool's
-`needs`), sized for the method each composite is to run, a sample included: an
-item needing more than are free waits for them, and nothing else starts
+`needs`), sized for the method each composite is to run, one explored included:
+an item needing more than are free waits for them, and nothing else starts
 meanwhile. A job's tools read their thread count from `job_cpus()`, which
 `limit_threads` caps for a method the job wasn't sized for (a fallback, or the
-method chosen where another number claimed the sample first, `Number._sized`),
-and `logged_run` records each run's layout through `watch_run`. Interrupts, time
-limits and assignment expiry are checked before each job starts, and a number
-whose final method is sure to outlast its assignment (`Number.cannot_finish`) is
-skipped as expired and its assignment dropped (`ResultSink.drop`), so no later
-run resumes it.
+method chosen where the exploration it was sized for could no longer be made,
+`Number._sized`), and `logged_run` records each run's layout through
+`watch_run`. Interrupts, time limits and assignment expiry are checked before
+each job starts, and a number whose final method is sure to outlast its
+assignment (`Number.cannot_finish`) is skipped as expired and its assignment
+dropped (`ResultSink.drop`), so no later run resumes it.
 
 **Number** (`number.py`): holds `prime_factors` and `composite_factors` for one
 input and runs each method over its remaining composites. It reports progress
 through the `ResultSink` protocol (`checkpoint` for partial progress, `submit`
 when complete), which backends implement; this keeps `number` from importing the
-backends. Each composite's next step is `FactoringModel.decide`'s; a final
-method the model samples runs in the final step in place of the one chosen, and
-a failed final method falls back to those `FactoringModel.fallbacks` allows. A
+backends. Each composite's next step is `FactoringModel.decide`'s; a level of
+ECM explored runs in its stage step (asked with `only="stage"`, claimed as it
+runs), a final method explored in the final step in place of the one chosen
+(`only="final"`, claimed with the job's `time_left`), and a failed final method
+falls back to those `FactoringModel.fallbacks` allows. A
 composite found with the cofactor by a run of ECM inherits only the work from
 before it (`cofactor_only`): the factors YAFU reports the curves found
 (`parse_yafu_ecm_found`), or failing that, all but the largest, and every
@@ -123,7 +129,8 @@ not fresh.
 **Analyzer** (`analyzer/main.py`): reports `FactoringModel.report` for a size:
 the decisions for a fresh composite whose steps all find nothing (after a
 reported pretest, with `--pretest-ratio`), with each step's cost, its source and
-chance, and each final method's status, the sample apart (`Report.sample`). It
+chance, each final method's status, and what production explores at the size
+and why (`Explorer.explain`), or why nothing. It
 opens the state database read-only (`StateDatabase(read_only=True)`, which
 requires the current schema), taking the YAFU version from the latest session on
 the CPU (`costs.latest_versions`).
@@ -191,7 +198,7 @@ few runs to save time).
 
 **Costs** (`costs.py`, `scaling.py`): `load_cost_runs` reads tuning and
 production runs alike on the same CPU model and tool versions, each costing wall
-time × threads, leaving out contended runs (`_contended`: CPU time under
+time × threads, leaving out contended runs (`contended`: CPU time under
 `CONTENDED_SHARE` of wall time × t / (1 + `CONTENDED_SERIAL_SHARE` (t − 1)),
 allowing for Amdahl serial phases, for runs of at least `CONTENDED_MIN_TIME`,
 0.01 s, so short ECM runs too; tune warns of each run from `CONTENDED_WARN_TIME`
@@ -275,17 +282,18 @@ ECM from the one ECM model; a composite's own size needs runs within reach
 cost, `_default_decision` is the built-in policy. A cofactor with no final cost
 near its size is bounded by the cheapest at the nearest larger size with one
 (`_cofactor_final_cost`), and with none, `children_values` is NaN there and the
-policy decides, rather than valuing finding a factor as free. A final method
-with no cost near a size is sampled within `sample_reach` (between runs too far
-apart, or up to its start with none, and not where projected at over
-`SAMPLE_COST_LIMIT` times the cheapest), in place of the final method chosen,
-once per size in a session, as the costs aren't refitted until the next. A final
+policy decides, rather than valuing finding a factor as free. Where `decide`
+finishes a composite, an attached `model.Explorer` may replace that decision
+(`Decision.explore`); with none, or with `explore_share` 0, decisions are the
+model's alone. `may_outlast` is the cautious deadline check of an exploration
+(the longest likely run on the CPUs `job_threads` gives), beside the optimistic
+`cannot_finish`. A final
 method is costed on the threads the job limit (`Config.job_limit`:
 `max_job_duration`, or ten minutes) has it need (`final_estimate`,
 `scaling.JobSizing`: the fewest on which the local fit's single-threaded cost
 times `ThreadScaling.wall_factor` at the size is within the limit), from the fit
 at those threads, wherever final costs are compared (final order, fallbacks,
-`_decide`, `children_values`, `sample_reach`, the analyzer); so a job limit
+`_decide`, `children_values`, the analyzer); so a job limit
 above every cost decides exactly as none. `job_threads` adds the CPUs on which a
 job's long runs, one after another, end before a deadline (a run with no fit at
 all takes every CPU above `DEFAULT_NFS_DIGITS`; one with no runs near its size
@@ -301,6 +309,32 @@ serial share's prior makes a job take every CPU; where the share is measured,
 the fit's own interval at the threads tested counts too, as it holds the share's
 uncertainty; otherwise sizing uses the estimate itself. In `yafu` mode the model
 sizes jobs from the fit of `yafu`, and chooses nothing (`load(chances=False)`).
+
+**Exploration** (`explore.py`): `explorer_for` assesses the batch's sizes with
+the planner (`assess`, `Setup.only` limiting it to the sizes fetched, at
+`DEFAULT_PRECISION`, with `load_tuning`'s reach), and budgets `explore_share` of
+each composite's `SizeSummary.unsplit` (its size's planned stages and final
+method on the job-limit threads, all assumed to find nothing). `Explorer.options`
+ranks, per size, chosen method and ECM level, what real work can measure: a
+final method's probe (`Candidate` kind `"probe"`, sized by its rough cost on the
+CPUs `job_threads` gives it through `Explorer.rough_cost`, value infinite, once),
+a contender's `Term` (`role="final"`, within `SAMPLE_COST_LIMIT` of the chosen
+one's `Term.cost`), and the next level beyond the fresh plan's (`next_level`,
+only on a composite whose `stage_position` is that level), each valued as
+`Planner.next_run` values a run (`PlanState.gain` of `Planner.informs` over its
+surplus, at least `RUN_OVERHEAD`). A method with no estimate near the size (or a
+probe) is charged its cost times e to its half-width, and explored once a size.
+`explore` takes the first option in time (`cannot_finish`, `may_outlast`) that
+fits the job (`job`: the method it was sized for, or `job_threads` within its
+CPUs) and is affordable: within the budget left, a cold start (a final method's
+first exploration in the batch, no estimate near, no troubled runs near:
+`load_troubled`), or for the first over-budget option only, the session-seeded
+`draw` below budget left over surplus. A claim spends the surplus and counts the
+run in the `PlanState`; `Number` reports how it ended (`FactoringModel.explored`
+→ `Explorer.finished`), and a failure uncounts it and blocks the method for the
+batch. Ranks are cached until a claim or failure, all under a lock. `notice` is
+the thin-data line; the tune forecast's time is left out, as `simulate` can take
+minutes.
 
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a
 temporary directory under `work_path` (`util.get_work_dir`, which copies and

@@ -15,7 +15,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from factortool.explore import Exploration, Explorer
     from factortool.model import Estimate, Report
+    from factortool.tune.planner import TuningRuns
 
 import click
 
@@ -33,9 +35,11 @@ from factortool.constants import (
 from factortool.costs import latest_versions
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
+from factortool.explore import explorer_for
 from factortool.model import STAGES, FactoringModel
 from factortool.pretesting import DEPTHS
 from factortool.runs import cpu_model
+from factortool.tune.planner import load_tuning
 from factortool.util import LogLevel, format_count, setup_logger
 
 # Like grep finding no match, there being no data to analyze is reported apart from an error.
@@ -199,8 +203,14 @@ def _print_stages(report: Report, composite: str) -> None:
         print(f"  {_stage_name(stage.stage):<28}  {cost}  {source:<10}  {stage.chance * 100:8.3f}%  {decision}")
 
 
-def _print_final_methods(
-    model: FactoringModel, report: Report, digits: int, config: Config, *, pretested: bool
+def _print_final_methods(  # ruff: ignore[too-many-arguments] (The report, and what production explores)
+    model: FactoringModel,
+    report: Report,
+    digits: int,
+    config: Config,
+    exploration: Exploration | None,
+    *,
+    pretested: bool,
 ) -> None:
     """Print each final factoring method's cost, the threads it runs on and how long it takes, and whether it is used.
 
@@ -227,8 +237,8 @@ def _print_final_methods(
 
         if method not in eligible:
             status = f"not used ({_ineligible_reason(method, config)})"
-        elif method == report.sample:
-            status = "sampled once a run (no cost near this size)"
+        elif exploration is not None and exploration.sample.level is None and method == exploration.method:
+            status = f"explored ({exploration.reason})"
         elif method == report.final.final_method:
             status = "selected"
         else:
@@ -249,6 +259,33 @@ def _print_final_methods(
             f"YAFU's factor() in yafu mode, from production runs: {_format_seconds(yafu.cost)}s "
             f"({_format_range(yafu)}) on {format_count(yafu.threads, 'thread')}, taking "
             f"{_format_seconds(yafu.wall_time)}s"
+        )
+
+
+def _print_exploration(explorer: Explorer | None, exploration: Exploration | None, config: Config) -> None:
+    """Print what production explores at the size, and why, or why it explores nothing."""
+    if explorer is None:
+        print("Production explores nothing, as explore_share is 0 or the factoring mode is yafu.")
+        return
+
+    if exploration is not None:
+        where = (
+            "on a composite that has had the levels chosen"
+            if exploration.sample.level is not None
+            else "in place of the method selected"
+        )
+        print(
+            f"Production explores {exploration.name} at this size {where} ({exploration.reason}), within "
+            f"{config.explore_share:.0%} of a batch's expected CPU time."
+        )
+        return
+
+    if not (labels := explorer.lacking()[1]):
+        print("Production explores nothing at this size, as its expected cost is known closely enough.")
+    else:
+        print(
+            f"Production explores nothing at this size: what is uncertain there ({', '.join(labels)}) is measured as "
+            "production runs it, or by tune."
         )
 
 
@@ -290,11 +327,12 @@ def _print_model(  # ruff: ignore[too-many-arguments] (The report and how it was
     print(f"Efficiency of ECM's curves over theory, fitted to tuning runs: {model.efficiency.pooled:0.3f}")
 
 
-def _load_model(config: Config, backend: str) -> FactoringModel | None:
+def _load_model(config: Config, backend: str) -> tuple[FactoringModel, TuningRuns] | None:
     """Build the model from the state database for a backend's composites, reading the database without changing it.
 
     Returns:
-        FactoringModel | None: The model, or None if there is no state database.
+        tuple[FactoringModel, TuningRuns] | None: The model, and what tuning's runs show beyond their costs, or None if
+            there is no state database.
     """
     if not config.database_path.exists():
         return None
@@ -306,9 +344,10 @@ def _load_model(config: Config, backend: str) -> FactoringModel | None:
         sys.exit(ExitStatus.INVALID_INPUT)
 
     try:
-        return FactoringModel.load(
-            config, database, latest_versions(database, cpu_model()), backend, job_limit=config.job_limit
-        )
+        versions = latest_versions(database, cpu_model())
+        model = FactoringModel.load(config, database, versions, backend, job_limit=config.job_limit)
+
+        return model, load_tuning(database, versions)
     except OSError as e:
         logger.error("Unable to read the runs in {}: {}", config.state_path, e)
         sys.exit(ExitStatus.INVALID_INPUT)
@@ -333,11 +372,15 @@ def main() -> None:
 
     setup_logger(config.log_level)
 
-    model = _load_model(config, backend)
+    loaded = _load_model(config, backend)
 
-    if model is None or not model.has_costs(args.digits):
+    if loaded is None or not loaded[0].has_costs(args.digits):
         logger.error("No tuning or production runs near {} digits.", args.digits)
         sys.exit(NO_DATA_EXIT_STATUS)
+
+    model, tuning = loaded
+    explorer = explorer_for(model, config, [args.digits], tuning)
+    exploration = None if explorer is None else explorer.explain(args.digits)
 
     t_level = None if args.pretest_ratio is None else args.pretest_ratio * args.digits
     report = model.report(args.digits, t_level)
@@ -348,6 +391,7 @@ def main() -> None:
     composite = "fresh composite" if t_level is None else "composite pretested as reported"
     _print_stages(report, composite)
     print()
-    _print_final_methods(model, report, args.digits, config, pretested=t_level is not None)
+    _print_final_methods(model, report, args.digits, config, exploration, pretested=t_level is not None)
+    _print_exploration(explorer, exploration, config)
     print()
     _print_model(model, report, args.digits, backend, composite, theoretical=config.theoretical_chances)

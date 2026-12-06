@@ -19,9 +19,10 @@ there.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import math
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast, get_args, override
 
@@ -42,6 +43,7 @@ from factortool.costs import (
     ecm_at_once,
     ecm_run_curves,
     law_slope,
+    load_tuning_runs,
     noise_sd,
     slope_sd,
     t_quantile,
@@ -49,6 +51,7 @@ from factortool.costs import (
 from factortool.model import (
     DEFAULT_NFS_DIGITS,
     FIRST_ECM_STAGE,
+    PROBE_SAFETY,
     SAMPLE_COST_LIMIT,
     STAGES,
     FactoringModel,
@@ -62,7 +65,9 @@ from factortool.util import format_count
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
-    from factortool.costs import StepFit
+    from factortool.config import Config
+    from factortool.costs import StepFit, Versions
+    from factortool.database import StateDatabase
 
 TuneMethod = Literal["tf", "rho", "pm1", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
 
@@ -118,8 +123,6 @@ ROUGH_COSTS: dict[str, tuple[float, float]] = {
 }
 ROUGH_CURVE_SECONDS = 1.5e-6
 
-# How many times its rough time a step's first run is taken to take at most, against the time limit.
-PROBE_SAFETY = 3.0
 
 # The least CPU time a run is taken to cost when choosing runs, for starting it and refitting after it, so that a run
 # of a few milliseconds isn't chosen for the least gain.
@@ -272,10 +275,13 @@ class Setup:
     cpus: int
     precision: float = DEFAULT_PRECISION
 
+    # The sizes within the range that are assessed, if not all of them, as production assesses only its batch's.
+    only: frozenset[int] | None = None
+
     @property
-    def sizes(self) -> range:
+    def sizes(self) -> tuple[int, ...]:
         """The sizes tuned."""
-        return range(self.min_digits, self.max_digits + 1)
+        return tuple(d for d in range(self.min_digits, self.max_digits + 1) if self.only is None or d in self.only)
 
 
 @dataclass(frozen=True)
@@ -310,6 +316,12 @@ class Term:
     half_width: float
     dof: float
     known: bool
+
+    # The step's predicted cost at the size, in seconds of a CPU (of a final method, on the threads tuning measures it
+    # on), from its estimate or a projection, or None where it has no runs at all; and what the term stands for: a step
+    # the plan runs, the next level of ECM beyond those, or a final method.
+    cost: float | None = None
+    role: Literal["plan", "next", "final"] = "plan"
 
     # The runs near the size its estimate is from, each as its weight in the fit and its distance in digits and, for a
     # level of ECM, in the log of B1.
@@ -365,6 +377,11 @@ class SizeSummary:
     uncertainty: float
     unsettled: tuple[str, ...]
 
+    # The cost of a composite of the size whose planned steps all find nothing: each stage's and the final method's, on
+    # the threads it is measured on, from its estimate, or with none near the size its projection, or with no runs at
+    # all its rough cost. It is what production budgets its exploring by (explore.explorer_for).
+    unsplit: float = 0.0
+
     @property
     def settled(self) -> bool:
         """Whether the expected cost is known closely enough."""
@@ -405,6 +422,68 @@ class _Forecast:
 
     # For a level of ECM, whether runs of YAFU's start-up would narrow its estimate more than runs of its curves.
     startup_dominates: bool = False
+
+
+def configured_methods(config: Config) -> tuple[TuneMethod, ...]:
+    """Give the methods factortool runs with the configuration, which are tuned unless --methods says otherwise.
+
+    Returns:
+        tuple[TuneMethod, ...]: The methods.
+    """
+    enabled = {"nfs_yafu": config.use_nfs_yafu, "nfs_cado": config.use_nfs_cado}
+
+    return tuple(method for method in TUNE_METHODS if enabled.get(method, True))
+
+
+def load_tuning(database: StateDatabase, versions: Versions) -> TuningRuns:
+    """Read what tuning's runs on the given CPU with the given tools show beyond their costs (TuningRuns).
+
+    A pair is two runs of a final method on the same composite on different thread counts.
+
+    Returns:
+        TuningRuns: What they show.
+
+    Raises:
+        DatabaseError: If the runs cannot be read.
+    """
+    made: defaultdict[Step, list[int]] = defaultdict(list)
+    split: defaultdict[Step, list[int]] = defaultdict(list)
+
+    for run in load_tuning_runs(database, versions):
+        made[run.step].append(run.digits)
+
+        if run.stopped:
+            split[run.step].append(run.digits)
+
+    with database.transaction() as db:
+        rows = cast(
+            "list[tuple[str, str, int, int, str | None, str | None]]",
+            db.execute(
+                "SELECT runs.method, runs.n, runs.digits, runs.threads, sessions.yafu_version, "
+                "sessions.cado_nfs_version FROM runs JOIN sessions ON sessions.id = runs.session_id "
+                "WHERE runs.tuning = 1 AND runs.outcome IN ('split', 'no_factor') AND sessions.cpu_model IS ? "
+                "AND runs.method IN ('siqs', 'nfs_yafu', 'nfs_cado') ORDER BY runs.id",
+                (versions.cpu_model,),
+            ).fetchall(),
+        )
+
+    threads: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
+    sizes: dict[tuple[str, str], int] = {}
+
+    for method, n, digits, count, yafu, cado_nfs in rows:
+        version, expected = (cado_nfs, versions.cado_nfs) if method == "nfs_cado" else (yafu, versions.yafu)
+
+        if version is not None and version == expected:
+            threads[method, n].add(count)
+            sizes[method, n] = digits
+
+    pairs: defaultdict[str, list[tuple[int, int, int]]] = defaultdict(list)
+
+    for (method, n), counts in threads.items():
+        ordered = sorted(counts)
+        pairs[method].extend((sizes[method, n], a, b) for a, b in itertools.combinations(ordered, 2))
+
+    return TuningRuns(dict(made), dict(split), dict(pairs))
 
 
 def _out_of_reach(made: Iterable[int], split: Iterable[int]) -> int:
@@ -720,7 +799,15 @@ class _Assessor:
 
         return ((noise / deviation) ** 2, 1.0), noise
 
-    def term(self, digits: int, step: Step, label: str, weight: float, forecast: _Forecast | None) -> Term:
+    def term(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The step, its share and what it is)
+        self,
+        digits: int,
+        step: Step,
+        label: str,
+        weight: float,
+        forecast: _Forecast | None,
+        role: Literal["plan", "next", "final"] = "plan",
+    ) -> Term:
         """Give a step's term at a size, narrowed by the runs of the step given.
 
         Returns:
@@ -728,10 +815,21 @@ class _Assessor:
         """
         estimate = None if forecast is None else forecast.estimate
         precision, noise = self.slope_prior(step, digits)
+        cost = None if forecast is None else forecast.cost
 
         if estimate is None:
             return Term(
-                digits, step, label, weight, MAX_HALF_WIDTH, 1.0, known=False, slope_precision=precision, noise=noise
+                digits,
+                step,
+                label,
+                weight,
+                MAX_HALF_WIDTH,
+                1.0,
+                known=False,
+                cost=cost,
+                role=role,
+                slope_precision=precision,
+                noise=noise,
             )
 
         return Term(
@@ -742,6 +840,8 @@ class _Assessor:
             min(estimate.half_width, MAX_HALF_WIDTH),
             estimate.dof,
             known=True,
+            cost=cost,
+            role=role,
             window=tuple(self.window(step, digits)),
             slope_precision=precision,
             noise=noise,
@@ -818,18 +918,20 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     reached = 1.0
     parts: list[tuple[Step, str, float, _Forecast | None]] = []
     last_ecm = ECM_MIN_LEVEL - 1
+    unsplit = 0.0
 
     for planned in plan.stages:
         stage = STAGES[planned.stage]
         step = stage.step
 
-        if stage.level is None:
-            forecast = assessor.forecast(step, digits)
-            parts.append((step, _stage_label(planned.stage), reached, forecast))
-        else:
+        curves = 1 if stage.level is None else model.planned_work(stage.level, digits).curves
+
+        if stage.level is not None:
             last_ecm = max(last_ecm, stage.level)
-            forecast = assessor.forecast(step, digits, curves=model.planned_work(stage.level, digits).curves)
-            parts.append((step, _stage_label(planned.stage), reached, forecast))
+
+        forecast = assessor.forecast(step, digits, curves=curves)
+        parts.append((step, _stage_label(planned.stage), reached, forecast))
+        unsplit += rough_cost(step, digits, curves) if forecast is None else forecast.cost
 
         reached *= 1 - planned.chance
 
@@ -839,6 +941,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     final_forecast = contenders.get(final) or assessor.forecast(Step(final), digits, final_threads)
     planned_total = sum(share * forecast.cost for _, _, share, forecast in parts if forecast is not None)
     total = planned_total + (0.0 if final_forecast is None else reached * final_forecast.cost)
+    unsplit += rough_cost(Step(final), digits) if final_forecast is None else final_forecast.cost
     total = total if total > 0 else 1.0
     terms: list[Term] = []
 
@@ -862,7 +965,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
         forecast = assessor.forecast(step, digits, curves=model.planned_work(next_level, digits).curves)
         weight = 0.0 if forecast is None else reached * forecast.cost / total
         key = ECM_STARTUP if forecast is not None and forecast.startup_dominates else step
-        terms.append(assessor.term(digits, key, f"{step_name(step)} (the next level)", weight, forecast))
+        terms.append(assessor.term(digits, key, f"{step_name(step)} (the next level)", weight, forecast, "next"))
 
     final_weight = 0.0 if final_forecast is None else reached * final_forecast.cost / total
     terms.extend(_final_terms(assessor, model, setup, digits, final, contenders, (reached / total, final_weight)))
@@ -873,7 +976,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     pretests = tuple(METHOD_NAMES[STAGES[x.stage].method] for x in plan.stages if x.stage < FIRST_ECM_STAGE)
     level = last_ecm if last_ecm >= ECM_MIN_LEVEL else 0
     production = assessor.production_threads(final, digits)
-    outline = SizeSummary(digits, pretests, level, final, final_threads, production, plan.cost, 0.0, untuned)
+    outline = SizeSummary(digits, pretests, level, final, final_threads, production, plan.cost, 0.0, untuned, unsplit)
 
     return terms, _summary(setup, terms, outline)
 
@@ -907,9 +1010,9 @@ def _final_terms(  # ruff: ignore[too-many-arguments, too-many-positional-argume
             forecast = contenders[method]
             weight = scale * forecast.cost
             weight = weight if method == final else min(weight, final_weight)
-            terms.append(assessor.term(digits, Step(method), METHOD_NAMES[method], weight, forecast))
+            terms.append(assessor.term(digits, Step(method), METHOD_NAMES[method], weight, forecast, "final"))
         elif not assessor.has_fit(Step(method)) and (method == final or method in assessor.final_probes):
-            terms.append(assessor.term(digits, Step(method), METHOD_NAMES[method], 0.0, None))
+            terms.append(assessor.term(digits, Step(method), METHOD_NAMES[method], 0.0, None, "final"))
 
     return terms
 
@@ -1212,7 +1315,7 @@ class _Moments:
         )
 
 
-class _State:
+class PlanState:
     """The terms of an assessment as runs being made, or about to be, would leave them.
 
     A run narrows a term it informs as adding it to the term's fit would (_Moments), the half-width scaling with the
@@ -1403,13 +1506,13 @@ class Planner:
 
         return informed
 
-    def state(self, in_flight: Iterable[Sample] = ()) -> _State:
+    def state(self, in_flight: Iterable[Sample] = ()) -> PlanState:
         """Give the terms as the runs being made would leave them.
 
         Returns:
-            _State: The terms.
+            PlanState: The terms.
         """
-        state = _State(self.assessment, self._blocked)
+        state = PlanState(self.assessment, self._blocked)
 
         for sample in in_flight:
             state.apply(self.informs(sample))

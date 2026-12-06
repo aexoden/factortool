@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
-import itertools
 import math
 import os
 import random
@@ -16,7 +15,7 @@ import sys
 import threading
 import time
 
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -42,10 +41,8 @@ from factortool.costs import (
     CONTENDED_SERIAL_SHARE,
     CONTENDED_SHARE,
     ECM_STARTUP_B1,
-    Step,
     Versions,
     latest_cado_nfs_version,
-    load_tuning_runs,
 )
 from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
@@ -68,8 +65,9 @@ from factortool.tune.planner import (
     SizeSummary,
     StallGuard,
     TuneMethod,
-    TuningRuns,
     assess,
+    configured_methods,
+    load_tuning,
     simulate,
 )
 from factortool.util import format_count, remove_stale_work_dirs, setup_logger
@@ -152,17 +150,6 @@ def parse_arguments(args: Sequence[str] | None = None) -> Arguments:
     return parse_command(COMMAND, Arguments, args)
 
 
-def configured_methods(config: Config) -> tuple[TuneMethod, ...]:
-    """Give the methods factortool runs with the configuration, which are tuned unless --methods says otherwise.
-
-    Returns:
-        tuple[TuneMethod, ...]: The methods.
-    """
-    enabled = {"nfs_yafu": config.use_nfs_yafu, "nfs_cado": config.use_nfs_cado}
-
-    return tuple(method for method in TUNE_METHODS if enabled.get(method, True))
-
-
 def validate_arguments(args: Arguments, config: Config) -> None:
     """Reject a range whose largest size is below its smallest, and methods the configuration doesn't enable."""
     if args.max_digits < args.min_digits:
@@ -206,57 +193,6 @@ def composite(digits: int, index: int) -> int:
     """
     # ruff: ignore[suspicious-non-cryptographic-random-usage] (The composites needn't be unpredictable)
     return balanced_semiprime(digits, random.Random(f"tune:{digits}:{index}"))
-
-
-def load_tuning(database: StateDatabase, versions: Versions) -> TuningRuns:
-    """Read what tuning's runs on the given CPU with the given tools show beyond their costs (TuningRuns).
-
-    A pair is two runs of a final method on the same composite on different thread counts.
-
-    Returns:
-        TuningRuns: What they show.
-
-    Raises:
-        DatabaseError: If the runs cannot be read.
-    """
-    made: defaultdict[Step, list[int]] = defaultdict(list)
-    split: defaultdict[Step, list[int]] = defaultdict(list)
-
-    for run in load_tuning_runs(database, versions):
-        made[run.step].append(run.digits)
-
-        if run.stopped:
-            split[run.step].append(run.digits)
-
-    with database.transaction() as db:
-        rows = cast(
-            "list[tuple[str, str, int, int, str | None, str | None]]",
-            db.execute(
-                "SELECT runs.method, runs.n, runs.digits, runs.threads, sessions.yafu_version, "
-                "sessions.cado_nfs_version FROM runs JOIN sessions ON sessions.id = runs.session_id "
-                "WHERE runs.tuning = 1 AND runs.outcome IN ('split', 'no_factor') AND sessions.cpu_model IS ? "
-                "AND runs.method IN ('siqs', 'nfs_yafu', 'nfs_cado') ORDER BY runs.id",
-                (versions.cpu_model,),
-            ).fetchall(),
-        )
-
-    threads: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
-    sizes: dict[tuple[str, str], int] = {}
-
-    for method, n, digits, count, yafu, cado_nfs in rows:
-        version, expected = (cado_nfs, versions.cado_nfs) if method == "nfs_cado" else (yafu, versions.yafu)
-
-        if version is not None and version == expected:
-            threads[method, n].add(count)
-            sizes[method, n] = digits
-
-    pairs: defaultdict[str, list[tuple[int, int, int]]] = defaultdict(list)
-
-    for (method, n), counts in threads.items():
-        ordered = sorted(counts)
-        pairs[method].extend((sizes[method, n], a, b) for a, b in itertools.combinations(ordered, 2))
-
-    return TuningRuns(dict(made), dict(split), dict(pairs))
 
 
 # The database each refitting process reads, opened once.
@@ -669,7 +605,7 @@ class Tuner:
 
         A run of CADO-NFS whose revision couldn't be read can't be costed, as it can't be told apart from runs of other
         revisions. A run that spent much of its time off the CPUs its threads could use is warned about, as other work
-        may be competing for the CPUs, which inflates costs, and its cost is left out (costs._contended). Trial
+        may be competing for the CPUs, which inflates costs, and its cost is left out (costs.contended). Trial
         factoring, which takes milliseconds, isn't checked, nor is a run whose CPU time isn't known, as CADO-NFS's isn't
         on POSIX systems other than Linux. A run shorter than CONTENDED_WARN_TIME is warned about only if it is the
         first of its method, so that many short runs under load don't flood the log, and the rest are counted at the

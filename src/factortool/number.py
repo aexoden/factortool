@@ -33,7 +33,7 @@ from factortool.constants import (
 )
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.jobs import job_cpus, limit_threads
-from factortool.model import STAGES, Decision
+from factortool.model import STAGES, Decision, ExploreKind
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import logged_run
 from factortool.tools import (
@@ -678,7 +678,15 @@ class Number:
         self._backend.submit([self])
         self._submitted = True
 
-    def _decision(self, n: int, *, claim: bool = False) -> Decision:
+    def _decision(
+        self,
+        n: int,
+        *,
+        claim: bool = False,
+        time_left: float | None = None,
+        only: ExploreKind = None,
+        job: tuple[int, str | None] | None = None,
+    ) -> Decision:
         """Decide what a remaining composite should run next.
 
         A composite whose next level of ECM has already run on it, which YAFU cut short without finding a factor, is
@@ -686,12 +694,15 @@ class Number:
 
         Args:
             n: The composite.
-            claim: Whether to claim a final method's sample, as the composite is about to run it.
+            claim: Whether to claim an exploration, as the composite is about to run it.
+            time_left: The seconds left before the composite's job would be abandoned, if it has a deadline.
+            only: The kind of exploration that may be made, if not either (FactoringModel.decide).
+            job: The CPUs the composite's job holds and the final method it was sized for, once it runs.
 
         Returns:
             Decision: The decision.
         """
-        decision = self._model.decide(self._progress_of(n), claim=claim)
+        decision = self._model.decide(self._progress_of(n), claim=claim, time_left=time_left, only=only, job=job)
 
         if (
             decision.stage is not None
@@ -709,7 +720,7 @@ class Number:
             bool: True if one should.
         """
         return self.active and any(
-            (decision := self._decision(n)).stage is not None and decision.stage <= stage
+            (decision := self._decision(n, only="stage")).stage is not None and decision.stage <= stage
             for n in self.composite_factors
         )
 
@@ -719,21 +730,22 @@ class Number:
         Returns:
             bool: True if one should.
         """
-        return self.active and any(self._decision(n).is_final for n in self.composite_factors)
+        return self.active and any(self._decision(n, only="final").is_final for n in self.composite_factors)
 
     def drop_assignment(self) -> None:
         """Give up the number's assignment, if any, so that no later run resumes it, as it can't be finished in time."""
         if self._backend is not None:
             self._backend.drop(self)
 
-    def _finishing(self, *, yafu: bool) -> list[tuple[int, str, int]]:
+    def _finishing(self, *, yafu: bool, time_left: float | None = None) -> list[tuple[int, str, int]]:
         """Give each remaining composite to be finished now, the final method it is to run, and its size.
 
-        A composite that may sample a final method is taken to run the sample, as it will unless another number claims
-        it first, when the method it runs instead is limited to the threads it needs (_run_final).
+        A composite that may explore a final method is taken to run it, as it will unless the budget is spent first,
+        when the method it runs instead is limited to the threads it needs (_run_final).
 
         Args:
             yafu: Whether the number is factored in yafu mode, where every composite runs YAFU's factor().
+            time_left: The seconds left before the job would be abandoned, if it has a deadline.
 
         Returns:
             list[tuple[int, str, int]]: The composites, each with its method, "yafu" for YAFU's factor(), and digits.
@@ -744,7 +756,8 @@ class Number:
         return [
             (n, decision.final_method, len(str(n)))
             for n in self.composite_factors
-            if (decision := self._decision(n)).is_final and decision.final_method is not None
+            if (decision := self._decision(n, time_left=time_left, only="final")).is_final
+            and decision.final_method is not None
         ]
 
     def final_cpus(self, time_left: float | None, *, yafu: bool = False) -> int:
@@ -759,7 +772,7 @@ class Number:
         Returns:
             int: The CPUs.
         """
-        finishing = self._finishing(yafu=yafu)
+        finishing = self._finishing(yafu=yafu, time_left=time_left)
 
         if not yafu:
             self._sized = {n: method for n, method, _ in finishing}
@@ -777,7 +790,8 @@ class Number:
             bool: True if one is.
         """
         return any(
-            self._model.cannot_finish(method, digits, time_left) for _, method, digits in self._finishing(yafu=yafu)
+            self._model.cannot_finish(method, digits, time_left)
+            for _, method, digits in self._finishing(yafu=yafu, time_left=time_left)
         )
 
     @property
@@ -921,7 +935,7 @@ class Number:
             self._backend.submit([self])
             self._submitted = True
 
-    def _factor_final(self, n: int, first_method: str, *, sample: bool = False) -> None:
+    def _factor_final(self, n: int, first_method: str, *, explored: bool = False) -> None:
         """Completely factor a composite using the final methods, starting with the given one.
 
         If a method fails or does not split the composite, the ones the model allows in its place are tried in turn,
@@ -930,18 +944,20 @@ class Number:
         steps the model chooses for them.
 
         A method other than the one the composite's job was sized for (final_cpus), as a fallback, or the method chosen
-        where another number claimed the sample this one was sized for, is limited to the threads it needs itself. A
-        composite whose job wasn't sized for it is taken to have been sized for the first method.
+        where the exploration this one was sized for was no longer to be made, is limited to the threads it needs
+        itself. A composite whose job wasn't sized for it is taken to have been sized for the first method.
         """
-        methods = [first_method, *self._model.fallbacks(len(str(n)), first_method, sample=sample)]
+        methods = [first_method, *self._model.fallbacks(len(str(n)), first_method, explored=explored)]
         sized = self._sized.get(n, first_method)
 
         for index, method in enumerate(methods):
-            try:
-                factors = self._run_final(n, method, limit=method != sized)
-            except ToolFailure as e:
-                failure = e
+            outcome = self._try_final(n, method, limit=method != sized, explored=explored and index == 0)
+
+            if isinstance(outcome, ToolFailure):
+                failure = outcome
             else:
+                factors = outcome
+
                 if len(factors) > 1:
                     progress = self._progress_of(n)
 
@@ -968,6 +984,28 @@ class Number:
                 return
 
             logger.warning("{}. Trying another method", failure)
+
+    def _try_final(self, n: int, method: str, *, limit: bool, explored: bool) -> list[int] | ToolFailure:
+        """Run a final method on a composite, telling the model how a run exploring it ended.
+
+        A run exploring a method succeeds only if it splits the composite; one that fails, finds nothing or is
+        abandoned doesn't count as a measurement (FactoringModel.explored).
+
+        Returns:
+            list[int] | ToolFailure: The factors found, or how the method's tool failed.
+        """
+        succeeded = False
+
+        try:
+            factors = self._run_final(n, method, limit=limit)
+            succeeded = len(factors) > 1
+        except ToolFailure as e:
+            return e
+        finally:
+            if explored:
+                self._model.explored(Decision(final_method=method, explore=True), len(str(n)), succeeded=succeeded)
+
+        return factors
 
     def _run_method(
         self,
@@ -1035,6 +1073,17 @@ class Number:
 
         self._run_method(n, "ECM", run, cofactor_only=True, split_run=lambda after: after.ecm_work[-1])
 
+    def _run_explored_stage(self, n: int, decision: Decision) -> None:
+        """Run a level of ECM explored on a composite, telling the model whether it ran, as a measurement."""
+        stage = cast("int", decision.stage)
+        succeeded = False
+
+        try:
+            self._run_stage(n, stage)
+            succeeded = not self.tool_failed
+        finally:
+            self._model.explored(decision, len(str(n)), succeeded=succeeded)
+
     def _pretest(self, n: int, method: PretestMethod) -> list[int]:
         """Run a pretest on a composite.
 
@@ -1047,13 +1096,31 @@ class Number:
         return factor_yafu(n, method, *self._yafu_args)
 
     def factor_stage(self, stage: int) -> None:
-        """Run the stages the model chooses, up to the given one, on each remaining composite, until none needs one."""
+        """Run the stages the model chooses, up to the given one, on each remaining composite, until none needs one.
+
+        A level of ECM to be explored is claimed as it is run, and if it no longer may be, the composite is left to be
+        finished.
+        """
         while self.active:
             for n in list(self.composite_factors):
-                decision = self._decision(n)
+                decision = self._decision(n, only="stage")
+
+                if decision.explore and decision.stage is not None and decision.stage <= stage:
+                    decision = self._decision(n, claim=True, time_left=time_left(), only="stage")
+
+                    if decision.explore and decision.stage is not None:
+                        logger.info(
+                            "Running ECM t{} on {} beyond the levels chosen, to explore its cost",
+                            STAGES[decision.stage].level,
+                            format_number(n),
+                        )
 
                 if decision.stage is not None and decision.stage <= stage:
-                    self._run_stage(n, decision.stage)
+                    if decision.explore:
+                        self._run_explored_stage(n, decision)
+                    else:
+                        self._run_stage(n, decision.stage)
+
                     break
             else:
                 break
@@ -1086,7 +1153,7 @@ class Number:
         """Finish each remaining composite the model chooses to finish, with its cheapest final method.
 
         That includes a composite a final method leaves, if the model chooses to finish it too, and each composite is
-        tried once. Where the model chooses to sample a final method with no cost near the size, that runs instead.
+        tried once. Where the model explores another final method's cost, that runs instead.
         """
         tried: set[int] = set()
 
@@ -1095,19 +1162,22 @@ class Number:
                 if n in tried:
                     continue
 
-                decision = self._decision(n, claim=True)
+                job = (job_cpus(), self._sized.get(n))
+                decision = self._decision(n, claim=True, time_left=time_left(), only="final", job=job)
 
                 if decision.is_final and decision.final_method is not None:
-                    if decision.sample:
+                    if decision.explore:
+                        chosen = self._model.planned(self._progress_of(n)).final_method
                         logger.info(
-                            "Running {} on {} to sample its cost",
+                            "Running {} on {} in place of {}, to explore its cost",
                             FINAL_METHOD_NAMES[decision.final_method],
                             format_number(n),
+                            FINAL_METHOD_NAMES.get(chosen or "", chosen),
                         )
 
                     tried.add(n)
                     self.started = True
-                    self._factor_final(n, decision.final_method, sample=decision.sample)
+                    self._factor_final(n, decision.final_method, explored=decision.explore)
                     break
             else:
                 break

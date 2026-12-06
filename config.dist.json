@@ -1,6 +1,7 @@
 {
   "backend": "factordb",
   "cado_nfs_path": null,
+  "explore_share": 0.05,
   "factordb_api_token": "",
   "factordb_request_interval": 1.0,
   "factoring_mode": "standard",

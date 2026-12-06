@@ -156,6 +156,9 @@ def test_read_config_rejects_a_cado_nfs_path_without_use_nfs_cado(tmp_path: Path
         ("max_job_duration", 0.0),
         ("max_job_duration", -1.0),
         ("max_job_duration", float("inf")),
+        ("explore_share", -0.01),
+        ("explore_share", 1.5),
+        ("explore_share", float("nan")),
     ],
 )
 def test_out_of_range_settings_are_rejected(setting: str, value: float) -> None:
@@ -164,6 +167,13 @@ def test_out_of_range_settings_are_rejected(setting: str, value: float) -> None:
         _ = make_config(**{setting: value})
 
     assert [error["loc"] for error in exc_info.value.errors()] == [(setting,)]
+
+
+@pytest.mark.parametrize("share", [0.0, 0.05, 1.0])
+def test_explore_share_may_be_any_share(share: float) -> None:
+    """Test that explore_share may be any share of a batch's CPU time, none and all included, and is 5% by default."""
+    assert make_config(explore_share=share).explore_share == share
+    assert make_config().explore_share == pytest.approx(0.05)
 
 
 def test_read_config_rejects_out_of_range_settings(tmp_path: Path) -> None:
