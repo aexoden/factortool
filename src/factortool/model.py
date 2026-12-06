@@ -98,6 +98,8 @@ STAGES: tuple[Stage, ...] = (
 
 FIRST_ECM_STAGE = 3
 
+_STAGE_INDEX: dict[Stage, int] = {stage: i for i, stage in enumerate(STAGES)}
+
 # A final method that fails falls back only to one estimated to cost at most this multiple of it, and one is neither
 # sampled nor measured by tuning where estimated to cost more than this multiple of the cheapest.
 SAMPLE_COST_LIMIT = 2.0
@@ -304,6 +306,25 @@ class Report:
 
 
 @dataclass(frozen=True)
+class PlannedStage:
+    """A stage a fresh composite runs while its steps find nothing, and its chance of finding a factor there."""
+
+    stage: int
+    chance: float
+
+
+@dataclass(frozen=True)
+class FreshPlan:
+    """The steps a fresh composite of a size runs while they find nothing, as tuning weighs them (fresh_plan)."""
+
+    stages: tuple[PlannedStage, ...]
+    final_method: str
+
+    # The expected cost of completing such a composite, or None where the built-in policy makes the first decision.
+    cost: float | None
+
+
+@dataclass(frozen=True)
 class Estimate:
     """A step's estimated cost at a size, in seconds of a CPU, and how many runs near the size it is from.
 
@@ -358,6 +379,8 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         self._children: dict[int, FloatArray] = {}
         self._spreads: dict[tuple[Step, int], tuple[float, float] | None] = {}
         self._decisions: dict[tuple[object, ...], Decision] = {}
+        self._stage_estimates: dict[tuple[int, int, bool], Estimate | None] = {}
+        self._detects: dict[tuple[int, int], FloatArray] = {}
 
     @classmethod
     def load(  # ruff: ignore[too-many-arguments] (What the model is fitted from, and what it fits)
@@ -408,6 +431,16 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """The efficiency of ECM's engines."""
         return self._efficiency
 
+    @property
+    def sizing(self) -> JobSizing:
+        """How many threads a final method's job runs on, by the job limit."""
+        return self._sizing
+
+    @property
+    def fits(self) -> Mapping[Step, StepFit]:
+        """The fit of each step with runs, which the costs are estimated from."""
+        return self._costs.fits
+
     #
     # Costs
     #
@@ -423,6 +456,25 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             digits: The size.
             strict: Whether the size is a composite's own, whose cost is estimated only from runs near it, rather than
                 a cofactor's, which may lie below every size run, where it is taken at the smallest (_clamp).
+
+        Returns:
+            Estimate | None: The estimate, or None if there is none.
+        """
+        key = (_STAGE_INDEX[stage], digits, strict)
+
+        with self._lock:
+            if key in self._stage_estimates:
+                return self._stage_estimates[key]
+
+        estimate = self._stage_estimate(stage, digits, strict=strict)
+
+        with self._lock:
+            self._stage_estimates[key] = estimate
+
+        return estimate
+
+    def _stage_estimate(self, stage: Stage, digits: int, *, strict: bool) -> Estimate | None:
+        """Estimate a stage's cost at a size, as stage_estimate does, without the cache.
 
         Returns:
             Estimate | None: The estimate, or None if there is none.
@@ -874,6 +926,20 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             tuple[Decision, float | None]: The decision, and the expected cost of completing the composite by the plan
                 it begins, or None where the built-in policy decides.
         """
+        decision, cost, _ = self._best_plan(progress, digits, position)
+
+        return decision, cost
+
+    def _best_plan(
+        self, progress: CompositeProgress, digits: int, position: int
+    ) -> tuple[Decision, float | None, list[int] | None]:
+        """Decide what a composite should run next, apart from sampling, with the stages of the plan it begins.
+
+        Returns:
+            tuple[Decision, float | None, list[int] | None]: The decision, the expected cost of completing the
+                composite by the plan it begins, and the stages that plan runs while they find nothing, before its
+                final method, or None for both where the built-in policy decides.
+        """
         final = self.final_order(digits)[0]
         final_cost = self.final_estimate(final, digits)
 
@@ -884,23 +950,68 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         if final_cost is None or (
             default.stage is not None and self.stage_estimate(STAGES[default.stage], digits) is None
         ):
-            return default, None
+            return default, None, None
 
         posterior = self.posterior(progress, digits)
-        best_cost, best_stage = final_cost.cost, None
+        best_cost, best_plan = final_cost.cost, list[int]()
+        limit = final_cost.cost * (1 - _RUN_MARGIN)
 
         for plan in self._plans(digits, position):
-            cost = self._chain_values(posterior, plan, final_cost.cost, digits, strict=True)[0]
+            values = self._chain_values(posterior, plan, final_cost.cost, digits, strict=True)
+            cost = values[0]
 
             # A cofactor a stage of the plan may leave has no final method's cost near its size, so finding a factor
             # can't be valued, and rather than take it as free, the built-in policy decides.
             if math.isnan(cost):
-                return default, None
+                return default, None, None
 
             if cost < best_cost * (1 - _RUN_MARGIN):
-                best_cost, best_stage = cost, plan[0]
+                # Each point of the plan runs its stage while that costs less than finishing the composite there.
+                best_cost = cost
+                best_plan = plan[: next((i for i, value in enumerate(values) if not value < limit), len(plan))]
 
-        return Decision(stage=best_stage, final_method=None if best_stage is not None else final), best_cost
+        stage = best_plan[0] if best_plan else None
+
+        return Decision(stage=stage, final_method=None if stage is not None else final), best_cost, best_plan
+
+    def fresh_plan(self, digits: int) -> FreshPlan:
+        """Give the steps a fresh composite of a size runs while they find nothing, as decide would choose them.
+
+        Where a plan is chosen, its stages are taken together, as deciding again at each would choose them too, the plan
+        being the best continuation from each of its points, and the composite decides again where it ends, as the
+        stages a plan could include stop at the first with no cost. Where the built-in policy decides, a stage is taken
+        at a time. Each stage's chance is that of finding a factor where it runs, the stages before it having found
+        none. This is what report gives, for far fewer decisions.
+
+        Returns:
+            FreshPlan: The plan.
+        """
+        progress = CompositeProgress(n=int("1" + "0" * (digits - 2) + "1") if digits > 1 else 2)
+        stages: list[PlannedStage] = []
+        first_cost: float | None = None
+        first = True
+
+        while True:
+            decision, cost, plan = self._best_plan(progress, digits, stage_position(progress))
+
+            if first:
+                first_cost, first = cost, False
+
+            if plan is None:
+                plan = [] if decision.stage is None else [decision.stage]
+
+            if not plan:
+                return FreshPlan(tuple(stages), decision.final_method or self.final_order(digits)[0], first_cost)
+
+            for stage in plan:
+                posterior = self.posterior(progress, digits)
+                stages.append(PlannedStage(stage, posterior.split_chance(self._detect(stage, digits))))
+                info = STAGES[stage]
+
+                if info.level is None:
+                    progress = progress.after(cast("PretestMethod", info.method))
+                else:
+                    progress = progress.after_ecm(self.planned_work(info.level, digits))
 
     def report(self, digits: int, reported_t_level: float | None = None) -> Report:
         """Describe what is decided for a fresh composite of a size whose steps all find nothing, for the analyzer.
@@ -1100,14 +1211,25 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         Returns:
             FloatArray: The chances.
         """
+        with self._lock:
+            cached = self._detects.get((stage, digits))
+
+        if cached is not None:
+            return cached
+
         stage_info = STAGES[stage]
 
         if stage_info.level is None:
-            return pretest_chance(cast("PretestMethod", stage_info.method))
+            detect = pretest_chance(cast("PretestMethod", stage_info.method))
+        else:
+            work = self.planned_work(stage_info.level, digits)
+            engines = (work.stage1_engine, work.stage2_engine)
+            detect = ecm_chance(work.b1, work.b2, work.curves, self._efficiency.of(engines))
 
-        work = self.planned_work(stage_info.level, digits)
+        with self._lock:
+            self._detects[stage, digits] = detect
 
-        return ecm_chance(work.b1, work.b2, work.curves, self._efficiency.of((work.stage1_engine, work.stage2_engine)))
+        return detect
 
     def planned_work(self, level: int, digits: int) -> EcmWork:
         """Give the curves a level of ECM is taken to run on a composite of a size, as production would record them.

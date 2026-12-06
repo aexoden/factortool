@@ -624,6 +624,29 @@ def test_the_report_follows_the_plan_through_ecm(costs: CostSource) -> None:
     assert all(0 <= x.chance <= 1 for x in report.stages)
 
 
+@pytest.mark.parametrize("digits", [40, 70, 100])
+def test_the_fresh_plan_follows_the_report(costs: CostSource, digits: int) -> None:
+    """Test that a fresh composite's plan runs the stages the report does, with the same chances and final method."""
+    model = FactoringModel(make_config(), costs)
+    report = model.report(digits)
+    fresh = model.fresh_plan(digits)
+
+    assert [(x.stage, x.chance) for x in fresh.stages] == [(x.stage, x.chance) for x in report.stages if x.run]
+    assert fresh.final_method == report.final.final_method
+    assert fresh.cost == report.cost
+
+
+def test_the_fresh_plan_follows_the_built_in_policy_where_a_stage_has_no_cost() -> None:
+    """Test that where stages have no cost, the plan of a fresh composite runs what the built-in policy does."""
+    model = FactoringModel(make_config(), flat_costs({"siqs": 1.0}))
+    fresh = model.fresh_plan(60)
+
+    assert [STAGES[x.stage].method for x in fresh.stages[:FIRST_ECM_STAGE]] == ["tf", "rho", "pm1"]
+    assert [STAGES[x.stage].level for x in fresh.stages[FIRST_ECM_STAGE:]] == list(range(ECM_MIN_LEVEL, 21))
+    assert fresh.final_method == "siqs"
+    assert fresh.cost is None
+
+
 def test_the_report_starts_after_a_reported_pretest(costs: CostSource) -> None:
     """Test that a report for a composite with a reported pretest starts after the levels it covers, knowing it ran."""
     model = FactoringModel(make_config(), costs)

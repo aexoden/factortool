@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import itertools
+import math
 import os
 import random
 import signal
@@ -22,11 +24,10 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     import contextlib
 
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Sequence
     from pathlib import Path
 
     from factortool.config import Config
-    from factortool.costs import CostEstimate, StepFit
 
 import click
 
@@ -36,7 +37,6 @@ from factortool.arguments import CONTEXT_SETTINGS, CommaSeparated, ConfigArgumen
 from factortool.benchmark.composites import balanced_semiprime
 from factortool.cli.main import validate_tools
 from factortool.config import load_config
-from factortool.constants import ECM_CURVES
 from factortool.costs import (
     CONTENDED_MIN_TIME,
     CONTENDED_SERIAL_SHARE,
@@ -44,31 +44,33 @@ from factortool.costs import (
     ECM_STARTUP_B1,
     Step,
     Versions,
-    fit_costs,
     latest_cado_nfs_version,
     load_tuning_runs,
-    usable_runs,
 )
 from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
-from factortool.jobs import CpuPool
+from factortool.jobs import CpuPool, limit_threads
 from factortool.lock import DirectoryInUseError, lock_directories
+from factortool.model import FactoringModel
 from factortool.number import run_ecm, run_nfs_cado, run_tf, run_yafu_method
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
 from factortool.tools import ToolError, ToolFailure, abandon_tools, yafu_version
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
     METHOD_NAMES,
-    PRETESTS,
     TUNE_METHODS,
-    Need,
+    Assessment,
+    Candidate,
     Planner,
     Sample,
+    Setup,
+    SizeSummary,
+    StallGuard,
     TuneMethod,
-    ecm_batch,
-    ecm_level_estimate,
-    ecm_step,
+    TuningRuns,
+    assess,
+    simulate,
 )
 from factortool.util import format_count, remove_stale_work_dirs, setup_logger
 
@@ -79,8 +81,8 @@ MIN_TUNE_DIGITS = 20
 # other work competes for the CPUs, only once for each method as the first is found, and counted at the end.
 CONTENDED_WARN_TIME = 1.0
 
-# The ECM level each B1 belongs to, to name ECM's steps by.
-ECM_LEVELS: dict[int, int] = {b1: level for level, (_, b1) in ECM_CURVES.items()}
+# A run expected to take at least this many seconds is logged with its estimate as it starts.
+LONG_RUN_TIME = 180.0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,15 +94,15 @@ class Arguments(ConfigArguments):
     methods: tuple[TuneMethod, ...] | None
     time_limit: float | None
     precision: float
+    plan: bool = False
 
 
 COMMAND = click.Command(
     "tune",
     help=(
-        "Measure how long each factoring step takes over a range of sizes, on generated balanced semiprimes, "
-        "running one single-threaded job on each CPU as factortool does, until each cost that decides how numbers "
-        "are factored is known closely. The runs are recorded in the state database, so a run repeated or "
-        "interrupted carries on where it left off."
+        "Measure how long each factoring step takes over a range of sizes, on generated balanced semiprimes, until "
+        "the expected cost of factoring a composite of each size is known closely. The runs are recorded in the state "
+        "database, so a run repeated or interrupted carries on where it left off."
     ),
     context_settings=CONTEXT_SETTINGS,
     params=[
@@ -108,7 +110,10 @@ COMMAND = click.Command(
             ["--min-digits"], type=click.IntRange(min=MIN_TUNE_DIGITS), required=True, help="Smallest size to tune"
         ),
         click.Option(
-            ["--max-digits"], type=click.IntRange(min=MIN_TUNE_DIGITS), required=True, help="Largest size to tune"
+            ["--max-digits"],
+            type=click.IntRange(min=MIN_TUNE_DIGITS),
+            required=True,
+            help="Largest size to tune, which may be the smallest",
         ),
         click.Option(
             ["--methods"],
@@ -121,14 +126,19 @@ COMMAND = click.Command(
             type=click.FloatRange(min=0, max=100, min_open=True, max_open=True),
             default=DEFAULT_PRECISION * 100,
             show_default=True,
-            help="How closely each cost must be known, as a percentage of it, at 95% confidence",
+            help="How closely each size's expected cost must be known, as a percentage of it, at 95% confidence",
         ),
         click.Option(
             ["--time-limit"],
             type=click.FloatRange(min=0, min_open=True),
-            help="Seconds after which no more runs are started",
+            help="Seconds after which no more runs are started; none is started that is expected to end after it",
         ),
-        *config_options("Number of CPUs to tune on, each running one job (overrides max_threads in config)"),
+        click.Option(
+            ["--plan"],
+            is_flag=True,
+            help="List the runs tuning would make, as forecast from the costs measured so far, and run none",
+        ),
+        *config_options("Number of CPUs to tune on (overrides max_threads in config)"),
     ],
 )
 
@@ -154,13 +164,9 @@ def configured_methods(config: Config) -> tuple[TuneMethod, ...]:
 
 
 def validate_arguments(args: Arguments, config: Config) -> None:
-    """Reject a range of fewer than two sizes, and methods the configuration doesn't enable."""
-    if args.max_digits <= args.min_digits:
-        logger.error(
-            "--max-digits ({}) must be above --min-digits ({}), as costs are fitted across sizes",
-            args.max_digits,
-            args.min_digits,
-        )
+    """Reject a range whose largest size is below its smallest, and methods the configuration doesn't enable."""
+    if args.max_digits < args.min_digits:
+        logger.error("--max-digits ({}) must not be below --min-digits ({})", args.max_digits, args.min_digits)
         sys.exit(ExitStatus.INVALID_INPUT)
 
     if disabled := [method for method in args.methods or () if method not in configured_methods(config)]:
@@ -171,10 +177,25 @@ def validate_arguments(args: Arguments, config: Config) -> None:
 
     if config.max_threads > (available := os.process_cpu_count() or 1):
         logger.warning(
-            "Tuning with {}, but only {} available, so the jobs will contend for them",
-            format_count(config.max_threads, "job"),
+            "Tuning on {}, but only {} available, so the jobs will contend for them",
+            format_count(config.max_threads, "CPU"),
             format_count(available, "CPU is", "CPUs are"),
         )
+
+
+def tuning_setup(args: Arguments, config: Config) -> Setup:
+    """Give what a tuning session measures, on the CPUs the configuration (or --max-threads) gives tuning.
+
+    Returns:
+        Setup: The setup.
+    """
+    return Setup(
+        args.min_digits,
+        args.max_digits,
+        frozenset(args.methods or configured_methods(config)),
+        config.max_threads,
+        args.precision / 100,
+    )
 
 
 def composite(digits: int, index: int) -> int:
@@ -187,32 +208,75 @@ def composite(digits: int, index: int) -> int:
     return balanced_semiprime(digits, random.Random(f"tune:{digits}:{index}"))
 
 
-@dataclass(frozen=True)
-class Refit:
-    """The costs fitted from the tuning runs, the sizes each step has runs at, and those of its runs that stopped early.
+def load_tuning(database: StateDatabase, versions: Versions) -> TuningRuns:
+    """Read what tuning's runs on the given CPU with the given tools show beyond their costs (TuningRuns).
 
-    The sizes are given with repeats, and count a run that stopped early, finding a factor, as made, though it isn't
-    fitted, so that the step's need for runs there can be judged from how many do.
+    A pair is two runs of a final method on the same composite on different thread counts.
+
+    Returns:
+        TuningRuns: What they show.
+
+    Raises:
+        DatabaseError: If the runs cannot be read.
     """
+    made: defaultdict[Step, list[int]] = defaultdict(list)
+    split: defaultdict[Step, list[int]] = defaultdict(list)
 
-    fits: dict[Step, StepFit]
-    sizes: dict[Step, list[int]]
-    split: dict[Step, list[int]]
+    for run in load_tuning_runs(database, versions):
+        made[run.step].append(run.digits)
+
+        if run.stopped:
+            split[run.step].append(run.digits)
+
+    with database.transaction() as db:
+        rows = cast(
+            "list[tuple[str, str, int, int, str | None, str | None]]",
+            db.execute(
+                "SELECT runs.method, runs.n, runs.digits, runs.threads, sessions.yafu_version, "
+                "sessions.cado_nfs_version FROM runs JOIN sessions ON sessions.id = runs.session_id "
+                "WHERE runs.tuning = 1 AND runs.outcome IN ('split', 'no_factor') AND sessions.cpu_model IS ? "
+                "AND runs.method IN ('siqs', 'nfs_yafu', 'nfs_cado') ORDER BY runs.id",
+                (versions.cpu_model,),
+            ).fetchall(),
+        )
+
+    threads: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
+    sizes: dict[tuple[str, str], int] = {}
+
+    for method, n, digits, count, yafu, cado_nfs in rows:
+        version, expected = (cado_nfs, versions.cado_nfs) if method == "nfs_cado" else (yafu, versions.yafu)
+
+        if version is not None and version == expected:
+            threads[method, n].add(count)
+            sizes[method, n] = digits
+
+    pairs: defaultdict[str, list[tuple[int, int, int]]] = defaultdict(list)
+
+    for (method, n), counts in threads.items():
+        ordered = sorted(counts)
+        pairs[method].extend((sizes[method, n], a, b) for a, b in itertools.combinations(ordered, 2))
+
+    return TuningRuns(dict(made), dict(split), dict(pairs))
 
 
 # The database each refitting process reads, opened once.
 _refit_databases: dict[Path, StateDatabase] = {}
 
 
-def refit(path: Path, versions: Versions) -> Refit:
-    """Fit the costs from every tuning run made on the given CPU with the given YAFU and the latest CADO-NFS.
+def refit(path: Path, versions: Versions, production: Config, setup: Setup) -> Assessment:
+    """Fit the costs from every run made on the given CPU with the given YAFU and the latest CADO-NFS, and assess them.
+
+    The model is production's, from tuning's and production's runs alike, and sizes final methods' jobs with the
+    production configuration's CPUs and job limit.
 
     Args:
         path: The state database.
         versions: The CPU and YAFU whose runs are fitted.
+        production: The configuration production runs with.
+        setup: What tuning measures.
 
     Returns:
-        Refit: The fits, the sizes each step has runs at, and those at which its runs stopped early.
+        Assessment: The assessment.
 
     Raises:
         DatabaseError: If the runs cannot be read.
@@ -220,19 +284,16 @@ def refit(path: Path, versions: Versions) -> Refit:
     if (database := _refit_databases.get(path)) is None:
         database = _refit_databases[path] = StateDatabase(path)
 
-    costs = load_tuning_runs(database, dataclasses.replace(versions, cado_nfs=latest_cado_nfs_version(database)))
-    usable = usable_runs(costs)
-    stopped = [run for run in costs if run.stopped]
-    sizes: defaultdict[Step, list[int]] = defaultdict(list)
-    split: defaultdict[Step, list[int]] = defaultdict(list)
+    versions = dataclasses.replace(versions, cado_nfs=latest_cado_nfs_version(database))
+    model = FactoringModel.load(production, database, versions, job_limit=production.job_limit)
 
-    for run in [*usable, *stopped]:
-        sizes[run.step].append(run.digits)
+    return assess(model, setup, load_tuning(database, versions))
 
-    for run in stopped:
-        split[run.step].append(run.digits)
 
-    return Refit(fit_costs(usable), dict(sizes), dict(split))
+def close_refit_database(path: Path) -> None:
+    """Close the database a refit in this process opened, if any."""
+    if (database := _refit_databases.pop(path, None)) is not None:
+        database.close()
 
 
 def _leave_signals_to_parent() -> None:
@@ -248,11 +309,11 @@ class RefitError(Exception):
 
 
 class Tuner:
-    """Makes the runs the planner asks for, one single-threaded job on each CPU, until none are needed.
+    """Makes the runs the planner chooses, as many at once as the CPUs allow, until every size is settled.
 
-    The costs are refitted in a process of their own: a run's time is measured in the thread that waits for its tool,
-    and refitting in this process would hold the interpreter's lock, delaying the thread, and so add to short runs'
-    times.
+    The costs are refitted and assessed in a process of their own: a run's time is measured in the thread that waits
+    for its tool, and refitting in this process would hold the interpreter's lock, delaying the thread, and so add to
+    short runs' times.
     """
 
     def __init__(  # ruff: ignore[too-many-arguments] (What a tuning session works with)
@@ -260,34 +321,41 @@ class Tuner:
         args: Arguments,
         config: Config,
         *,
+        production: Config | None = None,
         database: StateDatabase,
         runs: RunLog,
         versions: Versions,
         interrupts: InterruptState,
     ) -> None:
-        """Initialize the tuner for a session."""
+        """Initialize the tuner for a session.
+
+        Args:
+            args: The arguments.
+            config: The configuration tuning runs with, whose max_threads is tuning's CPUs.
+            production: The configuration production runs with, which sizes final methods' runs, by default tuning's.
+            database: The state database.
+            runs: The log the runs are recorded in.
+            versions: The CPU and YAFU whose runs are fitted.
+            interrupts: The interrupt state.
+        """
         self._args: Arguments = args
         self._config: Config = config
+        self._production: Config = production or config
         self._database: StateDatabase = database
         self._runs: RunLog = runs
         self._versions: Versions = versions
         self._interrupts: InterruptState = interrupts
         self._pool: CpuPool = CpuPool(config.max_threads)
-        self.planner: Planner = Planner(
-            args.min_digits,
-            args.max_digits,
-            args.methods or configured_methods(config),
-            config.final_methods,
-            args.precision / 100,
-        )
+        self.setup: Setup = tuning_setup(args, config)
 
         self._lock: threading.Lock = threading.Lock()
         self._next_index: dict[int, int] = {}
         self._start: float = time.monotonic()
-        self._running: dict[concurrent.futures.Future[None], Need] = {}
+        self._running: dict[concurrent.futures.Future[None], Candidate] = {}
         self._tool_error: ToolError | None = None
         self._interrupted: bool = False
         self._unversioned: bool = False
+        self._timed_out: bool = False
         self._last_checked: int = 0
 
         # The contended runs shorter than CONTENDED_WARN_TIME found so far, by method, which are warned about together.
@@ -295,52 +363,79 @@ class Tuner:
 
         self._fitter: concurrent.futures.ProcessPoolExecutor | None = None
 
-        self.sizes: dict[Step, list[int]] = {}
-        self.split: dict[Step, list[int]] = {}
-        self.fits: dict[Step, StepFit] = {}
+        self.assessment: Assessment | None = None
+
+        # The runs that ended since the assessment's refit began, which count as being made until the next, and those
+        # of them the refit running began after.
+        self._unassessed: list[Sample] = []
+        self._submitted: int = 0
+
+        # The terms runs don't narrow, given up on.
+        self.guard: StallGuard = StallGuard()
 
     def refresh(self) -> None:
-        """Fit the costs again from every tuning run made on this machine with these tools, in a process of their own.
+        """Fit the costs again from every run made on this machine with these tools, and assess them, apart.
 
         Raises:
             DatabaseError: If the runs cannot be read.
             RefitError: If the process can't be started or fails.
         """
+        self._take_refit(self._submit_refit())
+
+    def _submit_refit(self) -> concurrent.futures.Future[Assessment]:
+        """Start fitting and assessing the costs in a process of their own.
+
+        Returns:
+            Future[Assessment]: The assessment, once made.
+
+        Raises:
+            RefitError: If the process can't be started.
+        """
         try:
             if self._fitter is None:
                 self._fitter = concurrent.futures.ProcessPoolExecutor(1, initializer=_leave_signals_to_parent)
 
-            result = self._fitter.submit(refit, self._database.path, self._versions).result()
+            return self._fitter.submit(refit, self._database.path, self._versions, self._production, self.setup)
+        except (BrokenProcessPool, OSError) as e:
+            raise self._refit_error(e) from e
+
+    def _take_refit(self, future: concurrent.futures.Future[Assessment]) -> None:
+        """Take the assessment a refit made.
+
+        Its runs that ended since the last are compared by the stall guard.
+
+        Raises:
+            DatabaseError: If the runs cannot be read.
+            RefitError: If the process failed, or the refit failed in it in any other way.
+        """
+        before = self.assessment
+
+        try:
+            self.assessment = future.result()
         except DatabaseError:
             raise
-        except (BrokenProcessPool, OSError) as e:
-            # Refitting here instead would delay the threads timing the runs, and so skew the costs.
-            msg = f"The process refitting the costs failed: {str(e) or type(e).__name__}"
-            raise RefitError(msg) from e
+        except Exception as e:
+            # Any failure of the refit ends tuning as one, rather than with a traceback.
+            raise self._refit_error(e) from e
 
-        self.fits, self.sizes, self.split = result.fits, result.sizes, result.split
+        if before is not None:
+            self.guard.observe(before, self.assessment, self._unassessed[: self._submitted])
+
+    @staticmethod
+    def _refit_error(error: Exception) -> RefitError:
+        """Describe a failure of the process refitting the costs.
+
+        Returns:
+            RefitError: The error.
+        """
+        # Refitting here instead would delay the threads timing the runs, and so skew the costs.
+        return RefitError(f"The process refitting the costs failed: {str(error) or type(error).__name__}")
 
     def close(self) -> None:
         """Stop the process the costs are refitted in, if any."""
         if self._fitter is not None:
             self._fitter.shutdown(cancel_futures=True)
             self._fitter = None
-
-    def sampled(self, running: Sequence[Sample]) -> dict[Step, list[int]]:
-        """Give the sizes each step has been run at, or is being run at.
-
-        Returns:
-            dict[Step, list[int]]: The sizes of each step, with repeats.
-        """
-        sizes: defaultdict[Step, list[int]] = defaultdict(list)
-
-        for step, step_sizes in self.sizes.items():
-            sizes[step].extend(step_sizes)
-
-        for sample in running:
-            sizes[sample.step].append(sample.digits)
-
-        return dict(sizes)
 
     def _composite(self, digits: int) -> int:
         """Generate a composite of a size that no tuning run has been made on yet.
@@ -367,7 +462,25 @@ class Tuner:
         return composite(digits, index)
 
     def _run(self, sample: Sample, n: int) -> None:
-        """Make a run as a job of its own holding one CPU, recording it as a tuning run.
+        """Make a run as a job of its own holding its CPUs, recording it as a tuning run.
+
+        A pair's runs are made one after the other, on the same composite, the job holding the CPUs of the larger.
+
+        Raises:
+            ToolFailure: If the tool fails.
+            ToolError: If the tool has now failed too many times in a row.
+            Interrupted: If the tool was abandoned.
+        """
+        with self._pool.job(sample.cpus):
+            if sample.pair is not None:
+                with limit_threads(sample.pair):
+                    self._run_method(sample, n)
+
+            with limit_threads(sample.threads):
+                self._run_method(sample, n)
+
+    def _run_method(self, sample: Sample, n: int) -> None:
+        """Run a sample's method on a composite with the current job's threads, recording it as a tuning run.
 
         Raises:
             ToolFailure: If the tool fails.
@@ -377,25 +490,30 @@ class Tuner:
         method = sample.step.method
         yafu = self._config.yafu_paths._replace(work=self._config.tune_work_path)
 
-        with self._pool.job(1):
-            if method == "tf":
-                _ = run_tf(n, self._runs)
-            elif method == "ecm_startup":
-                _ = run_ecm(n, 1, ECM_STARTUP_B1, yafu, self._runs)
-            elif method == "ecm":
-                if sample.level is None:  # pragma: no cover (the planner gives ECM's samples a level)
-                    msg = f"{sample} has no level of ECM to run"
-                    raise ToolFailure(msg)
+        if method == "tf":
+            _ = run_tf(n, self._runs)
+        elif method == "ecm_startup":
+            _ = run_ecm(n, 1, ECM_STARTUP_B1, yafu, self._runs)
+        elif method == "ecm":
+            _ = run_ecm(n, sample.curves, sample.step.b1 or ECM_STARTUP_B1, yafu, self._runs)
+        elif method == "nfs_cado":
+            if self._config.cado_nfs_path is None:  # pragma: no cover (validate_arguments requires it)
+                msg = "CADO-NFS is not configured"
+                raise ToolFailure(msg)
 
-                _ = run_ecm(n, ecm_batch(sample.level), ECM_CURVES[sample.level][1], yafu, self._runs)
-            elif method == "nfs_cado":
-                if self._config.cado_nfs_path is None:  # pragma: no cover (validate_arguments requires it)
-                    msg = "CADO-NFS is not configured"
-                    raise ToolFailure(msg)
+            _ = run_nfs_cado(n, self._config.cado_nfs_path, self._config.tune_work_path, self._runs)
+        else:
+            _ = run_yafu_method(n, "nfs" if method == "nfs_yafu" else method, yafu, self._runs)
 
-                _ = run_nfs_cado(n, self._config.cado_nfs_path, self._config.tune_work_path, self._runs)
-            else:
-                _ = run_yafu_method(n, "nfs" if method == "nfs_yafu" else method, yafu, self._runs)
+    def _time_left(self) -> float | None:
+        """Give the seconds left before no more runs are started, if limited.
+
+        Returns:
+            float | None: The seconds.
+        """
+        limit = self._args.time_limit
+
+        return None if limit is None else limit - (time.monotonic() - self._start)
 
     def _stopping(self) -> bool:
         """Whether to start no more runs: once interrupted, past the time limit, or a tool can't go on.
@@ -403,15 +521,17 @@ class Tuner:
         Returns:
             bool: True if no more runs are to be started.
         """
-        limit = self._args.time_limit
-
         if self._tool_error is not None or self._unversioned or self._interrupts.stop_fetching:
             return True
 
-        return limit is not None and time.monotonic() - self._start >= limit
+        if (left := self._time_left()) is not None and left <= 0:
+            self._timed_out = True
+            return True
+
+        return False
 
     def run(self) -> ExitStatus:
-        """Make the runs needed, as many at once as there are CPUs, refitting the costs as each one ends.
+        """Make the runs needed, as many at once as the CPUs allow, refitting the costs as each one ends.
 
         A run that fails is logged and left to be made again on another composite. The first interrupt stops new runs
         from starting, and the third abandons those running.
@@ -446,19 +566,40 @@ class Tuner:
             logger.warning("Tuning was interrupted, and carries on from its recorded runs when run again")
             return ExitStatus.INTERRUPTED
 
-        if needed := self.planner.needs(self.fits, self.sampled([]), self.split):
-            steps = len({x.sample.step for x in needed})
-            logger.info("Stopped at the time limit, with {} still needed", format_count(steps, "step"))
-        elif unrun := self.planner.unrun_dependencies(self.fits):
-            logger.warning(
-                "Stopped with nothing left to run, but {} has no runs and isn't being run, so the choice of final "
-                "method and ECM's levels are unknown where it is eligible",
-                ", ".join(METHOD_NAMES[x] for x in unrun),
-            )
-        else:
-            logger.info("Every cost is known closely enough")
+        self._log_outcome()
 
         return ExitStatus.SUCCESS
+
+    def _log_outcome(self) -> None:
+        """Log whether every size was settled, and if not, why tuning stopped."""
+        assessment = self.assessment
+
+        if assessment is None:  # pragma: no cover (run refits before it makes any run)
+            return
+
+        unsettled = [x.digits for x in assessment.sizes if not x.settled]
+
+        if not unsettled:
+            logger.info("The expected cost of every size is known closely enough")
+        elif self._timed_out or Planner(assessment, self.guard.blocked).next_run() is not None:
+            logger.info("Stopped at the time limit, with {} not yet settled", format_count(len(unsettled), "size"))
+        else:
+            logger.warning(
+                "Stopped with {} not settled, which no run tuning may make would settle",
+                format_count(len(unsettled), "size"),
+            )
+
+        if self.guard.blocked:
+            logger.warning(
+                "{} couldn't be narrowed by the runs made for them, and were given up on",
+                format_count(len(self.guard.blocked), "cost", "costs"),
+            )
+
+        if assessment.unrun:
+            logger.warning(
+                "{} has no runs and isn't being run, so the choice of final method is unknown where it is eligible",
+                ", ".join(METHOD_NAMES[x] for x in assessment.unrun),
+            )
 
     def _make_runs(self) -> None:
         """Make the runs needed until none are, or runs are to stop, refitting the costs as each one ends.
@@ -481,25 +622,47 @@ class Tuner:
                 raise
 
     def _run_loop(self, executor: concurrent.futures.Executor) -> None:
-        """Start runs as CPUs come free, and refit the costs as each run ends, until no runs are needed or running.
+        """Start runs as CPUs come free, and refit the costs as runs end, until no runs are needed or running.
+
+        A refit runs while the runs do, so that the CPUs needn't wait for it: until it ends, the runs that ended since
+        the last one began count as being made. Tuning ends only once a refit made after every run ended needs no more.
 
         Raises:
             DatabaseError: If the runs cannot be read.
             RefitError: If the costs can't be refitted.
         """
+        pending: concurrent.futures.Future[Assessment] | None = None
+
         while True:
             self._start_runs(executor)
 
-            if not self._running:
+            if pending is None and self._unassessed:
+                pending, self._submitted = self._submit_refit(), len(self._unassessed)
+
+            if not self._running and pending is None:
                 break
 
-            done, _ = concurrent.futures.wait(self._running, return_when=concurrent.futures.FIRST_COMPLETED)
+            # The runs' futures and the refit's are waited on together, whatever their results.
+            waiting = {cast("concurrent.futures.Future[object]", x) for x in self._running}
+
+            if pending is not None:
+                waiting.add(cast("concurrent.futures.Future[object]", pending))
+
+            done, _ = concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_COMPLETED)
+            ended = False
 
             for future in done:
-                self._finish_run(future)
+                if pending is not None and future is pending:
+                    self._take_refit(pending)
+                    self._unassessed = self._unassessed[self._submitted :]
+                    self._submitted = 0
+                    pending = None
+                else:
+                    self._finish_run(cast("concurrent.futures.Future[None]", future))
+                    ended = True
 
-            self.refresh()
-            self._check_runs()
+            if ended:
+                self._check_runs()
 
     def _check_runs(self) -> None:
         """Check the runs that have finished, stopping new runs if their costs can't be used.
@@ -575,23 +738,36 @@ class Tuner:
             self._unversioned = True
 
     def _start_runs(self, executor: concurrent.futures.Executor) -> None:
-        """Start the runs needed on the CPUs that are free, or those that may be needed next, unless runs are to stop.
+        """Start the runs the planner chooses while their CPUs are free, unless runs are to stop.
+
+        A run needing more CPUs than are free waits for them, nothing else starting meanwhile.
 
         Raises:
             DatabaseError: If the runs cannot be read.
         """
-        while len(self._running) < self._config.max_threads and not self._stopping():
-            running = [x.sample for x in self._running.values()]
-            provisional = [x.sample for x in self._running.values() if x.provisional]
-            need = self.planner.next_need(self.fits, self.sampled(running), running, self.split, provisional)
+        if self.assessment is None:  # pragma: no cover (run refits before it starts any run)
+            return
 
-            if need is None:
+        planner = Planner(self.assessment, self.guard.blocked)
+
+        while not self._stopping():
+            running = [x.sample for x in self._running.values()]
+            choice = planner.next_run([*running, *self._unassessed], self._time_left())
+
+            if choice is None or choice.sample.cpus > self._config.max_threads - sum(x.cpus for x in running):
                 return
 
-            sample = need.sample
+            sample = choice.sample
             n = self._composite(sample.digits)
-            logger.info("Running {}{}", sample, ", provisionally" if need.provisional else "")
-            self._running[executor.submit(self._run, sample, n)] = need
+
+            if choice.wall is None:
+                logger.info("Running {}, whose time can't be predicted, as its step has no runs yet", sample)
+            elif choice.wall >= LONG_RUN_TIME:
+                logger.info("Running {}, expected to take about {}", sample, format_duration(choice.wall))
+            else:
+                logger.info("Running {}", sample)
+
+            self._running[executor.submit(self._run, sample, n)] = choice
 
     def _finish_run(self, future: concurrent.futures.Future[None]) -> None:
         """Note how a run ended, logging a failure, and keeping a tool's repeated failure or an interrupt for later."""
@@ -607,170 +783,188 @@ class Tuner:
             self._interrupted = True
         else:
             logger.debug("Finished {}", sample)
+            self._unassessed.append(sample)
 
 
-def step_name(step: Step) -> str:
-    """Name a step for the report, giving ECM's level.
-
-    Returns:
-        str: The name.
-    """
-    if step.b1 is None:
-        return METHOD_NAMES[step.method]
-
-    level = ECM_LEVELS.get(step.b1)
-
-    return f"ECM t{level}" if level is not None else f"ECM B1={step.b1}"
-
-
-def step_estimate(fits: Mapping[Step, StepFit], step: Step, digits: int) -> CostEstimate:
-    """Estimate a fitted step's cost at a size for the report, projected if needed: for ECM, of running a level in full.
+def format_duration(seconds: float) -> str:
+    """Format a time for the log and the forecast: seconds to a few digits, or hours and minutes once long.
 
     Returns:
-        CostEstimate: The estimate.
+        str: The time.
     """
-    if step.b1 is not None and (level := ECM_LEVELS.get(step.b1)) is not None:
-        estimate = ecm_level_estimate(fits, level, digits)
+    if seconds < 100:  # ruff: ignore[magic-value-comparison] (Up to three significant digits of seconds)
+        return f"{seconds:.3g}s"
 
-        if estimate is not None:  # pragma: no branch (levels are given only where the start-up is fitted)
-            return estimate
+    minutes = round(seconds / 60)
 
-    return fits[step].project(digits)
+    if minutes < 60:  # ruff: ignore[magic-value-comparison] (Minutes in an hour)
+        return f"{minutes}m"
 
-
-def step_order(step: Step) -> tuple[int, int]:
-    """Order the steps of the report as factortool runs them.
-
-    Returns:
-        tuple[int, int]: The sort key.
-    """
-    methods = [*PRETESTS, "ecm_startup", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
-
-    return methods.index(step.method) if step.method in methods else len(methods), step.b1 or 0
-
-
-def report_sizes(min_digits: int, max_digits: int) -> list[int]:
-    """Choose the sizes the report gives costs at: the ends of the range and each multiple of ten between.
-
-    Returns:
-        list[int]: The sizes.
-    """
-    return sorted({min_digits, max_digits, *range(-(-min_digits // 10) * 10, max_digits, 10)})
-
-
-# The widest interval the report gives as a percentage: wider ones say only that the cost is barely known.
-REPORT_MAX_WIDTH = 9.99
-
-
-def format_cost(estimate: CostEstimate) -> str:
-    """Format a cost and how closely it is known for the report.
-
-    An estimate beyond the sizes the step has runs at is given as "?", as the fit's shape may not hold there.
-
-    Returns:
-        str: The cost in seconds of a CPU, with the interval as a percentage.
-    """
-    if estimate.extrapolated:
-        return "?"
-
-    width = estimate.relative_width
-    percentage = f">{REPORT_MAX_WIDTH * 100:.0f}" if width > REPORT_MAX_WIDTH else f"{width * 100:.0f}"
-
-    return f"{estimate.cost:.3g}s ±{percentage}%"
+    return f"{minutes // 60}h {minutes % 60:02d}m"
 
 
 def format_table(rows: Sequence[Sequence[str]]) -> list[str]:
-    """Lay out a table in columns as wide as their contents, the first left-aligned and the others right-aligned.
+    """Lay out a table in columns as wide as their contents, the last left-aligned and the others right-aligned.
 
     Returns:
         list[str]: The lines of the table.
     """
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    last = len(widths) - 1
 
     return [
-        "  " + "  ".join(x.ljust(w) if i == 0 else x.rjust(w) for i, (x, w) in enumerate(zip(row, widths, strict=True)))
+        (
+            "  "
+            + "  ".join(
+                x.ljust(w) if i == last else x.rjust(w) for i, (x, w) in enumerate(zip(row, widths, strict=True))
+            )
+        ).rstrip()
         for row in rows
     ]
 
 
-def cost_table(tuner: Tuner, sizes: Sequence[int]) -> list[list[str]]:
-    """Build the table of each step's fitted cost at the given sizes, giving ECM's levels only where they're in use.
-
-    A level of ECM's cost is of running it in full, YAFU's start-up included.
+def format_uncertainty(summary: SizeSummary) -> str:
+    """Format how closely a size's expected cost is known, for the report.
 
     Returns:
-        list[list[str]]: The table's rows, the first of them its headings.
+        str: The interval as a percentage, or "?" where a step has no runs near the size.
     """
-    fits: Mapping[Step, StepFit] = tuner.fits
-    counts: defaultdict[Step, int] = defaultdict(int)
+    if math.isinf(summary.uncertainty):
+        return "?"
 
-    for step, sizes_run in tuner.sizes.items():
-        counts[step] += len(sizes_run)
-
-    # Each level of ECM is given only where it is worth running, up to the first costing more than a final method.
-    ecm_sizes = {
-        ecm_step(level): set(x) for level, x in tuner.planner.ecm_sizes(fits, tuner.sampled([]), tuner.split).items()
-    }
-    rows = [["Step", "Runs", *(f"{d} digits" for d in sizes)]]
-
-    for step in sorted(fits, key=step_order):
-        shown = ecm_sizes.get(step, set()) if step.method == "ecm" else set(sizes)
-
-        if not shown.intersection(sizes):
-            continue
-
-        cells = [format_cost(step_estimate(fits, step, d)) if d in shown else "-" for d in sizes]
-        rows.append([step_name(step), str(counts[step]), *cells])
-
-    return rows
+    return f"±{summary.uncertainty * 100:.0f}%"
 
 
-def report(tuner: Tuner, min_digits: int, max_digits: int) -> None:
-    """Print the fitted cost of each step at a few sizes, and the cheapest final method across the range."""
-    fits: Mapping[Step, StepFit] = tuner.fits
+def format_threads(summary: SizeSummary) -> str:
+    """Format the threads a size's final method is measured on, and production's where it gives it more.
 
-    if not fits:
-        print("No step has runs enough to be fitted yet.")
+    Returns:
+        str: The threads.
+    """
+    if summary.production_threads > summary.threads:
+        return f"{summary.threads} ({summary.production_threads})"
+
+    return str(summary.threads)
+
+
+def threads_note(assessment: Assessment) -> str | None:
+    """Say where production would run a final method on more threads than tuning measured it on, if anywhere.
+
+    Returns:
+        str | None: The note, or None if nowhere.
+    """
+    more = [x.digits for x in assessment.sizes if x.production_threads > x.threads]
+
+    if not more:
+        return None
+
+    return (
+        f"At {min(more)}-{max(more)} digits, factortool would run the final method on more threads than tuning's "
+        f"{format_count(assessment.setup.cpus, 'CPU')}, given in brackets: its cost is measured on tuning's, and "
+        "how it scales beyond them is assumed, not measured."
+    )
+
+
+def report(assessment: Assessment | None, blocked: Collection[tuple[int, str]] = ()) -> None:
+    """Print, for each size, the plan for a fresh composite, its expected cost, and what keeps it from settling.
+
+    Args:
+        assessment: The assessment, if any was made.
+        blocked: The terms given up on, by size and label, as runs didn't narrow them (StallGuard).
+    """
+    if assessment is None:
         return
 
-    rows = cost_table(tuner, report_sizes(min_digits, max_digits))
+    rows = [["Digits", "Pretests", "ECM to", "Final", "Threads", "Cost", "Known", "Unsettled by"]]
+
+    for x in assessment.sizes:
+        given_up = [
+            f"{label}: cannot be settled by more runs" for digits, label in sorted(blocked) if digits == x.digits
+        ]
+        rows.append(
+            [
+                str(x.digits),
+                ", ".join(x.pretests) or "-",
+                f"t{x.ecm_level}" if x.ecm_level else "-",
+                METHOD_NAMES[x.final_method],
+                format_threads(x),
+                "built-in" if x.cost is None else f"{x.cost:.3g}s",
+                format_uncertainty(x),
+                "; ".join([*given_up, *x.unsettled]) or "-",
+            ]
+        )
+
     print(
-        "Cost in seconds of a CPU of each step, with the 95% interval of the mean, ECM's levels where they're in use:"
+        "The plan for a fresh composite of each size, its expected cost in seconds of a CPU, how closely that is known "
+        "(95% interval), and what keeps it from being known to within "
+        f"{assessment.setup.precision:.0%}:"
     )
 
     for line in format_table(rows):
         print(line)
 
-    if any("?" in row[2:] for row in rows):
-        print("  ?: beyond the sizes the step has runs at, where its fit can't be relied on.")
+    print("  built-in: a step the plan runs has no cost near the size, so the built-in policy decides there.")
+
+    if (note := threads_note(assessment)) is not None:
+        print(f"  {note}")
 
     print()
-    print("Cheapest final method:")
 
-    segments: list[tuple[str, int, int]] = []
+    unsettled = sum(1 for x in assessment.sizes if not x.settled)
 
-    for digits in range(min_digits, max_digits + 1):
-        cheapest = tuner.planner.cheapest_final(fits, digits)
-        name = "unknown" if cheapest is None else METHOD_NAMES[cheapest[0]]
-
-        if segments and segments[-1][0] == name:
-            segments[-1] = (name, segments[-1][1], digits)
-        else:
-            segments.append((name, digits, digits))
-
-    for name, first, last in segments:
-        print(f"  {first}-{last} digits: {name}")
-
-    needed = tuner.planner.needs(fits, tuner.sampled([]), tuner.split)
-    unrun = tuner.planner.unrun_dependencies(fits)
-    print()
-
-    if needed:
-        print(f"{format_count(len({x.sample.step for x in needed}), 'step still needs', 'steps still need')} runs.")
-    elif unrun:
-        print(f"{', '.join(METHOD_NAMES[x] for x in unrun)} must be tuned too to settle every cost.")
+    if unsettled:
+        print(f"{format_count(unsettled, 'size is', 'sizes are')} not yet settled.")
     else:
-        print("Every cost is known closely enough.")
+        print("Every size is settled.")
+
+    if assessment.unrun:
+        names = ", ".join(METHOD_NAMES[x] for x in assessment.unrun)
+        print(f"{names} must be tuned too, where eligible or chosen, to settle the choice of final method.")
+
+    for note in assessment.notes:
+        print(f"{note}.")
+
+
+def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None) -> None:
+    """Print the runs tuning would make from an assessment, in order, with their predicted times."""
+    runs = simulate(assessment, cpus=cpus, time_limit=time_limit, duration=lambda candidate: candidate.wall or 0.0)
+    print(
+        "A forecast of the runs tuning would make, from the costs measured so far. Each run changes the costs, and "
+        "with them the runs that follow, so the runs made will differ."
+    )
+
+    if not runs:
+        print("No runs are needed.")
+    else:
+        rows = [["#", "Start", "Time", "Run"]]
+
+        for i, run in enumerate(runs, 1):
+            rough = "~" if run.candidate.kind == "probe" else ""
+            rows.append(
+                [str(i), format_duration(run.start), rough + format_duration(run.wall), str(run.candidate.sample)]
+            )
+
+        for line in format_table(rows):
+            print(line)
+
+        cpu_time = sum(x.wall * x.candidate.sample.cpus for x in runs)
+        end = max(x.end for x in runs)
+        print(
+            f"{format_count(len(runs), 'run')}, about {format_duration(end)} on {format_count(cpus, 'CPU')} "
+            f"({format_duration(cpu_time)} of CPU time)."
+        )
+
+        if any(x.candidate.kind == "probe" for x in runs):
+            print(
+                "~: the first run of a step with no runs, whose time is only a rough guess, and after which the "
+                "forecast can't see how the step's other runs will go."
+            )
+
+    if (note := threads_note(assessment)) is not None:
+        print(note)
+
+    for note in assessment.notes:
+        print(f"{note}.")
 
 
 def lock_tuning(config: Config) -> contextlib.ExitStack:
@@ -789,8 +983,21 @@ def lock_tuning(config: Config) -> contextlib.ExitStack:
         sys.exit(ExitStatus.INVALID_INPUT)
 
 
-def tune(args: Arguments, config: Config, database: StateDatabase, interrupts: InterruptState) -> ExitStatus:
-    """Record a tuning session and make its runs, then report on the costs.
+def tune(
+    args: Arguments,
+    config: Config,
+    database: StateDatabase,
+    interrupts: InterruptState,
+    production: Config | None = None,
+) -> ExitStatus:
+    """Record a tuning session and make its runs, then report on the costs, or with --plan, forecast the runs.
+
+    Args:
+        args: The arguments.
+        config: The configuration tuning runs with, whose max_threads is tuning's CPUs.
+        database: The state database.
+        interrupts: The interrupt state.
+        production: The configuration production runs with, by default tuning's.
 
     Returns:
         ExitStatus: How tuning ended.
@@ -805,6 +1012,18 @@ def tune(args: Arguments, config: Config, database: StateDatabase, interrupts: I
         logger.error("Tuning needs YAFU's version, which it doesn't report if yafu.ini silences it")
         return ExitStatus.INVALID_INPUT
 
+    versions = Versions(cpu_model(), yafu, None)
+    production = production or config
+
+    if args.plan:
+        try:
+            assessment = refit(database.path, versions, production, tuning_setup(args, config))
+        finally:
+            close_refit_database(database.path)
+
+        print_forecast(assessment, config.max_threads, args.time_limit)
+        return ExitStatus.SUCCESS
+
     info = SessionInfo(
         backend="tune",
         factoring_mode="standard",
@@ -813,8 +1032,9 @@ def tune(args: Arguments, config: Config, database: StateDatabase, interrupts: I
         yafu_version=yafu,
     )
     runs = RunLog(database, start_session(database, info), tuning=True)
-    versions = Versions(cpu_model(), yafu, None)
-    tuner = Tuner(args, config, database=database, runs=runs, versions=versions, interrupts=interrupts)
+    tuner = Tuner(
+        args, config, production=production, database=database, runs=runs, versions=versions, interrupts=interrupts
+    )
 
     try:
         status = tuner.run()
@@ -826,12 +1046,12 @@ def tune(args: Arguments, config: Config, database: StateDatabase, interrupts: I
         status = ExitStatus.INTERNAL_ERROR
 
     runs.raise_if_failed()
-    report(tuner, args.min_digits, args.max_digits)
+    report(tuner.assessment, tuner.guard.blocked)
 
     return status
 
 
-def run_session(args: Arguments, config: Config) -> ExitStatus:
+def run_session(args: Arguments, config: Config, production: Config | None = None) -> ExitStatus:
     """Tune against the state database, with signals handled.
 
     Returns:
@@ -847,7 +1067,7 @@ def run_session(args: Arguments, config: Config) -> ExitStatus:
     interrupts.install()
 
     try:
-        return tune(args, config, database, interrupts)
+        return tune(args, config, database, interrupts, production)
     except OSError as e:
         logger.error("Unable to use the state database {}: {}", config.database_path, e)
         return ExitStatus.CLEANUP_FAILED
@@ -862,7 +1082,9 @@ def main() -> None:
 
     setup_logger(args.log_level)
 
-    config = load_config(args.config_path, log_level=args.log_level, max_threads=args.max_threads)
+    # Final methods' runs are sized as production sizes them, on the configuration's CPUs, while tuning runs on its own.
+    production = load_config(args.config_path, log_level=args.log_level)
+    config = production.override(max_threads=args.max_threads)
 
     setup_logger(config.log_level)
 
@@ -871,7 +1093,7 @@ def main() -> None:
 
     with lock_tuning(config):
         remove_stale_work_dirs(config.tune_work_path)
-        status = run_session(args, config)
+        status = run_session(args, config, production)
 
     if status != ExitStatus.SUCCESS:
         sys.exit(status)

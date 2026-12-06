@@ -143,34 +143,51 @@ work. It keeps its measurements apart from real work
 
 **Tuning** (`tune/`, `costs.py`): `tune` (`tune/main.py`) runs the steps on
 generated balanced semiprimes through the `run_*` functions of `number.py`,
-which record a run, as one-CPU jobs of a `CpuPool`, recording them in the
-database as tuning runs (`RunLog(tuning=True)`). A level of ECM runs in batches
-of up to `ECM_BATCH_CURVES` curves, and YAFU's start-up is its own step
-(`ECM_STARTUP`, runs at `ECM_STARTUP_B1`), needed at a size before any level; the
-planner still asks for runs level by level (`Step("ecm", b1)`), but each level's
-estimate comes from the one ECM model (`EcmLevelFit`, below), and a level whose
-start-up error would narrow more from a start-up run than a batch's
-(`EcmEstimate.startup_dominates`) runs the start-up instead. Runs of
-rho, P-1 and ECM that found a factor stopped early, so they count as made but
-aren't fitted, and a step whose runs mostly find it at a size isn't needed there
-or below (`REACH_RUNS`). After each run it refits every step's cost from the
-tuning runs (`costs.py`, below) and asks the `Planner` (`tune/planner.py`) for
-the run needed next, until every 95% interval of the mean is within the
-precision (`--precision`, 10% by default) from a fit with `MIN_SETTLED_DOF`
-effective degrees of freedom and runs near the size on both sides of it (not
-`extrapolated`). Where a step has no runs near a size, the planner projects its
-cost there along the slope (`CostFit.project`), which the model never does. A
-fitted step may run on several CPUs at once, up to the runs it is estimated to
-need, and goes no more than
-`NEAR_DIGITS` beyond its runs at a time, so it may need a run within its runs
-and one beyond them. Once every run needed is running, a spare CPU makes a run
-that may be needed once they end (`Need.provisional`: a step one `NEAR_DIGITS`
-beyond its run needed beyond its runs, or ECM where the final methods aren't
-settled), estimated to cost no more than `PROVISIONAL_COST_LIMIT` times the
-dearest needed, which counts towards a need only if it is at its size.
-Production chooses its steps from the same fits. The refit runs in a process of
-its own (`refit`), as holding the GIL here would delay the threads timing the
-runs.
+which record a run, as jobs of a `CpuPool`, recording them in the database as
+tuning runs (`RunLog(tuning=True)`). A level of ECM runs in batches of up to
+`ECM_BATCH_CURVES` curves (`ecm_batch`), and YAFU's start-up is its own step
+(`ECM_STARTUP`, runs at `ECM_STARTUP_B1`); each level's estimate comes from the
+one ECM model (`EcmLevelFit`, below), and a level whose start-up error would
+narrow more from a start-up run than a batch's (`EcmEstimate.startup_dominates`)
+is a term of the start-up's runs, so runs of the start-up are made for it. Runs
+of rho, P-1 and ECM that found a factor stopped early, so they count as made but
+aren't fitted. After runs end, a refit in a process of its own (`refit`; holding
+the GIL here would delay the threads timing the runs) builds production's
+`FactoringModel` from every run (the production configuration's `max_threads`
+and job limit, not `--max-threads`) and assesses it (`tune/planner.py`,
+`assess`). The target is each size's expected cost: `FactoringModel.fresh_plan`
+gives the stages a fresh composite runs, and each stage, the next ECM level and
+every final method that may be the cheapest is a `Term` weighted by its share of
+the plan's own cost (the cofactors left out run the same steps a little
+smaller; a contender weighs no more than the method chosen), its half-width that
+of its estimate, or `MAX_HALF_WIDTH` with none near the size. Final methods are
+costed on the threads tuning can run them on (production's capped at tuning's
+CPUs), so no term rests on a serial share no run can measure; the report and
+`--plan` say where production would use more. A size is settled once no term
+lacks an estimate and their root sum of squares is within `--precision`. A step
+that mostly finds the factor at a size isn't a term there or below
+(`REACH_RUNS`; a level of ECM wherever a lower one is), nor is one `--methods`
+leaves out (`Assessment.unrun` names such final methods, and a size whose chosen
+method is left out isn't settled). `Planner.next_run` takes a probe first (a
+step with no runs, where it is cheapest; a final method where the built-in
+policy would choose it, and not where its rough cost, `ROUGH_COSTS`, is over
+`SAMPLE_COST_LIMIT` times another's, sized and time-bounded by that rough cost
+times `PROBE_SAFETY`; `Assessment.notes` says what isn't probed), then a pair due
+(a final method on both thread counts where its count changes between sizes, on
+one composite), then the run that most reduces the sizes' excess per CPU-second
+predicted (at least `RUN_OVERHEAD`), estimating its effect on each term by a
+local intercept-and-slopes fit of the term's window (`_Moments`, sandwich
+variance as in `costs.py`), the runs being made counted as made. A final method
+is run only where it may be the cheapest (`_Assessor.final_contenders`: within
+`SAMPLE_COST_LIMIT` of the cheapest, its projection's interval reaching the
+cheapest's), waiting for its CPUs as production's jobs do; no run starts whose
+predicted longest time passes `--time-limit`. `StallGuard` gives up on a term
+that `STALL_REFITS` refits in a row after runs aimed at it haven't narrowed. The
+refit runs while runs go on, the runs ended since it began counting as being
+made, and tuning ends only once a refit after every run needs none. `simulate`
+runs the planner in simulated time: `--plan`'s forecast (no refits), and the
+tests' simulations against a synthetic cost law (refits as runs end, or every
+few runs to save time).
 
 **Costs** (`costs.py`, `scaling.py`): `load_cost_runs` reads tuning and
 production runs alike on the same CPU model and tool versions, each costing wall
@@ -184,9 +201,10 @@ stopped early. `CostFit` estimates a step at a size only from its runs within
 an intercept per parameter set drawn toward a common one (`SET_OFFSET_SD`), the
 slope's Gaussian prior (`slope_prior`) centred on the same fit over
 `SLOPE_WINDOW` × `NEAR_DIGITS` (`slope_centre`, itself drawn toward `law_slope`
-of `COST_FEATURES`, and that law with fewer than two sizes), its deviation
-`slope_sd` (the method's share of the larger of the centre and the law, combined
-with the centre's own deviation), and a prior on the noise worth
+of `COST_FEATURES`, NFS's scaled by `_NFS_EFFECTIVE_SHARE` to its recorded
+slope, and that law with fewer than two sizes), its deviation `slope_sd` (the
+method's share of the larger of the centre and the law, combined with the
+centre's own deviation), and a prior on the noise worth
 `NOISE_PRIOR_RUNS` runs. So a run changes estimates only within `SLOPE_WINDOW` ×
 `NEAR_DIGITS` of it, beyond `NEAR_DIGITS` only through the slope prior (a tested
 property), and one size's runs give estimates within reach. The final methods'

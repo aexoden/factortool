@@ -93,12 +93,15 @@ COST_FEATURES: dict[str, Callable[[float], float]] = {
 
 # The coefficient of each method's feature in the log of its cost, by its asymptotic cost: the square of the number's
 # length for schoolbook arithmetic, L[1/2, 1] for the quadratic sieve and L[1/3, (64/9)^(1/3)] for the number field
-# sieve.
+# sieve, though the number field sieve's is scaled to what is effective at the sizes it is run at. Its asymptotic cost
+# grows 0.16-0.23 in the log a digit from 57 to 110 digits, while recorded runs of YAFU NFS grew 0.05-0.11 a digit at
+# 85-110 digits and of CADO-NFS 0.075-0.15 at 57-85, about 0.55 times as fast.
+_NFS_EFFECTIVE_SHARE = 0.55
 _LAW_COEFFICIENTS: dict[str, float] = {
     "siqs": 1.0,
     "yafu": 1.0,
-    "nfs_yafu": math.cbrt(64 / 9),
-    "nfs_cado": math.cbrt(64 / 9),
+    "nfs_yafu": _NFS_EFFECTIVE_SHARE * math.cbrt(64 / 9),
+    "nfs_cado": _NFS_EFFECTIVE_SHARE * math.cbrt(64 / 9),
 }
 _POLYNOMIAL_COEFFICIENT = 2.0
 
@@ -151,6 +154,16 @@ MIN_SLOPE_SD = 0.02
 _NOISE_SDS: dict[str, float] = {"siqs": 0.13, "nfs_yafu": 0.13, "nfs_cado": 0.15, "ecm_startup": 0.07}
 _DEFAULT_NOISE_SD = 0.10
 NOISE_PRIOR_RUNS = 3
+
+
+def noise_sd(method: str) -> float:
+    """Give how much a method's runs of one size are taken to vary before its runs show it, in the log (_NOISE_SDS).
+
+    Returns:
+        float: The standard deviation.
+    """
+    return _NOISE_SDS.get(method, _DEFAULT_NOISE_SD)
+
 
 # How far apart, in the log, the costs of a step's parameter sets at one size are taken to lie, each set's level being
 # drawn toward their common one by that much, so that a window with one size of each set still fits a slope.
@@ -727,7 +740,7 @@ class _WindowFit:
         self._precision[1 : window.intercepts] = 1 / SET_OFFSET_SD**2
         self._mean[window.intercepts] = centre
         self._precision[window.intercepts] = 1 / deviation**2
-        self._noise: float = _NOISE_SDS.get(method, _DEFAULT_NOISE_SD)
+        self._noise: float = noise_sd(method)
         self._scaled: bool = method in SCALED_METHODS
         self._varies: bool = self._scaled and len(set(cast("list[float]", window.threads.tolist()))) > 1
 

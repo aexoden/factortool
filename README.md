@@ -631,20 +631,71 @@ taskset -c 12-15 uv run tune --min-digits 60 --max-digits 100
 ```
 
 It factors generated balanced semiprimes with the tools and options `factortool`
-uses, one single-threaded job on each of `max_threads` CPUs (or
-`--max-threads`), until each step's cost is known to within 10% (or
-`--precision`, a percentage) at 95% confidence. It ends with a table of each
-step's cost across the range and the cheapest final method. `--methods` limits
-the methods run (by default every one the configuration enables), and
-`--time-limit` stops it starting runs after that many seconds. A step that the
-range lets run at only one size, such as YAFU NFS at 85 digits with
-`--max-digits 85`, isn't measured. A step goes only a few digits beyond the
-sizes it has run at at a time, as its cost further out can't be told. While
-every run needed is under way, the CPUs left over make runs likely to be needed
-next, such as the next few digits up or ECM where the final method isn't yet
-known, which the log marks as provisional, none expected to take more than
-twice as long as the longest run needed (and none of a step not yet measured).
-Once no run is needed, tuning waits for any such runs to end before it stops.
+uses, on `max_threads` CPUs (or `--max-threads`), until the expected cost of
+factoring a composite of each size in the range is known to within 10% (or
+`--precision`, a percentage) at 95% confidence. `--min-digits` and
+`--max-digits` may be the same, to tune a single size. `--methods` limits the
+methods run (by default every one the configuration enables), and `--time-limit`
+stops it starting runs after that many seconds.
+
+What counts is a size's expected cost, not each step's: a step's uncertainty
+counts in proportion to its share of what factoring a composite of that size is
+expected to cost, as the steps are currently chosen there. So the final method
+and the ECM levels near where ECM stops are measured closely, while trial
+factoring, rho, P-1 and the lowest ECM levels, which cost little, need only a
+run or two near each size, though every step that is run at a size needs a run
+within a few digits of it. The next level of ECM beyond those run, and every
+final method that may be the cheapest, count too, as either could change the
+choice. A step's runs inform its cost only within a few digits of them, so
+measuring some sizes leaves the others as they were, and a range already tuned
+needs no runs when tuned again, or when a range inside it is.
+
+A step that finds a factor leaves a smaller cofactor, whose steps are chosen from
+the costs at its own size. Tuning measures only the sizes in its range, so a
+cofactor smaller than `--min-digits` is costed from the runs there are near its
+size, or failing those, as at the smallest size measured, and with no costs at
+all, by the built-in policy. Starting a few digits below the smallest size you
+factor covers most cofactors.
+
+Each run is chosen to bring the sizes closest to that target per second of CPU
+time it is expected to take. That measures the smallest sizes first, which cost
+least, and moves up, so that tuning stopped early is complete for a smaller
+range. Every step is first run once where it is cheapest. A final method with
+no runs is first run at the smallest size where `factortool`'s built-in policy
+would choose it (SIQS up to 95 digits, NFS from where it is eligible) and it isn't
+expected to cost over twice as much as another final method; the report says
+when a method isn't measured and why. After that, a final method
+is run only where it is expected to cost no more than twice the cheapest, and so
+through where it becomes the cheapest. A final method runs on the threads
+`factortool` would give it at that size (the fewest on which it takes no longer
+than `max_job_duration` with the configuration's `max_threads`), up to the CPUs
+tuning has, and where that number of threads changes from one size to the next,
+one composite is run on both, to measure how the method scales there.
+Everything else runs on one CPU, each run on a CPU of its own. Where
+`factortool` would give a final method more threads than tuning has, its cost is
+measured on tuning's, and how it scales beyond them is assumed, which the report
+and `--plan` say; tune on as many CPUs as `factortool` uses to measure it.
+
+Every run's time is predicted before it starts, from the runs already made, and
+one expected to take more than a few minutes is logged with its estimate as it
+starts. No run is started that is expected to end after `--time-limit`. The
+first run of a step, which has no runs to predict it from, is predicted from a
+rough built-in guess at its cost, allowing it three times that. A size whose
+cost runs don't narrow, after several in a row aimed at it, is given up on
+rather than run for ever, and the report says it can't be settled by more runs.
+
+`--plan` lists the runs tuning would make, in order, with each one's predicted
+time and the total, and makes none. It is a forecast from the costs measured so
+far: each run changes them, and with them the runs that follow, so the runs
+actually made differ, and the forecast of a range not yet tuned is rough.
+
+Tuning ends with a table giving, for each size, the steps chosen for a fresh
+composite, the final method and its threads, the expected cost and how closely
+it is known, and what keeps it from being known closely enough, if anything. A
+final method enabled in the configuration but left out with `--methods`, which
+has no runs or is the one chosen at a size, is named at the end, as the choice
+of final method can't be settled without it, and a size whose chosen final
+method is left out isn't settled.
 
 Time lost to other work slows the runs, and only those slowed down a lot are
 left out of the costs, so tune on the CPUs `factortool` uses, with as little
@@ -662,16 +713,15 @@ the same versions of YAFU and CADO-NFS, so tuning starts afresh after an upgrade
 or on another machine. `tune` therefore needs YAFU's version, which it can't get
 if `yafu.ini` silences YAFU.
 
-Tuning sizes that NFS factors takes a long time: each step needs a dozen or more
-runs, many of them at the largest sizes. A `--precision` of 5 needs about four
-times as many, and chooses between SIQS and NFS little better, as their time
-varies by 10–20% between numbers of the same size.
+Tuning sizes that NFS factors takes a long time, as the final methods there take
+minutes a run, and need several runs every few digits. A `--precision` of 5
+needs about four times as many, and chooses between SIQS and NFS little better,
+as their time varies by 10–20% between numbers of the same size.
 
 `tune` works in `tune` under `work_path`, and locks only that directory, so it
 can run alongside `factortool` on other CPUs. Interrupts work as for the thread
 benchmark: the first stops new runs from starting, and the third abandons those
-running. Up to `max_threads` NFS jobs may run at once, each needing its own
-memory.
+running. Several NFS jobs may run at once, each needing its own memory.
 
 ## Exit Statuses
 

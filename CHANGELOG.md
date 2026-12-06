@@ -74,27 +74,34 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   GMP-ECM and GMP it was built with) and CADO-NFS, the latter as the revision
   its programs report once it has run.
 - A `tune` utility, which measures how long each step of `standard` mode takes
-  over a range of sizes on generated balanced semiprimes, running one
-  single-threaded job on each CPU as `factortool` does, and records the runs in
-  the state database as tuning runs. It estimates each step's cost at a size
-  from its runs within a few digits of it, so that runs at some sizes leave the
-  estimates elsewhere as they were, and keeps choosing the most informative runs
-  until every cost that decides how numbers are factored is known to within 10%,
-  or a precision given with `--precision`: the pretests across the range, the
-  final methods wherever each may be the cheapest, and then each ECM level up to
-  the first costing more than finishing the composite outright. ECM runs in
-  batches of a few curves, with YAFU's start-up measured apart, so that few runs
-  find the factor, and each run informs the levels near its B1 too, so a level
-  between levels already measured may need no runs of its own. A step that
-  mostly finds the factor at a size isn't measured there. A final method that
-  costs over twice as much as another at a size, even allowing for the
-  uncertainty of the other's cost there, isn't measured there either. A step
-  goes only a few digits beyond the sizes it has run at at a time, and CPUs that
-  no needed run is left for make runs likely to be needed next. A run that spent
-  too little of its time on its CPUs, as other work competed for them, is warned
-  about and left out of the costs, however short; for runs under a second, only
-  the first of each step is warned about, and the rest are counted at the end.
-  It can run alongside `factortool` on other CPUs.
+  over a range of sizes (or a single size) on generated balanced semiprimes, and
+  records the runs in the state database as tuning runs. It runs until the
+  expected cost of factoring a composite of each size is known to within 10%, or
+  a precision given with `--precision`, each step's uncertainty counting by its
+  share of that cost, so that the final method and the ECM levels near where ECM
+  stops are measured closely and the cheap steps only a run or two near each
+  size. ECM runs in batches of a few curves, with YAFU's start-up measured
+  apart, so that few runs find the factor, and each run informs the levels near
+  its B1 too. A step that mostly finds the factor at a size isn't measured
+  there. Each run is the one that brings the sizes closest to that per second of
+  CPU time, so the smallest sizes are measured first, and a range already tuned
+  needs no runs when tuned again. A final method dearer than another is measured
+  only where it is expected to cost no more than twice as much, and so through
+  where it becomes the cheapest; it runs on the threads `factortool` would give
+  it, and where that number of threads changes between sizes, one composite is
+  run on both. A final method with no runs is first run where the built-in
+  policy would choose it, and not where it is expected to cost over twice as
+  much as another. Every run's time is predicted (a step's first run from a
+  rough guess), a long run is logged with its estimate, and none is started that
+  is expected to end after `--time-limit`. A size runs don't narrow is given up
+  on rather than run for ever.
+  `--plan` lists the runs it would make and their predicted time without making
+  any. It ends with each size's plan, expected cost, and what keeps it from
+  being known closely enough. A run that spent too little of its time on its
+  CPUs, as other work competed for them, is warned about and left out of the
+  costs, however short; for runs under a second, only the first of each step is
+  warned about, and the rest are counted at the end. It can run alongside
+  `factortool` on other CPUs.
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs
   measured and the chance, from theory, that the step finds a factor of each
