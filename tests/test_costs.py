@@ -440,9 +440,9 @@ def test_a_level_costs_no_less_than_a_batch_where_the_start_up_is_estimated_dear
 def test_production_runs_are_costed_unless_contended(database: StateDatabase) -> None:
     """Test that production runs are costed apart from tuning runs, leaving out those that were contended.
 
-    A single-threaded run that spent too little of its wall time on its CPU was contended. One given spare CPUs, or of
-    CADO-NFS, can't be checked. A run of ECM is costed as the whole level it ran, so one that ran fewer curves is left
-    out.
+    A single-threaded run that spent too little of its wall time on its CPU was contended, CADO-NFS's included. One
+    given spare CPUs, or whose CPU time isn't known, can't be checked. A run of ECM is costed as the whole level it
+    ran, so one that ran fewer curves is left out.
     """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs="abc")
     session = add_session(database, "CPU", "3.1.9", "abc")
@@ -453,7 +453,9 @@ def test_production_runs_are_costed_unless_contended(database: StateDatabase) ->
     add_run(database, session, "siqs", 3.0, tuning=False, cpu_time=1.0)
     add_run(database, session, "siqs", 1.0, tuning=False)
     add_run(database, session, "siqs", 1.5, tuning=False, cpus=2, cpu_time=0.5)
-    add_run(database, session, "nfs_cado", 5.0, tuning=False, cpu_time=0.5)
+    add_run(database, session, "nfs_cado", 5.0, tuning=False, cpu_time=4.9)
+    add_run(database, session, "nfs_cado", 6.0, tuning=False, cpu_time=0.5)
+    add_run(database, session, "nfs_cado", 7.0, tuning=False)
     add_run(database, session, "ecm", 4.0, tuning=False, b1=b1, curves=curves, cpu_time=4.0)
     add_run(database, session, "ecm", 1.0, tuning=False, b1=b1, curves=curves - 1, cpu_time=1.0)
     add_run(database, session, "ecm", 0.5, tuning=False, outcome="split", b1=b1, curves=1, cpu_time=0.5)
@@ -465,6 +467,7 @@ def test_production_runs_are_costed_unless_contended(database: StateDatabase) ->
         (SIQS, 1.0, False),
         (SIQS, 3.0, False),
         (CADO, 5.0, False),
+        (CADO, 7.0, False),
         (Step("ecm", b1), 4.0, False),
         (Step("ecm", b1), 0.5, True),
     ]

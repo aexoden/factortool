@@ -192,6 +192,12 @@ SCHEMA: tuple[str, ...] = (
         PRIMARY KEY (backend, n)
     ) STRICT;
     """,
+    """
+    -- The CPU time recorded for runs of CADO-NFS before its workers were counted, which on POSIX systems left them
+    -- out, and so would make every such run look contended. Runs don't record their platform, so Windows's, which
+    -- counted them, are cleared too.
+    UPDATE runs SET cpu_time = NULL WHERE method = 'nfs_cado';
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)

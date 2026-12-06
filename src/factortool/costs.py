@@ -95,9 +95,8 @@ _ECM_LEVEL_CURVES: dict[int, int] = {b1: curves for curves, b1 in ECM_CURVES.val
 CONTENDED_SHARE = 0.8
 CONTENDED_MIN_TIME = 1.0
 
-# The methods whose CPU time can't show a run was contended: CADO-NFS's workers aren't counted, and trial factoring
-# takes milliseconds.
-_UNCHECKED_CPU_TIME = frozenset({"nfs_cado", "tf"})
+# The methods whose CPU time can't show a run was contended: trial factoring takes milliseconds.
+_UNCHECKED_CPU_TIME = frozenset({"tf"})
 
 
 def ecm_run_curves(curves: int, at_once: int) -> int:
@@ -238,7 +237,8 @@ def load_production_runs(database: StateDatabase, versions: Versions) -> list[Co
     ECM_STARTUP (EcmParts). A single-threaded run that spent less than CONTENDED_SHARE of its wall time on its CPU, over
     at least CONTENDED_MIN_TIME, was contended, and is left out. A run that held more CPUs than it had threads, given
     the spare CPUs at the end of a batch, idles in its single-threaded phases, so it can't be checked that way, nor can
-    trial factoring, which takes milliseconds, or CADO-NFS, whose workers' CPU time isn't counted.
+    trial factoring, which takes milliseconds, or a run whose CPU time isn't known, as CADO-NFS's isn't on POSIX
+    systems other than Linux.
 
     Returns:
         list[CostRun]: The costs.

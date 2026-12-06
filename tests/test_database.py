@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 import pytest
 
 from factortool.database import (
+    SCHEMA,
     SCHEMA_VERSION,
     DatabaseError,
     StateDatabase,
@@ -153,6 +154,30 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(UnusableDatabaseError, match="newer version"):
         _ = StateDatabase(path)
+
+
+def test_cado_nfs_runs_recorded_without_their_workers_lose_their_cpu_time(tmp_path: Path) -> None:
+    """Test that upgrading clears the CPU time of earlier runs of CADO-NFS, which left out its workers, and no other."""
+    path = tmp_path / "factortool.db"
+    version = next(i for i, script in enumerate(SCHEMA) if "UPDATE runs SET cpu_time = NULL" in script)
+
+    with contextlib.closing(sqlite3.connect(path, autocommit=True)) as connection:
+        _ = connection.executescript("".join(SCHEMA[:version]) + f"PRAGMA user_version = {version};")
+        _ = connection.executemany(
+            "INSERT INTO runs (method, n, digits, started_at, cpu_time, threads, outcome) "
+            "VALUES (?, '15', 2, 0.0, ?, 1, 'split')",
+            [("nfs_cado", 2.0), ("siqs", 3.0)],
+        )
+
+    upgraded = StateDatabase(path)
+
+    try:
+        with upgraded.transaction() as db:
+            rows = db.execute("SELECT method, cpu_time FROM runs ORDER BY id").fetchall()
+
+        assert rows == [("nfs_cado", None), ("siqs", 3.0)]
+    finally:
+        upgraded.close()
 
 
 def test_a_file_that_is_not_a_database_is_refused(tmp_path: Path) -> None:

@@ -778,7 +778,7 @@ def test_a_contended_run_is_warned_about(
 ) -> None:
     """Test that a single-threaded run that spent much of its time off the CPU is warned about.
 
-    Short runs aren't, nor is CADO-NFS, whose workers' CPU time isn't counted.
+    Short runs aren't, nor are those whose CPU time isn't known, but contended runs of CADO-NFS are.
     """
     warning = Mock()
     monkeypatch.setattr("factortool.tune.main.logger.warning", warning, raising=True)
@@ -793,11 +793,13 @@ def test_a_contended_run_is_warned_about(
     with logged_run(tuner._runs, "nfs_cado", 10**29 + 1, 1) as entry:
         entry.finish([3, 10**29 + 1], 10.0, 2.0)
 
+    with logged_run(tuner._runs, "nfs_cado", 10**29 + 1, 1) as entry:
+        entry.finish([3, 10**29 + 1], 10.0, None)
+
     tuner._check_runs()
     tuner._check_runs()
 
-    warning.assert_called_once()
-    assert warning.call_args.args[1:] == ("SIQS", 30, 0.5)
+    assert [call.args[1:] for call in warning.call_args_list] == [("SIQS", 30, 0.5), ("CADO-NFS", 30, 0.2)]
 
 
 def test_tuning_needs_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase) -> None:
