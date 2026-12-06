@@ -371,16 +371,27 @@ def run_yafu_method(n: int, method: str, yafu: YafuPaths, runs: RunLog | None) -
 
 
 @cache
-def factor_yafu_direct(n: int, yafu: YafuPaths, runs: RunLog | None = None) -> list[int]:
+def factor_yafu_direct(n: int, yafu: YafuPaths, runs: RunLog | None = None, *, work: float | None = None) -> list[int]:
     """Factor a number using YAFU's automatic method selection, with as many threads as the current job's CPUs.
+
+    Args:
+        n: The number.
+        yafu: Where YAFU and its files are.
+        runs: Where to record the run, or None not to record it.
+        work: The t-level of ECM already run on the number, which YAFU skips, or None if none is known. One below 1,
+            which YAFU would read as a share of the number's digits, is left out.
 
     Returns:
         list[int]: List of factors found.
     """
     threads = job_cpus()
+    options = ["-threads", str(threads)]
+
+    if work is not None and work >= 1:
+        options.extend(["-work", f"{work:.1f}"])
 
     with logged_run(runs, "yafu", n, threads) as run:
-        result = run_yafu("YAFU", n, f"factor({n})", threads, yafu, "-threads", str(threads), must_split=True)
+        result = run_yafu("YAFU", n, f"factor({n})", threads, yafu, *options, must_split=True)
         factors = result.factors
         run.finish(factors, result.execution_time, result.cpu_time)
 
@@ -977,13 +988,22 @@ class Number:
     def factor_yafu_direct(self) -> None:
         """Factor using YAFU's automatic method selection.
 
-        YAFU does its own pretesting, so the progress recorded by the standard methods is not consulted.
+        YAFU does its own pretesting, so the progress recorded by the standard methods is not consulted, but a t-level
+        of ECM the backend reported is passed on as work YAFU need not repeat.
         """
         for n in list(self.composite_factors):
             if not self.active:
                 break
 
-            self._run_method(n, "YAFU", lambda n, progress: (factor_yafu_direct(n, *self._yafu_args), progress, None))
+            self._run_method(
+                n,
+                "YAFU",
+                lambda n, progress: (
+                    factor_yafu_direct(n, *self._yafu_args, work=progress.reported_t_level),
+                    progress,
+                    None,
+                ),
+            )
 
         self._finish()
 

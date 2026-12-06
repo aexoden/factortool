@@ -201,9 +201,11 @@ implements fetching, resuming retained work, and a background submission worker
 thread. Concrete backends (`factordb.py` via JSON-RPC, `mersenne_ca.py` via the
 assignment service) only describe their service, largely through class
 attributes such as `assigns_work`, `accepts_partial_results`,
-`submit_batch_size` and `transient_status_codes`. `factory.create_backend` picks
-one. All HTTP goes through `http.HttpClient` (rate limits persisted across runs,
-retry with backoff, `PermanentHttpError` for refusals → exit 5).
+`submit_batch_size` and `transient_status_codes`. A service may report the
+t-level of ECM a composite has had (`FetchedComposite`), which is kept as its
+progress and passed to YAFU as `-work` in `yafu` mode. `factory.create_backend`
+picks one. All HTTP goes through `http.HttpClient` (rate limits persisted across
+runs, retry with backoff, `PermanentHttpError` for refusals → exit 5).
 
 **Persistent state** (under `state_path`): everything is in the SQLite database
 `factortool.db` (`database.py`); the `stats.json` of earlier versions is left

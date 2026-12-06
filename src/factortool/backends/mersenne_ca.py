@@ -3,8 +3,9 @@
 """Interface for interacting with the mersenne.ca Aliquot composite service.
 
 The service hands out the smallest known unfactored composites blocking incomplete Aliquot sequences, reserving each for
-an hour, and forwards reported factorizations to FactorDB within minutes. See https://www.mersenne.ca/aliquot/?compositelist=1
-for the endpoint documentation.
+an hour, and forwards reported factorizations to FactorDB within minutes. Most have had ECM run on them first, by
+clients the service's administrator runs, and asked to, it reports how much as a pretest ratio: the t-level as a share
+of the composite's digits. See https://www.mersenne.ca/aliquot/?compositelist=1 for the endpoint documentation.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import requests
 
 from loguru import logger
 
-from factortool.backends.base import BaseBackend, SubmitOutcome, parse_composites
+from factortool.backends.base import BaseBackend, FetchedComposite, SubmitOutcome
 from factortool.http import PermanentHttpError
 from factortool.number import format_factorization
 from factortool.util import format_number
@@ -35,6 +36,51 @@ if TYPE_CHECKING:
     from factortool.submissions import Submission
 
 API_URL = "https://www.mersenne.ca/aliquot/index.php"
+
+
+def parse_assignments(text: str) -> list[FetchedComposite]:
+    """Parse a fetch response of one composite per line, each followed by a comma and its pretest ratio if it has one.
+
+    A composite's ratio is the t-level of ECM run on it as a share of its digits. One that isn't a number above 0 and
+    at most 1 is ignored, with a warning, as the composite is still worth factoring.
+
+    Returns:
+        list[FetchedComposite]: The composites, each with its t-level if it had a ratio, empty if the response is blank.
+
+    Raises:
+        ValueError: If a non-empty line doesn't start with a decimal integer.
+    """
+    composites: list[FetchedComposite] = []
+
+    for line in (raw.strip() for raw in text.splitlines()):
+        if not line:
+            continue
+
+        number, _, ratio = (x.strip() for x in line.partition(","))
+        n = int(number)
+        composites.append(FetchedComposite(n, _t_level(n, ratio) if ratio else None))
+
+    return composites
+
+
+def _t_level(n: int, ratio: str) -> float | None:
+    """Give the t-level of ECM a pretest ratio says was run on a composite: the ratio times its digits.
+
+    Returns:
+        float | None: The t-level, or None if the ratio isn't a number above 0 and at most 1, which is logged.
+    """
+    try:
+        value = float(ratio)
+    except ValueError:
+        value = math.nan
+
+    if not 0 < value <= 1:
+        logger.warning(
+            "Ignoring the pretest ratio {!r} mersenne.ca reported for {}", ratio, format_number(n, truncate=False)
+        )
+        return None
+
+    return value * len(str(n))
 
 
 def check_factorization(n: int, factors: Sequence[int]) -> bool:
@@ -112,21 +158,22 @@ class MersenneCA(BaseBackend):
             raise ValueError(msg)
 
     @override
-    def _request_composites(self, criteria: FetchCriteria) -> list[int]:
-        """Request composites assigned by mersenne.ca. An empty body means no work is available.
+    def _request_composites(self, criteria: FetchCriteria) -> list[FetchedComposite]:
+        """Request composites assigned by mersenne.ca, with the pretesting it reports. An empty body means no work.
 
         Returns:
-            list[int]: The composite numbers assigned by mersenne.ca.
+            list[FetchedComposite]: The composite numbers assigned by mersenne.ca, with the t-level of each pretested.
         """
         params: dict[str, int | str] = {
             "composites_to_factor": criteria.count,
             "min_digits": criteria.min_digits,
             # Guaranteed by _validate_criteria.
             "max_digits": cast("int", criteria.max_digits),
+            "return_pretest_ratio": 1,
             "gimps_login": self._config.gimps_login,
         }
 
-        return parse_composites(
+        return parse_assignments(
             self._service_request("GET", API_URL, params=params, timeout=30.0, wait=self._fetch_wait).text
         )
 

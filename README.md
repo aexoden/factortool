@@ -211,11 +211,12 @@ the configuration file.
 - `state_path`: The directory holding the state kept between runs, along with
   the lock that keeps a second instance out. It is kept in the SQLite database
   `factortool.db`: automatic batch sizes, unsent results, rate limits imposed by
-  the backends, mersenne.ca assignments, tool failure counts, and a record of
-  every factoring run with the factors it found, which the steps are chosen
-  from. The [thread benchmark](#thread-benchmark) also keeps its measurements
-  here by default. The `stats.json` earlier versions kept here is no longer
-  used, and can be deleted. Default `state`.
+  the backends, mersenne.ca assignments and the pretesting it reported, tool
+  failure counts, and a record of every factoring run with the factors it
+  found, which the steps are chosen from. The [thread
+  benchmark](#thread-benchmark) also keeps its measurements here by default. The
+  `stats.json` earlier versions kept here is no longer used, and can be deleted.
+  Default `state`.
 - `theoretical_chances`: Whether to take the chance of each step finding a
   factor from theory alone, as for composites with no pretesting elsewhere,
   rather than fitting it to what factortool's work has found, as described
@@ -279,12 +280,12 @@ runs count from the next one.
 A step's chance of finding a factor of each size comes from theory, with ECM's
 curves adjusted by how often they found factors in `tune`'s runs. Composites a
 backend hands out may already have been pretested elsewhere, as FactorDB's
-often are, which isn't reported, so how much each backend's composites have had
-is fitted to what `factortool`'s work finds on them, favouring the latest
-thousand or so. A composite whose cheap steps find nothing is then taken as
-likelier pretested, and given less ECM. Set `theoretical_chances` to use theory
-alone, as for composites no one has worked on, which is also how a backend
-starts before it has any results.
+often are, beyond any pretesting the backend reports, so how much each
+backend's composites have had is fitted to what `factortool`'s work finds on
+them, favouring the latest thousand or so. A composite whose cheap steps find
+nothing is then taken as likelier pretested, and given less ECM. Set
+`theoretical_chances` to use theory alone, as for composites no one has worked
+on, which is also how a backend starts before it has any results.
 
 A composite factor or cofactor that a split leaves keeps the work done on the
 composite it came from, and goes on from there with the same choice of steps,
@@ -342,7 +343,13 @@ where factors are submitted.
   composite service](https://www.mersenne.ca/aliquot/?compositelist=1) and
   submits results through that service. Set `gimps_login` to your GIMPS
   username. `--max-digits` is required, and `--skip-count` and `--sequential`
-  are not supported (or needed to avoid conflict).
+  are not supported (or needed to avoid conflict). Most of its composites have
+  had ECM run on them before they are assigned, and the service reports how
+  much, as a t-level. `factortool` doesn't repeat that work: in `yafu` mode it
+  passes the t-level to YAFU as `-work`, and in `standard` mode it skips the ECM
+  levels whose B1 is no higher than the t-level's, along with trial factoring,
+  rho and P-1, which the service's YAFU pretest runs first, and counts the
+  t-level as work that found nothing when choosing the steps that follow.
 
 For `factordb`, partial factorizations are submitted if a run ends after finding
 one or more factors.

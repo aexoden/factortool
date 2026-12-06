@@ -17,10 +17,11 @@ import requests
 
 from loguru import logger
 
-from factortool.backends.base import FetchCriteria, SubmitOutcome
-from factortool.backends.mersenne_ca import MersenneCA, check_factorization
+from factortool.backends.base import FetchCriteria, FetchedComposite, SubmitOutcome
+from factortool.backends.mersenne_ca import MersenneCA, check_factorization, parse_assignments
 from factortool.http import HttpClient, PermanentHttpError
 from factortool.number import format_factorization
+from factortool.progress import CompositeProgress
 from factortool.submissions import Submission
 
 from .helpers import make_config, make_model, make_number, state_database
@@ -214,7 +215,13 @@ def test_fetch_maps_criteria(mersenne_ca: MersenneCA, monkeypatch: pytest.Monkey
     request.assert_called_once_with(
         "GET",
         "https://www.mersenne.ca/aliquot/index.php",
-        params={"composites_to_factor": 3, "min_digits": 2, "max_digits": 4, "gimps_login": "tester"},
+        params={
+            "composites_to_factor": 3,
+            "min_digits": 2,
+            "max_digits": 4,
+            "return_pretest_ratio": 1,
+            "gimps_login": "tester",
+        },
         data=None,
         files=None,
         json=None,
@@ -222,3 +229,57 @@ def test_fetch_maps_criteria(mersenne_ca: MersenneCA, monkeypatch: pytest.Monkey
         max_attempts=None,
         wait=mersenne_ca._fetch_wait,
     )
+
+
+def test_assignments_are_read_with_their_pretest_ratio() -> None:
+    """Test that a composite's pretest ratio, if it has one, is read as a t-level: the ratio times its digits."""
+    # 0.3125 times 4 digits is exactly 1.25.
+    assert parse_assignments("1001,0.3125\n  \n999\n1003,\n") == [
+        FetchedComposite(1001, 1.25),
+        FetchedComposite(999),
+        FetchedComposite(1003),
+    ]
+    assert parse_assignments("") == []
+
+
+@pytest.mark.parametrize("ratio", ["abc", "0", "-0.25", "nan", "inf", "1.5"])
+def test_a_ratio_that_is_not_a_share_is_ignored(ratio: str) -> None:
+    """Test that a pretest ratio that isn't above 0 and at most 1 is ignored with a warning, keeping the composite."""
+    messages: list[str] = []
+    handler = logger.add(messages.append, level="WARNING")
+
+    try:
+        assert parse_assignments(f"1001,{ratio}\n") == [FetchedComposite(1001)]
+    finally:
+        logger.remove(handler)
+
+    assert len(messages) == 1
+    assert "Ignoring the pretest ratio" in messages[0]
+
+
+def test_a_line_that_does_not_start_with_a_composite_is_malformed() -> None:
+    """Test that a response line without a decimal composite is rejected, as for a page of HTML."""
+    with pytest.raises(ValueError, match="invalid literal"):
+        _ = parse_assignments("<html>,0.3\n")
+
+
+def test_fetch_keeps_the_reported_pretest_as_progress(mersenne_ca: MersenneCA, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the t-level of a fetched composite is kept as its progress, its assignment's, and for the fit."""
+    request = Mock(return_value=Mock(spec=requests.Response, text="1001,0.25\n999\n"))
+    monkeypatch.setattr(HttpClient, "request", request)
+
+    numbers = {number.n: number for number in mersenne_ca.fetch(FetchCriteria(count=2, min_digits=2, max_digits=4))}
+
+    assert numbers[1001].progress == (CompositeProgress(n=1001, reported_t_level=1.0),)
+    assert numbers[999].progress == ()
+
+    assert mersenne_ca._assignments is not None
+    assert {x.n: x.progress for x in mersenne_ca._assignments._assignments.values()} == {
+        1001: (CompositeProgress(n=1001, reported_t_level=1.0),),
+        999: (),
+    }
+
+    with mersenne_ca._database.transaction() as db:
+        assert db.execute("SELECT backend, n, t_level FROM reported_pretests").fetchall() == [
+            (mersenne_ca._config.backend, "1001", 1.0)
+        ]

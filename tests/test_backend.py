@@ -30,7 +30,6 @@ from factortool.backends.base import (
     BaseBackend,
     FetchCriteria,
     SubmitOutcome,
-    parse_composites,
 )
 from factortool.backends.factordb import (
     API_URL,
@@ -83,7 +82,7 @@ class FakeBackend(BaseBackend):
         if isinstance(response, Exception):
             raise response
 
-        return parse_composites(response)
+        return [int(line) for line in response.split()]
 
     @override
     def _submit_number(self, submission: Submission) -> SubmitOutcome:
@@ -297,23 +296,6 @@ def test_trial_factoring_submits_to_generic_backend_once(config: Config) -> None
 
     assert submissions == [(number, [3, 5], [])]
     submit.assert_called_once_with([number])
-
-
-def test_parse_composites_reads_one_number_per_line() -> None:
-    """Test that the fetch response is a plain list of decimal integers."""
-    assert parse_composites("101\n103\n107\n") == [101, 103, 107]
-
-
-def test_parse_composites_treats_empty_body_as_no_work() -> None:
-    """Test that an empty fetch response is interpreted as no work."""
-    assert parse_composites("") == []
-    assert parse_composites("\n\n  \n") == []
-
-
-def test_parse_composites_rejects_non_numeric_content() -> None:
-    """Test that non-numeric content raises a ValueError."""
-    with pytest.raises(ValueError, match="invalid literal"):
-        _ = parse_composites("<html>service unavailable</html>")
 
 
 def test_base_fetch_retries_failures_with_backoff(config: Config, wait: Mock) -> None:

@@ -212,7 +212,7 @@ def test_abandoned_factorization_leaves_the_number_unfactored(
     engine = FactorEngine(make_config().model_copy(update={"factoring_mode": mode}), InterruptState())
     number = make_number(COMPOSITES[0])
 
-    def abandon(*_args: object) -> list[int]:
+    def abandon(*_args: object, **_kwargs: object) -> list[int]:
         raise Interrupted
 
     for function in ("factor_tf", "factor_yafu_direct"):
@@ -253,7 +253,7 @@ def test_an_abort_kills_the_running_tool(
     heartbeat = tmp_path / "heartbeat"
     finished = threading.Event()
 
-    def factor(n: int, *_args: object) -> list[int]:
+    def factor(n: int, *_args: object, **_kwargs: object) -> list[int]:
         try:
             _ = run_tool(make_tool_with_helper(heartbeat), tmp_path, 1)
         finally:
@@ -284,7 +284,7 @@ def test_an_abort_kills_a_tool_started_after_it(monkeypatch: pytest.MonkeyPatch,
     number = make_number(COMPOSITES[0])
     heartbeat = tmp_path / "heartbeat"
 
-    def factor(n: int, *_args: object) -> list[int]:
+    def factor(n: int, *_args: object, **_kwargs: object) -> list[int]:
         # The signal lands after the engine has decided to factor this number, but before the tool is running.
         signal.raise_signal(signal.SIGTERM)
         time.sleep(2 * POLL_INTERVAL)
@@ -728,7 +728,7 @@ def slow_tool_engine(
         FactorEngine: The engine, in the given factoring mode.
     """
 
-    def factor(n: int, *_args: object) -> list[int]:
+    def factor(n: int, *_args: object, **_kwargs: object) -> list[int]:
         if n not in finished:
             _ = run_tool(
                 make_tool_with_helper(tmp_path / f"heartbeat-{n}"), tmp_path, 1, description=f"the tool on {n}"

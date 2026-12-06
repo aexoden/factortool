@@ -29,6 +29,8 @@ from factortool.constants import MIN_FACTORABLE
 from factortool.http import MAX_DELAY, RETRY_DELAY, HttpClient, PermanentHttpError, build_user_agent
 from factortool.interrupt import ABORT, POLL_INTERVAL, Interrupted, InterruptState
 from factortool.number import Number
+from factortool.pretesting import record_reported_pretests
+from factortool.progress import CompositeProgress
 from factortool.submissions import Submission, SubmissionStore
 from factortool.util import format_count, format_number, is_prime, pluralize
 
@@ -88,6 +90,14 @@ class FetchCriteria:
         if self.max_digits is not None and self.max_digits < self.min_digits:
             message = "max_digits must be at least min_digits"
             raise ValueError(message)
+
+
+@dataclass(frozen=True)
+class FetchedComposite:
+    """A composite a service returned, with the t-level of ECM it reported had been run on it, if any."""
+
+    n: int
+    reported_t_level: float | None = None
 
 
 class SubmitOutcome(enum.Enum):
@@ -187,18 +197,6 @@ def snapshot_assignment(number: Number) -> Assignment | None:
     )
 
 
-def parse_composites(text: str) -> list[int]:
-    """Parse a fetch response consisting of one decimal integer per line, ignoring blank lines.
-
-    Returns:
-        list[int]: A list of composite numbers parsed from the response, empty if the response is blank.
-
-    Raises:
-        ValueError: If the response contains a non-empty line that is not a decimal integer.
-    """
-    return [int(line) for line in (raw.strip() for raw in text.splitlines()) if line]
-
-
 class BaseBackend(ABC):
     """Shared implementation of the Backend protocol for remote services.
 
@@ -254,6 +252,7 @@ class BaseBackend(ABC):
         """
         self._config: Config = config
         self._model: FactoringModel = model
+        self._database: StateDatabase = database
         self._interrupts: InterruptState = interrupts if interrupts is not None else InterruptState()
         self._runs: RunLog | None = runs
         self._submissions: SubmissionStore = SubmissionStore(database, config.backend)
@@ -418,18 +417,22 @@ class BaseBackend(ABC):
         logger.info("Fetching {} from {}", format_count(criteria.count, "composite number"), self.name)
         return criteria
 
-    def _try_request_composites(self, criteria: FetchCriteria, delay: float) -> list[int] | None:
+    def _try_request_composites(self, criteria: FetchCriteria, delay: float) -> list[FetchedComposite] | None:
         """Request composites from the service, logging a failure that is worth retrying after the given delay.
 
         Returns:
-            list[int] | None: The composites returned, or None if the request failed and should be retried.
+            list[FetchedComposite] | None: The composites returned, or None if the request failed and should be
+                retried.
 
         Raises:
             Interrupted: If an interrupt abandoned the request.
             PermanentHttpError: If the service refused the request, which should not be retried.
         """
         try:
-            return self._request_composites(criteria)
+            return [
+                x if isinstance(x, FetchedComposite) else FetchedComposite(x)
+                for x in self._request_composites(criteria)
+            ]
         except PermanentHttpError:
             raise
         except ValueError as e:
@@ -455,18 +458,39 @@ class BaseBackend(ABC):
 
         return self._fetch_wait(NO_WORK_DELAY)
 
-    def _to_numbers(self, composites: Sequence[int], criteria: FetchCriteria) -> set[Number]:
+    def _to_numbers(self, composites: Sequence[FetchedComposite], criteria: FetchCriteria) -> set[Number]:
         """Make numbers to factor from the composites a service returned, discarding any outside the criteria.
+
+        A t-level of ECM the service reported for a composite is kept as its progress, and recorded for the fit of the
+        backend's pretesting.
 
         Returns:
             set[Number]: The composites within criteria.max_digits.
         """
         # Composites out of range are discarded first, sparing a primality test.
-        in_range = [n for n in composites if criteria.max_digits is None or len(str(n)) <= criteria.max_digits]
-
-        return {
-            Number(n, self._config, self._model, self, runs=self._runs) for n in self._discard_non_composites(in_range)
+        in_range = {
+            x.n: x.reported_t_level
+            for x in composites
+            if criteria.max_digits is None or len(str(x.n)) <= criteria.max_digits
         }
+        numbers: set[Number] = set()
+        reported: dict[int, float] = {}
+
+        for n in self._discard_non_composites(list(in_range)):
+            progress: tuple[CompositeProgress, ...] = ()
+
+            if (t_level := in_range[n]) is not None:
+                progress = (CompositeProgress(n=n, reported_t_level=t_level),)
+                reported[n] = t_level
+
+            numbers.add(Number(n, self._config, self._model, self, progress=progress, runs=self._runs))
+
+        try:
+            record_reported_pretests(self._database, self._config.backend, reported)
+        except OSError as e:
+            logger.error("Failed to record the pretesting {} reported in {}: {}", self.name, self._database.path, e)
+
+        return numbers
 
     def _raise_if_refused(self) -> None:
         """Raise an exception if a submission request was previously refused.
@@ -711,11 +735,12 @@ class BaseBackend(ABC):
         """Reject criteria the service cannot honor by raising a ValueError. By default, all criteria are supported."""
 
     @abstractmethod
-    def _request_composites(self, criteria: FetchCriteria) -> list[int]:
+    def _request_composites(self, criteria: FetchCriteria) -> Sequence[int | FetchedComposite]:
         """Request composites from the service, which may return fewer than requested or none at all.
 
         Returns:
-            list[int]: The composite numbers returned by the service.
+            Sequence[int | FetchedComposite]: The composite numbers returned by the service, each with the t-level of
+                ECM the service reported for it, if it reports any.
 
         Raises:
             ValueError: If the response is malformed.

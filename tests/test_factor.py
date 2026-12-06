@@ -866,6 +866,36 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
     }
 
 
+@pytest.mark.parametrize(("work", "option"), [(37.24, ["-work", "37.2"]), (0.5, []), (None, [])])
+def test_yafu_is_told_the_ecm_already_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, work: float | None, option: list[str]
+) -> None:
+    """Test that YAFU's factor() is given the t-level already run as its work, unless below 1, a share of the digits."""
+    run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    config = make_config(work_path=tmp_path)
+
+    with CpuPool(4).job(4):
+        _ = factor_yafu_direct(C90, config.yafu_paths, work=work)
+
+    cmd = cast("list[str]", run_tool.call_args.args[0])
+
+    assert cmd[2:] == ["-threads", "4", *option]
+
+
+def test_yafu_mode_passes_on_the_reported_t_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that YAFU's factor() is given the t-level the backend reported for a composite."""
+    progress = (CompositeProgress(n=1001, reported_t_level=24.8),)
+    number = Number(15015, make_config(), make_model(), None, (3, 5, 1001), progress)
+    factor_yafu_direct = Mock(return_value=[7, 11, 13])
+    monkeypatch.setattr("factortool.number.factor_yafu_direct", factor_yafu_direct, raising=True)
+
+    number.factor_yafu_direct()
+
+    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=24.8)
+    assert number.factored
+
+
 def test_yafu_mode_ignores_but_keeps_the_saved_progress(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that YAFU's factor() runs on composites whatever standard mode did, keeping the progress if it fails."""
     progress = (CompositeProgress(n=1001, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(10)),)
@@ -875,7 +905,7 @@ def test_yafu_mode_ignores_but_keeps_the_saved_progress(monkeypatch: pytest.Monk
 
     number.factor_yafu_direct()
 
-    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args)
+    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=None)
     assert number.progress == progress
 
 
