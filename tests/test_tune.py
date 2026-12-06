@@ -197,6 +197,87 @@ def test_a_fitted_step_is_run_where_its_estimate_is_widest_until_it_is_close_eno
     assert planner.needs(many, {}) == []
 
 
+def test_a_fitted_step_is_run_a_few_digits_beyond_its_runs_at_a_time() -> None:
+    """Test that a step needed far beyond its runs is run no more than NEAR_DIGITS beyond them, where most uncertain."""
+    rho = Step("rho")
+    planner = Planner(60, 100, ["rho"], SIQS_ONLY)
+    fits = fitted(make_runs(rho, [60, 62, 65] * 3, noise=0.05))
+    widest = max(range(66, 66 + NEAR_DIGITS), key=lambda d: fits[rho].estimate(d).relative_width)
+
+    assert fits[rho].estimate(100).relative_width > fits[rho].estimate(widest).relative_width
+    assert [x.sample for x in planner.needs(fits, {}) if x.sample.digits > 65] == [Sample(rho, widest)]
+
+
+def test_a_fitted_step_is_run_a_few_digits_below_its_runs_at_a_time() -> None:
+    """Test that a step needed far below its runs is run no more than NEAR_DIGITS below them, where most uncertain."""
+    rho = Step("rho")
+    planner = Planner(60, 100, ["rho"], SIQS_ONLY)
+    fits = fitted(make_runs(rho, [95, 97, 100] * 3, noise=0.05))
+    widest = max(range(95 - NEAR_DIGITS, 95), key=lambda d: fits[rho].estimate(d).relative_width)
+
+    assert [x.sample for x in planner.needs(fits, {}) if x.sample.digits < 95] == [Sample(rho, widest)]
+
+
+def test_a_step_needed_on_both_sides_of_its_runs_is_run_beyond_them_once_at_a_time() -> None:
+    """Test that a step needed both below and above its runs is run beyond them on one side at a time."""
+    rho = Step("rho")
+    planner = Planner(60, 90, ["rho"], SIQS_ONLY)
+    fits = fitted(make_runs(rho, [70, 72, 75] * 3, noise=0.05))
+    beyond = [x.sample.digits for x in planner.needs(fits, {}) if not 70 <= x.sample.digits <= 75]
+
+    assert len(beyond) == 1
+    assert 70 - NEAR_DIGITS <= beyond[0] <= 75 + NEAR_DIGITS
+
+
+def test_a_steps_runs_count_towards_its_need_on_their_side_of_its_runs() -> None:
+    """Test that runs beyond a step's runs count only towards its need beyond them, wherever that has moved to."""
+    rho = Step("rho")
+    planner = Planner(60, 70, ["rho"], SIQS_ONLY)
+    fits = fitted(make_runs(rho, [60, 62, 65] * 3, noise=0.05))
+    beyond, within = Need(Sample(rho, 69), 1.0), Need(Sample(rho, 62), 1.0, count=2)
+    running = [Sample(rho, 70), Sample(rho, 62)]
+
+    assert not planner._running_short(beyond, fits, running)
+    assert planner._running_short(within, fits, running)
+    assert not planner._running_short(within, fits, [*running, Sample(rho, 63)])
+
+
+def test_a_step_needed_beyond_its_runs_and_within_them_is_run_at_both() -> None:
+    """Test that a step needed both beyond its runs and within them is run beyond them once, and within on the rest."""
+    rho = Step("rho")
+    planner = Planner(60, 70, ["rho"], SIQS_ONLY)
+    sizes = [60, 62, 65] * 2
+    fits = fitted(make_runs(rho, sizes, noise=0.3))
+    running: list[Sample] = []
+
+    while (sample := planner.next_sample(fits, {rho: [*sizes, *(x.digits for x in running)]}, running)) is not None:
+        running.append(sample)
+        assert len(running) <= 100
+
+    beyond = [x.digits for x in running if x.digits > 65]
+    within = [x.digits for x in running if x.digits <= 65]
+
+    assert len(beyond) == 1
+    assert len(within) > 1
+
+
+def test_a_step_needed_only_far_beyond_its_runs_is_run_towards_the_sizes() -> None:
+    """Test that a step needed only far beyond its runs is run NEAR_DIGITS beyond them, towards the nearest needed."""
+    siqs, cado = Step("siqs"), Step("nfs_cado")
+    planner = Planner(60, 100, ["nfs_cado"], WITH_CADO)
+
+    # CADO-NFS costs four times SIQS at 60 digits, and half as much more with each 10 digits, so it may be the cheapest
+    # only well beyond its runs, where its fit is so uncertain that it may cost next to nothing.
+    cado_runs = [
+        CostRun(cado, d, log_n(d), None, 4 * true_cost(siqs, d) * 2 ** (-(d - 60) / 10) * f)
+        for d, f in [(60, 0.9), (62, 1.1), (65, 1.0), (60, 1.1), (62, 0.9), (65, 1.05)]
+    ]
+    fits = fitted(make_runs(siqs, list(range(60, 101)) * 3, noise=0.001), cado_runs)
+
+    assert min(planner._final_sizes(fits)["nfs_cado"]) > 65 + NEAR_DIGITS
+    assert planner.next_sample(fits, {}, []) == Sample(cado, 65 + NEAR_DIGITS)
+
+
 def test_a_run_already_being_made_is_not_started_again() -> None:
     """Test that a run already being made is passed over for the next needed, leaving a CPU idle if none is left."""
     planner = Planner(60, 80, ["tf", "rho"], SIQS_ONLY)
@@ -358,7 +439,10 @@ def test_a_level_of_ecm_far_from_its_runs_is_needed_however_its_fit_extrapolates
     sizes = planner.ecm_sizes(fits)[level]
 
     assert set(range(62 + NEAR_DIGITS + 1, 71)) <= set(sizes)
-    assert {x.sample for x in planner.needs(fits, {})} >= {Sample(ecm_step(level), 70, level)}
+    near = [d for d in sizes if 62 < d <= 62 + NEAR_DIGITS]
+    widest = max(near, key=lambda d: cast("CostEstimate", ecm_level_estimate(fits, level, d)).relative_width)
+
+    assert widest in [x.sample.digits for x in planner.needs(fits, {}) if x.sample.step == ecm_step(level)]
 
 
 def test_the_levels_of_ecm_wait_for_the_start_up_near_the_size() -> None:
@@ -618,6 +702,20 @@ def make_tuner(
         versions=Versions(cpu_model=cpu_model(), yafu="1", cado_nfs=None),
         interrupts=interrupts or InterruptState(),
     )
+
+
+def test_the_report_counts_the_steps_still_needing_runs(
+    tmp_path: Path, database: StateDatabase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Test that the report counts a step needing runs both beyond its runs and within them once."""
+    rho = Step("rho")
+    tuner = make_tuner(tmp_path, database, arguments(min_digits=60, max_digits=70, methods=("rho",)))
+    tuner.fits = fitted(make_runs(rho, [60, 62, 65] * 2, noise=0.3))
+    assert len(tuner.planner.needs(tuner.fits, {})) == 2
+
+    report(tuner, 60, 70)
+
+    assert "1 step still needs runs." in capsys.readouterr().out
 
 
 def test_tuning_runs_until_every_cost_is_known_closely(

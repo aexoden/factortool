@@ -77,12 +77,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   over a range of sizes on generated balanced semiprimes, running one
   single-threaded job on each CPU as `factortool` does, and records the runs in
   the state database as tuning runs. It fits each step's cost as a smooth
-  function of size, and keeps choosing the most informative run until every
-  cost that decides how numbers are factored is known to within 10%, or a
-  precision given with `--precision`: the pretests across the range, the final
-  methods wherever each may be the cheapest, and then each ECM level up to the
-  first costing more than finishing the composite outright. ECM runs in
-  batches of a few curves, with YAFU's start-up measured apart, so that few
+  function of size, and keeps choosing the most informative run, no more than a
+  few digits beyond the sizes a step has run at, where its fit can't be relied
+  on, until every cost that decides how numbers are factored is known to within
+  10%, or a precision given with `--precision`: the pretests across the range,
+  the final methods wherever each may be the cheapest, and then each ECM level
+  up to the first costing more than finishing the composite outright. ECM runs
+  in batches of a few curves, with YAFU's start-up measured apart, so that few
   runs find the factor, and a step that mostly finds it at a size isn't
   measured there. A final method estimated to cost more than twice the cheapest
   isn't measured there either. It can run alongside `factortool` on other CPUs.

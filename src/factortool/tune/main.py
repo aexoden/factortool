@@ -431,7 +431,8 @@ class Tuner:
             return ExitStatus.INTERRUPTED
 
         if needed := self.planner.needs(self.fits, self.sampled([]), self.split):
-            logger.info("Stopped at the time limit, with {} still needed", format_count(len(needed), "step"))
+            steps = len({x.sample.step for x in needed})
+            logger.info("Stopped at the time limit, with {} still needed", format_count(steps, "step"))
         elif unrun := self.planner.unrun_dependencies(self.fits):
             logger.warning(
                 "Stopped with nothing left to run, but {} has no runs and isn't being run, so the choice of final "
@@ -723,7 +724,7 @@ def report(tuner: Tuner, min_digits: int, max_digits: int) -> None:
     print()
 
     if needed:
-        print(f"{format_count(len(needed), 'step')} still need runs.")
+        print(f"{format_count(len({x.sample.step for x in needed}), 'step still needs', 'steps still need')} runs.")
     elif unrun:
         print(f"{', '.join(METHOD_NAMES[x] for x in unrun)} must be tuned too to settle every cost.")
     else:
