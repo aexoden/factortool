@@ -442,7 +442,10 @@ which it shows too where it has runs near the size. It reads the same
 configuration file and state, without changing the state, and accepts
 `--config-path` and `--log-level` as `factortool` does, and `--backend` to
 analyze another backend's composites, whose pretesting is fitted apart, without
-needing that backend's settings.
+needing that backend's settings. `--pretest-ratio` analyzes a composite the
+backend reports had ECM run on it to that share of its digits as a t-level, as
+mersenne.ca reports for most of its composites (0.31 is YAFU's default), with
+its steps from the first that the reported pretest leaves.
 
 ## Thread Benchmark
 

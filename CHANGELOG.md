@@ -224,8 +224,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   it comes from, its chance of finding a factor and whether it is run, each
   final method's cost, the range one run's cost lies in, and its status, and the
   expected cost of completing the composite, a complete factorization, with
-  YAFU's own in `yafu` mode to compare. It leaves the state as it is, and exits
-  1 without runs near the size.
+  YAFU's own in `yafu` mode to compare. `--pretest-ratio` reports a composite
+  the backend says had ECM to that share of its digits, as mersenne.ca reports.
+  It leaves the state as it is, and exits 1 without runs near the size.
 
 ### Fixed
 

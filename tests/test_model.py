@@ -523,6 +523,20 @@ def test_the_report_follows_the_plan_through_ecm(costs: CostSource) -> None:
     assert all(0 <= x.chance <= 1 for x in report.stages)
 
 
+def test_the_report_starts_after_a_reported_pretest(costs: CostSource) -> None:
+    """Test that a report for a composite with a reported pretest starts after the levels it covers, knowing it ran."""
+    model = FactoringModel(make_config(), costs)
+    fresh = model.report(70)
+    pretested = model.report(70, 17.5)
+    start = stage_position(CompositeProgress(n=10**69 + 1, reported_t_level=17.5))
+    chance = next(x.chance for x in fresh.stages if x.stage == start)
+
+    assert start > FIRST_ECM_STAGE
+    assert pretested.stages[0].stage == start
+    assert pretested.stages[0].chance < chance
+    assert pretested.cost is not None
+
+
 def test_the_report_names_a_sample_apart_from_the_plan(costs: CostSource) -> None:
     """Test that a final method one composite samples is reported apart, the plan being every other composite's."""
     model = FactoringModel(make_config(cado_nfs_path="cado-nfs.py", use_nfs_cado=True), costs)

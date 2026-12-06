@@ -670,19 +670,26 @@ class FactoringModel:
 
         return Decision(stage=best_stage, final_method=None if best_stage is not None else final), best_cost
 
-    def report(self, digits: int) -> Report:
+    def report(self, digits: int, reported_t_level: float | None = None) -> Report:
         """Describe what is decided for a fresh composite of a size whose steps all find nothing, for the analyzer.
 
         Each stage is reported, with its cost and its chance of finding a factor at that point, up to the first that
-        isn't run after the last that is. The steps are those every composite of the size follows but the one that
-        samples a final method, if any, which is reported apart. The expected cost leaves out the stages the built-in
-        policy runs with no cost near the size, which are reported with no estimate.
+        isn't run after the last that is, from the first a t-level of ECM the backend reported leaves. The steps are
+        those every composite of the size follows but the one that samples a final method, if any, which is reported
+        apart. The expected cost leaves out the stages the built-in policy runs with no cost near the size, which are
+        reported with no estimate.
+
+        Args:
+            digits: The composite's size.
+            reported_t_level: The t-level of ECM the backend reported had been run on the composite, if any.
 
         Returns:
             Report: The report.
         """
-        progress = CompositeProgress(n=int("1" + "0" * (digits - 2) + "1") if digits > 1 else 2)
-        cost = self._decide(progress, digits, 0)[1]
+        progress = CompositeProgress(
+            n=int("1" + "0" * (digits - 2) + "1") if digits > 1 else 2, reported_t_level=reported_t_level
+        )
+        cost = self._decide(progress, digits, stage_position(progress))[1]
         sample = self._sample(digits, claim=False)
         stages: list[StageReport] = []
 

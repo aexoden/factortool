@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 
 from dataclasses import dataclass
@@ -50,7 +51,24 @@ class Arguments:
     config_path: Path
     log_level: LogLevel | None
     digits: int
+    pretest_ratio: float | None
     backend: BackendName | None
+
+
+def _check_ratio(_context: click.Context, _parameter: click.Parameter, value: float | None) -> float | None:
+    """Reject a pretest ratio that isn't finite or is more than 1, which FloatRange lets through or can't express.
+
+    Returns:
+        float | None: The ratio.
+
+    Raises:
+        click.BadParameter: If the ratio isn't finite or is more than 1.
+    """
+    if value is not None and not (math.isfinite(value) and value <= 1):
+        msg = f"{value} is not a share of the digits in the range 0<x<=1."
+        raise click.BadParameter(msg)
+
+    return value
 
 
 COMMAND = click.Command(
@@ -59,6 +77,12 @@ COMMAND = click.Command(
     context_settings=CONTEXT_SETTINGS,
     params=[
         click.Option(["--digits"], type=click.IntRange(min=2), required=True, help="Digits to analyze"),
+        click.Option(
+            ["--pretest-ratio"],
+            type=click.FloatRange(min=0, min_open=True),
+            help="Analyze a composite the backend reports ECM was run on to this share of its digits, as a t-level",
+            callback=_check_ratio,
+        ),
         click.Option(
             ["--backend"],
             type=click.Choice(get_args(BackendName)),
@@ -148,9 +172,9 @@ def _stage_name(stage: int) -> str:
     return f"ECM t{info.level} ({curves} x B1={b1})"
 
 
-def _print_stages(report: Report) -> None:
+def _print_stages(report: Report, composite: str) -> None:
     """Print each stage's cost and chance, and whether it is run."""
-    print("Steps, for a fresh composite whose earlier steps found nothing:")
+    print(f"Steps, for a {composite} whose earlier steps found nothing:")
     print(f"  {'Step':<28}  {'Cost':>11}  {'Source':<10}  {'P(factor)':>9}  Decision")
 
     for stage in report.stages:
@@ -159,8 +183,14 @@ def _print_stages(report: Report) -> None:
         print(f"  {_stage_name(stage.stage):<28}  {cost}  {source:<10}  {stage.chance * 100:8.3f}%  {decision}")
 
 
-def _print_final_methods(model: FactoringModel, report: Report, digits: int, config: Config) -> None:
-    """Print each final factoring method's cost and whether it is used."""
+def _print_final_methods(
+    model: FactoringModel, report: Report, digits: int, config: Config, *, pretested: bool
+) -> None:
+    """Print each final factoring method's cost and whether it is used.
+
+    YAFU's own cost in yafu mode is left out for a composite with a reported pretest, as it is fitted to every run of
+    YAFU, while YAFU skips the ECM a reported pretest covers.
+    """
     eligible = model.eligible_final_methods(digits)
 
     print("Final factoring methods:")
@@ -181,14 +211,16 @@ def _print_final_methods(model: FactoringModel, report: Report, digits: int, con
 
         print(f"  {method_name:<8}  {cost}  {source:<10}  {_format_range(estimate):<23}  {status}")
 
-    if (yafu := model.step_estimate(Step("yafu"), digits)) is not None:
+    if not pretested and (yafu := model.step_estimate(Step("yafu"), digits)) is not None:
         print()
         print(
             f"YAFU's factor() in yafu mode, from production runs: {_format_seconds(yafu.cost)}s ({_format_range(yafu)})"
         )
 
 
-def _print_model(model: FactoringModel, report: Report, digits: int, backend: str, *, theoretical: bool) -> None:
+def _print_model(  # ruff: ignore[too-many-arguments] (The report and how it was made)
+    model: FactoringModel, report: Report, digits: int, backend: str, composite: str, *, theoretical: bool
+) -> None:
     """Print the expected cost, and what the chances were fitted from."""
     if report.cost is None:
         uncosted = next((x.stage for x in report.stages if x.run and x.estimate is None), None)
@@ -200,7 +232,7 @@ def _print_model(model: FactoringModel, report: Report, digits: int, backend: st
 
         print(f"{reason}, so the built-in policy decides the steps.")
     else:
-        print(f"Expected cost of completing a fresh composite: {report.cost:0.3f}s of a CPU")
+        print(f"Expected cost of completing a {composite}: {report.cost:0.3f}s of a CPU")
 
         if untuned := sum(1 for stage in report.stages if stage.run and stage.estimate is None):
             print(
@@ -269,12 +301,15 @@ def main() -> None:
         logger.error("No tuning or production runs near {} digits.", args.digits)
         sys.exit(NO_DATA_EXIT_STATUS)
 
-    report = model.report(args.digits)
+    t_level = None if args.pretest_ratio is None else args.pretest_ratio * args.digits
+    report = model.report(args.digits, t_level)
+    pretested = "" if t_level is None else f", reported pretested to t{t_level:0.1f}"
 
-    print(f"Factoring a {args.digits}-digit composite from {backend}:")
+    print(f"Factoring a {args.digits}-digit composite from {backend}{pretested}:")
     print()
-    _print_stages(report)
+    composite = "fresh composite" if t_level is None else "composite pretested as reported"
+    _print_stages(report, composite)
     print()
-    _print_final_methods(model, report, args.digits, config)
+    _print_final_methods(model, report, args.digits, config, pretested=t_level is not None)
     print()
-    _print_model(model, report, args.digits, backend, theoretical=config.theoretical_chances)
+    _print_model(model, report, args.digits, backend, composite, theoretical=config.theoretical_chances)

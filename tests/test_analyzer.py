@@ -204,6 +204,33 @@ def test_another_backend_can_be_analyzed(
     assert lines[0] == f"Factoring a {DIGITS}-digit composite from mersenne_ca:"
 
 
+def test_a_composite_with_a_reported_pretest_can_be_analyzed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that --pretest-ratio analyzes a composite the backend reports pretested, from the first stage it leaves.
+
+    A ratio of 0.25 is t15 at 60 digits, whose B1 of 2,000 covers the ECM levels up to t9, at 1,950.
+    """
+    record_tuning(tmp_path)
+
+    lines = analyze(monkeypatch, capsys, tmp_path, "--pretest-ratio", "0.25")
+
+    assert lines[0] == f"Factoring a {DIGITS}-digit composite from factordb, reported pretested to t15.0:"
+    steps = lines[lines.index("Steps, for a composite pretested as reported whose earlier steps found nothing:") + 2 :]
+    assert steps[0].startswith("ECM t10 ")
+    assert any(line.startswith("Expected cost of completing a composite pretested as reported:") for line in lines)
+
+
+@pytest.mark.parametrize("ratio", ["0", "-0.1", "abc", "nan", "inf", "1.5"])
+def test_a_pretest_ratio_must_be_positive(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path, ratio: str
+) -> None:
+    """Test that a pretest ratio that isn't a positive number is an invalid argument."""
+    status, _ = analyze_failing(monkeypatch, capsys, tmp_path, "--pretest-ratio", ratio)
+
+    assert status == ExitStatus.INVALID_INPUT
+
+
 def test_the_threads_option_is_gone(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -266,6 +293,11 @@ def test_yafu_modes_cost_is_shown_alongside(
     lines = analyze(monkeypatch, capsys, tmp_path)
 
     assert any(line.startswith("YAFU's factor() in yafu mode, from production runs: 4.000s") for line in lines)
+
+    # Its runs include composites with no reported pretest, which YAFU's -work would let it skip.
+    pretested = analyze(monkeypatch, capsys, tmp_path, "--pretest-ratio", "0.25")
+
+    assert not any(line.startswith("YAFU's factor()") for line in pretested)
 
 
 def test_runs_that_cant_be_fitted_are_a_configuration_error(

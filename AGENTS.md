@@ -113,11 +113,12 @@ composite but the number itself is noted as inherited, which `RunLog` records as
 not fresh.
 
 **Analyzer** (`analyzer/main.py`): reports `FactoringModel.report` for a size:
-the decisions for a fresh composite whose steps all find nothing, with each
-step's cost, its source and chance, and each final method's status, the sample
-apart (`Report.sample`). It opens the state database read-only
-(`StateDatabase(read_only=True)`, which requires the current schema), taking the
-YAFU version from the latest session on the CPU (`costs.latest_versions`).
+the decisions for a fresh composite whose steps all find nothing (after a
+reported pretest, with `--pretest-ratio`), with each step's cost, its source and
+chance, and each final method's status, the sample apart (`Report.sample`). It
+opens the state database read-only (`StateDatabase(read_only=True)`, which
+requires the current schema), taking the YAFU version from the latest session on
+the CPU (`costs.latest_versions`).
 
 **Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times ECM,
 SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs` directly, so
