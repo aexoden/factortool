@@ -79,7 +79,7 @@ priority = "check"
 # TOML
 [[repos]]
 repo = "https://github.com/tombi-toml/tombi-pre-commit"
-rev = "v1.11.3"
+rev = "v1.11.4"
 
 [[repos.hooks]]
 id = "tombi-format"
