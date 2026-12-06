@@ -368,3 +368,182 @@ def test_single_threaded_work_keeps_its_jobs_cpus() -> None:
         assert job_cpus() == 1
 
     assert described(layout) == (3, 1)
+
+
+def test_a_job_needing_more_cpus_than_are_free_waits_for_them_ahead_of_the_rest() -> None:
+    """Test that an item needing several CPUs waits for them, and nothing queued after it starts meanwhile.
+
+    Even an item a job returns, ordered ahead of the waiting one, waits behind it.
+    """
+    started: list[str] = []
+    held: dict[str, int] = {}
+    lock = threading.Lock()
+    big_started = threading.Event()
+    follower_queued = threading.Event()
+    order = {"small": 0, "follower": 0, "big": 1, "after": 2}
+
+    def priority(item: str) -> tuple[int]:
+        # The run asks an item's priority as it queues it.
+        if item == "follower":
+            follower_queued.set()
+
+        return (order[item.split(maxsplit=1)[0]],)
+
+    def work(item: str) -> str | None:
+        with lock:
+            started.append(item)
+            held[item] = job_cpus()
+
+        if item == "big":
+            big_started.set()
+        elif item == "small 1":
+            # It ends first, freeing a CPU too few for the big item, and returns one ordered ahead of it.
+            return "follower"
+        elif item == "small 2":
+            # It ends once the follower is queued, while two CPUs are free, freeing the third the big item needs.
+            _ = follower_queued.wait(TOOL_STOP_TIMEOUT)
+        elif item == "small 3":
+            # It holds the last CPU until the big item has started, so that a CPU comes free for the follower only
+            # then, and the follower can't start first by its thread being scheduled sooner. Had the follower started
+            # ahead of the big item, it would have done so long before this ends.
+            _ = big_started.wait(TOOL_STOP_TIMEOUT)
+
+        return None
+
+    CpuPool(4).run(
+        ["small 1", "small 2", "small 3", "big", "after"],
+        work,
+        skip=never_skip,
+        priority=priority,
+        last=lambda item: not item.startswith("small"),
+        needs=lambda item: 3 if item == "big" else 1,
+    )
+
+    assert sorted(started[:3]) == ["small 1", "small 2", "small 3"]
+    assert started[3] == "big"
+    assert sorted(started[4:]) == ["after", "follower"]
+    assert held["big"] == 3
+
+
+def test_a_job_needs_no_more_than_the_pools_cpus() -> None:
+    """Test that an item needing more CPUs than the pool has runs on them all, rather than waiting forever."""
+    held: list[int] = []
+
+    CpuPool(2).run([1], lambda _item: held.append(job_cpus()), skip=never_skip, needs=lambda _item: 5)
+
+    assert held == [2]
+
+
+def test_a_last_job_takes_its_share_of_the_spare_cpus_if_more_than_it_needs() -> None:
+    """Test that the CPUs a job needs are a floor, below the share of the spare CPUs a last job takes."""
+    held: dict[int, int] = {}
+
+    def work(item: int) -> None:
+        held[item] = job_cpus()
+
+    CpuPool(8).run([1, 2, 3], work, skip=never_skip, needs=lambda item: 5 if item == 1 else 1)
+
+    # The first needs more than its share of 3, the second takes its share of what is left, and the third the rest.
+    assert held == {1: 5, 2: 2, 3: 1}
+
+
+def test_a_waiting_item_is_still_skipped_once_it_comes_up_again() -> None:
+    """Test that an item waiting for CPUs is checked again before it starts, and dropped if it is now to be skipped."""
+    started: list[str] = []
+    stopped = threading.Event()
+
+    def work(item: str) -> None:
+        started.append(item)
+
+        if item == "small":
+            time.sleep(0.05)
+            stopped.set()
+
+    CpuPool(2).run(
+        ["small", "big"],
+        work,
+        skip=lambda item: item == "big" and stopped.is_set(),
+        last=lambda item: item == "big",
+        needs=lambda item: 2 if item == "big" else 1,
+    )
+
+    assert started == ["small"]
+
+
+def test_a_last_job_leaves_the_cpus_the_last_items_queued_after_it_need() -> None:
+    """Test that a last job's share leaves the CPUs a needier item queued after it needs, so both run at once."""
+    held: dict[int, int] = {}
+    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+
+    def work(item: int) -> None:
+        held[item] = job_cpus()
+        _ = both_started.wait()
+
+    CpuPool(8).run([1, 2], work, skip=never_skip, needs=lambda item: 6 if item == 2 else 1)
+
+    assert held == {1: 2, 2: 6}
+
+
+def test_what_a_waiting_item_needs_is_asked_again_before_it_starts() -> None:
+    """Test that an item whose need grows while it waits starts only once its new need is free.
+
+    It first needs two CPUs of three while two jobs hold one each, then three, so it waits for both to end, though two
+    are free once the first does.
+    """
+    ended: set[str] = set()
+    seen: dict[str, object] = {}
+    asked = 0
+
+    asked_again = threading.Event()
+
+    def work(item: str) -> None:
+        if item == "big":
+            seen["ended"], seen["cpus"] = set(ended), job_cpus()
+            return
+
+        if item == "long":
+            # It ends only once the big item has been asked again, after the short one ended, however the threads run.
+            _ = asked_again.wait(TOOL_STOP_TIMEOUT)
+
+        ended.add(item)
+
+    def needs(item: str) -> int:
+        nonlocal asked
+
+        if item != "big":
+            return 1
+
+        asked += 1
+
+        if asked > 1:
+            asked_again.set()
+
+        return 2 if asked == 1 else 3
+
+    CpuPool(3).run(
+        ["short", "long", "big"],
+        work,
+        skip=never_skip,
+        last=lambda item: item == "big",
+        needs=needs,
+    )
+
+    assert seen == {"ended": {"short", "long"}, "cpus": 3}
+    assert asked >= 3
+
+
+def test_what_queued_items_need_is_asked_only_while_spare_cpus_are_shared() -> None:
+    """Test that a long queue doesn't ask every queued item what it needs whenever one starts, which takes time.
+
+    While more chains are left than CPUs free, every share is one, and nothing is held back for them.
+    """
+    asked = 0
+
+    def needs(_item: int) -> int:
+        nonlocal asked
+        asked += 1
+        return 1
+
+    CpuPool(4).run(range(1000), lambda _item: None, skip=never_skip, needs=needs)
+
+    assert asked < 2 * 1000

@@ -173,7 +173,7 @@ class CpuPool:
         with self.job(cpus):
             return work(item)
 
-    def run[T](
+    def run[T](  # ruff: ignore[too-many-arguments] (Each of the run's rules is a function of an item, given by name)
         self,
         items: Iterable[T],
         work: Callable[[T], T | None],
@@ -181,14 +181,17 @@ class CpuPool:
         skip: Callable[[T], bool],
         priority: Callable[[T], tuple[int, ...]] | None = None,
         last: Callable[[T], bool] | None = None,
+        needs: Callable[[T], int] | None = None,
     ) -> None:
         """Run work on each item as a job, as many at once as the CPUs allow, along with the items the jobs add.
 
         The work may return an item to follow its own, which is queued once its job ends, so that each item given starts
-        a chain of jobs. Items are started each as soon as a CPU is free, lowest priority first, and in the order queued
-        among those of equal priority, or all in the order queued if no priority is given.
+        a chain of jobs. Items are started each as soon as a CPU is free (or the CPUs they need, below), lowest
+        priority first, and in the order queued among those of equal priority, or all in the order queued if no
+        priority is given.
 
-        A job that isn't the last of its chain, as decided by last (by default every job is), holds one CPU. The last
+        A job that isn't the last of its chain, as decided by last (by default every job is), holds one CPU (or what it
+        needs). The last
         job of a chain starting with F CPUs free holds F / R of them, rounded up, where R counts the chains not yet at
         their last job, its own included: each item queued and each job running that isn't a chain's last. So the CPUs
         that would otherwise be left idle at the end go to the last jobs, the first of them taking any remainder. An
@@ -197,6 +200,12 @@ class CpuPool:
         its last job, leaving CPUs idle that the last jobs already started could have had. The item a job returns is
         queued whether or not the job was the last of its chain. Inside a job, job_cpus gives the CPUs it holds.
 
+        A job holds at least the CPUs needs gives for its item, if given, up to the pool's. An item that comes up
+        needing more than are free waits for them, and no other item starts until it has, so that the items queued
+        after it, however they are ordered, can't keep it waiting. What it needs is asked again whenever a job ends, as
+        it may change while it waits, and so is whether it is to be skipped. A last job's share is taken from the free
+        CPUs less those the last items still queued need beyond one each, so that it doesn't take what they need.
+
         An exception in any job ends the run: no further items are started, the jobs already running are left to finish,
         and the exception is then raised here as if it had happened in the calling thread. Any other exception is raised
         in preference to Interrupted, however the two happened to be ordered.
@@ -204,7 +213,7 @@ class CpuPool:
         Raises:
             Interrupted: If a job was abandoned, and no other job failed.
         """
-        state = _RunState(self.cpus, skip, priority, last)
+        state = _RunState(self.cpus, skip, priority, last, needs)
 
         for item in items:
             state.enqueue(item)
@@ -237,8 +246,10 @@ class _RunState[T]:
         skip: Callable[[T], bool],
         priority: Callable[[T], tuple[int, ...]] | None,
         last: Callable[[T], bool] | None,
+        needs: Callable[[T], int] | None,
     ) -> None:
         """Initialize the state of a run with the given CPUs free, nothing queued, and the run's rules."""
+        self.cpus: int = cpus
         self.free: int = cpus
         self.running: dict[concurrent.futures.Future[T | None], _Running] = {}
         self.errors: list[BaseException] = []
@@ -246,7 +257,11 @@ class _RunState[T]:
         self._skip: Callable[[T], bool] = skip
         self._priority: Callable[[T], tuple[int, ...]] | None = priority
         self._last: Callable[[T], bool] | None = last
+        self._needs: Callable[[T], int] | None = needs
         self._queue: list[_Queued[T]] = []
+
+        # The item that came up needing more CPUs than were free, which starts before any other once they are.
+        self._waiting: T | None = None
         self._order: itertools.count[int] = itertools.count()
 
         # The jobs running that aren't the last of their chains.
@@ -263,11 +278,20 @@ class _RunState[T]:
         Returns:
             tuple[T, _Running] | None: The item and its job, or None if none is to start now.
         """
-        while self._queue and self.free > 0 and not self.errors:
-            item = heapq.heappop(self._queue).item
+        while (self._waiting is not None or self._queue) and self.free > 0 and not self.errors:
+            if self._waiting is not None:
+                item, self._waiting = self._waiting, None
+            else:
+                item = heapq.heappop(self._queue).item
 
             if self._skip(item):
                 continue
+
+            needed = 1 if self._needs is None else max(1, min(self.cpus, self._needs(item)))
+
+            if needed > self.free:
+                self._waiting = item
+                return None
 
             is_last = self._last is None or self._last(item)
 
@@ -278,9 +302,12 @@ class _RunState[T]:
                     self._queue = [x for x in self._queue if not self._skip(x.item)]
                     heapq.heapify(self._queue)
 
-                cpus = math.ceil(self.free / (len(self._queue) + self._chains_running + 1))
+                # With no more CPUs free than chains to share them, each share is one, and nothing is held back, so
+                # what the queued items need isn't asked, which would take time for every item queued.
+                chains = len(self._queue) + self._chains_running + 1
+                cpus = needed if self.free <= chains else max(needed, math.ceil(self._shared() / chains))
             else:
-                cpus = 1
+                cpus = needed
                 self._chains_running += 1
 
             self.free -= cpus
@@ -288,6 +315,23 @@ class _RunState[T]:
             return item, _Running(cpus, last=is_last)
 
         return None
+
+    def _shared(self) -> int:
+        """Give the free CPUs a last job's share is taken from, keeping back those the queued last jobs need beyond one.
+
+        Returns:
+            int: The CPUs, at least one.
+        """
+        if self._needs is None:
+            return self.free
+
+        extra = sum(
+            max(0, min(self.cpus, self._needs(x.item)) - 1)
+            for x in self._queue
+            if self._last is None or self._last(x.item)
+        )
+
+        return max(1, self.free - extra)
 
     def finish(self, future: concurrent.futures.Future[T | None]) -> None:
         """Count a job as ended, freeing its CPUs and queueing the item it returned, or keeping its exception."""
