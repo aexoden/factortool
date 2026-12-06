@@ -28,6 +28,7 @@ from factortool.pretesting import (
     load_outcomes,
     outcome_likelihood,
     recency_weights,
+    record_reported_pretests,
     t_level_miss,
     theoretical_weights,
 )
@@ -223,6 +224,38 @@ def test_outcomes_are_read_for_each_fresh_composite_of_the_backend(database: Sta
         (41, 1, None, 20),
     ]
     assert outcomes[1].misses[1] == pytest.approx(1 - ecm_chance(b1, None, curves))
+
+
+def test_the_pretesting_a_backend_reported_comes_before_the_work(database: StateDatabase) -> None:
+    """Test that a t-level a backend reported for a composite is read as work that missed before factortool's."""
+    session = add_session(database, "mersenne_ca")
+    a, b = 10**20 + 1, 10**30 + 3
+    add_run(database, session, "tf", a)
+    add_run(database, session, "tf", b)
+    record_reported_pretests(database, "mersenne_ca", {a: 15.5})
+    record_reported_pretests(database, "mersenne_ca", {a: 20.0, b: 25.0})
+    record_reported_pretests(database, "factordb", {b: 30.0})
+
+    first, second = load_outcomes(database, "mersenne_ca", EcmEfficiency())
+
+    # The first t-level reported is kept.
+    assert len(first.misses) == 2
+    assert first.misses[0] == pytest.approx(t_level_miss(15.5))
+    assert first.misses[1] == pytest.approx(1 - pretest_chance("tf"))
+    assert len(second.misses) == 2
+    assert second.misses[0] == pytest.approx(t_level_miss(25.0))
+
+
+def test_another_backends_reported_pretest_is_not_read(database: StateDatabase) -> None:
+    """Test that a t-level one backend reported isn't read for another, which didn't report it and fits it as such."""
+    session = add_session(database, "factordb")
+    n = 10**20 + 1
+    add_run(database, session, "tf", n)
+    record_reported_pretests(database, "mersenne_ca", {n: 15.5})
+
+    (outcome,) = load_outcomes(database, "factordb", EcmEfficiency())
+
+    assert len(outcome.misses) == 1
 
 
 def test_unsplit_composites_end_without_a_find(database: StateDatabase) -> None:

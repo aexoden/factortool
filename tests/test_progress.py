@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.progress import CompositeProgress, EcmWork, ecm_level_reached, schedule_work
 
@@ -64,3 +66,15 @@ def test_merging_keeps_the_depth_weights_either_has() -> None:
 
     assert CompositeProgress(n=77).merged(weighted).depth_weights == (0.5, 0.5)
     assert weighted.merged(CompositeProgress(n=77)).depth_weights == (0.5, 0.5)
+
+
+def test_merging_keeps_the_greater_reported_t_level() -> None:
+    """Test that merged progress keeps the higher t-level a backend reported for either record."""
+    reported = CompositeProgress(n=77, reported_t_level=30.5)
+    higher = reported.model_copy(update={"reported_t_level": 35.0})
+
+    assert CompositeProgress(n=77).merged(reported).reported_t_level == pytest.approx(30.5)
+    assert reported.merged(CompositeProgress(n=77)).reported_t_level == pytest.approx(30.5)
+    assert reported.merged(higher).reported_t_level == pytest.approx(35.0)
+    assert higher.merged(reported).reported_t_level == pytest.approx(35.0)
+    assert CompositeProgress(n=77).merged(CompositeProgress(n=77)).reported_t_level is None

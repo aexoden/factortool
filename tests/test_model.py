@@ -32,9 +32,10 @@ from factortool.model import (
     FactoringModel,
     default_ecm_level,
     load_ecm_bounds,
+    reported_ecm_level,
     stage_position,
 )
-from factortool.pretesting import DEPTHS, theoretical_weights
+from factortool.pretesting import DEPTHS, FactorPosterior, t_level_miss, theoretical_weights
 from factortool.progress import CompositeProgress, EcmWork, schedule_work
 
 from .helpers import make_config
@@ -151,6 +152,32 @@ def test_a_composites_position_follows_the_last_stage_it_ran() -> None:
     assert stage_position(CompositeProgress(n=n, completed=frozenset({"tf", "pm1"}))) == FIRST_ECM_STAGE
     assert stage_position(CompositeProgress(n=n, ecm_work=schedule_work(4))) == FIRST_ECM_STAGE + 5 - ECM_MIN_LEVEL
     assert stage_position(CompositeProgress(n=n, ecm_work=(EcmWork(b1=11000, curves=1),))) == FIRST_ECM_STAGE
+
+
+def test_a_reported_t_level_covers_the_levels_up_to_its_b1() -> None:
+    """Test that a t-level the backend reported counts as the schedule's levels whose B1 is no higher than its."""
+    n = 10**40 + 1
+
+    # t40's B1 is 3,000,000: level 38 runs at 2,680,000, and level 39 at 3,430,000.
+    assert reported_ecm_level(40) == 38
+    assert reported_ecm_level(5) == 0
+    assert stage_position(CompositeProgress(n=n, reported_t_level=40)) == FIRST_ECM_STAGE + 39 - ECM_MIN_LEVEL
+    assert stage_position(CompositeProgress(n=n, reported_t_level=5)) == 0
+    assert (
+        stage_position(CompositeProgress(n=n, ecm_work=schedule_work(39), reported_t_level=40))
+        == FIRST_ECM_STAGE + 40 - ECM_MIN_LEVEL
+    )
+
+
+def test_a_reported_t_level_counts_as_work_run_on_the_composite() -> None:
+    """Test that the posterior takes a t-level the backend reported as work that missed every factor."""
+    model = FactoringModel(make_config())
+    n = 10**79 + 1
+    posterior = model.posterior(CompositeProgress(n=n, reported_t_level=24.8))
+    expected = FactorPosterior.fresh(80, theoretical_weights()).after_miss(t_level_miss(24.8))
+
+    assert posterior.expected == pytest.approx(expected.expected)
+    assert posterior.weights == pytest.approx(expected.weights)
 
 
 def test_without_costs_the_built_in_policy_decides() -> None:
@@ -441,6 +468,25 @@ def test_decisions_are_cached_by_the_depth_weights_too(costs: CostSource) -> Non
 
     assert model.decide(untouched) == Decision(stage=FIRST_ECM_STAGE)
     assert model.decide(pretested).is_final
+
+
+def test_decisions_are_cached_by_the_reported_t_level_too(costs: CostSource) -> None:
+    """Test that two composites at the same position but with different reported t-levels are decided apart.
+
+    t24.3 and t24.9 both cover ECM up to level 21, but leave different chances of a factor.
+    """
+    n = 10**79 + 1
+    base = CompositeProgress(n=n, completed=PRETESTED)
+    lower, higher = (base.model_copy(update={"reported_t_level": t}) for t in (24.3, 24.9))
+    model = FactoringModel(make_config(), costs)
+
+    assert stage_position(lower) == stage_position(higher)
+    assert model.decide(base) == Decision(stage=FIRST_ECM_STAGE)
+    assert model.decide(lower).is_final
+
+    _ = model.decide(higher)
+
+    assert len(model._decisions) == 3
 
 
 def test_depth_weights_for_other_depths_are_ignored(costs: CostSource) -> None:

@@ -9,7 +9,8 @@ the process by the chance of missing a factor of each size, and work that misses
 
 A backend's composites may have had any amount of pretesting elsewhere, which isn't reported, so a composite's depth is
 one of the DEPTHS, each of which thins the process by its own work, with weights fitted to each backend's outcomes by
-expectation maximization, weighting recent composites more.
+expectation maximization, weighting recent composites more. Pretesting a backend does report, as a t-level of ECM, thins
+the process as work run on the composite would, and the depths are the pretesting elsewhere beyond it.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from factortool.ecm import gmp_ecm_default_b2
 from factortool.efficiency import ecm_batch
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from factortool.database import StateDatabase
     from factortool.efficiency import EcmEfficiency
@@ -94,7 +95,7 @@ def theoretical_weights() -> FloatArray:
     return weights
 
 
-def _t_level_b1(t: float) -> float:
+def t_level_b1(t: float) -> float:
     """Give the B1 of a t-level, interpolated in the log between those of GMP-ECM's table.
 
     Returns:
@@ -114,12 +115,25 @@ def t_level_miss(t: float) -> FloatArray:
     Returns:
         FloatArray: The chances, by size bin.
     """
-    b1 = round(_t_level_b1(t))
+    b1 = round(t_level_b1(t))
     chance = ecm_curve_chance(b1, gmp_ecm_default_b2(b1))
     # The bin of factors of t digits is at index t - 1.
     at_t = float(np.interp(t - 1, np.arange(MAX_FACTOR_DIGITS, dtype=np.float64), chance))
 
     return np.exp(-chance / at_t)
+
+
+@cache
+def reported_miss(t: float) -> FloatArray:
+    """Give the chance that ECM to a t-level a backend reported was run misses a prime factor of each size bin.
+
+    Returns:
+        FloatArray: The chances, by size bin, read-only, as they are shared.
+    """
+    miss = t_level_miss(t)
+    miss.flags.writeable = False
+
+    return miss
 
 
 @cache
@@ -368,19 +382,20 @@ def fit_depth_weights(outcomes: Sequence[Outcome]) -> FloatArray:
 
 
 # A production run as load_outcomes reads it: its composite, method, outcome, ECM's B1, B2, curves and engines, its
-# threads, whether its composite was fresh, and the smallest factor it found, if it split it.
+# threads, whether its composite was fresh, the smallest factor it found, if it split it, and the t-level its backend
+# reported for its composite, if any.
 type _OutcomeRow = tuple[
-    str, str, str, int | None, int | None, int | None, str | None, str | None, int, int | None, str | None
+    str, str, str, int | None, int | None, int | None, str | None, str | None, int, int | None, str | None, float | None
 ]
 
 
 class _History:
     """The work run so far on one fresh composite, as load_outcomes reads it."""
 
-    def __init__(self, n: str) -> None:
-        """Start the history of a composite."""
+    def __init__(self, n: str, reported_t_level: float | None) -> None:
+        """Start the history of a composite, with the pretesting its backend reported, if any."""
         self.digits: int = len(n)
-        self.misses: list[FloatArray] = []
+        self.misses: list[FloatArray] = [] if reported_t_level is None else [reported_miss(reported_t_level)]
 
     def add_run(self, row: _OutcomeRow, efficiency: EcmEfficiency) -> bool:
         """Add the chance a run of a pretest or ECM missed a factor of each size to the work.
@@ -417,12 +432,31 @@ class _History:
         return Outcome(self.digits, tuple(self.misses), found_digits, smallest_digits)
 
 
+def record_reported_pretests(database: StateDatabase, backend: str, t_levels: Mapping[int, float]) -> None:
+    """Record the t-levels of ECM a backend reported had been run on composites it handed out, for load_outcomes.
+
+    Only the first t-level reported for a composite is kept, as a composite's outcome runs from its first fetch to its
+    split, and a later report may count work done after runs that came before it.
+
+    Raises:
+        DatabaseError: If the database cannot be written.
+    """
+    if not t_levels:
+        return
+
+    with database.transaction() as db:
+        _ = db.executemany(
+            "INSERT OR IGNORE INTO reported_pretests (backend, n, t_level) VALUES (?, ?, ?)",
+            [(backend, str(n), t) for n, t in t_levels.items()],
+        )
+
+
 def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficiency) -> list[Outcome]:
     """Read what factortool's work showed of each fresh composite a backend gave it, oldest first.
 
-    Only standard mode's runs that finished count. A composite's work runs until it splits, and work since then, on a
-    composite fetched again, starts anew. Only the latest MAX_OUTCOMES composites are read, as older ones weigh too
-    little to be fitted.
+    Only standard mode's runs that finished count, after any pretesting the backend reported (record_reported_pretests).
+    A composite's work runs until it splits, and work since then, on a composite fetched again, starts anew. Only the
+    latest MAX_OUTCOMES composites are read, as older ones weigh too little to be fitted.
 
     Args:
         database: The state database.
@@ -443,11 +477,13 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
                 "WHERE runs.tuning = 0 AND sessions.backend = ? AND sessions.factoring_mode = 'standard'), "
                 "recent AS (SELECT n FROM production WHERE fresh = 1 "
                 "GROUP BY n ORDER BY MIN(id) DESC LIMIT ?) "
-                "SELECT n, method, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine, "
-                "threads, fresh, (SELECT factor FROM run_factors WHERE run_id = production.id "
-                "ORDER BY length(factor), factor LIMIT 1) FROM production "
-                "WHERE outcome IN ('split', 'no_factor') AND n IN (SELECT n FROM recent) ORDER BY id",
-                (backend, MAX_OUTCOMES),
+                "SELECT production.n, method, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, "
+                "ecm_stage2_engine, threads, fresh, (SELECT factor FROM run_factors WHERE run_id = production.id "
+                "ORDER BY length(factor), factor LIMIT 1), reported_pretests.t_level FROM production "
+                "LEFT JOIN reported_pretests ON reported_pretests.backend = ? AND reported_pretests.n = production.n "
+                "WHERE outcome IN ('split', 'no_factor') AND production.n IN (SELECT n FROM recent) "
+                "ORDER BY production.id",
+                (backend, MAX_OUTCOMES, backend),
             ).fetchall(),
         )
 
@@ -456,13 +492,13 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
     order: dict[str, int] = {}
 
     for row in rows:
-        n, method, outcome, fresh, smallest = row[0], row[1], row[2], row[9], row[10]
+        n, method, outcome, fresh, smallest, reported = row[0], row[1], row[2], row[9], row[10], row[11]
 
         if fresh != 1:
             continue
 
         if (history := open_histories.get(n)) is None:
-            history = open_histories[n] = _History(n)
+            history = open_histories[n] = _History(n, reported)
             order[n] = len(outcomes)
             outcomes[order[n]] = None
 

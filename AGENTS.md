@@ -155,7 +155,11 @@ GIL here would delay the threads timing the runs.
 **Model** (`model.py`): `FactoringModel` decides each composite's next stage
 (`STAGES`: TF, rho, P-1, each ECM level) or final method from its state, its
 size and its `CompositeProgress`. Its position is the stage after the last it
-ran (`stage_position`), so a skipped stage stays skipped. The plans from there
+ran (`stage_position`), so a skipped stage stays skipped. A t-level of ECM the
+backend reported (`reported_t_level`) counts as the levels whose B1 is no higher
+than its (`reported_ecm_level`), so the pretests are skipped too, and as work
+that missed in the posterior. The fit of the depth weights reads the t-levels
+each backend first reported (`reported_pretests`). The plans from there
 are each subset of the remaining pretests, then ECM level by level, and each is
 valued by backward induction along the path where no step finds a factor
 (`_chain_values`): a stage costs its fitted cost, plus, when it finds a factor,
@@ -212,12 +216,13 @@ the last few commits. Numbers and factors are stored as decimal text, and
 factors once each with their multiplicity, in a table for the record they belong
 to. The database holds pending submissions (`submissions.py`), assignments with
 the work done on each composite, ECM as the list of work run (`assignments.py`,
-`progress.py`), rate limits, batch measurements, tool failure streaks, and every
-run with its factors, grouped by session (`runs.py`: `logged_run` records a run
-however it ends). A result is recorded as soon as it's ready and removed only
-once the backend accepts or rejects it, so nothing is lost if a run dies. The
-stores keep what they hold in memory too, so that after a failed write the next
-write, or closing the store, writes it all. `legacy.py` imports and then deletes
+`progress.py`), the pretesting backends reported, rate limits, batch
+measurements, tool failure streaks, and every run with its factors, grouped by
+session (`runs.py`: `logged_run` records a run however it ends). A result is
+recorded as soon as it's ready and removed only once the backend accepts or
+rejects it, so nothing is lost if a run dies. The stores keep what they hold in
+memory too, so that after a failed write the next write, or closing the store,
+writes it all. `legacy.py` imports and then deletes
 the state files of earlier versions; their paths are the remaining `Config`
 properties.
 

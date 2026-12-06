@@ -50,6 +50,8 @@ from factortool.pretesting import (
     factor_bins,
     fit_depth_weights,
     load_outcomes,
+    reported_miss,
+    t_level_b1,
     theoretical_weights,
 )
 from factortool.progress import CompositeProgress, EcmWork
@@ -133,16 +135,33 @@ def default_ecm_level(digits: int) -> int:
     return digits // 3 if digits // 3 >= ECM_MIN_LEVEL else 0
 
 
+def reported_ecm_level(t_level: float) -> int:
+    """Give the highest level of the ECM schedule a reported t-level covers: the last whose B1 is no higher than its.
+
+    Returns:
+        int: The level, or zero if it covers none.
+    """
+    b1 = t_level_b1(t_level)
+
+    return max((level for level, (_, level_b1) in ECM_CURVES.items() if level_b1 <= b1), default=0)
+
+
 def stage_position(progress: CompositeProgress) -> int:
     """Give the first stage a composite may still run: the one after the last it has run.
+
+    A t-level of ECM the backend reported counts as having run the levels it covers (reported_ecm_level).
 
     Returns:
         int: The stage's index into STAGES.
     """
     position = max((i + 1 for i, x in enumerate(STAGES[:FIRST_ECM_STAGE]) if x.method in progress.completed), default=0)
+    levels = [progress.ecm_level + 1] if progress.ecm_work else []
 
-    if progress.ecm_work:
-        level = max(ECM_MIN_LEVEL, progress.ecm_level + 1)
+    if progress.reported_t_level is not None and (reported := reported_ecm_level(progress.reported_t_level)) > 0:
+        levels.append(reported + 1)
+
+    if levels:
+        level = max(ECM_MIN_LEVEL, *levels)
         position = max(position, FIRST_ECM_STAGE + level - ECM_MIN_LEVEL)
 
     return position
@@ -601,7 +620,14 @@ class FactoringModel:
             Decision: The decision.
         """
         position = stage_position(progress)
-        key = (digits, position, progress.completed, progress.ecm_work, progress.depth_weights)
+        key = (
+            digits,
+            position,
+            progress.completed,
+            progress.ecm_work,
+            progress.depth_weights,
+            progress.reported_t_level,
+        )
 
         with self._lock:
             cached = self._decisions.get(key)
@@ -716,7 +742,8 @@ class FactoringModel:
         """Describe what is known of a composite's factors from its work.
 
         A composite that inherited its work from one factortool split takes the depth weights kept with it, which the
-        factor found reweighted (split_weights), or failing those, the backend's.
+        factor found reweighted (split_weights), or failing those, the backend's. A t-level of ECM the backend reported
+        counts as work run on it.
 
         Returns:
             FactorPosterior: The posterior.
@@ -724,6 +751,9 @@ class FactoringModel:
         digits = len(str(progress.n)) if digits is None else digits
         weights = self._depth_weights(progress)
         miss = miss_chance(progress.completed)
+
+        if progress.reported_t_level is not None:
+            miss *= reported_miss(progress.reported_t_level)
 
         for work in progress.ecm_work:
             efficiency = self._efficiency.of((work.stage1_engine, work.stage2_engine))

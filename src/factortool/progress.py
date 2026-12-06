@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, PositiveInt
 
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MIN_FACTORABLE
 
@@ -77,6 +77,10 @@ class CompositeProgress(BaseModel):
     # had, as the factor found when its composite was split reweighted them, or None for the backend's.
     depth_weights: tuple[float, ...] | None = None
 
+    # The t-level of ECM the backend reported had been run on the composite, or on the composite it is a factor of,
+    # before it was fetched, or None if none was reported.
+    reported_t_level: PositiveFloat | None = None
+
     @property
     def ecm_level(self) -> int:
         """The highest ECM level the work run on the composite completes, or zero if it completes none."""
@@ -113,7 +117,7 @@ class CompositeProgress(BaseModel):
         together. The record whose work reaches the higher level is kept, or the one with more curves on a tie.
 
         Returns:
-            CompositeProgress: The progress with the methods of both and the greater ECM work.
+            CompositeProgress: The progress with the methods of both, and the greater ECM work and reported t-level.
         """
         ecm_work = max(
             self.ecm_work, other.ecm_work, key=lambda work: (ecm_level_reached(work), sum(x.curves for x in work))
@@ -124,5 +128,8 @@ class CompositeProgress(BaseModel):
                 "completed": self.completed | other.completed,
                 "ecm_work": ecm_work,
                 "depth_weights": self.depth_weights if self.depth_weights is not None else other.depth_weights,
+                "reported_t_level": max(
+                    (x for x in (self.reported_t_level, other.reported_t_level) if x is not None), default=None
+                ),
             }
         )

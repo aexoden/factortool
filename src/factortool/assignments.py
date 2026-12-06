@@ -60,11 +60,12 @@ def insert_assignment(db: Connection, backend: str, assignment: Assignment) -> N
 
     for progress in assignment.progress:
         progress_id = db.execute(
-            "INSERT INTO composite_progress (assignment_id, n, depth_weights) VALUES (?, ?, ?)",
+            "INSERT INTO composite_progress (assignment_id, n, depth_weights, reported_t_level) VALUES (?, ?, ?, ?)",
             (
                 assignment_id,
                 str(progress.n),
                 None if progress.depth_weights is None else json.dumps(progress.depth_weights),
+                progress.reported_t_level,
             ),
         ).lastrowid
         _ = db.executemany(
@@ -88,14 +89,15 @@ def _read_progress(db: Connection, assignment_id: int) -> tuple[CompositeProgres
         tuple[CompositeProgress, ...]: The progress of each composite with any, smallest first.
     """
     rows = cast(
-        "list[tuple[int, str, str | None]]",
+        "list[tuple[int, str, str | None, float | None]]",
         db.execute(
-            "SELECT id, n, depth_weights FROM composite_progress WHERE assignment_id = ?", (assignment_id,)
+            "SELECT id, n, depth_weights, reported_t_level FROM composite_progress WHERE assignment_id = ?",
+            (assignment_id,),
         ).fetchall(),
     )
     progress: list[CompositeProgress] = []
 
-    for progress_id, n, depth_weights in rows:
+    for progress_id, n, depth_weights, reported_t_level in rows:
         completed = cast(
             "list[tuple[PretestMethod]]",
             db.execute("SELECT method FROM completed_pretests WHERE progress_id = ?", (progress_id,)).fetchall(),
@@ -117,6 +119,7 @@ def _read_progress(db: Connection, assignment_id: int) -> tuple[CompositeProgres
                     for b1, b2, curves, stage1, stage2 in work
                 ),
                 depth_weights=None if depth_weights is None else tuple(cast("list[float]", json.loads(depth_weights))),
+                reported_t_level=reported_t_level,
             )
         )
 

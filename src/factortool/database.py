@@ -177,6 +177,21 @@ SCHEMA: tuple[str, ...] = (
     -- The runs of a composite, as the fit of a backend's pretesting reads them.
     CREATE INDEX runs_n ON runs (n);
     """,
+    """
+    -- The t-level of ECM a backend reported had been run on a composite, or the composite it is a factor of, before it
+    -- was fetched, or NULL if none was reported.
+    ALTER TABLE composite_progress ADD COLUMN reported_t_level REAL CHECK (reported_t_level > 0);
+
+    -- The t-level of ECM a backend first reported had been run on each composite it handed out, as the fit of the
+    -- backend's pretesting reads it. It is kept apart for each backend, as another backend handing out the same
+    -- composite doesn't report it, so the fit of its pretesting elsewhere learns it as such.
+    CREATE TABLE reported_pretests (
+        backend TEXT NOT NULL,
+        n TEXT NOT NULL,
+        t_level REAL NOT NULL CHECK (t_level > 0),
+        PRIMARY KEY (backend, n)
+    ) STRICT;
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)
