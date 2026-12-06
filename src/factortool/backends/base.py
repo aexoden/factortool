@@ -174,6 +174,10 @@ class Backend(Protocol):
         """Record the progress made on an assigned number, so a later run can resume it."""
         ...
 
+    def drop(self, number: Number) -> None:
+        """Give up a number's assignment, so that no later run resumes it."""
+        ...
+
     def get_successful_submission_count(self) -> int:
         """Get the number of accepted factorizations."""
         ...
@@ -585,6 +589,22 @@ class BaseBackend(ABC):
                 return
 
             self._assignments.record([assignment])
+
+    def drop(self, number: Number) -> None:
+        """Stop retaining a number's assignment, so that no later run resumes it, leaving the service to reassign it.
+
+        Its progress goes with it, as a number dropped is one that can't be finished before its assignment expires, and
+        a backend that assigns work accepts only complete factorizations.
+        """
+        if self._assignments is None:
+            return
+
+        with self._assigned_lock:
+            if self._assigned.get(number.n) is not number:
+                return
+
+            _ = self._assigned.pop(number.n)
+            self._assignments.release([number.n])
 
     def submit(self, numbers: Collection[Number]) -> None:
         """Add factored numbers to the submission queue.

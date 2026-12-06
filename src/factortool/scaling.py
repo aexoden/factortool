@@ -74,3 +74,36 @@ def log_overhead_slope(serial: float, threads: float) -> float:
         float: The rate.
     """
     return (threads - 1) / (1 + serial * (threads - 1))
+
+
+@dataclass(frozen=True)
+class JobSizing:
+    """How many threads a final method's job runs on: the fewest on which it takes no longer than the job limit."""
+
+    max_threads: int
+
+    # How long in seconds a job may take before it is given more CPUs, or None for no limit, which leaves each on one.
+    job_limit: float | None
+
+    def threads(self, cost: float, scaling: ThreadScaling) -> int:
+        """Give the fewest threads on which a run takes no longer than the job limit.
+
+        The run takes its single-threaded cost on one thread, and less on more, as it scales at its size. Where it
+        would take longer on every CPU, it is given them all.
+
+        Args:
+            cost: The cost of a single-threaded run, in seconds of a CPU, and so how long it takes on one.
+            scaling: How the run scales with its threads.
+
+        Returns:
+            int: The threads, one if there is no job limit.
+        """
+        if self.job_limit is None:
+            return 1
+
+        limit = self.job_limit
+
+        return next(
+            (threads for threads in range(1, self.max_threads) if cost * scaling.wall_factor(threads) <= limit),
+            self.max_threads,
+        )

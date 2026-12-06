@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, override
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator, Mapping, Sequence
     from pathlib import Path
 
     from factortool.progress import CompositeProgress
@@ -120,6 +120,27 @@ def flat_costs(costs: Mapping[str, float]) -> CostSource:
         CostRun(Step(method), digits, (digits - 0.5) * math.log(10), None, cost)
         for method, cost in costs.items()
         for digits in FLAT_COST_SIZES
+        for _ in range(2)
+    ]
+
+    return CostSource.from_runs(runs)
+
+
+def scaled_costs(costs: Mapping[str, tuple[float, float]], threads: Sequence[int] = (1, 8)) -> CostSource:
+    """Give steps runs on several threads at every size of FLAT_COST_SIZES, scaling by Amdahl's law.
+
+    Args:
+        costs: The cost of a single-threaded run of each step, in seconds of a CPU, and its serial share, by method.
+        threads: The threads the runs at each size have, two runs on each.
+
+    Returns:
+        CostSource: The costs.
+    """
+    runs = [
+        CostRun(Step(method), digits, (digits - 0.5) * math.log(10), None, cost * (1 + serial * (t - 1)), threads=t)
+        for method, (cost, serial) in costs.items()
+        for digits in FLAT_COST_SIZES
+        for t in threads
         for _ in range(2)
     ]
 

@@ -19,7 +19,7 @@ from loguru import logger
 
 from factortool.constants import ECM_CURVES
 from factortool.interrupt import Interrupted, InterruptState
-from factortool.jobs import CpuPool
+from factortool.jobs import CpuPool, job_cpus
 from factortool.model import STAGES
 from factortool.number import Number
 from factortool.tools import ToolDeadlineExceeded, abandon_tools, tool_deadline
@@ -200,6 +200,47 @@ class FactorEngine:
 
             logger.warning("Abandoned {}, as the assignment for {} has expired", e, format_number(number.n))
 
+    def _time_left(self, number: Number) -> float | None:
+        """Give the seconds left before a job on a number would be abandoned (_tool_deadline), if it would be.
+
+        Returns:
+            float | None: The seconds, or None if there is no deadline.
+        """
+        deadline = self._tool_deadline(number)
+
+        return None if deadline is None else deadline - time.monotonic()
+
+    def _skip_final(self, number: Number, *, yafu: bool = False) -> bool:
+        """Check if a job finishing a number should not be started, as _skip decides, or as it can't finish in time.
+
+        A number whose final method is sure to outlast its assignment, even on every CPU (Number.cannot_finish), is
+        skipped as if its assignment had expired, as the work would be thrown away, which is logged, and its assignment
+        is dropped, so that no later run resumes it (Number.drop_assignment). It is checked only once the number reaches
+        its final method, as the steps before may split its composite into ones that can be finished in time.
+
+        Returns:
+            bool: True if the job should not be started.
+        """
+        if self._skip(number):
+            return True
+
+        if number.expires_at is None or not number.cannot_finish(left := number.expires_at - time.time(), yafu=yafu):
+            return False
+
+        with self._expired_lock:
+            self._expired.add(number)
+
+        logger.warning(
+            "Skipping {}, as finishing it would take longer than the {:.0f}s left before its assignment expires, even "
+            "on {}",
+            format_number(number.n),
+            left,
+            format_count(self._config.max_threads, "CPU"),
+        )
+        number.drop_assignment()
+
+        return True
+
     def _is_expired(self, number: Number) -> bool:
         """Check if a number's assignment is expired, or its tool was abandoned at its expiry, without logging it.
 
@@ -289,8 +330,9 @@ class FactorEngine:
         """Factor numbers using direct YAFU calls, as many at once as the CPUs allow.
 
         Each number is a job, holding one CPU unless fewer numbers are left to start than CPUs are free, when it is
-        given its share of them. The numbers with the largest composites start first, leaving the shortest jobs to fill
-        the CPUs at the end.
+        given its share of them, or unless it needs more to finish within the job limit or before its deadline
+        (Number.final_cpus), when it waits for them. The numbers with the largest composites start first, leaving the
+        shortest jobs to fill the CPUs at the end. A number sure to outlast its assignment is skipped (_skip_final).
 
         Returns:
             EngineStatus: The ending status of the factorization run.
@@ -301,14 +343,17 @@ class FactorEngine:
         logger.info("Using direct YAFU factoring mode for {}", format_count(len(numbers), "number"))
 
         def factor(number: Number) -> None:
-            logger.info("Factoring {} using YAFU", format_number(number.n))
+            cpus = job_cpus()
+            on = f" on {format_count(cpus, 'CPU')}" if cpus > 1 else ""
+            logger.info("Factoring {} using YAFU{}", format_number(number.n), on)
             Number.factor_yafu_direct(number)
 
         self._pool.run(
             [number for number in numbers if number.active],
             partial(self._attempt, factor=factor),
-            skip=self._skip,
+            skip=partial(self._skip_final, yafu=True),
             priority=lambda number: (-max(number.composite_factors),),
+            needs=lambda number: number.final_cpus(self._time_left(number), yafu=True),
         )
 
         # Check once more for an interrupt that may have occurred during the final factorizations.
@@ -323,7 +368,9 @@ class FactorEngine:
         Each later step a number needs is a job, which once it ends queues the number's next step, so that every CPU is
         kept busy until the batch is ending. The earliest step queued starts first and, among numbers at the same step,
         the one with the largest composite. A number's final method shares the spare CPUs with the numbers yet to reach
-        theirs, as described in CpuPool.run.
+        theirs, as described in CpuPool.run, and its job holds at least the CPUs it needs to finish within the job limit
+        and before its deadline (Number.final_cpus), waiting for them if need be. A number sure to outlast its
+        assignment isn't finished (_skip_final).
 
         Returns:
             EngineStatus: The ending status of the factorization run.
@@ -351,12 +398,29 @@ class FactorEngine:
         self._pool.run(
             [pending for number in numbers if (pending := self._next_step(number, 0)) is not None],
             partial(self._run_step, numbers=numbers),
-            skip=lambda pending: self._skip(pending.number),
+            skip=self._skip_pending,
             priority=lambda pending: (pending.step, -max(pending.number.composite_factors)),
             last=lambda pending: pending.step == FINAL_STEP,
+            needs=self._pending_cpus,
         )
 
         return self._end_status(numbers)
+
+    def _skip_pending(self, pending: PendingStep) -> bool:
+        """Check if a number's step should not be started (_skip, or for its final step, _skip_final).
+
+        Returns:
+            bool: True if the step should not be started.
+        """
+        return self._skip_final(pending.number) if pending.step == FINAL_STEP else self._skip(pending.number)
+
+    def _pending_cpus(self, pending: PendingStep) -> int:
+        """Give the CPUs a number's step needs: one, or for its final step, what its final methods need.
+
+        Returns:
+            int: The CPUs.
+        """
+        return pending.number.final_cpus(self._time_left(pending.number)) if pending.step == FINAL_STEP else 1
 
     @staticmethod
     def _next_step(number: Number, first: int) -> PendingStep | None:
@@ -379,6 +443,10 @@ class FactorEngine:
 
         if STEPS[step].needed(number):
             self._log_first_start(step, numbers)
+
+            if step == FINAL_STEP and (cpus := job_cpus()) > 1:
+                logger.info("Finishing {} on {}", format_number(number.n), format_count(cpus, "CPU"))
+
             self._attempt(number, STEPS[step].factor)
 
         # A final method may leave composites, which go through the steps again if any needs one.

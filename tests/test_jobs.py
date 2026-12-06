@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 import pytest
 
 from factortool.interrupt import Interrupted
-from factortool.jobs import CpuPool, RunLayout, job_cpus, single_threaded, watch_run
+from factortool.jobs import CpuPool, RunLayout, job_cpus, limit_threads, watch_run
 
 from .helpers import TOOL_STOP_TIMEOUT
 
@@ -362,10 +362,16 @@ def test_a_run_started_after_others_ended_counts_only_those_still_running() -> N
     assert described(layout) == (1, 1)
 
 
-def test_single_threaded_work_keeps_its_jobs_cpus() -> None:
-    """Test that work limited to one thread gets one, while its job's layout still shows the CPUs it holds."""
-    with CpuPool(4).job(3), single_threaded(), watch_run() as layout:
-        assert job_cpus() == 1
+def test_work_limited_to_some_threads_keeps_its_jobs_cpus() -> None:
+    """Test that work limited to some threads gets no more, while its job's layout still shows the CPUs it holds."""
+    with CpuPool(4).job(3), limit_threads(2), watch_run() as layout:
+        assert job_cpus() == 2
+
+        with limit_threads(5):
+            assert job_cpus() == 2
+
+        with limit_threads(1):
+            assert job_cpus() == 1
 
     assert described(layout) == (3, 1)
 

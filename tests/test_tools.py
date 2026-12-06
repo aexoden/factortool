@@ -33,6 +33,7 @@ from factortool.tools import (
     run_cado_nfs,
     run_tool,
     run_yafu,
+    time_left,
     tool_deadline,
     tool_failures,
     yafu_version,
@@ -653,3 +654,14 @@ def test_the_factors_ecm_found_are_read_apart_from_the_cofactor() -> None:
 
     assert parse_yafu_ecm_found(output) == (10007, 1000300009)
     assert parse_yafu_ecm_found("") is None
+
+
+def test_the_time_left_is_until_the_current_deadline() -> None:
+    """Test that the time left is that before the deadline set for the thread's tools, or none without one."""
+    assert time_left() is None
+
+    with tool_deadline(time.monotonic() + 100.0):
+        left = time_left()
+
+    assert left is not None
+    assert 99.0 < left <= 100.0

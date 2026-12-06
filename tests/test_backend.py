@@ -2142,6 +2142,31 @@ def test_closing_retains_unfinished_work_and_drops_what_has_expired(config: Conf
     assert [x.n for x in retained(config)] == [held.n]
 
 
+def test_a_dropped_assignment_is_not_retained_or_recorded_again(config: Config) -> None:
+    """Test that a number given up isn't left for the next run, even if its progress is checkpointed afterwards."""
+    backend = make_assigning_backend(config, ["15\n21\n"])
+
+    try:
+        dropped, kept = sorted(backend.fetch(FetchCriteria(count=2, min_digits=1)))
+        dropped.drop_assignment()
+        backend.checkpoint(dropped)
+        dropped.drop_assignment()
+    finally:
+        backend.close()
+
+    assert [x.n for x in retained(config)] == [kept.n]
+
+
+def test_dropping_a_number_of_a_backend_that_assigns_nothing_does_nothing(config: Config) -> None:
+    """Test that a backend that keeps no assignments has none to drop."""
+    backend = make_fake_backend(config)
+
+    try:
+        Number(15, config, FactoringModel(config), backend).drop_assignment()
+    finally:
+        backend.close()
+
+
 def test_progress_is_not_recorded_for_a_number_the_backend_does_not_hold(config: Config) -> None:
     """Test that a number that was never assigned, or has been released, is not added back to the state."""
     backend = make_assigning_backend(config)

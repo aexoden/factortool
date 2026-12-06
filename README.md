@@ -71,6 +71,9 @@ You may then run the program. It accepts the following options:
   finishes before its assignments expire even if it runs twice as long as
   expected. Retained assignments resumed into a batch have less time left, and
   may still expire.
+- `--max-job-duration`: The number of seconds a job may take before it is given
+  more CPUs, overriding the `max_job_duration` setting for this run, as
+  described under [Long Jobs](#long-jobs). Must be positive.
 - `--time-limit`: The number of seconds after which no more factorizations are
   started. The run ends once those running finish. A value of 0 means no limit.
   By default, a `factordb` run with an automatic batch size is limited to twice
@@ -208,6 +211,9 @@ the configuration file.
 - `log_level`: The minimum level of log messages to show. One of `TRACE`,
   `DEBUG`, `INFO` (the default), `SUCCESS`, `WARNING`, `ERROR` or `CRITICAL`, in
   any case.
+- `max_job_duration`: The number of seconds a job may take before it is given
+  more CPUs, as described under [Long Jobs](#long-jobs). Must be positive.
+  Default `null`, meaning ten minutes.
 - `mersenne_ca_request_interval`: The minimum number of seconds between the
   starts of consecutive requests to mersenne.ca. Must be at least 0. Default
   1.0.
@@ -236,15 +242,16 @@ the configuration file.
 - `yafu_ini_path`: The `yafu.ini` to use, which must exist if set. Default
   `null`, meaning the one next to the YAFU executable.
 
-`--backend`, `--factoring-mode`, `--log-level` and `--max-threads` override the
-settings of the same names for a single run.
+`--backend`, `--factoring-mode`, `--log-level`, `--max-job-duration` and
+`--max-threads` override the settings of the same names for a single run.
 
 ## Concurrent Jobs
 
 `factortool` works on up to `max_threads` numbers at once, each as a
 single-threaded job, which gets through a batch faster than giving one number
 every thread. When fewer numbers are left than CPUs, the final methods and
-`yafu` mode use the spare CPUs as extra threads.
+`yafu` mode use the spare CPUs as extra threads, and a job that would take too
+long on one thread is given more, as described under [Long Jobs](#long-jobs).
 
 In `standard` mode, trial factoring, which takes milliseconds, runs first on
 each number in turn. Then each number goes through rho, P-1, ECM level by level,
@@ -259,6 +266,56 @@ many numbers are left.
 
 Up to `max_threads` YAFU NFS or CADO-NFS jobs may run at once, each needing its
 own memory, so make sure the machine has enough for that many.
+
+### Long Jobs
+
+A final method's job (or in `yafu` mode, a number's) that would take longer than
+the job limit on one thread is given more: the fewest CPUs on which it is
+estimated to take no longer, or all of them if none would do. The job limit is
+`max_job_duration` (or `--max-job-duration`), or by default ten minutes, which
+`--target-duration` doesn't change, so that the analyzer sizes jobs as
+`factortool` does. Raise it if you'd rather a batch of large numbers run each on
+one thread side by side, which loses nothing to threading, however long the
+batch takes. A job with a deadline, its assignment's expiry or
+`--hard-time-limit`, is also given the CPUs on which even long runs of its
+methods end before it, one after another.
+
+A job's time comes from its method's cost at the size, as described under
+[Choosing the Steps](#choosing-the-steps), and how the method scales with
+threads there: a share of its time stays on one thread, assumed to be 10% until
+runs on different numbers of threads near the size show it. A run on several
+threads costs more CPU time than one on one, so where a final method needs them,
+it is costed on them, and the method chosen, and the ECM before it, allow for
+that. A method that has never run is given every CPU above 95 digits, where the
+built-in policy turns to NFS and a single thread would take hours, and one
+below. In `yafu` mode, the cost is that of `factortool`'s own runs in `yafu`
+mode, as `tune` doesn't measure it, and with none, a number above 95 digits gets
+every CPU too, so until its runs cover a size, such numbers are factored one at
+a time.
+
+A job needing more CPUs than are free waits for them, and no other job starts
+until it has, so the CPUs that free up meanwhile idle until there are enough: a
+job needing every CPU waits for every running job to end, and then holds them
+all for as long as the job limit. That costs throughput, but keeps a long job
+from waiting behind short ones for ever. A job holds any spare CPUs it would
+otherwise have had, too. The log notes each number finished, or in `yafu` mode
+factored, on more than one CPU.
+
+A number whose final method is sure to take longer than the time left before its
+assignment expires, even on every CPU, isn't finished, and the log says so: the
+work would be thrown away. It is sure to only where at least three runs near the
+size show that even a short run, spread perfectly over every CPU, would take
+longer. That is checked once the number reaches its final method, as the steps
+before may split it into composites that can be finished in time. Its assignment
+is then given up, so that later runs don't resume it, and mersenne.ca hands it
+out again once it expires.
+
+A job's CPUs are sized for the final method it is to run, a sample included. A
+method tried after that one fails, or the method chosen in place of a sample
+another number claimed first, runs on no more threads than it needs itself, up
+to those its job holds. The job limit isn't among the settings the automatic
+batch size is measured apart for: after it changes, the measurement follows
+within the hour.
 
 ## Choosing the Steps
 
@@ -325,13 +382,13 @@ Among the eligible methods, `factortool` picks the one with the lowest estimated
 cost for the composite's size. If it fails, another is tried if it is estimated
 to cost at most twice as much, or, with no cost near the size, if the built-in
 policy would choose it; otherwise the number is set aside. A method with no cost
-near a size is run instead, single-threaded and once a run, to sample it there,
-once the composite has had its other steps, as long as the size is within five
-digits of the range of sizes it has run at but not one of them, which leaves
-sizes between runs too far apart to give it a cost, or, never having run, the
-size is at most 85 digits for SIQS while an NFS method is eligible, or 95 for
-NFS. It isn't sampled where its cost, projected from its runs further away, is
-more than twice the cheapest method's.
+near a size is run instead, once a run, to sample it there, on the CPUs its job
+is sized for, as under [Long Jobs](#long-jobs), once the composite has had its
+other steps, as long as the size is within five digits of the range of sizes it
+has run at but not one of them, which leaves sizes between runs too far apart to
+give it a cost, or, never having run, the size is at most 85 digits for SIQS
+while an NFS method is eligible, or 95 for NFS. It isn't sampled where its cost,
+projected from its runs further away, is more than twice the cheapest method's.
 
 ## Backends
 
@@ -443,23 +500,27 @@ uv run analyzer --digits 90
 ```
 
 For a composite fresh from the backend whose steps each find nothing, it shows
-each step's cost, how many runs near the size the cost comes from (or none),
-its chance of finding a factor at that point, and whether it is run or skipped,
-up to the first step skipped after the last one run. A step run with no cost
-near the size is shown as run by the built-in policy. It then shows each final
-method's cost, the range one run's cost lies in 95% of the time, and whether it
-is selected, sampled by one composite a run, eligible or not used, the expected
-cost of completing the composite, and the pretesting elsewhere and the
-efficiency of ECM's curves that the chances were fitted with. Its costs are
-complete factorizations, so they can be compared with YAFU's own in `yafu` mode,
-which it shows too where it has runs near the size. It reads the same
-configuration file and state, without changing the state, and accepts
-`--config-path` and `--log-level` as `factortool` does, and `--backend` to
-analyze another backend's composites, whose pretesting is fitted apart, without
-needing that backend's settings. `--pretest-ratio` analyzes a composite the
-backend reports had ECM run on it to that share of its digits as a t-level, as
-mersenne.ca reports for most of its composites (0.31 is YAFU's default), with
-its steps from the first that the reported pretest leaves.
+each step's cost, how many runs near the size the cost comes from (or none), its
+chance of finding a factor at that point, and whether it is run or skipped, up
+to the first step skipped after the last one run. A step run with no cost near
+the size is shown as run by the built-in policy. It then shows each final
+method's cost and the range one run's cost lies in 95% of the time, on the
+threads the job limit gives it, the threads and how long a run takes on them
+(shown, with the limit, as described under [Long Jobs](#long-jobs), and for a
+method with no cost, the threads it would get), and whether it is selected,
+sampled by one composite a run, eligible or not used, the expected cost of
+completing the composite, and the pretesting elsewhere and the efficiency of
+ECM's curves that the chances were fitted with. Its costs are complete
+factorizations, so they can be compared with YAFU's own in `yafu` mode, which it
+shows too where it has runs near the size. It reads the same configuration file
+and state, without changing the state, and accepts `--config-path`,
+`--log-level` and `--max-job-duration` as `factortool` does (and the same job
+limit), and `--backend` to analyze another backend's composites, whose
+pretesting is fitted apart, without needing that backend's settings.
+`--pretest-ratio` analyzes a composite the backend reports had ECM run on it to
+that share of its digits as a t-level, as mersenne.ca reports for most of its
+composites (0.31 is YAFU's default), with its steps from the first that the
+reported pretest leaves.
 
 ## Thread Benchmark
 

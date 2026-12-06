@@ -8,6 +8,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -24,8 +25,9 @@ import pytest
 from loguru import logger
 
 from factortool.constants import ECM_CURVES, MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.costs import Step
 from factortool.interrupt import Interrupted
-from factortool.jobs import CpuPool
+from factortool.jobs import CpuPool, job_cpus
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, default_ecm_level, stage_position
 from factortool.number import (
     EcmRun,
@@ -41,7 +43,17 @@ from factortool.number import (
 )
 from factortool.pretesting import theoretical_weights
 from factortool.progress import CompositeProgress, EcmWork, schedule_work
-from factortool.tools import CadoNfsError, CompletedTool, ToolError, ToolFailure, ToolResult, YafuError, run_tool
+from factortool.scaling import JobSizing
+from factortool.tools import (
+    CadoNfsError,
+    CompletedTool,
+    ToolError,
+    ToolFailure,
+    ToolResult,
+    YafuError,
+    run_tool,
+    tool_deadline,
+)
 
 from .helpers import (
     FinishingModel,
@@ -345,7 +357,7 @@ def test_a_sample_of_a_final_method_runs_as_the_final_method(monkeypatch: pytest
     run_final.assert_not_called()
     number.factor_final()
 
-    run_final.assert_called_once_with(C90, "nfs_yafu", sample=True)
+    run_final.assert_called_once_with(C90, "nfs_yafu", limit=False)
     assert number.factored
 
 
@@ -623,9 +635,9 @@ def test_a_number_is_set_aside_once_every_final_method_has_failed(monkeypatch: p
     number = final_number(monkeypatch, {x: fail(x) for x in ("siqs", "nfs_yafu", "nfs_cado")})
     run_final = Number._run_final
 
-    def record(self: Number, n: int, method: str, *, sample: bool) -> list[int]:
+    def record(self: Number, n: int, method: str, *, limit: bool) -> list[int]:
         attempted.append(method)
-        return run_final(self, n, method, sample=sample)
+        return run_final(self, n, method, limit=limit)
 
     monkeypatch.setattr("factortool.number.Number._run_final", record, raising=True)
 
@@ -1097,21 +1109,126 @@ def test_a_failed_sample_falls_back_and_isnt_repeated(monkeypatch: pytest.Monkey
     assert not model.decide(FINISHED, claim=True).sample
 
 
-def test_a_sample_runs_single_threaded_in_a_job_given_spare_cpus(
+def test_a_sample_its_job_was_sized_for_uses_every_cpu_its_job_holds(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that a final method's sample is single-threaded, as the runs it is compared with are."""
-    config = make_config(work_path=tmp_path)
-    number = finished_number(config, FactoringModel(config))
+    """Test that a final method's sample, which its job was sized for, runs on the spare CPUs the job was given."""
+    config = make_config(work_path=tmp_path, max_threads=4)
+    number = finished_number(config, FactoringModel(config, job_limit=600.0))
     run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
+
+    assert number.final_cpus(None) == 1
 
     with CpuPool(4).job(3):
         number.factor_final()
 
     assert number.factored
-    assert run_tool.call_args.args[2] == 1
+    assert run_tool.call_args.args[2] == 3
+
+
+def test_a_job_that_may_sample_is_sized_for_the_sample(tmp_path: Path) -> None:
+    """Test that a composite whose final method may be sampled sizes its job by the sample, which it runs.
+
+    CADO-NFS, never run, is sampled here, and at 90 digits needs one CPU, where SIQS, at 1000s a run, would need five
+    within the 300s job limit.
+    """
+    config = make_config(work_path=tmp_path, max_threads=8, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
+    model = FactoringModel(config, flat_costs({"siqs": 1000.0}), job_limit=300.0)
+    number = finished_number(config, model)
+
+    assert model.decide(FINISHED) == Decision(final_method="nfs_cado", sample=True)
+    assert number.final_cpus(None) == 1
+    assert number._sized == {C90: "nfs_cado"}
+
+
+def test_a_composite_left_to_run_another_method_than_its_sample_runs_on_the_threads_it_needs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a job sized for a sample another number claimed first runs the method chosen on its own threads.
+
+    Its job may hold more CPUs than that method needs, as spare ones, and it runs on no more than the job limit has it
+    need: five for SIQS at 1000s a run within 300s.
+    """
+    config = make_config(work_path=tmp_path, max_threads=8, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
+    model = FactoringModel(config, flat_costs({"siqs": 1000.0}), job_limit=300.0)
+    number = finished_number(config, model)
+    run_tool = Mock(return_value=CompletedTool([], 0, yafu_output(C90_SPLIT), ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
+
+    assert number.final_cpus(None) == 1
+    assert model.decide(FINISHED, claim=True).sample
+
+    with CpuPool(8).job(8):
+        number.factor_final()
+
+    assert number.factored
+    assert run_tool.call_args.args[2] == 5
+
+
+@pytest.mark.parametrize(("deadline", "threads"), [(None, 3), (50.0, 5)])
+def test_a_fallback_runs_on_the_threads_it_needs_within_its_job(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deadline: float | None, threads: int
+) -> None:
+    """Test that a method falling back from one that failed runs on the threads it needs itself, up to its job's.
+
+    The job is sized for SIQS, five CPUs at 1000s a run within the 300s job limit. CADO-NFS, at 600s, needs three, and
+    to end before a deadline 50s away, more than the job holds, so it runs on all five.
+    """
+    model = ScriptedModel(
+        lambda _: Decision(final_method="siqs"),
+        flat_costs({"siqs": 1000.0, "nfs_cado": 600.0}),
+        max_threads=8,
+        cado_nfs_path="cado-nfs.py",
+        use_nfs_cado=True,
+    )
+    model._sizing = JobSizing(8, 300.0)
+    number = Number(C90, make_config(work_path=tmp_path, max_threads=8), model, None)
+    held: dict[str, int] = {}
+
+    def factor_yafu(_n: int, method: str, *_args: object) -> list[int]:
+        held[method] = job_cpus()
+        raise ToolFailure(method)
+
+    def factor_nfs_cado(_n: int, *_args: object) -> list[int]:
+        held["nfs_cado"] = job_cpus()
+        return C90_SPLIT
+
+    monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
+    monkeypatch.setattr("factortool.number.factor_nfs_cado", factor_nfs_cado, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
+
+    assert number.final_cpus(None) == 5
+
+    with CpuPool(8).job(5), tool_deadline(None if deadline is None else time.monotonic() + deadline):
+        number.factor_final()
+
+    assert number.factored
+    assert held == {"siqs": 5, "nfs_cado": threads}
+
+
+def test_a_final_job_needs_the_cpus_of_its_longest_composite(tmp_path: Path) -> None:
+    """Test that a number's final job needs the CPUs its longest composite's final method needs.
+
+    In yafu mode, YAFU's factor() is costed instead, which has no runs here, so at 90 digits it needs one. The number
+    can't be finished only if even the shortest likely run of its longest composite, on every CPU, is too long.
+    """
+    model = FinishingModel({"siqs": 1000.0}, work_path=tmp_path, max_threads=8)
+    model._sizing = JobSizing(8, 300.0)
+    number = Number(C90 * 10**20 + 1, make_config(work_path=tmp_path, max_threads=8), model, None)
+    number.composite_factors = [C90, 10**59 + 1]
+    estimate = model.step_estimate(Step("siqs"), 90)
+    assert estimate is not None
+    assert estimate.run_range is not None
+    shortest = estimate.run_range[0] / 8
+
+    assert number.final_cpus(None) == 5
+    assert number.final_cpus(None, yafu=True) == 1
+    assert number.cannot_finish(shortest * 0.99)
+    assert not number.cannot_finish(shortest * 1.01)
+    assert not number.cannot_finish(1.0, yafu=True)
 
 
 def test_a_final_method_with_a_cost_uses_every_cpu_its_job_holds(

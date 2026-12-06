@@ -26,6 +26,7 @@ from factortool.backends.base import Backend, FetchCriteria
 from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
 from factortool.config import BackendName, FactoringMode, load_config
+from factortool.constants import DEFAULT_TARGET_DURATION
 from factortool.costs import session_versions
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
@@ -61,6 +62,7 @@ class Arguments(ConfigArguments):
     max_digits: int
     batch_size: int
     target_duration: float
+    max_job_duration: float | None
     time_limit: float | None
     hard_time_limit: float
     skip_count: int
@@ -112,8 +114,17 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
                 ["--target-duration"],
                 type=click.FloatRange(min=0, min_open=True),
                 callback=require_finite,
-                default=600.0,
+                default=DEFAULT_TARGET_DURATION,
                 help="Target duration in seconds for each batch (only used when --batch-size is 0)",
+            ),
+            click.Option(
+                ["--max-job-duration"],
+                type=click.FloatRange(min=0, min_open=True),
+                callback=require_finite,
+                help=(
+                    "Seconds a job may take before it is given more CPUs (overrides max_job_duration in config, "
+                    f"which defaults to {DEFAULT_TARGET_DURATION:.0f})"
+                ),
             ),
             click.Option(
                 ["--time-limit"],
@@ -524,18 +535,24 @@ def record_session(args: Arguments, config: Config, database: StateDatabase) -> 
 
 
 def load_model(config: Config, database: StateDatabase, session_id: int) -> FactoringModel:
-    """Build the model choosing each step of standard mode from the runs recorded, exiting if they can't be read.
+    """Build the model from the runs recorded, exiting if they can't be read.
 
-    If they can't be fitted, the built-in policy decides every step, so that the run can go on.
+    It chooses each step of standard mode, and in either mode, the CPUs a job needs to take no longer than the job limit
+    (Config.job_limit). In yafu mode, which chooses no steps, the chances aren't fitted. If the runs can't be fitted,
+    the built-in policy decides every step, and a job needs every CPU above DEFAULT_NFS_DIGITS and one below, as it
+    does for a method with no runs, so that the run can go on.
 
     Returns:
-        FactoringModel: The model, which in yafu mode chooses nothing.
+        FactoringModel: The model.
     """
-    if config.factoring_mode == "yafu":
-        return FactoringModel(config)
-
     try:
-        return FactoringModel.load(config, database, session_versions(database, session_id))
+        return FactoringModel.load(
+            config,
+            database,
+            session_versions(database, session_id),
+            job_limit=config.job_limit,
+            chances=config.factoring_mode == "standard",
+        )
     except OSError as e:
         logger.error("Unable to read the runs in {}: {}", config.state_path, e)
         sys.exit(ExitStatus.INVALID_INPUT)
@@ -544,7 +561,7 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
         logger.error(
             "Unable to fit the costs of the runs in {}, so the built-in policy decides: {}", config.state_path, e
         )
-        return FactoringModel(config)
+        return FactoringModel(config, job_limit=config.job_limit)
 
 
 def open_state(config: Config) -> StateDatabase:
@@ -635,6 +652,7 @@ def main() -> None:
         backend=args.backend,
         factoring_mode=args.factoring_mode,
         log_level=args.log_level,
+        max_job_duration=args.max_job_duration,
         max_threads=args.max_threads,
     )
 

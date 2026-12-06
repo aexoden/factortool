@@ -23,7 +23,7 @@ from pydantic import (
     model_validator,
 )
 
-from factortool.constants import FINAL_METHOD_NAMES, NFS_CADO_MIN_DIGITS, NFS_YAFU_MIN_DIGITS
+from factortool.constants import DEFAULT_TARGET_DURATION, FINAL_METHOD_NAMES, NFS_CADO_MIN_DIGITS, NFS_YAFU_MIN_DIGITS
 from factortool.exit_status import ExitStatus
 from factortool.util import DEFAULT_LOG_LEVEL, LogLevel, pluralize
 
@@ -106,6 +106,8 @@ FactoringMode = Literal["standard", "yafu"]
 
 RequestInterval = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
+JobDuration = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
 
 def _upper_if_str(value: object) -> object:
     """Convert a string to upper case, leaving any other value for validation to reject.
@@ -158,6 +160,8 @@ class Config(BaseModel):
     factoring_mode: FactoringMode = "standard"
     gimps_login: str = ""
     log_level: CaseInsensitiveLogLevel = DEFAULT_LOG_LEVEL
+    # How long a job may take before it is given more CPUs (job_limit).
+    max_job_duration: JobDuration | None = None
     mersenne_ca_request_interval: RequestInterval = 1.0
     state_path: Path = Path("state")
     theoretical_chances: bool = False
@@ -289,6 +293,15 @@ class Config(BaseModel):
         """
         overrides = {key: value for key, value in settings.items() if value is not None}
         return Config.model_validate(self.model_dump() | overrides) if overrides else self
+
+    @property
+    def job_limit(self) -> float:
+        """How long in seconds a job may take before it is given more CPUs: max_job_duration, or by default ten minutes.
+
+        The default is DEFAULT_TARGET_DURATION, the default target duration, well within the hour a mersenne.ca
+        assignment lasts.
+        """
+        return self.max_job_duration or DEFAULT_TARGET_DURATION
 
     @property
     def assignment_state_path(self) -> Path:

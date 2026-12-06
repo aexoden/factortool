@@ -1018,3 +1018,106 @@ def test_a_composite_a_final_method_leaves_goes_through_the_steps_again(monkeypa
     assert FactorEngine(make_config(), InterruptState()).run([number]) == EngineStatus.SUCCESS
     assert calls == [("final", 105), ("rho", 35), ("final", 35)]
     assert number.factored
+
+
+@pytest.mark.parametrize(("mode", "step"), [("yafu", "yafu"), ("standard", "final")])
+def test_a_final_job_holds_the_cpus_its_number_needs(
+    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"], step: str
+) -> None:
+    """Test that a number needing more CPUs than its share is given them, told the time left before its deadline."""
+    engine = FactorEngine(make_config(factoring_mode=mode, max_threads=4), InterruptState())
+    numbers = [make_number(n) for n in COMPOSITES]
+    big = numbers[1]
+    big.expires_at = time.time() + 3600.0
+    held: dict[int, int] = {}
+    asked: dict[int, float | None] = {}
+
+    def record(label: str, number: Number) -> None:
+        if label == step:
+            held[number.n] = job_cpus()
+
+    def final_cpus(self: Number, time_left: float | None, *, yafu: bool = False) -> int:
+        assert yafu == (mode == "yafu")
+        asked[self.n] = time_left
+        return 4 if self is big else 1
+
+    def factor_yafu_direct(self: Number) -> None:
+        record("yafu", self)
+
+    _ = stub_steps(monkeypatch, record)
+    monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    monkeypatch.setattr(Number, "final_cpus", final_cpus, raising=True)
+
+    assert engine.run(numbers) == EngineStatus.SUCCESS
+
+    assert held[big.n] == 4
+    assert asked[COMPOSITES[0]] is None
+    assert asked[big.n] == pytest.approx(3600.0, abs=60.0)
+
+
+@pytest.mark.parametrize(("mode", "step"), [("yafu", "yafu"), ("standard", "final")])
+def test_a_number_sure_to_outlast_its_assignment_is_not_finished(
+    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"], step: str
+) -> None:
+    """Test that a number whose final method can't finish before its assignment expires is skipped, and says so.
+
+    A number without an assignment is never asked, as it has no expiry to outlast.
+    """
+    engine = FactorEngine(make_config(factoring_mode=mode), InterruptState())
+    doomed, assigned, unassigned = (make_number(n) for n in COMPOSITES)
+    doomed.expires_at = assigned.expires_at = time.time() + 3600.0
+    finished: list[int] = []
+    asked: list[int] = []
+    messages: list[str] = []
+
+    def record(label: str, number: Number) -> None:
+        if label == step:
+            finished.append(number.n)
+
+    def cannot_finish(self: Number, time_left: float, *, yafu: bool = False) -> bool:
+        assert yafu == (mode == "yafu")
+        assert time_left == pytest.approx(3600.0, abs=60.0)
+        asked.append(self.n)
+        return self is doomed
+
+    def factor_yafu_direct(self: Number) -> None:
+        record("yafu", self)
+
+    _ = stub_steps(monkeypatch, record)
+    monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    monkeypatch.setattr(Number, "cannot_finish", cannot_finish, raising=True)
+    dropped: list[int] = []
+
+    def drop_assignment(self: Number) -> None:
+        dropped.append(self.n)
+
+    monkeypatch.setattr(Number, "drop_assignment", drop_assignment, raising=True)
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        assert engine.run([doomed, assigned, unassigned]) == EngineStatus.SUCCESS
+    finally:
+        logger.remove(sink)
+
+    assert sorted(finished) == sorted([assigned.n, unassigned.n])
+    assert sorted(set(asked)) == sorted([doomed.n, assigned.n])
+    assert dropped == [doomed.n]
+    assert len([m for m in messages if "before its assignment expires" in m]) == 1
+
+
+def test_a_final_job_is_told_the_time_left_before_the_hard_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the hard time limit is a final job's deadline too, as its tool is abandoned there."""
+    engine = FactorEngine(make_config(), InterruptState())
+    asked: list[float | None] = []
+
+    def final_cpus(_self: Number, time_left: float | None, *, yafu: bool = False) -> int:
+        assert not yafu
+        asked.append(time_left)
+        return 1
+
+    _ = stub_steps(monkeypatch)
+    monkeypatch.setattr(Number, "final_cpus", final_cpus, raising=True)
+
+    assert engine.run([make_number(COMPOSITES[0])], TimeLimits(hard=1000.0)) == EngineStatus.SUCCESS
+    assert asked
+    assert all(x is not None and 990.0 < x <= 1000.0 for x in asked)

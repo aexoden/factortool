@@ -125,6 +125,9 @@ class FakeBackend:
     def checkpoint(self, number: Number) -> None:
         """Ignore the progress made on a number."""
 
+    def drop(self, number: Number) -> None:
+        """Ignore a number given up."""
+
     def get_successful_submission_count(self) -> int:
         """Report how many factorizations were handed over.
 
@@ -1262,3 +1265,40 @@ def test_runs_that_cant_be_fitted_leave_the_built_in_policy_to_decide(
     model = load_model(make_config(state_path=tmp_path), database, 1)
 
     assert model.decide(CompositeProgress(n=10**59 + 1)) == Decision(stage=0)
+
+
+@pytest.mark.parametrize(
+    ("argv", "setting", "expected"),
+    [
+        ([], None, 600.0),
+        (["--target-duration", "1200"], None, 600.0),
+        (["--target-duration", "1200"], 300.0, 300.0),
+        (["--max-job-duration", "90"], 300.0, 90.0),
+    ],
+    ids=["default", "target-duration", "setting", "option"],
+)
+def test_the_job_limit_is_the_max_job_duration_or_ten_minutes(
+    argv: list[str], setting: float | None, expected: float
+) -> None:
+    """Test that a job may take max_job_duration, which --max-job-duration overrides, or else ten minutes.
+
+    The target duration doesn't change it, so that tune and the analyzer, which have none, size jobs alike.
+    """
+    args = parse_arguments(argv)
+    config = make_config(max_job_duration=setting).override(max_job_duration=args.max_job_duration)
+
+    assert config.job_limit == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("mode", "chances"), [("yafu", False), ("standard", True)])
+def test_yafu_mode_loads_the_costs_to_size_its_jobs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, *, chances: bool
+) -> None:
+    """Test that yafu mode loads the model's costs too, with the job limit, but not the chances it doesn't use."""
+    load = Mock(return_value=Mock())
+    monkeypatch.setattr("factortool.cli.main.FactoringModel.load", load)
+    database = state_database(make_config(state_path=tmp_path))
+
+    _ = load_model(make_config(state_path=tmp_path, factoring_mode=mode, max_job_duration=300.0), database, 1)
+
+    assert load.call_args.kwargs == {"job_limit": 300.0, "chances": chances}

@@ -153,6 +153,9 @@ def test_read_config_rejects_a_cado_nfs_path_without_use_nfs_cado(tmp_path: Path
         ("factordb_request_interval", float("inf")),
         ("mersenne_ca_request_interval", -0.5),
         ("mersenne_ca_request_interval", float("nan")),
+        ("max_job_duration", 0.0),
+        ("max_job_duration", -1.0),
+        ("max_job_duration", float("inf")),
     ],
 )
 def test_out_of_range_settings_are_rejected(setting: str, value: float) -> None:

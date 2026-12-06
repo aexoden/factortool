@@ -15,6 +15,10 @@ the runs of ECM near its B1 and the size (costs.EcmFit). Where a step has no cos
 decides: every pretest, ECM up to a third of the composite's digits, and NFS above
 DEFAULT_NFS_DIGITS. A final method with no cost near a size may be run to sample it, within reach of its runs
 (sample_reach).
+
+A final method's job runs on the fewest threads on which it is estimated to take no longer than the job limit
+(Config.job_limit, scaling.JobSizing), and wherever final methods' costs are compared, each is costed on those threads
+(final_estimate). A job with a deadline needs the CPUs on which its runs still end before it (job_threads).
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ from factortool.chances import MAX_FACTOR_DIGITS, FloatArray, ecm_chance, miss_c
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, NFS_YAFU_MIN_DIGITS
 from factortool.costs import (
     NEAR_DIGITS,
+    CostEstimate,
+    CostFit,
     CostRun,
     Engines,
     Step,
@@ -55,6 +61,7 @@ from factortool.pretesting import (
     theoretical_weights,
 )
 from factortool.progress import CompositeProgress, EcmWork
+from factortool.scaling import JobSizing, ThreadScaling
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -105,6 +112,10 @@ SAMPLE_START_DIGITS: dict[str, int] = {
     "nfs_yafu": DEFAULT_NFS_DIGITS,
     "nfs_cado": DEFAULT_NFS_DIGITS,
 }
+
+# The fewest runs near a size from which a final method may be judged sure to outlast an assignment, so that a number's
+# assignment is never given up on the strength of one or two runs (FactoringModel.cannot_finish).
+MIN_SKIP_RUNS = 3
 
 # A step is run only if the plan it begins is cheaper than finishing the composite by at least this share.
 _RUN_MARGIN = 1e-9
@@ -253,6 +264,21 @@ def _clamp(fits: Mapping[Step, StepFit], steps: Sequence[Step], digits: int) -> 
 
 
 @dataclass(frozen=True)
+class _Sizing:
+    """A final method's single-threaded estimate at a size to size a job by, and what it is from.
+
+    The spread is the interval a run lies in, as multiples of the estimate, where it can be trusted
+    (FactoringModel._run_spread). The fit and size are those the estimate is from, which the estimate on other threads
+    is taken from too.
+    """
+
+    estimate: CostEstimate
+    spread: tuple[float, float] | None
+    fit: StepFit
+    size: int
+
+
+@dataclass(frozen=True)
 class StageReport:
     """A stage as the analyzer reports it: its cost, its chance of finding a factor, and whether it is run."""
 
@@ -281,24 +307,33 @@ class Report:
 class Estimate:
     """A step's estimated cost at a size, in seconds of a CPU, and how many runs near the size it is from.
 
-    The range a single run's cost lies in is given where the fit gives it.
+    The range a single run's cost lies in is given where the fit gives it. A final method's is its cost on the threads
+    the job limit has it run on (FactoringModel.final_estimate).
     """
 
     cost: float
     runs: int = 0
     run_range: tuple[float, float] | None = None
+    threads: int = 1
+
+    @property
+    def wall_time(self) -> float:
+        """How long a run takes, in seconds: its cost spread over its threads."""
+        return self.cost / self.threads
 
 
-class FactoringModel:
+class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a question from the same fits and caches)
     """Decides each composite's next step from its costs and chances, shared by every number of a batch."""
 
-    def __init__(
+    def __init__(  # ruff: ignore[too-many-arguments] (What the model is built from, all optional but the configuration)
         self,
         config: Config,
         costs: CostSource | None = None,
         efficiency: EcmEfficiency | None = None,
         weights: FloatArray | None = None,
         ecm_bounds: Mapping[int, Sequence[EcmBound]] | None = None,
+        *,
+        job_limit: float | None = None,
     ) -> None:
         """Initialize the model.
 
@@ -308,9 +343,12 @@ class FactoringModel:
             efficiency: The efficiency of ECM's engines, or theory's.
             weights: The weights of the depths of pretesting the backend's composites may have had, or theory's.
             ecm_bounds: The B2 and engines runs of ECM had, by B1, which planned ECM is taken to have too.
+            job_limit: How long in seconds a final method's job may take before it is given more CPUs, or None for no
+                limit, which leaves each on one.
         """
         self._config: Config = config
         self._costs: CostSource = costs or CostSource({}, {})
+        self._sizing: JobSizing = JobSizing(config.max_threads, job_limit)
         self._efficiency: EcmEfficiency = efficiency or EcmEfficiency()
         self._weights: FloatArray = theoretical_weights() if weights is None else weights
         self._ecm_bounds: Mapping[int, Sequence[EcmBound]] = ecm_bounds or {}
@@ -318,11 +356,19 @@ class FactoringModel:
         # The final methods sampled at each size in this session, or being sampled.
         self._samples: set[tuple[str, int]] = set()
         self._children: dict[int, FloatArray] = {}
+        self._spreads: dict[tuple[Step, int], tuple[float, float] | None] = {}
         self._decisions: dict[tuple[object, ...], Decision] = {}
 
     @classmethod
-    def load(
-        cls, config: Config, database: StateDatabase, versions: Versions, backend: str | None = None
+    def load(  # ruff: ignore[too-many-arguments] (What the model is fitted from, and what it fits)
+        cls,
+        config: Config,
+        database: StateDatabase,
+        versions: Versions,
+        backend: str | None = None,
+        *,
+        job_limit: float | None = None,
+        chances: bool = True,
     ) -> FactoringModel:
         """Build the model from the runs in the state database made on the given CPU with the given YAFU.
 
@@ -331,6 +377,9 @@ class FactoringModel:
             database: The state database.
             versions: The CPU and YAFU whose runs are fitted.
             backend: The backend whose composites' pretesting is fitted, or by default the configured one.
+            job_limit: How long in seconds a final method's job may take before it is given more CPUs, if limited.
+            chances: Whether to fit the chances, ECM's efficiency and the pretesting elsewhere, rather than take
+                theory's, as only choosing the steps needs them.
 
         Returns:
             FactoringModel: The model.
@@ -341,13 +390,13 @@ class FactoringModel:
         costs = CostSource.from_runs(load_cost_runs(database, versions))
         bounds = load_ecm_bounds(database, versions)
 
-        if config.theoretical_chances:
-            return cls(config, costs, ecm_bounds=bounds)
+        if config.theoretical_chances or not chances:
+            return cls(config, costs, ecm_bounds=bounds, job_limit=job_limit)
 
         efficiency = fit_ecm_efficiency(load_ecm_trials(database, versions))
         weights = fit_depth_weights(load_outcomes(database, backend or config.backend, efficiency))
 
-        return cls(config, costs, efficiency, weights, bounds)
+        return cls(config, costs, efficiency, weights, bounds, job_limit=job_limit)
 
     @property
     def weights(self) -> FloatArray:
@@ -417,13 +466,24 @@ class FactoringModel:
         Returns:
             Estimate | None: The estimate, or None if there is none.
         """
+        if (estimate := FactoringModel._cost_estimate(fits, step, digits, strict=strict, threads=threads)) is None:
+            return None
+
+        return Estimate(estimate.cost, estimate.runs, estimate.run_range, threads)
+
+    @staticmethod
+    def _cost_estimate(
+        fits: Mapping[Step, StepFit], step: Step, digits: int, *, strict: bool, threads: int = 1
+    ) -> CostEstimate | None:
+        """Estimate a step's cost at a size from its fit, a cofactor's clamped to the sizes run (_clamp).
+
+        Returns:
+            CostEstimate | None: The estimate, or None if there is none.
+        """
         if (fit := fits.get(step)) is None or (strict and not fit.reaches(digits)):
             return None
 
-        if (estimate := fit.estimate(_clamp(fits, (step,), digits), threads=threads)) is None:
-            return None
-
-        return Estimate(estimate.cost, estimate.runs, estimate.run_range)
+        return fit.estimate(_clamp(fits, (step,), digits), threads=threads)
 
     def has_costs(self, digits: int) -> bool:
         """Whether any step has a cost near a size.
@@ -448,12 +508,194 @@ class FactoringModel:
         return self._config.final_methods.for_digits(digits)
 
     def final_estimates(self, digits: int) -> dict[str, Estimate | None]:
-        """Estimate each eligible final method's cost at a size.
+        """Estimate each eligible final method's cost at a size, on the threads the job limit has it run on.
 
         Returns:
             dict[str, Estimate | None]: The estimates, None for a method with no cost near the size.
         """
-        return {method: self.step_estimate(Step(method), digits) for method in self.eligible_final_methods(digits)}
+        return {method: self.final_estimate(method, digits) for method in self.eligible_final_methods(digits)}
+
+    def final_estimate(self, method: str, digits: int, *, strict: bool = True) -> Estimate | None:
+        """Estimate a final method's cost at a size, on the threads the job limit has it run on (JobSizing.threads).
+
+        The threads are the fewest on which its estimated time, its cost on them spread over them, is within the job
+        limit, as it scales at the size (CostEstimate.scaling). A run on several threads costs more than one on one, so
+        its estimate is from the fit at those threads, which where the runs near the size had them is from those runs
+        directly, whatever the serial share.
+
+        Args:
+            method: The method, or "yafu" for YAFU's factor() in yafu mode.
+            digits: The size.
+            strict: Whether the size is a composite's own, whose cost is estimated only from runs near it, rather than
+                a cofactor's, which may lie below every size run, where it is taken at the smallest (_clamp).
+
+        Returns:
+            Estimate | None: The estimate, or None if there is none.
+        """
+        step = Step(method)
+
+        if (single := self._cost_estimate(self._costs.fits, step, digits, strict=strict)) is None:
+            return None
+
+        threads = self._sizing.threads(single.cost, single.scaling or ThreadScaling())
+
+        return self._estimate(self._costs.fits, step, digits, strict=strict, threads=threads)
+
+    def _sizing_estimate(self, method: str, digits: int) -> _Sizing | None:
+        """Estimate a final method's single-threaded run at a size to size its job by, with how far one may stray.
+
+        The estimate is from runs near the size, a composite below the sizes run taken at the smallest (_clamp), or
+        failing those, projected there from the nearest size with runs (CostFit.project), as a sample's is, so that it
+        is sized from what is known rather than not at all. How far a run may stray is given only for one from runs near
+        the size (_run_spread).
+
+        Returns:
+            _Sizing | None: The estimate, or None if the method has no runs at all.
+        """
+        fits = self._costs.fits
+        step = Step(method)
+
+        if (fit := fits.get(step)) is None:
+            return None
+
+        size = _clamp(fits, (step,), digits)
+
+        if (estimate := fit.estimate(size)) is None:
+            return _Sizing(fit.project(digits), None, fit, size)
+
+        return _Sizing(estimate, self._run_spread(fit, size), fit, size)
+
+    @staticmethod
+    def _longest(sized: _Sizing, threads: int) -> float:
+        """Give the longest a run is likely to take on some threads, in seconds, for sizing a job against its deadline.
+
+        It is the high end of its interval (_run_spread) on one thread spread over the threads as the method scales,
+        where that can be trusted, and otherwise the estimate itself. Where the serial share was measured near the
+        size, its uncertainty counts too: the fit's own interval at the threads is taken if it reaches higher. Where it
+        wasn't, that interval rests on the share's prior alone and soon covers every time, so it isn't.
+
+        Returns:
+            float: The time.
+        """
+        estimate, spread = sized.estimate, sized.spread
+        scaling = estimate.scaling or ThreadScaling()
+        longest = estimate.cost * (1.0 if spread is None else spread[1]) * scaling.wall_factor(threads)
+
+        if spread is not None and scaling.measured:
+            at = sized.fit.estimate(sized.size, threads=threads)
+
+            if at is not None and at.run_range is not None:
+                longest = max(longest, at.run_range[1] / threads)
+
+        return longest
+
+    def _run_spread(self, fit: StepFit, digits: int) -> tuple[float, float] | None:
+        """Give the interval a single run's cost at a size lies in, as multiples of its estimate, if it can be trusted.
+
+        It is trusted only within the sizes the runs near it cover: beyond them, it rests on the slope's prior, and soon
+        covers every time. Of its intervals on one thread and on the threads the runs near the size had, the narrowest
+        is taken, so that it holds how runs vary and how well their mean is known, but not how uncertain a serial share
+        that wasn't measured is, whose default is cautiously high.
+
+        Returns:
+            tuple[float, float] | None: The low and high ends, or None if they can't be trusted.
+        """
+        key = (fit.step, digits)
+
+        with self._lock:
+            if key in self._spreads:
+                return self._spreads[key]
+
+        candidates = {1}
+
+        if isinstance(fit, CostFit):
+            candidates.update(run.threads for run in fit.runs if abs(run.digits - digits) <= NEAR_DIGITS)
+
+        best: tuple[float, float] | None = None
+
+        for threads in sorted(candidates):
+            estimate = fit.estimate(digits, threads=threads)
+
+            if estimate is None or estimate.extrapolated or estimate.run_range is None:
+                best = None
+                break
+
+            low, high = (x / estimate.cost for x in estimate.run_range)
+
+            if best is None or high / low < best[1] / best[0]:
+                best = (low, high)
+
+        with self._lock:
+            self._spreads[key] = best
+
+        return best
+
+    def job_threads(self, runs: Sequence[tuple[str, int]], time_left: float | None = None) -> int:
+        """Give the CPUs a job running final methods on composites, one after another, needs.
+
+        They are the fewest on which each run's estimated time is within the job limit (JobSizing.threads), and on
+        which the runs' longest likely times together are within the time left before the job's deadline, if any, up
+        to max_threads. A run's estimate is from runs near its size, or failing those, from any fit (_sizing_estimate).
+        Its longest likely time (_longest) is the high end of its interval where that can be trusted, and otherwise the
+        estimate itself, rather than demand every CPU for an uninformed bound. A run with no estimate is taken to take
+        no time, and needs every CPU above DEFAULT_NFS_DIGITS, where the built-in policy turns to NFS, which on one
+        would take hours, or else one.
+
+        Args:
+            runs: Each run's method, "yafu" for YAFU's factor() in yafu mode, and its composite's size.
+            time_left: The seconds left before the job would be abandoned, if it has a deadline.
+
+        Returns:
+            int: The CPUs, at least one.
+        """
+        threads = 1
+        estimated: list[_Sizing] = []
+
+        for method, digits in runs:
+            if (sized := self._sizing_estimate(method, digits)) is None:
+                threads = max(threads, self._config.max_threads if digits > DEFAULT_NFS_DIGITS else 1)
+                continue
+
+            threads = max(threads, self._sizing.threads(sized.estimate.cost, sized.estimate.scaling or ThreadScaling()))
+            estimated.append(sized)
+
+        if time_left is not None:
+            while threads < self._config.max_threads and sum(self._longest(x, threads) for x in estimated) > time_left:
+                threads += 1
+
+        return threads
+
+    def cannot_finish(self, method: str, digits: int, time_left: float) -> bool:
+        """Whether a final method's run on a composite of a size is sure to take longer than the time left on any CPUs.
+
+        It is only where its estimate is from at least MIN_SKIP_RUNS runs near the size, within the sizes they cover,
+        and even the shortest a single run is likely to take, the low end of its interval, is longer than the time left
+        when spread perfectly over max_threads, which no run can beat. A run's single-threaded cost is at least the low
+        end on each number of threads the runs near the size had, divided by those threads, as its cost on t threads is
+        at most t times it; the largest of these is taken. So neither an assumed nor a weakly fitted serial share counts
+        against it, and a number that may yet finish never loses its assignment.
+
+        Args:
+            method: The method, or "yafu" for YAFU's factor() in yafu mode.
+            digits: The composite's size.
+            time_left: The seconds left before the run would be abandoned.
+
+        Returns:
+            bool: True if it is.
+        """
+        if not isinstance(fit := self._costs.fits.get(Step(method)), CostFit):
+            return False
+
+        if (estimate := fit.estimate(digits)) is None or estimate.extrapolated or estimate.runs < MIN_SKIP_RUNS:
+            return False
+
+        shortest = 0.0
+
+        for threads in {run.threads for run in fit.runs if abs(run.digits - digits) <= NEAR_DIGITS}:
+            if (at := fit.estimate(digits, threads=threads)) is not None and at.run_range is not None:
+                shortest = max(shortest, at.run_range[0] / threads)
+
+        return shortest / self._config.max_threads > time_left
 
     def final_order(self, digits: int) -> list[str]:
         """Order the eligible final methods for a size, cheapest first, then those with no cost by the built-in policy.
@@ -523,7 +765,8 @@ class FactoringModel:
         It may within NEAR_DIGITS of the range of sizes it has runs at, but not at one of them, so that with runs near
         a size giving it a cost there, it is sampled only between runs further apart, or, with none anywhere, up to its
         SAMPLE_START_DIGITS (for SIQS only while an NFS method is eligible). It isn't where its cost projected from its
-        runs (CostFit.project) is more than SAMPLE_COST_LIMIT times the cheapest known.
+        runs (CostFit.project), on the threads the job limit has it run on, is more than SAMPLE_COST_LIMIT times the
+        cheapest known.
 
         Args:
             method: The method.
@@ -545,7 +788,10 @@ class FactoringModel:
         if not reach or best is None or (fit := self._costs.fits.get(step)) is None:
             return reach
 
-        return fit.project(digits).cost <= SAMPLE_COST_LIMIT * best
+        projected = fit.project(digits)
+        threads = self._sizing.threads(projected.cost, projected.scaling or ThreadScaling())
+
+        return fit.project(digits, threads=threads).cost <= SAMPLE_COST_LIMIT * best
 
     def _sample(self, digits: int, *, claim: bool) -> str | None:
         """Find a final method to sample at a size, claiming it if asked.
@@ -629,7 +875,7 @@ class FactoringModel:
                 it begins, or None where the built-in policy decides.
         """
         final = self.final_order(digits)[0]
-        final_cost = self.step_estimate(Step(final), digits)
+        final_cost = self.final_estimate(final, digits)
 
         default = self._default_decision(digits, position, final)
 
@@ -1009,7 +1255,7 @@ class FactoringModel:
             costs = [
                 estimate.cost
                 for method in methods
-                if (estimate := self.step_estimate(Step(method), size, strict=False)) is not None
+                if (estimate := self.final_estimate(method, size, strict=False)) is not None
             ]
 
             if costs:

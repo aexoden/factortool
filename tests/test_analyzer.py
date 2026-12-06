@@ -182,8 +182,18 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
     assert finals[0].split()[2:4] == ["12", "runs"]
     assert finals[0].endswith("selected")
     assert float(finals[0].split()[1].removesuffix("s")) == pytest.approx(siqs_cost(DIGITS), rel=0.25)
-    assert finals[1] == f"CADO-NFS          N/A  none        {'-':<23}  sampled once a run (no cost near this size)"
-    assert finals[2] == f"YAFU NFS          N/A  none        {'-':<23}  not used (use_nfs_yafu is disabled)"
+    assert finals[0].split()[5] == "1"
+    assert finals[0].split()[6] == finals[0].split()[1]
+    assert finals[1] == (
+        f"CADO-NFS          N/A  none        {'-':<23}        1  {'-':>11}  sampled once a run (no cost near this size)"
+    )
+    assert finals[2] == (
+        f"YAFU NFS          N/A  none        {'-':<23}        -  {'-':>11}  not used (use_nfs_yafu is disabled)"
+    )
+    assert finals[3] == (
+        "A final method runs on the fewest threads, of 1, on which it is estimated to take at most 600s, its cost the "
+        "CPU time it holds them for."
+    )
     low, high = (float(x.removesuffix("s")) for x in finals[0].split()[4].split("-"))
     assert low < float(finals[0].split()[1].removesuffix("s")) < high
     assert any(line.startswith("Expected cost of completing a fresh composite:") for line in lines)
@@ -198,7 +208,10 @@ def test_a_final_method_to_be_sampled_is_shown_as_such(
 
     lines = analyze(monkeypatch, capsys, tmp_path)
 
-    assert f"SIQS              N/A  none        {'-':<23}  sampled once a run (no cost near this size)" in lines
+    assert (
+        f"SIQS              N/A  none        {'-':<23}        1  {'-':>11}  sampled once a run (no cost near this size)"
+        in lines
+    )
     assert any(line.startswith("ECM t2") and line.endswith("run") for line in lines)
     assert "No final method has a cost near this size, so the built-in policy decides the steps." in lines
 
@@ -343,7 +356,10 @@ def test_yafu_modes_cost_is_shown_alongside(
 
     lines = analyze(monkeypatch, capsys, tmp_path)
 
-    assert any(line.startswith("YAFU's factor() in yafu mode, from production runs: 4.0") for line in lines)
+    assert any(
+        line.startswith("YAFU's factor() in yafu mode, from production runs: 4.0") and "on 1 thread, taking 4.0" in line
+        for line in lines
+    )
 
     # Its runs include composites with no reported pretest, which YAFU's -work would let it skip.
     pretested = analyze(monkeypatch, capsys, tmp_path, "--pretest-ratio", "0.25")
@@ -410,3 +426,47 @@ def test_a_cost_too_wide_for_its_column_is_shortened() -> None:
     assert format_range(Estimate(2.0, run_range=(1.5, 2.5))) == "1.500s-2.500s"
     assert format_range(Estimate(2e6, run_range=(1.5e6, 2.5e6))) == "1.5e+06s-2.5e+06s"
     assert format_range(None) == "-"
+
+
+def test_a_final_method_too_long_for_the_job_limit_is_shown_on_more_threads(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that a final method estimated to outlast the job limit on one thread is costed on the threads it needs.
+
+    --max-job-duration overrides the setting, and the cost includes what running on them loses, at the default serial
+    share of 10%, while its time is the cost spread over them.
+    """
+    record_tuning(tmp_path)
+    single = siqs_cost(DIGITS)
+
+    lines = analyze(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        "--max-job-duration",
+        str(single * 0.75),
+        settings={"max_threads": 4, "max_job_duration": 1000.0},
+    )
+
+    finals = lines[lines.index("Final factoring methods:") + 2 :]
+    cost, threads, wall = (float(x.removesuffix("s")) for x in (finals[0].split()[i] for i in (1, 5, 6)))
+    assert threads == 2
+    assert cost == pytest.approx(single * 1.1, rel=0.25)
+    assert wall == pytest.approx(cost / 2, rel=0.01)
+    assert f"on which it is estimated to take at most {single * 0.75:.0f}s" in finals[3]
+
+
+def test_a_final_method_with_no_runs_above_95_digits_is_shown_on_every_cpu(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Test that a final method that has never run is shown needing every CPU where the built-in policy runs NFS."""
+    record_tuning(tmp_path)
+    monkeypatch.setattr("tests.test_analyzer.DIGITS", 100)
+
+    lines = analyze(
+        monkeypatch, capsys, tmp_path, settings={"max_threads": 4, "cado_nfs_path": "cado-nfs.py", "use_nfs_cado": True}
+    )
+
+    finals = lines[lines.index("Final factoring methods:") + 2 :]
+    assert finals[1].startswith("CADO-NFS          N/A  none")
+    assert finals[1].split()[4] == "4"

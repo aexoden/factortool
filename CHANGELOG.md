@@ -127,6 +127,21 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   make that likelier. How much more often ECM's curves find factors than theory
   says is fitted to `tune`'s runs. The new `theoretical_chances` setting uses
   theory alone instead.
+- A final method's job, or in `yafu` mode a number's, that would take longer
+  than the new `max_job_duration` setting (or `--max-job-duration`, both by
+  default ten minutes) on one thread is given the fewest CPUs on which it is
+  estimated to take no longer, as is one that would otherwise outlast its
+  assignment's expiry or `--hard-time-limit`. It waits for them to be free,
+  ahead of the jobs queued after it. One whose method has no runs anywhere gets
+  every CPU above 95 digits. In `standard` mode, a final method needing several
+  threads is costed on them, allowing for the efficiency threading loses, so
+  that the method chosen, and the ECM before it, account for it. A job is sized
+  for the method it runs, a sample included, and a method tried in another's
+  place runs on no more threads than it needs. A number sure to outlast its
+  assignment's expiry even on every CPU isn't finished, as its work would be
+  thrown away, and its assignment is given up so that later runs don't resume
+  it. The analyzer shows the threads each final method runs on and how long it
+  takes, and takes `--max-job-duration` too.
 - A `benchmark-threads` utility, which finds how best to divide a number of
   CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
   division on the same generated balanced semiprimes and comparing its
@@ -217,22 +232,23 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - The automatic batch size is measured separately for each backend, factoring
   mode, thread count, digit range, skip count and fetch order, and each keeps
   its own measurement, so a run with different settings no longer starts the
-  usual measurement over.
+  usual measurement over. The job limit isn't among them: the measurement
+  follows a change to it within the hour.
 - Each ECM level, the final methods and, in `yafu` mode, YAFU's `factor()` run
-  on every number at once as single-threaded jobs, up to `max_threads` at a
-  time, as rho and P-1 already did, rather than on one number at a time with
-  `max_threads` threads, which gets through a batch up to several times faster.
-  In `standard` mode, a number goes on to its next step as soon as one ends,
-  rather than waiting for the batch to finish that step, so CPUs are left idle
-  only near the end of a batch. The earliest step waiting starts first, then the
-  largest number, and the last numbers' final methods, or in `yafu` mode their
-  `factor()`, share any CPUs that would otherwise be left idle. The log notes
-  when each step starts on its first number, with how many numbers are left, in
-  place of a message for each stage. ECM, and a final method run to sample its
-  cost, always run single-threaded, and a final method is sampled at a size once
-  in a run. Up to `max_threads` NFS jobs may now run at once, so make sure there
-  is memory enough for them. A tool that fails three times in a row ends the run
-  once the other numbers being factored have finished.
+  on every number at once as jobs of one CPU each (or more for one that would
+  take too long, as above), up to `max_threads` at a time, as rho and P-1
+  already did, rather than on one number at a time with `max_threads` threads,
+  which gets through a batch up to several times faster. In `standard` mode, a
+  number goes on to its next step as soon as one ends, rather than waiting for
+  the batch to finish that step, so CPUs are left idle only near the end of a
+  batch. The earliest step waiting starts first, then the largest number, and
+  the last numbers' final methods, or in `yafu` mode their `factor()`, share any
+  CPUs that would otherwise be left idle. The log notes when each step starts on
+  its first number, with how many numbers are left, in place of a message for
+  each stage. ECM always runs single-threaded, and a final method is sampled at
+  a size once in a run. Up to `max_threads` NFS jobs may now run at once, so
+  make sure there is memory enough for them. A tool that fails three times in a
+  row ends the run once the other numbers being factored have finished.
 - Rho runs 1,000 iterations and P-1 runs with B1 = 100,000 and B2 = 10^7,
   given to YAFU explicitly so that `yafu.ini` no longer changes them. Rho and
   P-1's B1 are YAFU's defaults, but P-1's B2 was GMP-ECM's default of

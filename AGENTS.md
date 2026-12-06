@@ -94,10 +94,18 @@ is a job, which queues the number's next step once it ends, and the earliest
 step queued starts first, then the largest number. A step's first job logs its
 start with how many numbers are left. Each job holds one CPU, and a final method
 or `yafu` mode's job shares any spare ones with the numbers yet to reach theirs
-(ECM is always single-threaded, as are final-method samples, inside
-`single_threaded`). A job's tools read their thread count from `job_cpus()`, and
-`logged_run` records each run's layout through `watch_run`. Interrupts, time
-limits and assignment expiry are checked before each job starts.
+(ECM is always single-threaded). A final method or `yafu` mode's job also holds
+at least the CPUs the model says it needs (`Number.final_cpus`, the pool's
+`needs`), sized for the method each composite is to run, a sample included: an
+item needing more than are free waits for them, and nothing else starts
+meanwhile. A job's tools read their thread count from `job_cpus()`, which
+`limit_threads` caps for a method the job wasn't sized for (a fallback, or the
+method chosen where another number claimed the sample first, `Number._sized`),
+and `logged_run` records each run's layout through `watch_run`. Interrupts, time
+limits and assignment expiry are checked before each job starts, and a number
+whose final method is sure to outlast its assignment (`Number.cannot_finish`) is
+skipped as expired and its assignment dropped (`ResultSink.drop`), so no later
+run resumes it.
 
 **Number** (`number.py`): holds `prime_factors` and `composite_factors` for one
 input and runs each method over its remaining composites. It reports progress
@@ -219,9 +227,9 @@ ran (`stage_position`), so a skipped stage stays skipped. A t-level of ECM the
 backend reported (`reported_t_level`) counts as the levels whose B1 is no higher
 than its (`reported_ecm_level`), so the pretests are skipped too, and as work
 that missed in the posterior. The fit of the depth weights reads the t-levels
-each backend first reported (`reported_pretests`). The plans from there
-are each subset of the remaining pretests, then ECM level by level, and each is
-valued by backward induction along the path where no step finds a factor
+each backend first reported (`reported_pretests`). The plans from there are each
+subset of the remaining pretests, then ECM level by level, and each is valued by
+backward induction along the path where no step finds a factor
 (`_chain_values`): a stage costs its fitted cost, plus, when it finds a factor,
 the cost of completing the cofactor (`children_values`, a table by size and
 stage for untouched composites, which may skip stages), and otherwise the cost
@@ -232,39 +240,60 @@ infinite), and where the built-in policy runs the next stage and it has no cost,
 the policy decides. Planned ECM takes the B2 and engines of its B1's runs
 (`load_ecm_bounds`, `planned_work`), or failing those the engines of the nearest
 runs of ECM, and its curves as that engine rounds them; a level is costed for
-those curves and that pair. A fit isn't extrapolated below its runs
-(`_clamp`). Decisions are cached by state, depth weights included. A step's
-chance comes from `pretesting.FactorPosterior`: prime factors as a Poisson
-process over digit bins (Mertens), up to half the composite's size, conditioned
-on its being composite, thinned by the miss chances of `chances.py` (Dickman's
-rho, as GMP-ECM's model, for P-1 and ECM) for the work run on it and for each
-`DEPTHS` of pretesting elsewhere, whose weights `fit_depth_weights` fits per
-backend by EM to the outcomes of fresh composites (`load_outcomes`). A composite
-that inherited its work takes the depth weights kept with its progress, which
+those curves and that pair. A fit isn't extrapolated below its runs (`_clamp`).
+Decisions are cached by state, depth weights included. A step's chance comes
+from `pretesting.FactorPosterior`: prime factors as a Poisson process over digit
+bins (Mertens), up to half the composite's size, conditioned on its being
+composite, thinned by the miss chances of `chances.py` (Dickman's rho, as
+GMP-ECM's model, for P-1 and ECM) for the work run on it and for each `DEPTHS`
+of pretesting elsewhere, whose weights `fit_depth_weights` fits per backend by
+EM to the outcomes of fresh composites (`load_outcomes`). A composite that
+inherited its work takes the depth weights kept with its progress, which
 `split_weights` reweights at each split by the factor found. `efficiency.py`
 fits each ECM engine pair's curves against theory from tuning's runs. Costs come
 from one fit per step over tuning and production runs (`CostSource`), a level of
 ECM from the one ECM model; a composite's own size needs runs within reach
-(`strict`), while a cofactor's below every run is clamped up. Without a final cost,
-`_default_decision` is the built-in policy. A cofactor with no final cost near
-its size is bounded by the cheapest at the nearest larger size with one
+(`strict`), while a cofactor's below every run is clamped up. Without a final
+cost, `_default_decision` is the built-in policy. A cofactor with no final cost
+near its size is bounded by the cheapest at the nearest larger size with one
 (`_cofactor_final_cost`), and with none, `children_values` is NaN there and the
 policy decides, rather than valuing finding a factor as free. A final method
 with no cost near a size is sampled within `sample_reach` (between runs too far
 apart, or up to its start with none, and not where projected at over
 `SAMPLE_COST_LIMIT` times the cheapest), in place of the final method chosen,
-once per size in a session, as the costs aren't refitted until the next.
+once per size in a session, as the costs aren't refitted until the next. A final
+method is costed on the threads the job limit (`Config.job_limit`:
+`max_job_duration`, or ten minutes) has it need (`final_estimate`,
+`scaling.JobSizing`: the fewest on which the local fit's single-threaded cost
+times `ThreadScaling.wall_factor` at the size is within the limit), from the fit
+at those threads, wherever final costs are compared (final order, fallbacks,
+`_decide`, `children_values`, `sample_reach`, the analyzer); so a job limit
+above every cost decides exactly as none. `job_threads` adds the CPUs on which a
+job's long runs, one after another, end before a deadline (a run with no fit at
+all takes every CPU above `DEFAULT_NFS_DIGITS`; one with no runs near its size
+is projected, `CostFit.project`), and `cannot_finish` judges a run sure to
+outlast one only from at least `MIN_SKIP_RUNS` runs near the size, within the
+sizes they cover, by a provable lower bound: perfect scaling over every CPU of
+the largest of the low ends on the runs' thread counts divided by them, whatever
+share is fitted. Deadline sizing (`_longest`) trusts an interval's ends only
+from runs near the size within the sizes they cover (`_run_spread`, not
+`extrapolated`), the narrowest of its intervals on one thread and on the threads
+those runs had, so neither an interval at the edge of reach nor an unmeasured
+serial share's prior makes a job take every CPU; where the share is measured,
+the fit's own interval at the threads tested counts too, as it holds the share's
+uncertainty; otherwise sizing uses the estimate itself. In `yafu` mode the model
+sizes jobs from the fit of `yafu`, and chooses nothing (`load(chances=False)`).
 
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a
 temporary directory under `work_path` (`util.get_work_dir`, which copies and
 rewrites `yafu.ini`). It tracks running processes so `abandon_tools` can kill
 their whole trees (a Windows job object, or a POSIX process group), enforces
-deadlines (`tool_deadline`), and warns about long runs. CADO-NFS's workers
-daemonize, leaving its tree, so on Linux it runs under `reaper.py`
-(`detached_helpers`), a child subreaper that kills and reaps them, counting
-their CPU time; elsewhere on POSIX, that run's CPU time is unknown.
-`tool_failures` is a module-level singleton counting consecutive failures per
-method across runs; three in a row raise `ToolError` (exit 4).
+deadlines (`tool_deadline`, with `time_left` for the current one), and warns
+about long runs. CADO-NFS's workers daemonize, leaving its tree, so on Linux it
+runs under `reaper.py` (`detached_helpers`), a child subreaper that kills and
+reaps them, counting their CPU time; elsewhere on POSIX, that run's CPU time is
+unknown. `tool_failures` is a module-level singleton counting consecutive
+failures per method across runs; three in a row raise `ToolError` (exit 4).
 `tests/conftest.py` resets it for every test.
 
 **Backends** (`backends/`): the `Backend` protocol plus `BaseBackend`, which

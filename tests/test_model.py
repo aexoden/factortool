@@ -8,6 +8,7 @@ import math
 import random
 
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 if TYPE_CHECKING:
     from factortool.database import StateDatabase
@@ -22,6 +23,7 @@ from factortool.costs import (
     ECM_BATCH_CURVES,
     ECM_STARTUP,
     NEAR_DIGITS,
+    CostFit,
     CostRun,
     Engines,
     Step,
@@ -31,6 +33,7 @@ from factortool.costs import (
 from factortool.model import (
     DEFAULT_NFS_DIGITS,
     FIRST_ECM_STAGE,
+    MIN_SKIP_RUNS,
     STAGES,
     CostSource,
     Decision,
@@ -43,8 +46,9 @@ from factortool.model import (
 )
 from factortool.pretesting import DEPTHS, FactorPosterior, t_level_miss, theoretical_weights
 from factortool.progress import CompositeProgress, EcmWork, schedule_work
+from factortool.scaling import JobSizing, ThreadScaling
 
-from .helpers import make_config
+from .helpers import flat_costs, make_config, scaled_costs
 
 PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
 
@@ -680,3 +684,285 @@ def test_the_report_follows_the_curves_production_would_record(costs: CostSource
         )
 
     assert [x.stage for x in report.stages if x.run] == expected
+
+
+def threaded_model(source: CostSource, job_limit: float | None, max_threads: int = 8) -> FactoringModel:
+    """Build a model of some CPUs, eight by default, with CADO-NFS enabled and a job limit.
+
+    Returns:
+        FactoringModel: The model.
+    """
+    config = make_config(max_threads=max_threads, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
+
+    return FactoringModel(config, source, job_limit=job_limit)
+
+
+def test_a_final_method_too_long_for_the_job_limit_is_costed_on_the_threads_it_needs() -> None:
+    """Test that a final method runs on the fewest threads that bring it within the job limit, costing more on them.
+
+    At the default serial share of 10%, 1000s on one thread take 325s on four and 280s on five, costing 1400s of a CPU.
+    """
+    model = threaded_model(flat_costs({"siqs": 1000.0}), 300.0)
+
+    estimate = model.final_estimate("siqs", 100)
+
+    assert estimate is not None
+    assert estimate.threads == 5
+    assert estimate.cost == pytest.approx(1400.0, rel=0.02)
+    assert estimate.wall_time == pytest.approx(280.0, rel=0.02)
+    assert estimate.run_range is not None
+    assert estimate.run_range[0] < estimate.cost < estimate.run_range[1]
+
+
+@pytest.mark.parametrize(("job_limit", "max_threads"), [(None, 8), (1100.0, 8), (300.0, 1)])
+def test_a_final_method_runs_on_one_thread_without_a_job_limit_within_it_or_with_one_cpu(
+    job_limit: float | None, max_threads: int
+) -> None:
+    """Test that a method within the job limit, with none, or with one CPU, runs on one thread at its single cost."""
+    model = threaded_model(flat_costs({"siqs": 1000.0}), job_limit, max_threads)
+    estimate = model.final_estimate("siqs", 100)
+
+    assert estimate is not None
+    assert estimate.threads == 1
+    assert estimate.cost == pytest.approx(1000.0, rel=0.02)
+
+
+def test_with_one_cpu_every_job_needs_one() -> None:
+    """Test that with one CPU, a job needs it alone, whatever its deadline, even with no estimate above 95 digits."""
+    model = threaded_model(flat_costs({"siqs": 1000.0}), 300.0, max_threads=1)
+
+    assert model.job_threads([("siqs", 100)], time_left=1.0) == 1
+    assert model.job_threads([("nfs_cado", 140)]) == 1
+
+
+def test_a_final_method_beyond_the_job_limit_on_every_cpu_runs_on_them_all() -> None:
+    """Test that a method that would outlast the job limit however many threads it has is given every CPU."""
+    estimate = threaded_model(flat_costs({"siqs": 1000.0}), 50.0).final_estimate("siqs", 100)
+
+    assert estimate is not None
+    assert estimate.threads == 8
+
+
+def test_the_method_that_scales_better_is_chosen_where_both_need_threads() -> None:
+    """Test that the final methods are compared at their costs on the threads the job limit has them need.
+
+    CADO-NFS is cheaper on one thread, but its runs on eight show half of it serial, so within 300s it costs far more.
+    """
+    costs = scaled_costs({"siqs": (1000.0, 0.0), "nfs_cado": (700.0, 0.5)})
+
+    assert threaded_model(costs, None).final_order(100) == ["nfs_cado", "siqs"]
+    assert threaded_model(costs, 300.0).final_order(100) == ["siqs", "nfs_cado"]
+    assert threaded_model(costs, 300.0).fallbacks(100, "siqs") == []
+
+
+def test_a_job_is_given_the_cpus_to_finish_before_its_deadline() -> None:
+    """Test that a job with a deadline needs the threads on which a long run still ends before it, up to every CPU.
+
+    SIQS scales perfectly here, so 1000s need four threads within the 300s job limit, and more to end, at the high
+    end of a run's interval, before a nearer deadline.
+    """
+    model = threaded_model(scaled_costs({"siqs": (1000.0, 0.0)}), 300.0)
+    estimate = model.step_estimate(Step("siqs"), 100, threads=8)
+    assert estimate is not None
+    assert estimate.run_range is not None
+    high = estimate.run_range[1]
+
+    assert model.job_threads([("siqs", 100)]) == 4
+    assert model.job_threads([("siqs", 100)], time_left=high / 4) == 4
+    assert model.job_threads([("siqs", 100)], time_left=high / 6) == 6
+    assert model.job_threads([("siqs", 100)], time_left=high / 7.5) == 8
+    assert model.job_threads([("siqs", 100)], time_left=1.0) == 8
+
+    # Two runs one after another must both end before the deadline.
+    assert model.job_threads([("siqs", 100), ("siqs", 90)], time_left=high / 3) == 6
+    assert model.job_threads([], time_left=1.0) == 1
+
+
+def test_a_job_with_no_estimate_needs_every_cpu_where_nfs_is_due_and_a_samples_comes_from_any_fit() -> None:
+    """Test that a method with no runs needs every CPU above 95 digits, and one with a far fit is sized by it.
+
+    Below 95 digits, one with no runs needs one CPU. One with runs only far from the size is sized by its cost there
+    projected from them.
+    """
+    model = threaded_model(flat_costs({"siqs": 1000.0}), 300.0)
+    fit = cast("CostFit", flat_costs({"siqs": 1000.0}).fits[Step("siqs")])
+    expected = JobSizing(8, 300.0).threads(fit.project(140).cost, ThreadScaling())
+
+    assert model.job_threads([("nfs_cado", 90)]) == 1
+    assert model.job_threads([("nfs_cado", DEFAULT_NFS_DIGITS)]) == 1
+    assert model.job_threads([("nfs_cado", DEFAULT_NFS_DIGITS + 1)]) == 8
+    assert model.job_threads([("nfs_cado", 90), ("siqs", 100)]) == 5
+    assert model.job_threads([("nfs_cado", 96), ("siqs", 100)]) == 8
+    assert model.job_threads([("nfs_cado", 96)], time_left=1.0) == 8
+    assert model.job_threads([("yafu", 96)]) == 8
+    assert model.final_estimate("siqs", 140) is None
+    assert model.job_threads([("siqs", 140)]) == expected > 1
+
+
+def test_a_job_cannot_finish_only_if_even_its_shortest_likely_run_on_every_cpu_is_too_long() -> None:
+    """Test that a method is sure to outlast the time left only if it would on every CPU, scaling perfectly.
+
+    Its single-threaded cost is taken as the largest lower bound its runs' threads give, the low end on each divided
+    by them, even where a serial share is measured, and it is never sure to outlast it unless its estimate is from
+    runs near the size and within the sizes they cover.
+    """
+    assumed = threaded_model(flat_costs({"siqs": 1000.0}), 300.0)
+    measured = threaded_model(scaled_costs({"siqs": (1000.0, 0.5)}), 300.0)
+    single = assumed.step_estimate(Step("siqs"), 100)
+    one, eight = (measured.step_estimate(Step("siqs"), 100, threads=t) for t in (1, 8))
+    assert single is not None
+    assert single.run_range is not None
+    assert one is not None
+    assert one.run_range is not None
+    assert eight is not None
+    assert eight.run_range is not None
+    bound = max(one.run_range[0], eight.run_range[0] / 8) / 8
+
+    assert assumed.cannot_finish("siqs", 100, single.run_range[0] / 8 * 0.99)
+    assert not assumed.cannot_finish("siqs", 100, single.run_range[0] / 8 * 1.01)
+    assert measured.cannot_finish("siqs", 100, bound * 0.99)
+    assert not measured.cannot_finish("siqs", 100, bound * 1.01)
+    assert not assumed.cannot_finish("siqs", 140, 1.0)
+    assert not assumed.cannot_finish("siqs", 122, 1.0)
+    assert not assumed.cannot_finish("nfs_cado", 100, 1.0)
+
+
+def test_an_interval_beyond_the_runs_neither_skips_a_number_nor_takes_every_cpu() -> None:
+    """Test that at the edge of a method's reach, where its interval spans every time, only the estimate is used.
+
+    SIQS has a single run, at 100 digits. At 104 its estimate rests on the slope's prior, so a deadline twice the
+    estimate needs no more CPUs than the job limit gives, even though the interval reaches beyond it, and a deadline
+    below even its low end doesn't make the number one that can't be finished, nor does one run at its own size.
+    """
+    runs = [CostRun(Step("siqs"), 100, log_n(100), None, 100.0)]
+    model = threaded_model(CostSource.from_runs(runs), 300.0)
+    edge = model.step_estimate(Step("siqs"), 104)
+    assert edge is not None
+    assert edge.run_range is not None
+    assert edge.run_range[1] > 2 * edge.cost
+
+    assert model.job_threads([("siqs", 104)], time_left=2 * edge.cost) == 1
+    assert not model.cannot_finish("siqs", 104, edge.run_range[0] / 10)
+    assert not model.cannot_finish("siqs", 100, 1.0)
+
+
+@pytest.mark.parametrize(("count", "skips"), [(1, False), (2, False), (3, True)])
+def test_a_number_is_never_skipped_on_one_or_two_runs(count: int, *, skips: bool) -> None:
+    """Test that a method needs MIN_SKIP_RUNS runs near a size before a number may be judged sure to outlast it."""
+    runs = [CostRun(Step("siqs"), 100, log_n(100), None, 1000.0)] * count
+    model = threaded_model(CostSource.from_runs(runs), 300.0)
+
+    assert MIN_SKIP_RUNS == 3
+    assert model.cannot_finish("siqs", 100, 1.0) == skips
+
+
+def weakly_scaled_runs() -> list[CostRun]:
+    """Make 36 noisy runs of SIQS at 96 to 104 digits on one and two threads, 3000s a run at 100, 2% of it serial.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    rng = random.Random(5)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+
+    return [
+        CostRun(
+            Step("siqs"),
+            d,
+            log_n(d),
+            None,
+            3000.0 * math.exp(0.08 * (d - 100)) * (1 + 0.02 * (t - 1)) * math.exp(rng.gauss(0, 0.08)),
+            threads=t,
+        )
+        for d in range(96, 105)
+        for t in (1, 2)
+        for _ in range(2)
+    ]
+
+
+def test_a_weakly_measured_share_does_not_skip_a_number_that_could_finish() -> None:
+    """Test that a serial share fitted from runs on one and two threads isn't carried to every CPU to skip a number.
+
+    The share is fitted at about 5%, above the true 2%, which on 32 CPUs would put the run well above the 152s it
+    takes. Perfect scaling bounds it from below instead, so the number isn't skipped even with the time the mean run
+    would take scaling perfectly, only with far less.
+    """
+    model = threaded_model(CostSource.from_runs(weakly_scaled_runs()), 600.0, max_threads=32)
+    true_wall = 3000.0 * (0.02 + 0.98 / 32)
+
+    assert not model.cannot_finish("siqs", 100, true_wall)
+    assert not model.cannot_finish("siqs", 100, 3000.0 / 32)
+    assert model.cannot_finish("siqs", 100, true_wall / 10)
+
+
+def test_a_measured_shares_uncertainty_counts_against_a_deadline() -> None:
+    """Test that where the serial share is measured, a deadline is met at the high end of the fit at the threads.
+
+    That high end, holding the share's uncertainty, reaches further than the spread of runs on one thread does at the
+    share fitted, so the job needs more CPUs than that alone would give it.
+    """
+    model = threaded_model(CostSource.from_runs(weakly_scaled_runs()), 600.0, max_threads=32)
+    sized = model._sizing_estimate("siqs", 100)
+    assert sized is not None
+    assert sized.spread is not None
+    assert sized.estimate.scaling is not None
+    at = model.step_estimate(Step("siqs"), 100, threads=16)
+    assert at is not None
+    assert at.run_range is not None
+    spread_only = sized.estimate.cost * sized.spread[1] * sized.estimate.scaling.wall_factor(16)
+    high = at.run_range[1] / 16
+    assert high > spread_only
+
+    threads = model.job_threads([("siqs", 100)], time_left=high)
+
+    assert threads >= 16
+    assert model.job_threads([("siqs", 100)], time_left=spread_only) > threads
+    assert model._longest(sized, threads) <= high
+
+
+def test_a_size_whose_runs_all_had_several_threads_is_costed_on_them_from_those_runs() -> None:
+    """Test that where every run near a size had four threads, a method sized for four costs what those runs did.
+
+    The serial share isn't measured, but cancels out on the threads the runs had, so the interval there is narrower
+    than on one thread, inferred from them through the share's prior.
+    """
+    model = threaded_model(scaled_costs({"siqs": (1000.0, 0.1)}, threads=(4,)), 330.0)
+    estimate = model.final_estimate("siqs", 100)
+    single = model.step_estimate(Step("siqs"), 100)
+
+    assert estimate is not None
+    assert estimate.threads == 4
+    assert estimate.cost == pytest.approx(1300.0, rel=0.02)
+    assert estimate.run_range is not None
+    assert single is not None
+    assert single.run_range is not None
+    assert estimate.run_range[1] / estimate.run_range[0] < single.run_range[1] / single.run_range[0]
+
+
+def test_a_job_limit_above_every_cost_decides_as_without_one(costs: CostSource) -> None:
+    """Test that a job limit no run comes near leaves every final method on one thread, deciding as with none.
+
+    A short job limit does change the costs, which shows the comparison would see a difference.
+    """
+    unlimited = FactoringModel(make_config(max_threads=8), costs)
+    generous = FactoringModel(make_config(max_threads=8), costs, job_limit=1e12)
+    short = FactoringModel(make_config(max_threads=8), costs, job_limit=60.0)
+
+    for digits in (70, 110):
+        assert plan(generous, digits) == plan(unlimited, digits)
+        assert generous.report(digits) == unlimited.report(digits)
+        assert generous.final_order(digits) == unlimited.final_order(digits)
+        assert np.array_equal(generous.children_values(digits), unlimited.children_values(digits), equal_nan=True)
+
+    assert short.report(110).cost != unlimited.report(110).cost
+
+
+def test_a_model_loaded_without_chances_fits_only_the_costs(
+    monkeypatch: pytest.MonkeyPatch, database: StateDatabase
+) -> None:
+    """Test that a model loaded for yafu mode, which chooses no steps, takes theory's chances, fitting none."""
+    monkeypatch.setattr("factortool.model.fit_ecm_efficiency", Mock(side_effect=AssertionError("fitted")))
+
+    model = FactoringModel.load(make_config(), database, Versions(None, None, None), chances=False, job_limit=300.0)
+
+    assert np.array_equal(model.weights, theoretical_weights())
+    assert model._sizing.job_limit == pytest.approx(300.0)

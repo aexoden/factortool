@@ -32,7 +32,7 @@ from factortool.constants import (
     RHO_ITERATIONS,
 )
 from factortool.ecm import gmp_ecm_default_b2
-from factortool.jobs import job_cpus, single_threaded
+from factortool.jobs import job_cpus, limit_threads
 from factortool.model import STAGES, Decision
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import logged_run
@@ -43,6 +43,7 @@ from factortool.tools import (
     parse_yafu_ecm_stages,
     run_cado_nfs,
     run_yafu,
+    time_left,
 )
 from factortool.util import SMALL_PRIME_LIMIT, format_count, format_number, is_prime, log_factor_result, small_primes
 
@@ -120,6 +121,10 @@ class ResultSink(Protocol):
 
     def checkpoint(self, number: Number) -> None:
         """Record the progress made on a number, so a later run can resume it."""
+        ...
+
+    def drop(self, number: Number) -> None:
+        """Give up a number's assignment, so that no later run resumes it."""
         ...
 
 
@@ -533,6 +538,10 @@ class Number:
     # cached, so running it again would only count the same curves twice, and a composite that would run one again is
     # finished instead.
     _ecm_runs: set[tuple[int, int]]
+
+    # The final method each composite's job was last sized for (final_cpus), so that one that runs another instead is
+    # limited to the threads that one needs.
+    _sized: dict[int, str]
     _model: FactoringModel
     _config: Config
     _backend: ResultSink | None
@@ -573,6 +582,7 @@ class Number:
         self.tool_failed = False
 
         self._ecm_runs = set()
+        self._sized = {}
 
         if factors and (math.prod(factors) != n or min(factors) <= 1):
             logger.warning(
@@ -711,6 +721,65 @@ class Number:
         """
         return self.active and any(self._decision(n).is_final for n in self.composite_factors)
 
+    def drop_assignment(self) -> None:
+        """Give up the number's assignment, if any, so that no later run resumes it, as it can't be finished in time."""
+        if self._backend is not None:
+            self._backend.drop(self)
+
+    def _finishing(self, *, yafu: bool) -> list[tuple[int, str, int]]:
+        """Give each remaining composite to be finished now, the final method it is to run, and its size.
+
+        A composite that may sample a final method is taken to run the sample, as it will unless another number claims
+        it first, when the method it runs instead is limited to the threads it needs (_run_final).
+
+        Args:
+            yafu: Whether the number is factored in yafu mode, where every composite runs YAFU's factor().
+
+        Returns:
+            list[tuple[int, str, int]]: The composites, each with its method, "yafu" for YAFU's factor(), and digits.
+        """
+        if yafu:
+            return [(n, "yafu", len(str(n))) for n in self.composite_factors]
+
+        return [
+            (n, decision.final_method, len(str(n)))
+            for n in self.composite_factors
+            if (decision := self._decision(n)).is_final and decision.final_method is not None
+        ]
+
+    def final_cpus(self, time_left: float | None, *, yafu: bool = False) -> int:
+        """Give the CPUs a job finishing the number's composites, one after another, needs (FactoringModel.job_threads).
+
+        The method each composite is sized for is kept, so that one running another can be told apart (_run_final).
+
+        Args:
+            time_left: The seconds left before the job would be abandoned, if it has a deadline.
+            yafu: Whether the number is factored in yafu mode.
+
+        Returns:
+            int: The CPUs.
+        """
+        finishing = self._finishing(yafu=yafu)
+
+        if not yafu:
+            self._sized = {n: method for n, method, _ in finishing}
+
+        return self._model.job_threads([(method, digits) for _, method, digits in finishing], time_left)
+
+    def cannot_finish(self, time_left: float, *, yafu: bool = False) -> bool:
+        """Whether a composite's final method is sure to take longer than the time left (FactoringModel.cannot_finish).
+
+        Args:
+            time_left: The seconds left before the job would be abandoned.
+            yafu: Whether the number is factored in yafu mode.
+
+        Returns:
+            bool: True if one is.
+        """
+        return any(
+            self._model.cannot_finish(method, digits, time_left) for _, method, digits in self._finishing(yafu=yafu)
+        )
+
     @property
     def progress(self) -> tuple[CompositeProgress, ...]:
         """The standard-mode work done so far on each remaining composite that has had any, smallest first."""
@@ -744,15 +813,19 @@ class Number:
 
         return (cado_nfs_path, self._config.work_path, self._runs)
 
-    def _run_final(self, n: int, method: str, *, sample: bool) -> list[int]:
+    def _run_final(self, n: int, method: str, *, limit: bool) -> list[int]:
         """Factor a composite using the final method with the given key.
 
-        A sample of a method runs single-threaded, as the other runs of the steps it is compared with do.
+        A method its job wasn't sized for, if limited, runs on no more threads than the job limit and its deadline have
+        it need (FactoringModel.job_threads), rather than on every CPU its job holds for another, so that its cost is
+        measured on the threads it would have had.
 
         Returns:
             list[int]: List of factors found.
         """
-        with single_threaded() if sample else contextlib.nullcontext():
+        threads = self._model.job_threads([(method, len(str(n)))], time_left()) if limit else None
+
+        with limit_threads(threads) if threads is not None else contextlib.nullcontext():
             if method == "siqs":
                 return factor_yafu(n, "siqs", *self._yafu_args)
 
@@ -855,13 +928,17 @@ class Number:
         cheapest first (FactoringModel.fallbacks), and the number is set aside once none are left. Any factors that are
         themselves composite, which a final method isn't expected to leave, are logged with a warning, and left for the
         steps the model chooses for them.
+
+        A method other than the one the composite's job was sized for (final_cpus), as a fallback, or the method chosen
+        where another number claimed the sample this one was sized for, is limited to the threads it needs itself. A
+        composite whose job wasn't sized for it is taken to have been sized for the first method.
         """
         methods = [first_method, *self._model.fallbacks(len(str(n)), first_method, sample=sample)]
-        method_sample = sample
+        sized = self._sized.get(n, first_method)
 
         for index, method in enumerate(methods):
             try:
-                factors = self._run_final(n, method, sample=method_sample)
+                factors = self._run_final(n, method, limit=method != sized)
             except ToolFailure as e:
                 failure = e
             else:
@@ -885,8 +962,6 @@ class Number:
                     return
 
                 failure = ToolFailure(f"{FINAL_METHOD_NAMES[method]} did not find a factor of {format_number(n)}")
-
-            method_sample = False
 
             if index == len(methods) - 1:
                 self._set_aside(failure)

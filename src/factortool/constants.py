@@ -114,3 +114,7 @@ ECM_CURVES: dict[int, tuple[int, int]] = {
 
 ECM_MIN_LEVEL = min(ECM_CURVES)
 ECM_MAX_LEVEL = max(ECM_CURVES)
+
+# The duration in seconds an automatically sized batch is sized for unless --target-duration says otherwise, which is
+# also how long a job may take before it is given more CPUs unless max_job_duration says otherwise.
+DEFAULT_TARGET_DURATION = 600.0

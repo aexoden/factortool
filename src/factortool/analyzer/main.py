@@ -21,10 +21,16 @@ import click
 
 from loguru import logger
 
-from factortool.arguments import CONTEXT_SETTINGS, config_options, parse_command
+from factortool.arguments import CONTEXT_SETTINGS, config_options, parse_command, require_finite
 from factortool.config import BackendName, Config, load_config
-from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES, NFS_CADO_MIN_DIGITS, NFS_YAFU_MIN_DIGITS
-from factortool.costs import Step, latest_versions
+from factortool.constants import (
+    DEFAULT_TARGET_DURATION,
+    ECM_CURVES,
+    FINAL_METHOD_NAMES,
+    NFS_CADO_MIN_DIGITS,
+    NFS_YAFU_MIN_DIGITS,
+)
+from factortool.costs import latest_versions
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.model import STAGES, FactoringModel
@@ -53,6 +59,7 @@ class Arguments:
     digits: int
     pretest_ratio: float | None
     backend: BackendName | None
+    max_job_duration: float | None
 
 
 def _check_ratio(_context: click.Context, _parameter: click.Parameter, value: float | None) -> float | None:
@@ -87,6 +94,15 @@ COMMAND = click.Command(
             ["--backend"],
             type=click.Choice(get_args(BackendName)),
             help="Backend whose composites to analyze, whose pretesting is fitted apart (overrides backend in config)",
+        ),
+        click.Option(
+            ["--max-job-duration"],
+            type=click.FloatRange(min=0, min_open=True),
+            callback=require_finite,
+            help=(
+                "Seconds a job may take before it is given more CPUs (overrides max_job_duration in config, which "
+                f"defaults to {DEFAULT_TARGET_DURATION:.0f}s, as factortool's)"
+            ),
         ),
         *config_options(None),
     ],
@@ -186,19 +202,28 @@ def _print_stages(report: Report, composite: str) -> None:
 def _print_final_methods(
     model: FactoringModel, report: Report, digits: int, config: Config, *, pretested: bool
 ) -> None:
-    """Print each final factoring method's cost and whether it is used.
+    """Print each final factoring method's cost, the threads it runs on and how long it takes, and whether it is used.
 
-    YAFU's own cost in yafu mode is left out for a composite with a reported pretest, as it is fitted to every run of
-    YAFU, while YAFU skips the ECM a reported pretest covers.
+    A method with no cost near the size is shown with the threads its job would need all the same, as one with no runs
+    at all needs every CPU above DEFAULT_NFS_DIGITS. YAFU's own cost in yafu mode is left out for a composite with a
+    reported pretest, as it is fitted to every run of YAFU, while YAFU skips the ECM a reported pretest covers.
     """
     eligible = model.eligible_final_methods(digits)
 
     print("Final factoring methods:")
-    print(f"  {'Method':<8}  {'Cost':>11}  {'Runs near':<10}  {'One run (95%)':<23}  Status")
+    print(
+        f"  {'Method':<8}  {'Cost':>11}  {'Runs near':<10}  {'One run (95%)':<23}  {'Threads':>7}  {'Time':>11}  Status"
+    )
 
     for method, method_name in FINAL_METHOD_NAMES.items():
-        estimate = model.step_estimate(Step(method), digits) if method in eligible else None
+        estimate = model.final_estimate(method, digits) if method in eligible else None
         cost, source = _format_cost(estimate)
+        wall = f"{'-':>11}" if estimate is None else f"{_format_seconds(estimate.wall_time):>10}s"
+        threads = (
+            "-"
+            if method not in eligible
+            else str(estimate.threads if estimate is not None else model.job_threads([(method, digits)]))
+        )
 
         if method not in eligible:
             status = f"not used ({_ineligible_reason(method, config)})"
@@ -209,12 +234,21 @@ def _print_final_methods(
         else:
             status = "eligible"
 
-        print(f"  {method_name:<8}  {cost}  {source:<10}  {_format_range(estimate):<23}  {status}")
+        print(
+            f"  {method_name:<8}  {cost}  {source:<10}  {_format_range(estimate):<23}  {threads:>7}  {wall}  {status}"
+        )
 
-    if not pretested and (yafu := model.step_estimate(Step("yafu"), digits)) is not None:
+    print(
+        f"A final method runs on the fewest threads, of {config.max_threads}, on which it is estimated to take at most "
+        f"{config.job_limit:.0f}s, its cost the CPU time it holds them for."
+    )
+
+    if not pretested and (yafu := model.final_estimate("yafu", digits)) is not None:
         print()
         print(
-            f"YAFU's factor() in yafu mode, from production runs: {_format_seconds(yafu.cost)}s ({_format_range(yafu)})"
+            f"YAFU's factor() in yafu mode, from production runs: {_format_seconds(yafu.cost)}s "
+            f"({_format_range(yafu)}) on {format_count(yafu.threads, 'thread')}, taking "
+            f"{_format_seconds(yafu.wall_time)}s"
         )
 
 
@@ -225,7 +259,7 @@ def _print_model(  # ruff: ignore[too-many-arguments] (The report and how it was
     if report.cost is None:
         uncosted = next((x.stage for x in report.stages if x.run and x.estimate is None), None)
 
-        if model.step_estimate(Step(model.final_order(digits)[0]), digits) is None:
+        if model.final_estimate(model.final_order(digits)[0], digits) is None:
             reason = "No final method has a cost near this size"
         elif uncosted is None:
             reason = "A cofactor its steps may leave has no final method's cost near its size"
@@ -272,7 +306,9 @@ def _load_model(config: Config, backend: str) -> FactoringModel | None:
         sys.exit(ExitStatus.INVALID_INPUT)
 
     try:
-        return FactoringModel.load(config, database, latest_versions(database, cpu_model()), backend)
+        return FactoringModel.load(
+            config, database, latest_versions(database, cpu_model()), backend, job_limit=config.job_limit
+        )
     except OSError as e:
         logger.error("Unable to read the runs in {}: {}", config.state_path, e)
         sys.exit(ExitStatus.INVALID_INPUT)
@@ -292,7 +328,7 @@ def main() -> None:
 
     # The backend is only analyzed, not contacted, so it is given apart from the configuration, which would otherwise
     # require its settings.
-    config = load_config(args.config_path, log_level=args.log_level)
+    config = load_config(args.config_path, log_level=args.log_level, max_job_duration=args.max_job_duration)
     backend = args.backend or config.backend
 
     setup_logger(config.log_level)

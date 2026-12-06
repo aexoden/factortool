@@ -449,6 +449,17 @@ def tool_deadline(deadline: float | None) -> Generator[None]:
         _deadline.reset(token)
 
 
+def time_left() -> float | None:
+    """Give the seconds left before the deadline tool_deadline set for the current thread's tools, if any.
+
+    Returns:
+        float | None: The seconds, or None if there is no deadline.
+    """
+    deadline = _deadline.get()
+
+    return None if deadline is None else deadline - time.monotonic()
+
+
 def _communicate(process: subprocess.Popen[str], stdin: str | None, description: str) -> tuple[str, str]:
     """Wait for a tool to finish, warning periodically that it is still running.
 

@@ -61,34 +61,42 @@ class _Running:
 _current_job: contextvars.ContextVar[_Job | None] = contextvars.ContextVar("job", default=None)
 
 
-# Whether the tools the current thread runs are limited to one thread, whatever its job holds.
-_single_threaded: contextvars.ContextVar[bool] = contextvars.ContextVar("single_threaded", default=False)
+# The most threads the tools the current thread runs may use, whatever its job holds, if limited.
+_thread_limit: contextvars.ContextVar[int | None] = contextvars.ContextVar("thread_limit", default=None)
 
 
 def job_cpus() -> int:
     """The number of CPUs held by the job the current thread is running, and so the threads its tools may use.
 
     Returns:
-        int: The job's CPUs, or one outside of a job or inside single_threaded.
+        int: The job's CPUs, or one outside of a job, and no more than limit_threads allows inside it.
     """
     job = _current_job.get()
 
-    return 1 if job is None or _single_threaded.get() else job.cpus
+    if job is None:
+        return 1
+
+    limit = _thread_limit.get()
+
+    return job.cpus if limit is None else max(1, min(job.cpus, limit))
 
 
 @contextlib.contextmanager
-def single_threaded() -> Generator[None]:
-    """Limit the tools run inside the block to one thread, while their job goes on holding its CPUs.
+def limit_threads(threads: int) -> Generator[None]:
+    """Limit the tools run inside the block to some threads, while their job goes on holding all its CPUs.
+
+    A limit inside another can only tighten it.
 
     Yields:
-        None: Control, for the duration of the single-threaded work.
+        None: Control, for the duration of the limited work.
     """
-    token = _single_threaded.set(True)
+    outer = _thread_limit.get()
+    token = _thread_limit.set(threads if outer is None else min(outer, threads))
 
     try:
         yield
     finally:
-        _single_threaded.reset(token)
+        _thread_limit.reset(token)
 
 
 @contextlib.contextmanager
