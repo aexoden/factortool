@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from factortool.config import Config
-    from factortool.costs import CostEstimate, CostFit
+    from factortool.costs import CostEstimate, StepFit
 
 import click
 
@@ -74,6 +74,10 @@ from factortool.util import format_count, remove_stale_work_dirs, setup_logger
 
 # The smallest size tuned, below which every step takes next to no time.
 MIN_TUNE_DIGITS = 20
+
+# Contended runs at least this many seconds long are each warned about, and shorter ones, which may be many when
+# other work competes for the CPUs, only once for each method as the first is found, and counted at the end.
+CONTENDED_WARN_TIME = 1.0
 
 # The ECM level each B1 belongs to, to name ECM's steps by.
 ECM_LEVELS: dict[int, int] = {b1: level for level, (_, b1) in ECM_CURVES.items()}
@@ -191,7 +195,7 @@ class Refit:
     fitted, so that the step's need for runs there can be judged from how many do.
     """
 
-    fits: dict[Step, CostFit]
+    fits: dict[Step, StepFit]
     sizes: dict[Step, list[int]]
     split: dict[Step, list[int]]
 
@@ -286,11 +290,14 @@ class Tuner:
         self._unversioned: bool = False
         self._last_checked: int = 0
 
+        # The contended runs shorter than CONTENDED_WARN_TIME found so far, by method, which are warned about together.
+        self._short_contended: Counter[str] = Counter()
+
         self._fitter: concurrent.futures.ProcessPoolExecutor | None = None
 
         self.sizes: dict[Step, list[int]] = {}
         self.split: dict[Step, list[int]] = {}
-        self.fits: dict[Step, CostFit] = {}
+        self.fits: dict[Step, StepFit] = {}
 
     def refresh(self) -> None:
         """Fit the costs again from every tuning run made on this machine with these tools, in a process of their own.
@@ -422,6 +429,13 @@ class Tuner:
         finally:
             self.close()
 
+        for method, count in sorted(self._short_contended.items()):
+            logger.warning(
+                "{} of {} spent too little of their time on a CPU and were left out of the costs",
+                format_count(count, "short run", "short runs"),
+                METHOD_NAMES.get(method, method),
+            )
+
         if self._tool_error is not None:
             raise self._tool_error
 
@@ -494,7 +508,9 @@ class Tuner:
         revisions. A run that spent much of its time off the CPUs its threads could use is warned about, as other work
         may be competing for the CPUs, which inflates costs, and its cost is left out (costs._contended). Trial
         factoring, which takes milliseconds, isn't checked, nor is a run whose CPU time isn't known, as CADO-NFS's isn't
-        on POSIX systems other than Linux.
+        on POSIX systems other than Linux. A run shorter than CONTENDED_WARN_TIME is warned about only if it is the
+        first of its method, so that many short runs under load don't flood the log, and the rest are counted at the
+        end.
 
         Raises:
             DatabaseError: If the runs cannot be read, or a run could not be recorded.
@@ -511,10 +527,10 @@ class Tuner:
                 ).fetchone(),
             )
             contended = cast(
-                "list[tuple[int, str, int, float, float]]",
+                "list[tuple[int, str, int, float, float, float]]",
                 db.execute(
-                    "SELECT id, method, digits, cpu_time, wall_time * threads FROM runs WHERE session_id = ? "
-                    "AND id > ? AND method != 'tf' AND wall_time >= ? "
+                    "SELECT id, method, digits, cpu_time, wall_time * threads, wall_time FROM runs "
+                    "WHERE session_id = ? AND id > ? AND method != 'tf' AND wall_time >= ? "
                     "AND cpu_time < ? * wall_time * threads / (1 + ? * (threads - 1)) ORDER BY id",
                     (
                         self._runs.session_id,
@@ -532,13 +548,27 @@ class Tuner:
 
         self._last_checked = last or self._last_checked
 
-        for _, method, digits, cpu_time, capacity in contended:
-            logger.warning(
-                "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for the CPUs",
-                METHOD_NAMES.get(method, method),
-                digits,
-                cpu_time / capacity,
-            )
+        for _, method, digits, cpu_time, capacity, wall_time in contended:
+            if wall_time >= CONTENDED_WARN_TIME:
+                logger.warning(
+                    "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for the "
+                    "CPUs",
+                    METHOD_NAMES.get(method, method),
+                    digits,
+                    cpu_time / capacity,
+                )
+                continue
+
+            if not self._short_contended[method]:
+                logger.warning(
+                    "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for the "
+                    "CPUs; further short runs like it are counted at the end",
+                    METHOD_NAMES.get(method, method),
+                    digits,
+                    cpu_time / capacity,
+                )
+
+            self._short_contended[method] += 1
 
         if unversioned and not self._unversioned:
             logger.error("CADO-NFS's revision couldn't be read, so its costs can't be fitted, and tuning can't go on")
@@ -593,7 +623,7 @@ def step_name(step: Step) -> str:
     return f"ECM t{level}" if level is not None else f"ECM B1={step.b1}"
 
 
-def step_estimate(fits: Mapping[Step, CostFit], step: Step, digits: int) -> CostEstimate:
+def step_estimate(fits: Mapping[Step, StepFit], step: Step, digits: int) -> CostEstimate:
     """Estimate a fitted step's cost at a size for the report, projected if needed: for ECM, of running a level in full.
 
     Returns:
@@ -671,7 +701,7 @@ def cost_table(tuner: Tuner, sizes: Sequence[int]) -> list[list[str]]:
     Returns:
         list[list[str]]: The table's rows, the first of them its headings.
     """
-    fits: Mapping[Step, CostFit] = tuner.fits
+    fits: Mapping[Step, StepFit] = tuner.fits
     counts: defaultdict[Step, int] = defaultdict(int)
 
     for step, sizes_run in tuner.sizes.items():
@@ -697,7 +727,7 @@ def cost_table(tuner: Tuner, sizes: Sequence[int]) -> list[list[str]]:
 
 def report(tuner: Tuner, min_digits: int, max_digits: int) -> None:
     """Print the fitted cost of each step at a few sizes, and the cheapest final method across the range."""
-    fits: Mapping[Step, CostFit] = tuner.fits
+    fits: Mapping[Step, StepFit] = tuner.fits
 
     if not fits:
         print("No step has runs enough to be fitted yet.")

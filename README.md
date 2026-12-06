@@ -274,11 +274,16 @@ counting more: those of [`tune`](#tuning) and those `factortool` itself made
 alike, leaving out any that other work slowed down. So tune over the sizes you
 factor, and again after upgrading YAFU or CADO-NFS or moving to another CPU. How
 a final method's cost changes with its threads is fitted from runs on different
-numbers of threads near the size. A step with no cost near a size isn't weighed
-against the others: where the built-in policy runs it, it is run, and otherwise
-it isn't. The built-in policy runs every pretest, ECM to a third of the
-composite's digits, and finishes composites of more than 95 digits with NFS, if
-a method of it is enabled, and otherwise with SIQS. Where no final method has a
+numbers of threads near the size. A level of ECM costs YAFU's start-up and its
+curves, each curve's cost estimated from the runs of ECM within five digits of
+the size and within about four levels of its B1, however many curves they ran,
+those of AVX-ECM and GMP-ECM apart, so a level with no runs of its own between
+levels that have them is costed too, as are the curves AVX-ECM rounds a level up
+to. A step with no cost near a size isn't weighed against the others: where the
+built-in policy runs it, it is run, and otherwise it isn't. The built-in policy
+runs every pretest, ECM to a third of the composite's digits, and finishes
+composites of more than 95 digits with NFS, if a method of it is enabled, and
+otherwise with SIQS. Where no final method has a
 cost near a size, it decides every step. A cofactor a step may leave with no
 final method's cost near its size is taken to cost what the nearest larger size
 with one does, and where there is none, the built-in policy decides, rather than
@@ -586,7 +591,9 @@ else running as you can manage. On a CPU whose
 cores differ, such as one with performance and efficiency cores or with cache on
 only some, tune on the cores `factortool` uses. A warning that a run spent less
 than 80% of its time on a CPU means other work may be competing for the CPUs,
-and the run is left out of the costs.
+and the run is left out of the costs. This holds for runs of a few hundredths of
+a second too, as most of ECM's are; of those, only the first of each step is
+warned about, and the rest are counted when tuning ends.
 
 The runs are recorded in the state database as tuning runs, so running `tune`
 again carries on where it left off. They count only on the same CPU model with

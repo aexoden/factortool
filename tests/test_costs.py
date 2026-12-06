@@ -11,15 +11,19 @@ import random
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from factortool.database import StateDatabase
 
 import pytest
 
-from factortool.constants import ECM_CURVES
+from factortool.constants import AVX_ECM_CURVES_PER_THREAD, ECM_CURVES
 from factortool.costs import (
     CONTENDED_MIN_TIME,
     COST_FEATURES,
-    ECM_BATCH_CURVES,
+    ECM_B1_WINDOW,
+    ECM_NOISE_SECONDS,
+    ECM_NOISE_SHARE,
     ECM_STARTUP,
     ECM_STARTUP_B1,
     NEAR_DIGITS,
@@ -27,9 +31,13 @@ from factortool.costs import (
     CostEstimate,
     CostFit,
     CostRun,
-    EcmParts,
+    EcmEstimate,
+    EcmFit,
+    EcmLevelFit,
+    Engines,
     Step,
     Versions,
+    ecm_at_once,
     ecm_estimate,
     ecm_run_curves,
     fit_costs,
@@ -45,6 +53,8 @@ from factortool.scaling import DEFAULT_SERIAL_FRACTION, ThreadScaling
 
 SIQS = Step("siqs")
 CADO = Step("nfs_cado")
+AVX: Engines = ("avx-ecm", "avx-ecm")
+GMP: Engines = ("gmp-ecm", "gmp-ecm")
 
 
 def log_n(digits: int) -> float:
@@ -270,14 +280,6 @@ def test_the_set_of_a_size_between_doesnt_depend_on_the_order_runs_came_in() -> 
     assert estimate_at(forward, 62) == estimate_at(backward, 62)
 
 
-def test_every_step_with_usable_runs_is_fitted() -> None:
-    """Test that each step is fitted from its own runs, and a B1 of ECM only once the start-up has runs."""
-    ecm = Step("ecm", 11000)
-    runs = [*siqs_runs([50, 60, 70], noise=0.05), CostRun(ecm, 60, log_n(60), None, 0.01)]
-
-    assert list(fit_costs(runs)) == [SIQS]
-
-
 def test_a_projection_follows_the_slope_beyond_the_runs() -> None:
     """Test that tuning's projection to a size with no runs near it follows the slope, more loosely the further."""
     fit = fitted(SIQS, siqs_runs([50, 55, 60] * 4, noise=0.05))
@@ -371,13 +373,28 @@ def add_run(
     b1: int | None = None,
     curves: int | None = None,
     cpu_time: float | None = None,
+    engines: Engines = (None, None),
 ) -> None:
     """Record a run of a 60-digit composite, single-threaded and of unknown CPU time unless given."""
     with database.transaction() as db:
         _ = db.execute(
             "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, tuning, "
-            "outcome, ecm_b1, ecm_curves) VALUES (?, ?, ?, 60, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (session_id, method, str(10**59 + 1), wall_time, cpu_time, threads, cpus, int(tuning), outcome, b1, curves),
+            "outcome, ecm_b1, ecm_curves, ecm_stage1_engine, ecm_stage2_engine) "
+            "VALUES (?, ?, ?, 60, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                method,
+                str(10**59 + 1),
+                wall_time,
+                cpu_time,
+                threads,
+                cpus,
+                int(tuning),
+                outcome,
+                b1,
+                curves,
+                *engines,
+            ),
         )
 
 
@@ -437,7 +454,11 @@ def test_runs_that_stopped_early_arent_fitted() -> None:
     stopped = dataclasses.replace(runs[0], step=SIQS, cost=runs[0].cost / 10, stopped=True)
 
     assert usable_runs([*runs, stopped]) == runs
-    assert fit_costs([*runs, stopped])[SIQS].runs == fit_costs(runs)[SIQS].runs
+    with_stopped, without = fit_costs([*runs, stopped])[SIQS], fit_costs(runs)[SIQS]
+
+    assert isinstance(with_stopped, CostFit)
+    assert isinstance(without, CostFit)
+    assert with_stopped.runs == without.runs
 
 
 def test_the_latest_cado_nfs_version_is_the_last_one_recorded(database: StateDatabase) -> None:
@@ -458,96 +479,12 @@ def test_the_estimate_is_of_the_mean_cost_rather_than_the_median() -> None:
     assert estimate_at(fit, 60).cost == pytest.approx(siqs_cost(60) * math.exp(0.5**2 / 2), rel=0.05)
 
 
-def ecm_runs(startup: float, curve: float, at_once: int, sizes: list[int], b1: int = 11100) -> list[CostRun]:
-    """Make runs of ECM's start-up, and of a batch of a B1's curves, as YAFU runs them some number at once.
-
-    Each costs exactly its true cost.
-
-    Returns:
-        list[CostRun]: The runs.
-    """
-    level_curves = next(curves for curves, level_b1 in ECM_CURVES.values() if level_b1 == b1)
-    batch = ecm_run_curves(min(level_curves, ECM_BATCH_CURVES), at_once)
-
-    return [
-        *(CostRun(ECM_STARTUP, d, log_n(d), None, startup, at_once) for d in sizes),
-        *(CostRun(Step("ecm", b1), d, log_n(d), None, startup + batch * curve, batch) for d in sizes),
-    ]
-
-
-def test_a_b1_of_ecm_is_fitted_by_the_cost_of_a_batch_once_the_start_up_has_runs() -> None:
-    """Test that a B1 is fitted by its runs' whole cost, once a run of the start-up shows how YAFU runs curves."""
-    sizes = [60, 65, 70] * 2
-    runs = ecm_runs(0.02, 0.01, 8, sizes)
-    estimate = fit_costs(runs)[Step("ecm", 11100)].estimate(65)
-
-    assert estimate is not None
-    assert estimate.cost == pytest.approx(0.02 + 8 * 0.01, rel=0.01)
-    assert Step("ecm", 11100) not in fit_costs(runs[len(sizes) :])
-
-
-def test_runs_of_a_batch_the_schedule_no_longer_gives_are_left_out() -> None:
-    """Test that a run of a B1 with other curves than its batch now runs, as under an earlier schedule, isn't fitted."""
-    runs = ecm_runs(0.02, 0.01, 8, [60, 65, 70] * 2)
-    earlier = CostRun(Step("ecm", 11100), 65, log_n(65), None, 0.5, 16)
-
-    assert fit_costs([*runs, earlier])[Step("ecm", 11100)].runs == fit_costs(runs)[Step("ecm", 11100)].runs
-
-
-@pytest.mark.parametrize(("at_once", "curves", "expected"), [(8, 10, 0.02 + 16 * 0.01), (1, 10, 0.02 + 10 * 0.01)])
-def test_a_level_costs_its_batches_paying_the_start_up_once(at_once: int, curves: int, expected: float) -> None:
-    """Test that curves run as batches, rounded up to those YAFU runs at once, less the start-up paid by all but one."""
-    fits = fit_costs(ecm_runs(0.02, 0.01, at_once, [60, 65, 70] * 2, b1=23500))
-    estimate = ecm_estimate(fits, 23500, curves, 65)
-
-    assert ECM_CURVES[19] == (curves, 23500)
-    assert estimate is not None
-    assert estimate.cost == pytest.approx(expected, rel=0.01)
-    assert ecm_estimate(fits, 30200, curves, 65) is None
-    assert ecm_estimate(fits, 23500, curves, 90) is None
-    assert ecm_estimate(fits, 23500, curves, 90, extrapolate=True) is not None
-
-
-def test_a_level_of_no_more_curves_than_a_batch_costs_a_run_of_it() -> None:
-    """Test that a level of no more curves than a batch, which runs in full, costs what its runs do."""
-    curves, b1 = ECM_CURVES[2]
-    fits = fit_costs(ecm_runs(0.02, 0.001, 8, [60, 65, 70] * 2, b1=b1))
-    estimate = ecm_estimate(fits, b1, curves, 65)
-
-    assert curves <= ECM_BATCH_CURVES
-    assert estimate is not None
-    assert estimate.cost == pytest.approx(0.02 + 8 * 0.001, rel=0.01)
-
-
-def test_a_levels_interval_comes_from_its_batches_and_the_start_up() -> None:
-    """Test that each part's error adds in quadrature, weighted by the times it is paid, the start-up's negatively."""
-    batch = CostEstimate(math.log(1.0), 0.1, 20)
-    parts = EcmParts(batch, CostEstimate(math.log(0.5), 0.2, 5, extrapolated=True), 3)
-    total = parts.total()
-
-    assert total.cost == pytest.approx(3 * 1.0 - 2 * 0.5)
-    assert total.half_width == pytest.approx(math.hypot(3 * 1.0 * 0.1, 2 * 0.5 * 0.2) / 2)
-    assert total.dof == 5
-    assert total.extrapolated
-    assert not parts.startup_dominates
-    assert EcmParts(batch, CostEstimate(math.log(0.5), 0.4, 5), 3).startup_dominates
-
-
-def test_a_level_costs_no_less_than_a_batch_where_the_start_up_is_estimated_dearer() -> None:
-    """Test that where the start-up's estimate is a batch's or more, its curves are taken to cost nothing more."""
-    batch = CostEstimate(math.log(1.0), 0.1, 20)
-
-    assert EcmParts(batch, CostEstimate(math.log(1.5), 0.1, 20), 3).total() == batch
-    assert EcmParts(batch, CostEstimate(math.log(0.5), 0.1, 20), 1).total() == batch
-    assert math.isinf(EcmParts(CostEstimate(math.inf, 0.1, 5), batch, 3).total().cost)
-
-
 def test_tuning_and_production_runs_are_costed_alike_unless_contended(database: StateDatabase) -> None:
     """Test that tuning and production runs are costed together, leaving out those that were contended.
 
     A run that spent too little of its wall time on the CPUs its threads could use was contended, a tuning run's,
     CADO-NFS's and one on several threads included. One whose CPU time isn't known can't be checked. A production run
-    of ECM is costed as the whole level it ran, so one that ran fewer curves is left out.
+    of ECM is costed as the curves it ran, whatever its level asks for, with the engines that ran them.
     """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs="abc")
     session = add_session(database, "CPU", "3.1.9", "abc")
@@ -563,32 +500,24 @@ def test_tuning_and_production_runs_are_costed_alike_unless_contended(database: 
     add_run(database, session, "nfs_cado", 5.0, tuning=False, cpu_time=4.9)
     add_run(database, session, "nfs_cado", 6.0, tuning=False, cpu_time=0.5)
     add_run(database, session, "nfs_cado", 7.0, tuning=False)
-    add_run(database, session, "ecm", 4.0, tuning=False, b1=b1, curves=curves, cpu_time=4.0)
-    add_run(database, session, "ecm", 1.0, tuning=False, b1=b1, curves=curves - 1, cpu_time=1.0)
+    add_run(database, session, "ecm", 4.0, tuning=False, b1=b1, curves=curves, cpu_time=4.0, engines=AVX)
+    add_run(database, session, "ecm", 1.0, tuning=False, b1=b1, curves=curves - 1, cpu_time=1.0, engines=GMP)
     add_run(database, session, "ecm", 0.5, tuning=False, outcome="split", b1=b1, curves=1, cpu_time=0.5)
+    add_run(database, session, "ecm", 2.0, tuning=False, b1=b1, curves=curves, cpu_time=0.5)
 
-    costs = [(run.step, run.cost, run.stopped, run.level) for run in load_cost_runs(database, versions)]
+    costs = [(run.step, run.cost, run.units, run.stopped, run.engines) for run in load_cost_runs(database, versions)]
 
     assert costs == [
-        (SIQS, 9.0, False, False),
-        (SIQS, 2.0, False, False),
-        (SIQS, 1.0, False, False),
-        (SIQS, 3.0, False, False),
-        (CADO, 5.0, False, False),
-        (CADO, 7.0, False, False),
-        (Step("ecm", b1), 4.0, False, True),
-        (Step("ecm", b1), 0.5, True, True),
+        (SIQS, 9.0, 1, False, (None, None)),
+        (SIQS, 2.0, 1, False, (None, None)),
+        (SIQS, 1.0, 1, False, (None, None)),
+        (SIQS, 3.0, 1, False, (None, None)),
+        (CADO, 5.0, 1, False, (None, None)),
+        (CADO, 7.0, 1, False, (None, None)),
+        (Step("ecm", b1), 4.0, curves, False, AVX),
+        (Step("ecm", b1), 1.0, curves - 1, False, GMP),
+        (Step("ecm", b1), 0.5, 1, True, (None, None)),
     ]
-
-
-def test_production_runs_of_whole_levels_of_ecm_are_fitted_apart() -> None:
-    """Test that production runs of ECM are fitted by B1 whatever their curves, leaving out only those that stopped."""
-    step = Step("ecm", ECM_CURVES[10][1])
-    runs = [CostRun(step, d, log_n(d), None, 0.1 * d, units=ECM_CURVES[10][0], level=True) for d in (40, 50, 60, 70)]
-    stopped = dataclasses.replace(runs[0], cost=0.01, stopped=True)
-
-    assert fit_costs([*runs, stopped])[step].runs == fit_costs(runs)[step].runs
-    assert step not in fit_costs([dataclasses.replace(run, level=False) for run in runs])
 
 
 def test_a_run_on_several_threads_is_contended_only_beyond_its_serial_phases(database: StateDatabase) -> None:
@@ -616,17 +545,21 @@ def test_runs_too_short_to_tell_are_kept_as_uncontended(database: StateDatabase)
     ]
 
 
-def test_production_ecm_counts_only_whole_levels_of_the_current_schedule(database: StateDatabase) -> None:
-    """Test that a production run of ECM counts if it ran its level, rounded up as AVX-ECM does, but not more."""
+def test_a_short_contended_run_of_ecm_is_left_out(database: StateDatabase) -> None:
+    """Test that a run of ECM of a few hundredths of a second that waited for its CPU is left out, and a clean one kept.
+
+    Such runs are mostly YAFU's start-up, and one that waited would inflate the cost of the short levels.
+    """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs=None)
     session = add_session(database, "CPU", "3.1.9", None)
     curves, b1 = ECM_CURVES[10]
-    add_run(database, session, "ecm", 1.0, tuning=False, b1=b1, curves=8)
-    add_run(database, session, "ecm", 2.0, tuning=False, b1=b1, curves=9)
-    add_run(database, session, "ecm", 3.0, tuning=False, b1=12345, curves=8)
+    add_run(database, session, "ecm", 0.03, b1=b1, curves=8, cpu_time=0.029, engines=AVX)
+    add_run(database, session, "ecm", 0.09, b1=b1, curves=8, cpu_time=0.03, engines=AVX)
+    add_run(database, session, "ecm", 0.025, b1=ECM_STARTUP_B1, curves=8, cpu_time=0.01, engines=AVX)
 
-    assert curves == 1
-    assert [run.cost for run in load_cost_runs(database, versions)] == [1.0]
+    assert CONTENDED_MIN_TIME < 0.025
+    assert curves < 8
+    assert [(run.step, run.cost) for run in load_cost_runs(database, versions)] == [(Step("ecm", b1), 0.03)]
 
 
 def test_the_latest_versions_are_those_of_the_last_session_on_the_cpu(database: StateDatabase) -> None:
@@ -681,3 +614,352 @@ def test_combined_estimates_cover_both_single_run_intervals() -> None:
 
     assert a.combined(b).run_interval == (0.5, 2.5)
     assert a.combined(CostEstimate(2.0, 0.1, 10)).run_interval is None
+
+
+#
+# ECM
+#
+
+# The true cost of the synthetic runs of ECM: YAFU's start-up, and a curve's at B1 = 10^5 and 60 digits, growing as the
+# power of B1 and the slope in digits given.
+ECM_TRUE_STARTUP = 0.03
+ECM_TRUE_CURVE = 0.01
+ECM_TRUE_EXPONENT = 1.08
+ECM_TRUE_SLOPE = 0.03
+
+
+def ecm_curve_cost(b1: int, digits: int, scale: float = 1.0) -> float:
+    """Give a curve's true cost at a B1 and size, the curves of pairs of engines other than AVX-ECM's scaled.
+
+    Returns:
+        float: The cost, in seconds of a CPU.
+    """
+    return scale * ECM_TRUE_CURVE * math.exp(ECM_TRUE_EXPONENT * math.log(b1 / 1e5) + ECM_TRUE_SLOPE * (digits - 60))
+
+
+def ecm_true_cost(b1: int, curves: int, digits: int, scale: float = 1.0) -> float:
+    """Give a run's true median cost: the start-up, and the curves.
+
+    Returns:
+        float: The cost, in seconds of a CPU.
+    """
+    return ECM_TRUE_STARTUP + curves * ecm_curve_cost(b1, digits, scale)
+
+
+def ecm_true_mean(b1: int, curves: int, digits: int) -> float:
+    """Give a run's true mean cost, above its median by half its variance in the log, as its costs are lognormal.
+
+    Returns:
+        float: The cost, in seconds of a CPU.
+    """
+    cost = ecm_true_cost(b1, curves, digits)
+
+    return cost * math.exp((ECM_NOISE_SHARE**2 + (ECM_NOISE_SECONDS / cost) ** 2) / 2)
+
+
+def noisy(cost: float, rng: random.Random) -> float:
+    """Scatter a cost as runs of ECM of its length scatter: more, the shorter they are.
+
+    Returns:
+        float: The cost.
+    """
+    return cost * math.exp(rng.gauss(0, math.hypot(ECM_NOISE_SHARE, ECM_NOISE_SECONDS / cost)))
+
+
+def ecm_law_runs(
+    levels: range,
+    sizes: range,
+    curves: Callable[[int], list[int]],
+    *,
+    engines: Engines = AVX,
+    scale: float = 1.0,
+    seed: int = 0,
+) -> list[CostRun]:
+    """Make runs of the given levels' B1s at the given sizes, of some curves each, around the true cost.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+
+    return [
+        CostRun(
+            Step("ecm", b1),
+            d,
+            log_n(d),
+            None,
+            noisy(ecm_true_cost(b1, count, d, scale), rng),
+            count,
+            engines=engines,
+        )
+        for level in levels
+        for d in sizes
+        for b1 in (ECM_CURVES[level][1],)
+        for count in curves(level)
+    ]
+
+
+def startup_runs(sizes: range, runs: int = 4, seed: int = 0) -> list[CostRun]:
+    """Make runs of YAFU's start-up at the given sizes, as tuning makes them.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+    cost = ecm_true_cost(ECM_STARTUP_B1, AVX_ECM_CURVES_PER_THREAD, 60)
+
+    return [
+        CostRun(ECM_STARTUP, d, log_n(d), None, noisy(cost, rng), AVX_ECM_CURVES_PER_THREAD, engines=AVX)
+        for d in sizes
+        for _ in range(runs)
+    ]
+
+
+def level_curves(level: int) -> list[int]:
+    """Give the curves tuning and production run of a level: a batch of up to eight, and the level in full.
+
+    Returns:
+        list[int]: The curves of each run.
+    """
+    curves = ecm_run_curves(ECM_CURVES[level][0], AVX_ECM_CURVES_PER_THREAD)
+
+    return sorted({min(curves, AVX_ECM_CURVES_PER_THREAD), curves})
+
+
+def ecm_fit(runs: list[CostRun]) -> EcmFit:
+    """Fit the cost of ECM's runs, which must include some of its B1s.
+
+    Returns:
+        EcmFit: The fit.
+    """
+    return next(x for x in fit_costs(runs).values() if isinstance(x, EcmLevelFit)).ecm
+
+
+def ecm_at(fit: EcmFit, b1: int, curves: int, digits: int, engines: Engines | None = None) -> EcmEstimate:
+    """Estimate a run of ECM with runs near it.
+
+    Returns:
+        EcmEstimate: The estimate.
+    """
+    estimate = fit.estimate(b1, curves, digits, engines)
+
+    assert estimate is not None
+
+    return estimate
+
+
+def test_ecm_is_fitted_as_one_law_of_the_start_up_and_the_curves() -> None:
+    """Test that the start-up, a curve's growth with B1 and size, and the noise of short runs are recovered.
+
+    A level's estimate rests on the runs of every B1 near its own, of any curves, so that a B1 with no runs of its own
+    between two that have is estimated too.
+    """
+    sizes = range(50, 81, 3)
+    runs = [
+        *startup_runs(sizes),
+        *ecm_law_runs(range(4, 40, 2), sizes, level_curves),
+    ]
+    fit = ecm_fit(runs)
+
+    for level in (9, 15, 21, 27, 33, 37):
+        curves, b1 = ECM_CURVES[level]
+        rounded = ecm_run_curves(curves, AVX_ECM_CURVES_PER_THREAD)
+
+        for digits in (53, 65, 77):
+            estimate = ecm_at(fit, b1, curves, digits)
+            truth = ecm_true_cost(b1, rounded, digits)
+
+            assert estimate.total.run_range is not None
+            assert estimate.total.run_range[0] < truth < estimate.total.run_range[1]
+            # A short run's cost is mostly the start-up's, and varies by far more.
+            precision = 0.1 if level < 20 else 0.05
+            assert estimate.total.cost == pytest.approx(ecm_true_mean(b1, rounded, digits), rel=precision)
+            assert estimate.startup == pytest.approx(ECM_TRUE_STARTUP, rel=0.1)
+            assert not estimate.total.extrapolated
+            assert estimate.engines == AVX
+
+
+def test_runs_of_any_curves_are_pooled() -> None:
+    """Test that tuning's batches, an earlier schedule's and production's whole levels are all fitted together."""
+    sizes = range(58, 63)
+    curves, b1 = ECM_CURVES[30]
+    batches = ecm_law_runs(range(30, 31), sizes, lambda _: [8, 8], seed=1)
+    others = ecm_law_runs(range(30, 31), sizes, lambda _: [16, 40, 112], seed=2)
+    fit = ecm_fit([*batches, *others])
+    estimate = ecm_at(fit, b1, curves, 60)
+
+    assert estimate.total.runs == len(batches) + len(others)
+    assert estimate.total.cost == pytest.approx(ecm_true_cost(b1, 112, 60), rel=0.03)
+    assert ecm_at(fit, b1, 8, 60).total.cost == pytest.approx(ecm_true_cost(b1, 8, 60), rel=0.03)
+
+
+def test_the_curves_of_each_pair_of_engines_are_fitted_apart() -> None:
+    """Test that runs of two pairs of engines, whose curves cost many times more or less, are never pooled.
+
+    Each pair's level is costed from its own runs and with the curves it rounds them to, and without a pair given, from
+    the pair of the nearest runs.
+    """
+    sizes = range(55, 66, 2)
+    curves, b1 = ECM_CURVES[25]
+    avx = ecm_law_runs(range(23, 28), sizes, lambda _: [8])
+    gmp = ecm_law_runs(range(23, 28), range(60, 70, 2), lambda _: [1, 4], engines=GMP, scale=15.0, seed=1)
+    fit = ecm_fit([*avx, *gmp])
+
+    assert ecm_at_once(AVX[0]) == AVX_ECM_CURVES_PER_THREAD
+    assert ecm_at_once(GMP[0]) == ecm_at_once(None) == 1
+    assert ecm_at(fit, b1, 10, 57, AVX).total.cost == pytest.approx(ecm_true_cost(b1, 16, 57), rel=0.05)
+    assert ecm_at(fit, b1, 10, 62, GMP).total.cost == pytest.approx(ecm_true_cost(b1, 10, 62, 15.0), rel=0.05)
+    assert ecm_at(fit, b1, curves, 56).engines == AVX
+    assert ecm_at(fit, b1, curves, 68).engines == GMP
+    assert fit.engines_near(b1, 56) == AVX
+    assert fit.estimate(b1, curves, 52, GMP) is None
+    assert fit.estimate(b1, curves, 60, ("other", None)) is None
+
+
+def test_runs_that_are_almost_all_start_up_dont_skew_the_curves() -> None:
+    """Test that many short runs, whose cost is almost all YAFU's start-up, leave a curve's cost to the longer runs.
+
+    Their cost hardly changes with a curve's, and varies far more, so they weigh little in it, even where the start-up
+    has no runs of its own and they decide it.
+    """
+    sizes = range(56, 65)
+    curves, b1 = ECM_CURVES[23]
+    long = ecm_law_runs(range(22, 25), sizes, lambda _: [16])
+    short = ecm_law_runs(range(18, 22), sizes, lambda _: [1] * 6, seed=1)
+    alone, with_short = ecm_fit(long), ecm_fit([*long, *short])
+    truth = ecm_true_mean(b1, ecm_run_curves(curves, AVX_ECM_CURVES_PER_THREAD), 60)
+
+    assert ecm_curve_cost(ECM_CURVES[18][1], 60) < 0.2 * ECM_TRUE_STARTUP
+    assert ecm_at(with_short, b1, curves, 60).total.cost == pytest.approx(truth, rel=0.03)
+    assert ecm_at(with_short, b1, 16, 60).total.cost == pytest.approx(ecm_at(alone, b1, 16, 60).total.cost, rel=0.02)
+    assert ecm_at(with_short, b1, 1, 60).startup == pytest.approx(ECM_TRUE_STARTUP, rel=0.1)
+
+
+def test_a_short_runs_interval_is_wider_than_a_long_ones() -> None:
+    """Test that a run's spread grows as it shortens, its timing's share of its cost growing."""
+    sizes = range(55, 66)
+    fit = ecm_fit([*startup_runs(sizes), *ecm_law_runs(range(18, 32), sizes, level_curves)])
+
+    def spread(level: int) -> float:
+        curves, b1 = ECM_CURVES[level]
+        interval = ecm_at(fit, b1, curves, 60).total.run_interval
+
+        assert interval is not None
+
+        return interval[1] - interval[0]
+
+    assert spread(18) > 2 * spread(30)
+
+
+def test_ecm_has_no_estimate_beyond_the_reach_of_its_runs() -> None:
+    """Test that a B1 and size have an estimate only with runs within NEAR_DIGITS and ECM_B1_WINDOW of both."""
+    curves, b1 = ECM_CURVES[20]
+    fit = ecm_fit(ecm_law_runs(range(20, 21), range(60, 61), lambda _: [8, 16]))
+    near_b1 = next(x for _, x in ECM_CURVES.values() if math.log(x / b1) > 0.5)
+    far_b1 = next(x for _, x in ECM_CURVES.values() if math.log(x / b1) >= ECM_B1_WINDOW)
+
+    assert fit.estimate(b1, curves, 60 + NEAR_DIGITS) is not None
+    assert fit.estimate(b1, curves, 60 + NEAR_DIGITS + 1) is None
+    assert fit.estimate(near_b1, curves, 60) is not None
+    assert fit.estimate(far_b1, curves, 60) is None
+    assert fit.reaches(near_b1, 60)
+    assert not fit.reaches(far_b1, 60)
+    assert ecm_at(fit, near_b1, curves, 60).total.extrapolated
+    assert not ecm_at(fit, b1, curves, 60).total.extrapolated
+    assert fit.sizes(far_b1) == ()
+    assert fit.engines_near(far_b1, 60) is None
+    assert math.isinf(fit.project(far_b1, curves, 60).total.half_width)
+
+
+def test_each_level_near_runs_of_ecm_is_a_step() -> None:
+    """Test that each level whose B1 has runs of ECM near it is fitted as a step costing a run of its curves."""
+    curves, b1 = ECM_CURVES[16]
+    runs = [*siqs_runs([50, 60, 70], noise=0.05), *ecm_law_runs(range(16, 17), range(60, 61), lambda _: [8])]
+    fits = fit_costs(runs)
+    levels = [x for x in fits.values() if isinstance(x, EcmLevelFit)]
+    fit = fits[Step("ecm", b1)]
+
+    assert {x.b1 for x in levels} == {x for _, x in ECM_CURVES.values() if abs(math.log(x / b1)) < ECM_B1_WINDOW}
+    assert isinstance(fit, EcmLevelFit)
+    assert fit.sizes == (60,)
+    assert fit.reaches(60)
+    assert fit.estimate(60) == ecm_at(fit.ecm, b1, curves, 60).total
+    assert fit.estimate(70) is None
+    assert fit.project(60) == fit.estimate(60)
+    assert list(fit_costs(siqs_runs([50, 60, 70], noise=0.05))) == [SIQS]
+    assert ecm_estimate(fits, b1, curves, 70) is None
+    assert ecm_estimate(fits, ECM_CURVES[40][1], curves, 60) is None
+
+
+def test_a_projection_of_ecm_follows_the_slope_beyond_the_runs() -> None:
+    """Test that tuning's projection of ECM to a size with no runs near it follows the curves' slope, more loosely."""
+    curves, b1 = ECM_CURVES[30]
+    fits = fit_costs(ecm_law_runs(range(28, 33), range(55, 61), lambda _: [8, 16]))
+    edge = ecm_estimate(fits, b1, curves, 60 + NEAR_DIGITS)
+    near = ecm_estimate(fits, b1, curves, 70, extrapolate=True)
+    far = ecm_estimate(fits, b1, curves, 80, extrapolate=True)
+
+    assert edge is not None
+    assert near is not None
+    assert far is not None
+    assert near.total.extrapolated
+    assert near.total.runs == 0
+    assert edge.total.cost < near.total.cost < far.total.cost
+    assert edge.total.relative_width < near.total.relative_width < far.total.relative_width
+    assert far.total.low < ecm_true_cost(b1, curves, 80) < far.total.high
+    assert ecm_estimate(fits, b1, curves, 58, extrapolate=True) == ecm_estimate(fits, b1, curves, 58)
+
+
+def test_a_level_needs_the_start_up_measured_where_its_batches_cant_tell_it_from_the_curves() -> None:
+    """Test that the start-up's error dominates a level of many curves where only batches of a few have been run.
+
+    Batches all of the same curves can't tell the start-up from their curves, which a level of many more multiplies,
+    so a run of the start-up narrows the level more than another batch, until the start-up is known.
+    """
+    curves, b1 = ECM_CURVES[30]
+    sizes = range(58, 63)
+    batches = ecm_law_runs(range(29, 32), sizes, lambda _: [8, 8])
+    unknown = ecm_fit(batches)
+    known = ecm_fit([*startup_runs(sizes, 20), *batches])
+
+    assert ecm_run_curves(curves, AVX_ECM_CURVES_PER_THREAD) > 8 * AVX_ECM_CURVES_PER_THREAD
+    assert ecm_at(unknown, b1, curves, 60).startup_dominates
+    assert not ecm_at(known, b1, curves, 60).startup_dominates
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_ecm_runs_change_only_the_estimates_near_them(seed: int) -> None:
+    """Test that runs of ECM added in a range leave every estimate beyond SLOPE_WINDOW times NEAR_DIGITS unchanged."""
+    rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+    levels = sorted(ECM_CURVES)[8:40]
+
+    def some_runs(sizes: Callable[[], int], count: int, start: int) -> list[CostRun]:
+        runs: list[CostRun] = []
+
+        for i in range(count):
+            level, digits = rng.choice(levels), sizes()
+            pick = ecm_law_runs(range(level, level + 1), range(digits, digits + 1), lambda _: [rng.choice((1, 8, 64))])
+            engines = GMP if rng.random() < 0.2 else AVX
+            runs.extend(dataclasses.replace(x, engines=engines) for x in pick)
+            runs.extend(
+                dataclasses.replace(x, step=ECM_STARTUP, units=8)
+                for x in startup_runs(range(digits, digits + 1), 1, start + i)
+            )
+
+        return runs
+
+    runs = some_runs(lambda: rng.randint(30, 110), 150, 0)
+    low = rng.randint(50, 80)
+    high = low + rng.randint(0, 5)
+    added = some_runs(lambda: rng.randint(low, high), 12, 1000)
+    before, after = fit_costs(runs), fit_costs([*runs, *added])
+    reach = SLOPE_WINDOW * NEAR_DIGITS
+
+    for digits in range(25, 116, 3):
+        if max(low - digits, digits - high) <= reach:
+            continue
+
+        for level in levels[::3]:
+            curves, b1 = ECM_CURVES[level]
+
+            assert ecm_estimate(after, b1, curves, digits) == ecm_estimate(before, b1, curves, digits)

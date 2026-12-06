@@ -34,11 +34,11 @@ from factortool.costs import (
     ECM_STARTUP_B1,
     NEAR_DIGITS,
     CostEstimate,
-    CostFit,
     CostRun,
     Step,
+    StepFit,
     Versions,
-    ecm_parts,
+    ecm_estimate,
     fit_costs,
 )
 from factortool.database import DatabaseError
@@ -151,18 +151,18 @@ def ecm_batch_runs(level: int, sizes: list[int]) -> list[CostRun]:
     ]
 
 
-def fitted(*runs: list[CostRun]) -> dict[Step, CostFit]:
+def fitted(*runs: list[CostRun]) -> dict[Step, StepFit]:
     """Fit the costs of the given runs.
 
     Returns:
-        dict[Step, CostFit]: The fits.
+        dict[Step, StepFit]: The fits.
     """
     return fit_costs([run for group in runs for run in group])
 
 
 def next_sample(
     planner: Planner,
-    fits: dict[Step, CostFit],
+    fits: dict[Step, StepFit],
     sampled: dict[Step, list[int]],
     running: list[Sample],
     split: dict[Step, list[int]] | None = None,
@@ -177,7 +177,7 @@ def next_sample(
     return None if need is None else need.sample
 
 
-def fill_cpus(planner: Planner, fits: dict[Step, CostFit], sizes: dict[Step, list[int]], cpus: int) -> list[Need]:
+def fill_cpus(planner: Planner, fits: dict[Step, StepFit], sizes: dict[Step, list[int]], cpus: int) -> list[Need]:
     """Start runs on free CPUs as tuning does, given the sizes each step has runs at.
 
     Returns:
@@ -322,13 +322,13 @@ def test_a_step_needed_only_far_beyond_its_runs_is_run_towards_the_sizes() -> No
     assert next_sample(planner, fits, {}, []) == Sample(cado, 65 + NEAR_DIGITS)
 
 
-def gently_rising_rho() -> tuple[dict[Step, CostFit], dict[Step, list[int]]]:
+def gently_rising_rho() -> tuple[dict[Step, StepFit], dict[Step, list[int]]]:
     """Fit rho closely from runs at 60-65 digits costing a tenth more with each digit.
 
     A run NEAR_DIGITS further costs less than twice as much as one at the size before, and none is needed within them.
 
     Returns:
-        tuple[dict[Step, CostFit], dict[Step, list[int]]]: The fits, and the sizes of the runs.
+        tuple[dict[Step, StepFit], dict[Step, list[int]]]: The fits, and the sizes of the runs.
     """
     rho = Step("rho")
     sizes = list(range(60, 66)) * 4
@@ -389,8 +389,16 @@ def test_ecm_is_run_provisionally_while_the_final_methods_are_being_run() -> Non
 
     assert set(planner.ecm_sizes(fits)[level]) <= set(range(60, 69))
     assert provisional
-    assert all(x.sample.step == ecm_step(level) and x.cost is not None for x in provisional)
-    assert all(x.sample.digits > 68 for x in provisional)
+    # The levels whose B1 is near the one measured are fitted from its runs, and are run where the walk over sizes not
+    # yet settled reaches them.
+    allowed = planner._ecm_walk(fits, {}, {}, unsettled=True)[0]
+
+    for x in provisional:
+        assert x.cost is not None
+        assert x.sample.level is not None
+        assert x.sample.step == ecm_step(x.sample.level)
+        assert x.sample.digits in allowed.get(x.sample.level, [])
+        assert x.sample.digits > 68
 
 
 def test_a_provisional_run_takes_no_cpu_from_a_run_needed() -> None:
@@ -480,6 +488,13 @@ def test_a_close_fit_from_few_runs_is_not_settled() -> None:
     assert need.count == math.ceil(MIN_SETTLED_DOF - estimate.dof)
 
 
+def test_an_estimate_with_no_bound_needs_one_run_at_a_time() -> None:
+    """Test that an estimate whose interval has no bound, as from runs that hardly tell it, needs one run to start."""
+    planner = Planner(60, 80, ["rho"], SIQS_ONLY)
+
+    assert planner._runs_needed(CostEstimate(0.0, math.inf, 5.0)) == 1
+
+
 def test_a_looser_precision_settles_with_fewer_runs() -> None:
     """Test that the precision asked for decides how closely a cost must be known."""
     rho = Step("rho")
@@ -543,14 +558,14 @@ def test_final_methods_that_may_be_cheapest_are_run_until_close_enough() -> None
     assert planner.needs(fitted(siqs_runs, close), {}) == []
 
 
-def cheap_cado_fits(siqs_sizes: list[int], siqs_noise: float, *, wide: bool) -> dict[Step, CostFit]:
+def cheap_cado_fits(siqs_sizes: list[int], siqs_noise: float, *, wide: bool) -> dict[Step, StepFit]:
     """Fit SIQS at the given sizes, and CADO-NFS from runs at 60-65 digits, costing far less than SIQS.
 
     CADO-NFS costs a fiftieth of SIQS at 60 digits, and less still beyond, as SIQS grows faster. A few noisy runs of it
     leave its estimate beyond them wide, and many close ones narrower.
 
     Returns:
-        dict[Step, CostFit]: The fits.
+        dict[Step, StepFit]: The fits.
     """
     siqs, cado = Step("siqs"), Step("nfs_cado")
     sizes, noise = ([60, 65] * 3, 0.5) if wide else (list(range(60, 66)) * 10, 0.02)
@@ -730,7 +745,9 @@ def test_the_levels_of_ecm_wait_for_the_start_up_and_run_in_batches() -> None:
     needs = {x.sample.step: x.sample for x in planner.needs(fitted(final, levels, ecm_startup_runs([60, 61, 60])), {})}
     curves, b1 = ECM_CURVES[batched]
 
-    assert str(needs[ecm_step(batched)]) == f"ECM t{batched} ({ECM_BATCH_CURVES} curves of B1 = {b1}) at 60 digits"
+    assert str(needs[ecm_step(batched)]) in {
+        f"ECM t{batched} ({ECM_BATCH_CURVES} curves of B1 = {b1}) at {d} digits" for d in (60, 61)
+    }
     assert (
         str(Sample(ecm_step(2), 60, 2)) == f"ECM t2 ({ECM_CURVES[2][0]} curves of B1 = {ECM_CURVES[2][1]}) at 60 digits"
     )
@@ -752,12 +769,12 @@ def test_a_level_whose_interval_is_mostly_the_start_ups_runs_the_start_up() -> N
     ]
     fits = fitted(final, batches, startup)
     curves, b1 = ECM_CURVES[level]
-    parts = ecm_parts(fits, b1, curves, 60)
+    estimate = ecm_estimate(fits, b1, curves, 60)
 
-    assert parts is not None
-    assert parts.startup_dominates
+    assert estimate is not None
+    assert estimate.startup_dominates
     assert planner._step_need(ecm_step(level), [60], [60, 61], fits, {}, level=level) == [
-        Need(Sample(ECM_STARTUP, 60), parts.startup.cost, cost=parts.startup.cost)
+        Need(Sample(ECM_STARTUP, 60), estimate.startup, cost=estimate.startup)
     ]
 
 
@@ -1134,17 +1151,22 @@ def test_a_contended_run_is_warned_about(
 ) -> None:
     """Test that a single-threaded run that spent much of its time off the CPU is warned about.
 
-    Short runs aren't, nor are those whose CPU time isn't known, but contended runs of CADO-NFS are.
+    Those whose CPU time isn't known aren't, but contended runs of CADO-NFS are. A short run is warned about only as the
+    first of its method, and the rest are counted once tuning ends.
     """
     warning = Mock()
     monkeypatch.setattr("factortool.tune.main.logger.warning", warning, raising=True)
+    monkeypatch.setattr(Tuner, "_make_runs", Mock(), raising=True)
     tuner = make_tuner(tmp_path, database, arguments())
 
     with logged_run(tuner._runs, "siqs", 10**29 + 1, 1) as entry:
         entry.finish([3, 10**29 + 1], 10.0, 5.0)
 
     with logged_run(tuner._runs, "ecm", 10**29 + 1, 1) as entry:
-        entry.finish([10**29 + 1], 0.05, 0.01)
+        entry.finish([10**29 + 1], 0.0625, 0.015625)
+
+    with logged_run(tuner._runs, "ecm", 10**29 + 1, 1) as entry:
+        entry.finish([10**29 + 1], 0.05, 0.049)
 
     with logged_run(tuner._runs, "nfs_cado", 10**29 + 1, 1) as entry:
         entry.finish([3, 10**29 + 1], 10.0, 2.0)
@@ -1155,7 +1177,24 @@ def test_a_contended_run_is_warned_about(
     tuner._check_runs()
     tuner._check_runs()
 
-    assert [call.args[1:] for call in warning.call_args_list] == [("SIQS", 30, 0.5), ("CADO-NFS", 30, 0.2)]
+    with logged_run(tuner._runs, "ecm", 10**29 + 1, 1) as entry:
+        entry.finish([10**29 + 1], 0.04, 0.01)
+
+    with logged_run(tuner._runs, "ecm", 10**29 + 1, 1) as entry:
+        entry.finish([10**29 + 1], 0.04, 0.01)
+
+    tuner._check_runs()
+
+    assert [call.args[1:] for call in warning.call_args_list] == [
+        ("SIQS", 30, 0.5),
+        ("ECM", 30, 0.25),
+        ("CADO-NFS", 30, 0.2),
+    ]
+
+    warning.reset_mock()
+    _ = tuner.run()
+
+    assert warning.call_args_list[0].args[1:] == ("3 short runs", "ECM")
 
 
 def test_tuning_needs_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase) -> None:

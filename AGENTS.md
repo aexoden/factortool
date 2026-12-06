@@ -137,9 +137,12 @@ work. It keeps its measurements apart from real work
 generated balanced semiprimes through the `run_*` functions of `number.py`,
 which record a run, as one-CPU jobs of a `CpuPool`, recording them in the
 database as tuning runs (`RunLog(tuning=True)`). A level of ECM runs in batches
-of up to `ECM_BATCH_CURVES` curves, each B1 fitted by a batch's cost, and YAFU's
-start-up is its own step (`ECM_STARTUP`, runs at `ECM_STARTUP_B1`): a level
-costs its batches less the start-ups they don't pay again (`EcmParts`). Runs of
+of up to `ECM_BATCH_CURVES` curves, and YAFU's start-up is its own step
+(`ECM_STARTUP`, runs at `ECM_STARTUP_B1`), needed at a size before any level; the
+planner still asks for runs level by level (`Step("ecm", b1)`), but each level's
+estimate comes from the one ECM model (`EcmLevelFit`, below), and a level whose
+start-up error would narrow more from a start-up run than a batch's
+(`EcmEstimate.startup_dominates`) runs the start-up instead. Runs of
 rho, P-1 and ECM that found a factor stopped early, so they count as made but
 aren't fitted, and a step whose runs mostly find it at a size isn't needed there
 or below (`REACH_RUNS`). After each run it refits every step's cost from the
@@ -165,28 +168,49 @@ runs.
 production runs alike on the same CPU model and tool versions, each costing wall
 time × threads, leaving out contended runs (`_contended`: CPU time under
 `CONTENDED_SHARE` of wall time × t / (1 + `CONTENDED_SERIAL_SHARE` (t − 1)),
-allowing for Amdahl serial phases) and, as `usable_runs`, those that stopped
-early. A production run of a whole ECM level (`CostRun.level`) is fitted apart
-from tuning's batches. `CostFit` estimates a step at a size only from its runs
-within `NEAR_DIGITS` (tricube weights): weighted least squares of log cost on
-digits, an intercept per parameter set drawn toward a common one
-(`SET_OFFSET_SD`), the slope's Gaussian prior (`slope_prior`) centred on the
-same fit over `SLOPE_WINDOW` × `NEAR_DIGITS` (`slope_centre`, itself drawn
-toward `law_slope` of `COST_FEATURES`, and that law with fewer than two sizes),
-its deviation `slope_sd` (the method's share of the larger of the centre and the
-law, combined with the centre's own deviation), and a prior on the noise worth
+allowing for Amdahl serial phases, for runs of at least `CONTENDED_MIN_TIME`,
+0.01 s, so short ECM runs too; tune warns of each run from `CONTENDED_WARN_TIME`
+and only the first shorter one per method) and, as `usable_runs`, those that
+stopped early. `CostFit` estimates a step at a size only from its runs within
+`NEAR_DIGITS` (tricube weights): weighted least squares of log cost on digits,
+an intercept per parameter set drawn toward a common one (`SET_OFFSET_SD`), the
+slope's Gaussian prior (`slope_prior`) centred on the same fit over
+`SLOPE_WINDOW` × `NEAR_DIGITS` (`slope_centre`, itself drawn toward `law_slope`
+of `COST_FEATURES`, and that law with fewer than two sizes), its deviation
+`slope_sd` (the method's share of the larger of the centre and the law, combined
+with the centre's own deviation), and a prior on the noise worth
 `NOISE_PRIOR_RUNS` runs. So a run changes estimates only within `SLOPE_WINDOW` ×
 `NEAR_DIGITS` of it, beyond `NEAR_DIGITS` only through the slope prior (a tested
-property), and one size's runs give estimates within reach. The one non-local
-input left is ECM's: the curves YAFU runs at once, the most `units` of any
-`ECM_STARTUP` run, which decides which batches `usable_runs` keeps and how
-`ecm_parts` counts them, until ECM gets its own model. The final methods' fits
-add ln(1 + s (t − 1)) for a run on t threads, the serial share s
+property), and one size's runs give estimates within reach. The final methods'
+fits add ln(1 + s (t − 1)) for a run on t threads, the serial share s
 (`ThreadScaling`) fitted only where the window's runs had different threads,
 with a fixed prior N(`DEFAULT_SERIAL_FRACTION`, `SERIAL_PRIOR_SD`²); `estimate`
 takes the threads (one by default). The mean is the log-median plus half the
 variance, with 95% intervals of the mean and of one run, and a size with no runs
 within reach has no estimate. Estimates are cached on the fit.
+
+ECM's curves are one model (`EcmFit`), not a fit per B1: a run costs S + curves
+× exp(a + α ln(B1/B1₀) + β (d − d₀)), every run of ECM of any curve count
+(tuning's batches, an older schedule's, production's whole levels) pooled, but
+each pair of engines (`CostRun.engines`) fitted apart. At (B1₀, d₀) it fits the
+pair's runs within `NEAR_DIGITS` and `ECM_B1_WINDOW` in ln B1, the product of
+the two tricube weights, by Gauss-Newton on the log cost (`_EcmWindowFit`): S
+has a prior from the `ECM_STARTUP` `CostFit` at d₀ (or `ECM_DEFAULT_STARTUP`,
+weak, without one, as production makes no start-up runs), α one of
+N(`ECM_B1_EXPONENT`, `ECM_B1_EXPONENT_SD`²), β one centred like `CostFit`'s
+slope (`EcmFit._slope`: one solve of the same fit over `SLOPE_WINDOW` ×
+`NEAR_DIGITS` at scale one, `_EcmWindowFit.quick`, whose parameters also start
+the fit at the size), and a only a weak one. A run's variance in the log is
+`ECM_NOISE_SHARE`² + (`ECM_NOISE_SECONDS` / cost)², times a scale fitted with a
+`NOISE_PRIOR_RUNS` prior, so runs that are nearly all start-up count by what
+they tell (their derivative in a is small) rather than being dropped. The same
+locality property holds and is tested. The engine pair is the one asked for (the
+model passes `planned_work`'s) or of the nearest runs (`engines_near`); curves
+are rounded to what the pair's stage-1 engine runs at once (`ecm_at_once`, a
+per-engine constant). `fit_costs` exposes each schedule level with runs within
+reach in ln B1 as a step (`EcmLevelFit`, a run of the level's curves), so
+`Mapping[Step, StepFit]` serves the planner and model as before; `ecm_estimate`
+gives an `EcmEstimate` (total, S, `startup_dominates`, engines).
 
 **Model** (`model.py`): `FactoringModel` decides each composite's next stage
 (`STAGES`: TF, rho, P-1, each ECM level) or final method from its state, its
@@ -206,7 +230,9 @@ cost is never valued as free: plans stop at the first without a cost near the
 size, a cofactor's chain doesn't run one without a fit (`_stage_cost` is
 infinite), and where the built-in policy runs the next stage and it has no cost,
 the policy decides. Planned ECM takes the B2 and engines of its B1's runs
-(`load_ecm_bounds`, `planned_work`). A fit isn't extrapolated below its runs
+(`load_ecm_bounds`, `planned_work`), or failing those the engines of the nearest
+runs of ECM, and its curves as that engine rounds them; a level is costed for
+those curves and that pair. A fit isn't extrapolated below its runs
 (`_clamp`). Decisions are cached by state, depth weights included. A step's
 chance comes from `pretesting.FactorPosterior`: prime factors as a Poisson
 process over digit bins (Mertens), up to half the composite's size, conditioned
@@ -218,9 +244,8 @@ that inherited its work takes the depth weights kept with its progress, which
 `split_weights` reweights at each split by the factor found. `efficiency.py`
 fits each ECM engine pair's curves against theory from tuning's runs. Costs come
 from one fit per step over tuning and production runs (`CostSource`), a level of
-ECM from tuning's batches and start-up, or failing those, production's whole
-levels; a composite's own size needs runs within reach (`strict`), while a
-cofactor's below every run is clamped up. Without a final cost,
+ECM from the one ECM model; a composite's own size needs runs within reach
+(`strict`), while a cofactor's below every run is clamped up. Without a final cost,
 `_default_decision` is the built-in policy. A cofactor with no final cost near
 its size is bounded by the cheapest at the nearest larger size with one
 (`_cofactor_final_cost`), and with none, `children_values` is NaN there and the

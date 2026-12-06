@@ -84,14 +84,17 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   final methods wherever each may be the cheapest, and then each ECM level up to
   the first costing more than finishing the composite outright. ECM runs in
   batches of a few curves, with YAFU's start-up measured apart, so that few runs
-  find the factor, and a step that mostly finds it at a size isn't measured
-  there. A final method that costs over twice as much as another at a size, even
-  allowing for the uncertainty of the other's cost there, isn't measured there
-  either. A step goes only a few digits beyond the sizes it has run at at a
-  time, and CPUs that no needed run is left for make runs likely to be needed
-  next. A run that spent too little of its time on its CPUs, as other work
-  competed for them, is warned about and left out of the costs. It can run
-  alongside `factortool` on other CPUs.
+  find the factor, and each run informs the levels near its B1 too, so a level
+  between levels already measured may need no runs of its own. A step that
+  mostly finds the factor at a size isn't measured there. A final method that
+  costs over twice as much as another at a size, even allowing for the
+  uncertainty of the other's cost there, isn't measured there either. A step
+  goes only a few digits beyond the sizes it has run at at a time, and CPUs that
+  no needed run is left for make runs likely to be needed next. A run that spent
+  too little of its time on its CPUs, as other work competed for them, is warned
+  about and left out of the costs, however short; for runs under a second, only
+  the first of each step is warned about, and the rest are counted at the end.
+  It can run alongside `factortool` on other CPUs.
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs
   measured and the chance, from theory, that the step finds a factor of each
@@ -101,7 +104,12 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   runs within a few digits of it, `tune`'s and `factortool`'s own alike, each
   costing its wall time times its threads, and those that other work slowed down
   left out. How a final method scales with threads is fitted from runs on
-  different numbers of threads near a size. A step with no cost near a size
+  different numbers of threads near a size. A level of ECM costs YAFU's start-up
+  and its curves, each curve's cost estimated from the runs of ECM near both its
+  B1 and the size, whatever number of curves they ran, so `tune`'s batches and
+  `factortool`'s whole levels count alike, while runs of AVX-ECM and GMP-ECM,
+  whose curves cost very differently, are kept apart. A level's curves are
+  counted as YAFU rounds them up for AVX-ECM. A step with no cost near a size
   follows a built-in policy, which runs every pretest, ECM to a third of the
   composite's digits, and NFS, if enabled, on composites of more than 95 digits.
   A cofactor with no final cost near its size is taken to cost what the nearest

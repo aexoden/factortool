@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import sys
 
@@ -21,7 +22,8 @@ from loguru import logger
 
 from factortool.analyzer import main as analyzer_main
 from factortool.analyzer.main import NO_DATA_EXIT_STATUS, main
-from factortool.costs import ECM_STARTUP, ECM_STARTUP_B1
+from factortool.constants import ECM_CURVES
+from factortool.costs import ECM_B1_WINDOW, ECM_STARTUP, ECM_STARTUP_B1, NEAR_DIGITS
 from factortool.database import StateDatabase
 from factortool.exit_status import ExitStatus
 from factortool.model import Estimate
@@ -163,7 +165,18 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
     steps = lines[lines.index("Steps, for a fresh composite whose earlier steps found nothing:") + 2 :]
     assert steps[0].split()[:4] == ["TF", "0.002s", "12", "runs"]
     assert steps[0].endswith("run")
-    assert any(line.startswith("ECM t2") for line in steps)
+    # A level of ECM rests on the runs of ECM near both its B1 and the size, of every B1 near its own.
+    b1 = ECM_CURVES[2][1]
+    near = sum(
+        1
+        for run in realistic_runs()
+        if run.step.method == "ecm"
+        and abs(run.digits - DIGITS) <= NEAR_DIGITS
+        and abs(math.log((run.step.b1 or 1) / b1)) < ECM_B1_WINDOW
+    )
+    ecm = next(line for line in steps if line.startswith("ECM t2 "))
+    assert ecm.split()[6:8] == [str(near), "runs"]
+    assert near > len(REALISTIC_SIZES)
 
     finals = lines[lines.index("Final factoring methods:") + 2 :]
     assert finals[0].split()[2:4] == ["12", "runs"]

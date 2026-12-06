@@ -10,8 +10,9 @@ finding a factor comes from what is known of the composite's factors (pretesting
 the first of the plan with the lowest expected cost: the remaining pretests, each run or skipped, then ECM level by
 level from the next until a final method is cheaper.
 
-Costs come from the runs near a size, tuning and production runs alike (costs.CostFit). Where a step has no cost
-near a size, the built-in policy decides: every pretest, ECM up to a third of the composite's digits, and NFS above
+Costs come from the runs near a size, tuning and production runs alike (costs.CostFit), and for a level of ECM, from
+the runs of ECM near its B1 and the size (costs.EcmFit). Where a step has no cost near a size, the built-in policy
+decides: every pretest, ECM up to a third of the composite's digits, and NFS above
 DEFAULT_NFS_DIGITS. A final method with no cost near a size may be run to sample it, within reach of its runs
 (sample_reach).
 """
@@ -30,18 +31,19 @@ import numpy as np
 from factortool.chances import MAX_FACTOR_DIGITS, FloatArray, ecm_chance, miss_chance, pretest_chance
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, NFS_YAFU_MIN_DIGITS
 from factortool.costs import (
-    ECM_STARTUP,
     NEAR_DIGITS,
-    CostFit,
     CostRun,
+    Engines,
     Step,
+    StepFit,
     Versions,
-    ecm_parts,
+    ecm_at_once,
+    ecm_level_fit,
     ecm_run_curves,
     fit_costs,
     load_cost_runs,
 )
-from factortool.efficiency import EcmEfficiency, Engines, fit_ecm_efficiency, load_ecm_trials
+from factortool.efficiency import EcmEfficiency, fit_ecm_efficiency, load_ecm_trials
 from factortool.pretesting import (
     DEPTHS,
     FactorPosterior,
@@ -177,14 +179,9 @@ class Decision:
 
 @dataclass(frozen=True)
 class CostSource:
-    """The costs to estimate steps from: the fit of each step's runs, tuning and production alike, and their sizes.
+    """The costs to estimate steps from: the fit of each step's runs, tuning and production alike, and their sizes."""
 
-    Production runs of whole levels of ECM are fitted apart from tuning's runs of batches of their curves
-    (CostRun.level), and stand in for a level where the batches or YAFU's start-up have no runs near a size.
-    """
-
-    fits: Mapping[Step, CostFit]
-    ecm_levels: Mapping[Step, CostFit]
+    fits: Mapping[Step, StepFit]
     sizes: Mapping[Step, frozenset[int]]
 
     @classmethod
@@ -199,11 +196,7 @@ class CostSource:
         for run in runs:
             sizes.setdefault(run.step, set()).add(run.digits)
 
-        return cls(
-            fit_costs([run for run in runs if not run.level]),
-            fit_costs([run for run in runs if run.level]),
-            {step: frozenset(digits) for step, digits in sizes.items()},
-        )
+        return cls(fit_costs(runs), {step: frozenset(digits) for step, digits in sizes.items()})
 
 
 @dataclass(frozen=True)
@@ -247,7 +240,7 @@ def load_ecm_bounds(database: StateDatabase, versions: Versions) -> dict[int, li
     return bounds
 
 
-def _clamp(fits: Mapping[Step, CostFit], steps: Sequence[Step], digits: int) -> int:
+def _clamp(fits: Mapping[Step, StepFit], steps: Sequence[Step], digits: int) -> int:
     """Give the size to estimate steps' costs at: the given one, or the smallest any of them has runs at, if larger.
 
     A fit extrapolated below its runs, as for a small cofactor, rests on its slope's prior, and a smaller composite
@@ -317,7 +310,7 @@ class FactoringModel:
             ecm_bounds: The B2 and engines runs of ECM had, by B1, which planned ECM is taken to have too.
         """
         self._config: Config = config
-        self._costs: CostSource = costs or CostSource({}, {}, {})
+        self._costs: CostSource = costs or CostSource({}, {})
         self._efficiency: EcmEfficiency = efficiency or EcmEfficiency()
         self._weights: FloatArray = theoretical_weights() if weights is None else weights
         self._ecm_bounds: Mapping[int, Sequence[EcmBound]] = ecm_bounds or {}
@@ -373,8 +366,8 @@ class FactoringModel:
     def stage_estimate(self, stage: Stage, digits: int, *, strict: bool = True) -> Estimate | None:
         """Estimate a stage's cost at a size.
 
-        A level of ECM costs its tuning runs' batches with YAFU's start-up (costs.EcmParts), or failing those, its
-        production runs of whole levels.
+        A level of ECM costs a run of the curves planned_work gives, from the runs of ECM of their engines near its B1
+        and the size (costs.EcmFit), a cofactor's clamped to those runs' sizes.
 
         Args:
             stage: The stage.
@@ -386,17 +379,24 @@ class FactoringModel:
             Estimate | None: The estimate, or None if there is none.
         """
         if stage.level is not None:
-            curves, b1 = ECM_CURVES[stage.level]
-            fits = self._costs.fits
-            steps = (stage.step, ECM_STARTUP)
+            b1 = ECM_CURVES[stage.level][1]
 
-            if (
-                all((fit := fits.get(step)) is not None and (not strict or fit.reaches(digits)) for step in steps)
-                and (parts := ecm_parts(fits, b1, curves, _clamp(fits, steps, digits))) is not None
-            ):
-                return Estimate(parts.total().cost, parts.batch.runs)
+            if (fit := ecm_level_fit(self._costs.fits, b1)) is None:
+                return None
 
-            return self._estimate(self._costs.ecm_levels, stage.step, digits, strict=strict)
+            work = self.planned_work(stage.level, digits)
+            engines = (work.stage1_engine, work.stage2_engine)
+
+            # The runs of the pair the level is planned with decide whether it has a cost, and where a cofactor's is.
+            if strict and not fit.ecm.reaches(b1, digits, engines):
+                return None
+
+            size = max(digits, next(iter(fit.ecm.sizes(b1, engines)), digits))
+
+            if (estimate := fit.ecm.estimate(b1, work.curves, size, engines)) is None:
+                return None
+
+            return Estimate(estimate.total.cost, estimate.total.runs, estimate.total.run_range)
 
         return self.step_estimate(stage.step, digits, strict=strict)
 
@@ -410,7 +410,7 @@ class FactoringModel:
 
     @staticmethod
     def _estimate(
-        fits: Mapping[Step, CostFit], step: Step, digits: int, *, strict: bool, threads: int = 1
+        fits: Mapping[Step, StepFit], step: Step, digits: int, *, strict: bool, threads: int = 1
     ) -> Estimate | None:
         """Estimate a step's cost at a size from its fit, as stage_estimate does.
 
@@ -866,24 +866,31 @@ class FactoringModel:
     def planned_work(self, level: int, digits: int) -> EcmWork:
         """Give the curves a level of ECM is taken to run on a composite of a size, as production would record them.
 
-        They are the level's curves as YAFU rounds them, with the B2 and engines the runs of its B1 nearest the size
-        had, or failing any, GMP-ECM's default B2 and unknown engines, whose efficiency is that of every engine.
+        They are the level's curves as YAFU rounds them for its engine of stage 1 (costs.ecm_at_once), with the B2 and
+        engines the runs of its B1 nearest the size had. Failing any, they have GMP-ECM's default B2 and the engines of
+        the runs of ECM nearest the B1 and size (costs.EcmFit.engines_near), or with none near either, unknown engines,
+        whose efficiency is that of every engine.
 
         Returns:
             EcmWork: The curves.
         """
         curves, b1 = ECM_CURVES[level]
-
-        if (startup := self._costs.fits.get(ECM_STARTUP)) is not None:
-            curves = ecm_run_curves(curves, startup.units)
+        engines: Engines = (None, None)
+        b2: int | None = None
 
         if bounds := self._ecm_bounds.get(b1):
             bound = min(bounds, key=lambda x: abs(x.digits - digits))
-            return EcmWork(
-                b1=b1, curves=curves, b2=bound.b2, stage1_engine=bound.engines[0], stage2_engine=bound.engines[1]
-            )
+            b2, engines = bound.b2, bound.engines
+        elif (fit := ecm_level_fit(self._costs.fits, b1)) is not None:
+            engines = fit.ecm.engines_near(b1, digits) or engines
 
-        return EcmWork(b1=b1, curves=curves)
+        return EcmWork(
+            b1=b1,
+            curves=ecm_run_curves(curves, ecm_at_once(engines[0])),
+            b2=b2,
+            stage1_engine=engines[0],
+            stage2_engine=engines[1],
+        )
 
     def _chain_values(
         self, posterior: FactorPosterior, plan: Sequence[int], final_cost: float, digits: int, *, strict: bool

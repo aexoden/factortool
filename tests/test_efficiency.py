@@ -16,9 +16,9 @@ import numpy as np
 import pytest
 
 from factortool.chances import ECM_EXTRA_SMOOTHNESS, smooth_chance
-from factortool.costs import ECM_STARTUP_B1, Versions
+from factortool.costs import ECM_STARTUP_B1, Engines, Versions
 from factortool.ecm import gmp_ecm_default_b2
-from factortool.efficiency import EcmEfficiency, EcmTrial, Engines, fit_ecm_efficiency, fit_efficiency, load_ecm_trials
+from factortool.efficiency import EcmEfficiency, EcmTrial, fit_ecm_efficiency, fit_efficiency, load_ecm_trials
 
 AVX = ("avx-ecm", "avx-ecm")
 GMP = ("gmp-ecm", "gmp-ecm")

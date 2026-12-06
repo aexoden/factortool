@@ -20,7 +20,7 @@ from scipy import optimize
 
 from factortool.chances import ECM_EXTRA_SMOOTHNESS, FloatArray, smooth_chance
 from factortool.constants import AVX_ECM_CURVES_PER_THREAD
-from factortool.costs import ECM_STARTUP_B1
+from factortool.costs import ECM_STARTUP_B1, Engines
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.tools import AVX_ECM, GMP_ECM
 
@@ -29,9 +29,6 @@ if TYPE_CHECKING:
 
     from factortool.costs import Versions
     from factortool.database import StateDatabase
-
-# The engines that ran the stages of a run of ECM, each None where not known.
-Engines = tuple[str | None, str | None]
 
 # The spread of the efficiencies expected before any outcomes, as the standard deviation of their log: within a factor
 # of two either way about two times in three.

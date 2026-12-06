@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
-"""The cost of each factoring step, fitted locally in size from the time its runs held their CPUs for."""
+"""The cost of each factoring step, fitted locally in size from the time its runs held their CPUs for.
+
+Each step but ECM's curves is fitted on its own (CostFit). A run of ECM costs YAFU's start-up and its curves, each
+costing what the B1, the size and the engines that ran it make it (EcmFit).
+"""
 
 from __future__ import annotations
 
 import bisect
+import functools
 import math
 
 from dataclasses import dataclass, field
@@ -25,6 +30,7 @@ from factortool.scaling import (
     log_overhead,
     log_overhead_slope,
 )
+from factortool.tools import AVX_ECM
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -32,6 +38,9 @@ if TYPE_CHECKING:
     from factortool.database import StateDatabase
 
 type FloatArray = npt.NDArray[np.float64]
+
+# The engines that ran the stages of a run of ECM, each None where not known.
+Engines = tuple[str | None, str | None]
 
 # The share of the time an interval should hold the cost it is for.
 CONFIDENCE = 0.95
@@ -107,14 +116,13 @@ ECM_STARTUP_B1 = 50
 # factor and stops early, which leaves it out of the costs. AVX-ECM runs no fewer.
 ECM_BATCH_CURVES = 8
 
-_ECM_LEVEL_CURVES: dict[int, int] = {b1: curves for curves, b1 in ECM_CURVES.values()}
-
 # A run spending less than this share of the CPU time its threads could have used was contended, by other work on its
-# CPUs or on their siblings, if it took at least this many seconds. A shorter run spends much of its time starting up,
-# reading files rather than computing, so it can't be told. Runs found contended are left out of the costs, and tune
-# warns of its own.
+# CPUs or on their siblings, if it took at least this many seconds. Even runs of ECM of a few hundredths of a second,
+# mostly YAFU's start-up, spend almost all their time on a CPU when uncontended, while a fifth to a third of recorded
+# ones took up to three times their CPU time, which would inflate the short levels' costs. Only a run too short for
+# its CPU time to be measured can't be told. Runs found contended are left out of the costs, and tune warns of its own.
 CONTENDED_SHARE = 0.8
-CONTENDED_MIN_TIME = 1.0
+CONTENDED_MIN_TIME = 0.01
 
 # A run on several threads leaves CPUs idle in its serial phases, so the CPU time it could have used is taken as that
 # of a run with this serial share by Amdahl's law, generously high, so that only a run starved well beyond that is
@@ -140,7 +148,7 @@ MIN_SLOPE_SD = 0.02
 # vary with the number, by 10-15%, and the other steps less. A fit takes this as its noise until its runs show
 # otherwise, counting it as NOISE_PRIOR_RUNS runs' worth, so that a few runs that happen to agree don't give it an
 # interval too narrow to hold.
-_NOISE_SDS: dict[str, float] = {"siqs": 0.13, "nfs_yafu": 0.13, "nfs_cado": 0.15}
+_NOISE_SDS: dict[str, float] = {"siqs": 0.13, "nfs_yafu": 0.13, "nfs_cado": 0.15, "ecm_startup": 0.07}
 _DEFAULT_NOISE_SD = 0.10
 NOISE_PRIOR_RUNS = 3
 
@@ -150,6 +158,18 @@ SET_OFFSET_SD = 0.25
 
 # The times the noise and the fit are each re-estimated from the other.
 _NOISE_ITERATIONS = 3
+
+
+def ecm_at_once(stage1_engine: str | None) -> int:
+    """Give the curves YAFU runs at once on one thread with an engine for stage 1, which it rounds the curves up to.
+
+    AVX-ECM runs its curves in batches, as many at once as its vectors hold, and GMP-ECM one at a time. An unknown
+    engine is taken to run them one at a time, leaving the curves as asked.
+
+    Returns:
+        int: The curves.
+    """
+    return AVX_ECM_CURVES_PER_THREAD if stage1_engine == AVX_ECM else 1
 
 
 def ecm_run_curves(curves: int, at_once: int) -> int:
@@ -194,9 +214,8 @@ class CostRun:
     # The threads the run had.
     threads: int = 1
 
-    # Whether the run is a production run of ECM that ran a whole level, whose cost is the level's, unlike a tuning
-    # run's, which is of a batch of its curves (EcmParts), so that the two are fitted apart.
-    level: bool = False
+    # For ECM and its start-up, the engines that ran the stages.
+    engines: Engines = (None, None)
 
 
 @dataclass(frozen=True)
@@ -275,10 +294,9 @@ def load_cost_runs(database: StateDatabase, versions: Versions) -> list[CostRun]
 
     A run's cost is its wall time times its threads. Failed and abandoned runs are left out, as their time says nothing
     of the method's cost, and so are runs that were contended (_contended). A run of a method that stops once it finds
-    a factor is marked as stopped if it found one, as its cost is then only part of the step's. A tuning run of ECM is
-    of a batch of its B1's curves, or at ECM_STARTUP_B1, of ECM_STARTUP, and a production run of ECM is of its B1's
-    whole level, left out unless it ran a whole level of the current schedule (_whole_level), so the two are fitted
-    apart (CostRun.level).
+    a factor is marked as stopped if it found one, as its cost is then only part of the step's. A run of ECM at
+    ECM_STARTUP_B1 is of ECM_STARTUP, and any other is of its B1, however many curves it ran, tuning's and
+    production's alike.
 
     Returns:
         list[CostRun]: The costs.
@@ -319,9 +337,10 @@ def _load_runs(database: StateDatabase, versions: Versions, *, tuning: bool | No
         rows = cast(
             "list[_RawRow]",
             db.execute(
-                "SELECT runs.method, runs.n, runs.digits, runs.wall_time, runs.cpu_time, runs.threads, runs.tuning, "
-                "runs.outcome, runs.ecm_b1, runs.ecm_curves, runs.parameter_set, sessions.yafu_version, "
-                "sessions.cado_nfs_version FROM runs JOIN sessions ON sessions.id = runs.session_id "
+                "SELECT runs.method, runs.n, runs.digits, runs.wall_time, runs.cpu_time, runs.threads, runs.outcome, "
+                "runs.ecm_b1, runs.ecm_curves, runs.ecm_stage1_engine, runs.ecm_stage2_engine, runs.parameter_set, "
+                "sessions.yafu_version, sessions.cado_nfs_version FROM runs "
+                "JOIN sessions ON sessions.id = runs.session_id "
                 "WHERE (? IS NULL OR runs.tuning = ?) AND runs.outcome IN ('split', 'no_factor') "
                 "AND runs.wall_time > 0 AND sessions.cpu_model IS ? ORDER BY runs.id",
                 (tuning, tuning, versions.cpu_model),
@@ -333,7 +352,20 @@ def _load_runs(database: StateDatabase, versions: Versions, *, tuning: bool | No
 
 # A run's columns as _load_runs reads them, in the order of _RunRow's fields.
 type _RawRow = tuple[
-    str, str, int, float, float | None, int, int, str, int | None, int | None, str | None, str | None, str | None
+    str,
+    str,
+    int,
+    float,
+    float | None,
+    int,
+    str,
+    int | None,
+    int | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
 ]
 
 
@@ -346,10 +378,11 @@ class _RunRow(NamedTuple):
     wall_time: float
     cpu_time: float | None
     threads: int
-    tuning: int
     outcome: str
     b1: int | None
     curves: int | None
+    stage1_engine: str | None
+    stage2_engine: str | None
     parameter_set: str | None
     yafu: str | None
     cado_nfs: str | None
@@ -382,14 +415,10 @@ def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
     if b1 is None or not (curves or stopped):
         return None
 
-    if row.tuning:
-        step = ECM_STARTUP if b1 == ECM_STARTUP_B1 else Step("ecm", b1)
-    elif stopped or _whole_level(b1, curves, row.threads):
-        step = Step("ecm", b1)
-    else:
-        return None
+    step = ECM_STARTUP if b1 == ECM_STARTUP_B1 else Step("ecm", b1)
+    engines = (row.stage1_engine, row.stage2_engine)
 
-    return CostRun(step, row.digits, log_n, row.parameter_set, cost, curves, stopped, row.threads, not row.tuning)
+    return CostRun(step, row.digits, log_n, row.parameter_set, cost, curves, stopped, row.threads, engines)
 
 
 def _same_versions(row: _RunRow, versions: Versions) -> bool:
@@ -406,21 +435,6 @@ def _same_versions(row: _RunRow, versions: Versions) -> bool:
     return row.method != "nfs_cado" or (row.cado_nfs is not None and row.cado_nfs == versions.cado_nfs)
 
 
-def _whole_level(b1: int, curves: int, threads: int) -> bool:
-    """Whether a production run of ECM ran a whole level of the current schedule, as AVX-ECM rounds it up at most.
-
-    A run with fewer curves stopped short, and one with more ran an earlier schedule's level, so neither costs what the
-    level does now.
-
-    Returns:
-        bool: True if it did.
-    """
-    if (level := _ECM_LEVEL_CURVES.get(b1)) is None:
-        return False
-
-    return level <= curves <= ecm_run_curves(level, AVX_ECM_CURVES_PER_THREAD * threads)
-
-
 def _contended(method: str, wall_time: float, cpu_time: float | None, threads: int) -> bool:
     """Whether a run was contended, using too little of the CPU time its threads could have (CONTENDED_SERIAL_SHARE).
 
@@ -433,6 +447,16 @@ def _contended(method: str, wall_time: float, cpu_time: float | None, threads: i
         return False
 
     return cpu_time < CONTENDED_SHARE * wall_time * threads / (1 + CONTENDED_SERIAL_SHARE * (threads - 1))
+
+
+@functools.cache
+def t_quantile(dof: float) -> float:
+    """Give the quantile of Student's t with some degrees of freedom that an interval of CONFIDENCE reaches out to.
+
+    Returns:
+        float: The quantile.
+    """
+    return float(scipy_stats.t.ppf((1 + CONFIDENCE) / 2, dof))
 
 
 def _exp(x: float) -> float:
@@ -850,10 +874,6 @@ class CostFit:
     # The sizes the runs are at, in order.
     sizes: tuple[int, ...]
 
-    # The most units a run of the step ran: for ECM's start-up, whose runs each ask for one curve, the curves YAFU runs
-    # at once, as AVX-ECM runs them in batches.
-    units: int
-
     _digits: tuple[int, ...] = field(repr=False)
     _estimates: dict[tuple[int, float, int], CostEstimate | None] = field(
         default_factory=dict[tuple[int, float, int], "CostEstimate | None"], repr=False
@@ -878,7 +898,6 @@ class CostFit:
             step=step,
             runs=tuple(ordered),
             sizes=tuple(sorted({run.digits for run in ordered})),
-            units=max(run.units for run in ordered),
             _digits=tuple(run.digits for run in ordered),
         )
 
@@ -960,7 +979,7 @@ class CostFit:
 
         slope, _, deviation = self._slope(edge)
         distance = digits - edge
-        t = float(scipy_stats.t.ppf((1 + CONFIDENCE) / 2, base.dof))
+        t = t_quantile(base.dof)
         spread = t * deviation * abs(distance)
         shift = slope * distance
         run_interval = (
@@ -1068,7 +1087,7 @@ class CostFit:
             CostEstimate: The estimate.
         """
         solution = _fit_window(window, self.step.method, prior)
-        t = float(scipy_stats.t.ppf((1 + CONFIDENCE) / 2, solution.dof))
+        t = t_quantile(solution.dof)
         estimates: list[CostEstimate] = []
 
         for parameter_set in sets_at(window.observed, digits):
@@ -1103,154 +1122,811 @@ class CostFit:
         return result
 
 
-def usable_runs(runs: Iterable[CostRun]) -> list[CostRun]:
-    """Give the runs whose costs are their steps', and so are fitted.
+#
+# ECM
+#
 
-    A run that stopped early, finding a factor, is left out. A B1 of ECM is fitted by the cost of its tuning runs, each
-    a batch of the curves of its level with YAFU's start-up, and only the runs of the batch that the current schedule
-    gives the B1 are fitted, as YAFU runs it, so that runs made under an earlier schedule don't mix with them. Those
-    are known only once a run of the start-up shows how many curves YAFU runs at once. A production run of a whole
-    level of ECM is fitted as it is.
+# How far from a B1, in the log of B1, the runs of ECM its curves' cost is estimated from lie: about four levels of
+# the schedule each side. A run changes the estimates only this near its B1, as it does only NEAR_DIGITS from its size.
+ECM_B1_WINDOW = 1.0
+
+# The prior of the power of B1 a curve's cost grows as, near B1 as its first stage's work is, and measured between 0.86
+# and 1.12 above a B1 of 30,000, with how far it may stray from it.
+ECM_B1_EXPONENT = 1.0
+ECM_B1_EXPONENT_SD = 0.15
+
+# How much runs of ECM vary in cost, which a run's length decides: a share of its cost, ECM_NOISE_SHARE, and a time,
+# ECM_NOISE_SECONDS, of starting the process and timing it, most of a short run's variation. So a run's variance in the
+# log is ECM_NOISE_SHARE^2 + (ECM_NOISE_SECONDS / cost)^2 as a fit's prior (NOISE_PRIOR_RUNS), scaled by the runs.
+# Both are from repeated uncontended recorded runs, which vary by 4-6% under 0.05 seconds and up to 4% beyond a second.
+# The start-up's own noise (_NOISE_SDS) is this at its cost of about 0.03 seconds.
+ECM_NOISE_SHARE = 0.03
+ECM_NOISE_SECONDS = 0.002
+
+# The start-up's prior where it has no runs near a size, as production makes none: ECM_DEFAULT_STARTUP seconds, or
+# e^ECM_STARTUP_PRIOR_SD times more or less, so that the runs of ECM near the size decide it.
+ECM_DEFAULT_STARTUP = 0.03
+ECM_STARTUP_PRIOR_SD = 1.0
+
+# How far in the log a curve's cost may stray from what a window's runs first suggest, a prior so weak that only a
+# window whose runs are almost all start-up needs it, to keep the curves' cost finite there.
+_ECM_CURVE_PRIOR_SD = 5.0
+
+# The most Gauss-Newton steps a fit of ECM's cost takes, and the decrease in its objective, as a share of it plus one,
+# below which a step is taken as converged. A step that doesn't improve the fit is halved up to _ECM_MAX_HALVINGS times.
+_ECM_MAX_STEPS = 50
+_ECM_TOLERANCE = 1e-8
+_ECM_MAX_HALVINGS = 30
+
+# The parameters of ECM's cost in a window, in order: the log of the start-up's cost, the log of a curve's at the B1
+# and size, and how a curve's grows with the log of B1 and with the size in digits.
+_ECM_STARTUP, _ECM_CURVE, _ECM_EXPONENT, _ECM_SLOPE = range(4)
+
+# The largest power of e a fit of ECM's cost takes, beyond which its parameters have gone far astray.
+_MAX_EXPONENT = 700.0
+
+
+def _engines_key(engines: Engines) -> tuple[str, str]:
+    """Order pairs of engines, so that a choice between them doesn't depend on the order runs come in.
 
     Returns:
-        list[CostRun]: The runs.
+        tuple[str, str]: The sort key.
     """
-    runs = [run for run in runs if not run.stopped]
-    at_once = max((run.units for run in runs if run.step == ECM_STARTUP), default=None)
-
-    return [run for run in runs if run.level or _is_current_batch(run, at_once)]
+    return engines[0] or "", engines[1] or ""
 
 
-def fit_costs(runs: Iterable[CostRun]) -> dict[Step, CostFit]:
-    """Gather the runs of every step with usable runs (usable_runs) to fit its cost from.
-
-    Production runs of whole levels of ECM must be fitted apart from tuning runs of the same B1 (CostRun.level).
+def _ecm_variance(cost: FloatArray) -> FloatArray:
+    """Give the variance in the log of runs of ECM of some costs, before the fit's scale (ECM_NOISE_SHARE).
 
     Returns:
-        dict[Step, CostFit]: The fits, by step.
+        FloatArray: The variances.
     """
-    runs = usable_runs(runs)
-    fits: dict[Step, CostFit] = {}
-
-    for step in dict.fromkeys(run.step for run in runs):
-        if (fit := CostFit.fit(step, runs)) is not None:  # pragma: no branch (each step here has runs)
-            fits[step] = fit
-
-    return fits
+    return ECM_NOISE_SHARE**2 + (ECM_NOISE_SECONDS / cost) ** 2
 
 
-def _is_current_batch(run: CostRun, at_once: int | None) -> bool:
-    """Whether a run is of a step other than a B1 of ECM, or of the batch the current schedule gives its B1.
+def _indices(index: npt.NDArray[np.int64]) -> list[int]:
+    """Give the indices of an array of them as a list.
 
     Returns:
-        bool: True if it is.
+        list[int]: The indices.
     """
-    if run.step.method != "ecm" or run.step.b1 is None:
-        return True
+    return cast("list[int]", index.tolist())
 
-    if at_once is None or (curves := _ECM_LEVEL_CURVES.get(run.step.b1)) is None:
-        return False
 
-    return run.units == ecm_run_curves(min(curves, ECM_BATCH_CURVES), at_once)
+def _log(values: FloatArray) -> FloatArray:
+    """Give the natural log of each of an array's values.
+
+    Returns:
+        FloatArray: The logs.
+    """
+    return cast("FloatArray", np.log(values))
+
+
+def _floats(values: FloatArray) -> list[float]:
+    """Give the values of an array as a list.
+
+    Returns:
+        list[float]: The values.
+    """
+    return cast("list[float]", values.tolist())
+
+
+def _tricube(u: FloatArray) -> FloatArray:
+    """Give the tricube weight of distances as shares of a window's reach, zero at or beyond it.
+
+    Returns:
+        FloatArray: The weights.
+    """
+    return np.where(u < 1, (1 - np.minimum(u, 1) ** 3) ** 3, 0.0)
 
 
 @dataclass(frozen=True)
-class EcmParts:
-    """The estimates the cost of running curves of ECM is made from: a batch of them, and YAFU's start-up.
+class EcmEstimate:
+    """The estimated cost of a run of ECM, and of YAFU's start-up within it."""
 
-    The curves run as some number of batches, each costing the batch's curves and the start-up, but pay the start-up
-    once, so they cost that many batches less one start-up fewer.
+    total: CostEstimate
+
+    # The start-up's cost, in seconds of a CPU, the median of its runs'.
+    startup: float
+
+    # Whether the start-up's uncertainty adds more to the interval of the total than the curves' does, so that runs of
+    # the start-up narrow it more than runs of curves.
+    startup_dominates: bool
+
+    # The engines whose runs the estimate is from.
+    engines: Engines
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class _EcmRuns:
+    """A pair of engines' runs of ECM, in order of size, and otherwise in the order they came in."""
+
+    digits: tuple[int, ...]
+    log_n: FloatArray
+    log_b1: FloatArray
+    curves: FloatArray
+    log_cost: FloatArray
+
+    @classmethod
+    def of(cls, runs: Sequence[CostRun]) -> _EcmRuns:
+        """Gather runs, already in order.
+
+        Returns:
+            _EcmRuns: The runs.
+        """
+        return cls(
+            digits=tuple(run.digits for run in runs),
+            log_n=np.array([run.log_n for run in runs], dtype=np.float64),
+            log_b1=np.array([math.log(run.step.b1 or 1) for run in runs], dtype=np.float64),
+            curves=np.array([run.units for run in runs], dtype=np.float64),
+            log_cost=np.array([math.log(run.cost) for run in runs], dtype=np.float64),
+        )
+
+    def near(self, log_b1: float, digits: int, distance: int) -> tuple[npt.NDArray[np.int64], FloatArray]:
+        """Find the runs within some distance in digits of a size and within ECM_B1_WINDOW of a B1.
+
+        Returns:
+            tuple[NDArray[int64], FloatArray]: The runs' indices, in order, and their weights: the tricube of their
+                distance in digits over the distance plus one, times that of their distance in the log of B1 over
+                ECM_B1_WINDOW.
+        """
+        first = bisect.bisect_left(self.digits, digits - distance)
+        last = bisect.bisect_right(self.digits, digits + distance)
+        b1_u = np.abs(self.log_b1[first:last] - log_b1) / ECM_B1_WINDOW
+        index = np.flatnonzero(b1_u < 1) + first
+        size_u = np.array([abs(self.digits[i] - digits) for i in _indices(index)], dtype=np.float64) / (distance + 1)
+
+        return index, _tricube(size_u) * _tricube(b1_u[index - first])
+
+
+@dataclass(frozen=True, kw_only=True)
+class _EcmSolution:
+    """A fit of ECM's cost in a window: its parameters, their covariance, the noise's scale and degrees of freedom."""
+
+    parameters: FloatArray
+    covariance: FloatArray
+    scale: float
+    dof: float
+    extrapolated: bool
+    runs: int
+
+    # The prior of the slope in digits the fit was drawn toward (EcmFit._slope).
+    slope: tuple[float, float, float]
+
+
+class _EcmWindowFit:
+    """The fit of ECM's cost in a window: the log of the start-up's cost plus the curves' times a curve's.
+
+    A curve's cost is exp(a + alpha ln(B1 / B1_0) + beta (d - d_0)) about the B1 and size estimated at, the start-up's
+    S, so a run of c curves costs S + c times that. The runs' variance in the log follows their cost (_ecm_variance),
+    times a scale fitted from their residuals with a prior of NOISE_PRIOR_RUNS runs at one, and their kernel weights
+    multiply their precisions. So a run that is almost all start-up says little of a curve's cost, as its cost hardly
+    changes with it, and is weighed by how well it tells the start-up's, which is all it measures. The start-up has a
+    Gaussian prior in the log from its own runs (EcmFit), alpha one about ECM_B1_EXPONENT, beta one from a wider window
+    (EcmFit._slope), and a only a weak one about what the runs first suggest. The parameters are fitted by
+    Gauss-Newton, the scale re-estimated from them in turn, and the covariance allows for the weights not being
+    precisions.
     """
 
-    batch: CostEstimate
-    startup: CostEstimate
-    batches: float
+    def __init__(
+        self,
+        runs: _EcmRuns,
+        window: tuple[npt.NDArray[np.int64], FloatArray],
+        centre: tuple[float, float],
+        *,
+        startup: tuple[float, float],
+        slope: tuple[float, float],
+    ) -> None:
+        """Set up the fit of a pair's runs in a window about a log of B1 and a log of the number.
 
-    def total(self) -> CostEstimate:
-        """Estimate the cost of the curves, with the interval from both parts', taking their errors as independent.
+        Args:
+            runs: The pair's runs.
+            window: The runs in the window, and their weights (_EcmRuns.near).
+            centre: The log of B1 and of the number estimated at.
+            startup: The prior of the log of the start-up's cost, a mean and a standard deviation.
+            slope: The prior of the slope in digits, a mean and a standard deviation.
+        """
+        index, weights = window
+        log_b1, log_n = centre
+        self._weights: FloatArray = weights
+        self._b1: FloatArray = runs.log_b1[index] - log_b1
+        self._x: FloatArray = (runs.log_n[index] - log_n) / math.log(10)
+        self._curves: FloatArray = runs.curves[index]
+        self._y: FloatArray = runs.log_cost[index]
+        excess = np.maximum(np.exp(self._y) - math.exp(startup[0]), 0.05 * np.exp(self._y))
+        guess = float(np.median(np.log(excess / self._curves) - self._b1 - slope[0] * self._x))
+        self._mean: FloatArray = np.array([startup[0], guess, ECM_B1_EXPONENT, slope[0]], dtype=np.float64)
+        self._precision: FloatArray = (
+            1 / np.array([startup[1], _ECM_CURVE_PRIOR_SD, ECM_B1_EXPONENT_SD, slope[1]], dtype=np.float64) ** 2
+        )
 
-        Where the start-up is estimated to cost as much as a batch, as can happen where its curves cost next to
-        nothing, or the batch's estimate is too large to represent, the curves are taken to cost a batch.
+    def _model(self, parameters: FloatArray) -> tuple[FloatArray, FloatArray]:
+        """Give each run's modelled cost, and the derivatives of its log by the parameters.
+
+        Returns:
+            tuple[FloatArray, FloatArray]: The costs, and the derivatives, a row for each run.
+        """
+        values = _floats(parameters)
+        startup = math.exp(min(values[_ECM_STARTUP], _MAX_EXPONENT))
+        exponent: FloatArray = values[_ECM_CURVE] + values[_ECM_EXPONENT] * self._b1 + values[_ECM_SLOPE] * self._x
+        curves: FloatArray = self._curves * np.exp(np.minimum(exponent, _MAX_EXPONENT))
+        cost: FloatArray = startup + curves
+        share: FloatArray = curves / cost
+        jacobian = np.empty((len(cost), 4), dtype=np.float64)
+        jacobian[:, _ECM_STARTUP] = startup / cost
+        jacobian[:, _ECM_CURVE] = share
+        jacobian[:, _ECM_EXPONENT] = share * self._b1
+        jacobian[:, _ECM_SLOPE] = share * self._x
+
+        return cost, jacobian
+
+    def _objective(self, parameters: FloatArray, precision: FloatArray) -> tuple[float, FloatArray, FloatArray]:
+        """Give the penalized weighted sum of squares at some parameters, with the model there (_model).
+
+        Returns:
+            tuple[float, FloatArray, FloatArray]: The sum, each run's modelled cost, and the derivatives of their logs.
+        """
+        cost, jacobian = self._model(parameters)
+        residuals = self._y - _log(cost)
+        value = float(precision @ residuals**2) + float(self._precision @ (parameters - self._mean) ** 2)
+
+        return value, cost, jacobian
+
+    def _solve(self, parameters: FloatArray, precision: FloatArray) -> FloatArray:
+        """Fit the parameters with the runs' precisions fixed, by Gauss-Newton, halving a step that doesn't improve.
+
+        Returns:
+            FloatArray: The parameters.
+        """
+        parameters = parameters.copy()
+        objective, cost, jacobian = self._objective(parameters, precision)
+
+        for _ in range(_ECM_MAX_STEPS):
+            gram = jacobian.T @ (precision[:, None] * jacobian) + np.diag(self._precision)
+            gradient = jacobian.T @ (precision * (self._y - _log(cost))) - self._precision * (parameters - self._mean)
+            step = np.linalg.solve(gram, gradient)
+
+            # The decrease the step would make if the model were linear, below which the fit has converged.
+            if not sum(_floats(gradient * step)) > _ECM_TOLERANCE * (1 + objective):
+                break
+
+            for _ in range(_ECM_MAX_HALVINGS):
+                if (trial := self._objective(parameters + step, precision))[0] < objective:
+                    parameters += step
+                    objective, cost, jacobian = trial
+                    break
+
+                step /= 2
+            else:  # pragma: no cover (a step along the gradient that improves nothing has converged in all but name)
+                break
+
+        return parameters
+
+    def _dof(self, jacobian: FloatArray, precision: FloatArray) -> float:
+        """Give the effective degrees of freedom: the prior's runs and the runs' weights, less the effective parameters.
+
+        Returns:
+            float: The degrees of freedom, at least one.
+        """
+        data = jacobian.T @ (precision[:, None] * jacobian)
+        parameters = float(cast("float", np.trace(np.linalg.solve(data + np.diag(self._precision), data))))
+
+        return max(NOISE_PRIOR_RUNS + float(self._weights.sum()) - parameters, 1.0)
+
+    def quick(self) -> tuple[FloatArray, FloatArray]:
+        """Fit the window once, the runs' variances from their own costs at a scale of one, as a slope's prior needs.
+
+        Returns:
+            tuple[FloatArray, FloatArray]: The parameters, and their covariance from the fit's precision.
+        """
+        precision = self._weights / _ecm_variance(np.exp(self._y))
+        parameters = self._solve(self._mean, precision)
+        _, jacobian = self._model(parameters)
+        covariance = np.linalg.inv(jacobian.T @ (precision[:, None] * jacobian) + np.diag(self._precision))
+
+        return parameters, covariance
+
+    def solution(
+        self, *, extrapolated: bool, slope: tuple[float, float, float], start: FloatArray | None = None
+    ) -> _EcmSolution:
+        """Fit the window, from some parameters if given, as those of a wider window's fit.
+
+        Returns:
+            _EcmSolution: The fit.
+        """
+        parameters, scale = (self._mean if start is None else start).copy(), 1.0
+        cost: FloatArray = np.exp(self._y)
+
+        for _ in range(_NOISE_ITERATIONS):
+            variance = _ecm_variance(cost)
+            parameters = self._solve(parameters, self._weights / (scale * variance))
+            cost, jacobian = self._model(parameters)
+            variance = _ecm_variance(cost)
+            residuals = self._y - _log(cost)
+            dof = self._dof(jacobian, self._weights / (scale * variance))
+            scale = (NOISE_PRIOR_RUNS + float(self._weights @ (residuals**2 / variance))) / dof
+
+        variance = scale * _ecm_variance(cost)
+        parameters = self._solve(parameters, self._weights / variance)
+        cost, jacobian = self._model(parameters)
+        variance = scale * _ecm_variance(cost)
+        precision = self._weights / variance
+        inverse = np.linalg.inv(jacobian.T @ (precision[:, None] * jacobian) + np.diag(self._precision))
+        middle = jacobian.T @ ((self._weights**2 / variance)[:, None] * jacobian) + np.diag(self._precision)
+
+        return _EcmSolution(
+            parameters=parameters,
+            covariance=inverse @ middle @ inverse,
+            scale=scale,
+            dof=self._dof(jacobian, precision),
+            extrapolated=extrapolated,
+            runs=len(self._y),
+            slope=slope,
+        )
+
+
+def _startup_dominates(point: FloatArray, solution: _EcmSolution, startup: float, batch: tuple[int, float]) -> bool:
+    """Whether a run of the start-up would narrow an estimate more than a run of a batch of its curves (_narrowing).
+
+    Args:
+        point: The derivatives of the estimate's log by the parameters.
+        solution: The fit the estimate is from.
+        startup: The start-up's cost.
+        batch: The curves of a batch, and a curve's cost.
+
+    Returns:
+        bool: True if it would.
+    """
+    covariance, scale = solution.covariance, solution.scale
+    curves, curve = batch
+    cost = startup + curves * curve
+    startup_run = _narrowing(point, covariance, np.array([1.0, 0.0, 0.0, 0.0]), scale, startup)
+    batch_run = _narrowing(point, covariance, np.array([startup / cost, curves * curve / cost, 0.0, 0.0]), scale, cost)
+
+    return startup_run > batch_run
+
+
+def _narrowing(point: FloatArray, covariance: FloatArray, run: FloatArray, scale: float, cost: float) -> float:
+    """Give how much a run would narrow an estimate's variance, measuring the parameters as its derivatives give.
+
+    Args:
+        point: The derivatives of the estimate's log by the parameters.
+        covariance: The parameters' covariance.
+        run: The derivatives of the run's log by the parameters.
+        scale: The fit's scale of the runs' variance.
+        cost: The run's cost, which decides its variance (_ecm_variance).
+
+    Returns:
+        float: The reduction in the estimate's variance in the log.
+    """
+    precision = 1 / (scale * (ECM_NOISE_SHARE**2 + (ECM_NOISE_SECONDS / cost) ** 2))
+    shared = sum(_floats(point * (covariance @ run)))
+    own = sum(_floats(run * (covariance @ run)))
+
+    return precision * shared**2 / (1 + precision * own)
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class EcmFit:
+    """ECM's cost, fitted afresh at each B1 and size from the runs near both: YAFU's start-up, then the curves'.
+
+    A run costs the start-up, S, and its curves, each exp(a + alpha ln(B1 / B1_0) + beta (d - d_0)) about the B1 and
+    size B1_0 and d_0 estimated at (_EcmWindowFit). The curves of each pair of engines, which cost many times more or
+    less than another's, are fitted from that pair's runs only, of any number of curves, those within NEAR_DIGITS and
+    within ECM_B1_WINDOW in the log of B1, weighted by the tricube of each distance. S is taken from the start-up's own
+    runs (ECM_STARTUP) as their fit estimates it at d_0, its median and the deviation of its log, and where it has no
+    runs near, from ECM_DEFAULT_STARTUP, so that runs of ECM decide it; it costs the same at every size, as measured.
+    alpha is drawn toward ECM_B1_EXPONENT, and beta toward the same fit over the runs within SLOPE_WINDOW times
+    NEAR_DIGITS, itself drawn toward the asymptotic cost's (law_slope), as CostFit's slope is. So a run changes the
+    estimates within NEAR_DIGITS and ECM_B1_WINDOW of it, and those up to SLOPE_WINDOW times as far in size only
+    through their slope's prior. A B1 and size with no runs of the pair within both has no estimate.
+    """
+
+    startup: CostFit | None
+    pairs: Mapping[Engines, _EcmRuns]
+
+    # Each pair's runs, in order of size.
+    runs: Mapping[Engines, tuple[CostRun, ...]]
+
+    _solutions: dict[tuple[Engines, int, int, float], _EcmSolution | None] = field(
+        default_factory=dict[tuple[Engines, int, int, float], "_EcmSolution | None"], repr=False
+    )
+    _sizes: dict[tuple[int, Engines | None], tuple[int, ...]] = field(
+        default_factory=dict[tuple[int, Engines | None], tuple[int, ...]], repr=False
+    )
+    _startup_priors: dict[int, tuple[float, float]] = field(default_factory=dict[int, tuple[float, float]], repr=False)
+
+    @classmethod
+    def fit(cls, runs: Iterable[CostRun], startup: CostFit | None) -> EcmFit | None:
+        """Gather the runs of ECM's B1s, apart from its start-up's, to estimate its cost from.
+
+        Args:
+            runs: The runs, of any steps, those of ECM's B1s used.
+            startup: The fit of the start-up's runs, if it has any.
+
+        Returns:
+            EcmFit | None: The fit, or None if ECM has no runs.
+        """
+        by_pair: dict[Engines, list[CostRun]] = {}
+
+        for run in sorted(runs, key=lambda run: run.digits):
+            if run.step.method == "ecm" and run.step.b1 is not None and run.units > 0:
+                by_pair.setdefault(run.engines, []).append(run)
+
+        if not by_pair:
+            return None
+
+        pairs = sorted(by_pair, key=_engines_key)
+
+        return cls(
+            startup=startup,
+            pairs={pair: _EcmRuns.of(by_pair[pair]) for pair in pairs},
+            runs={pair: tuple(by_pair[pair]) for pair in pairs},
+        )
+
+    def sizes(self, b1: int, engines: Engines | None = None) -> tuple[int, ...]:
+        """Give the sizes of the runs of a pair, or of any, within ECM_B1_WINDOW of a B1, in order.
+
+        Returns:
+            tuple[int, ...]: The sizes.
+        """
+        if (cached := self._sizes.get((b1, engines))) is not None:
+            return cached
+
+        log_b1 = math.log(b1)
+        sizes = tuple(
+            sorted(
+                {
+                    runs.digits[i]
+                    for pair, runs in self.pairs.items()
+                    if engines in {None, pair}
+                    for i in _indices(np.flatnonzero(np.abs(runs.log_b1 - log_b1) < ECM_B1_WINDOW))
+                }
+            )
+        )
+        self._sizes[b1, engines] = sizes
+
+        return sizes
+
+    def engines_near(self, b1: int, digits: int) -> Engines | None:
+        """Give the pair of engines whose runs are nearest a B1 and size, of those within reach of both.
+
+        The nearest run is the one weighing most in an estimate there, and between pairs whose nearest runs weigh the
+        same, the first in order.
+
+        Returns:
+            Engines | None: The pair, or None if no runs are within reach.
+        """
+        best: tuple[float, Engines] | None = None
+
+        for pair, runs in self.pairs.items():
+            index, weights = runs.near(math.log(b1), digits, NEAR_DIGITS)
+
+            if index.size and (best is None or float(weights.max()) > best[0]):
+                best = (float(weights.max()), pair)
+
+        return None if best is None else best[1]
+
+    def reaches(self, b1: int, digits: int, engines: Engines | None = None) -> bool:
+        """Whether a B1 and size have runs within reach of both, of a pair or of any, and so an estimate.
+
+        Returns:
+            bool: True if they have.
+        """
+        pairs = list(self.pairs) if engines is None else [engines]
+
+        return any(
+            pair in self.pairs and self.pairs[pair].near(math.log(b1), digits, NEAR_DIGITS)[0].size for pair in pairs
+        )
+
+    def estimate(
+        self, b1: int, curves: int, digits: int, engines: Engines | None = None, *, log_n: float | None = None
+    ) -> EcmEstimate | None:
+        """Estimate the cost of a run of ECM, as YAFU rounds its curves for the pair's engine (ecm_at_once).
+
+        Args:
+            b1: The B1.
+            curves: The curves asked for.
+            digits: The size, which decides the runs near it.
+            engines: The pair of engines, or by default that of the nearest runs (engines_near).
+            log_n: The log of the number, or by default that of the middle of the size.
+
+        Returns:
+            EcmEstimate | None: The estimate, or None if the pair has no runs within reach.
+        """
+        engines = self.engines_near(b1, digits) if engines is None else engines
+
+        if engines is None or (solution := self._solution(engines, b1, digits, log_n)) is None:
+            return None
+
+        return self._predict(solution, engines, curves)
+
+    def project(self, b1: int, curves: int, digits: int) -> EcmEstimate:
+        """Estimate the cost of a run of ECM, projected from the nearest size with runs near it if it has none.
+
+        The curves' cost follows the slope its fit there is drawn toward, its interval widening with the distance by
+        that slope's own deviation, as CostFit.project's does, and is marked as extrapolated. It is for tuning.
+
+        Returns:
+            EcmEstimate: The estimate.
+        """
+        if (estimate := self.estimate(b1, curves, digits)) is not None:
+            return estimate
+
+        sizes = self.sizes(b1)
+        index = bisect.bisect_left(sizes, digits)
+        edges = [
+            *([sizes[index - 1] + NEAR_DIGITS] if index > 0 else []),
+            *([sizes[index] - NEAR_DIGITS] if index < len(sizes) else []),
+        ]
+
+        if (
+            not edges
+            or (engines := self.engines_near(b1, edge := min(edges, key=lambda x: (abs(x - digits), x)))) is None
+        ):
+            unknown = CostEstimate(0.0, math.inf, 1.0, extrapolated=True)
+            return EcmEstimate(unknown, 0.0, startup_dominates=False, engines=(None, None))
+
+        solution = self._solution(engines, b1, edge, None)
+
+        if solution is None:  # pragma: no cover (the pair has runs near the edge)
+            unknown = CostEstimate(0.0, math.inf, 1.0, extrapolated=True)
+            return EcmEstimate(unknown, 0.0, startup_dominates=False, engines=engines)
+
+        return self._predict(solution, engines, curves, shift=digits - edge)
+
+    def _solution(self, engines: Engines, b1: int, digits: int, log_n: float | None) -> _EcmSolution | None:
+        """Fit a pair's runs within reach of a B1 and size.
+
+        Returns:
+            _EcmSolution | None: The fit, or None if the pair has no runs within reach.
+        """
+        log_n = _default_log_n(digits) if log_n is None else log_n
+        key = (engines, b1, digits, log_n)
+
+        if key in self._solutions:
+            return self._solutions[key]
+
+        solution: _EcmSolution | None = None
+
+        if (runs := self.pairs.get(engines)) is not None:
+            index, weights = runs.near(math.log(b1), digits, NEAR_DIGITS)
+
+            if index.size:
+                slope, start = self._slope(engines, b1, digits, log_n)
+                sizes = [runs.digits[i] for i in _indices(index)]
+                b1s = runs.log_b1[index]
+                extrapolated = not (
+                    min(sizes) <= digits <= max(sizes) and float(b1s.min()) <= math.log(b1) <= float(b1s.max())
+                )
+                window = _EcmWindowFit(
+                    runs,
+                    (index, weights),
+                    (math.log(b1), log_n),
+                    startup=self._startup_prior(digits),
+                    slope=(slope[0], slope[1]),
+                )
+                solution = window.solution(extrapolated=extrapolated, slope=slope, start=start)
+
+        self._solutions[key] = solution
+
+        return solution
+
+    def _startup_prior(self, digits: int) -> tuple[float, float]:
+        """Give the prior of the log of the start-up's median cost at a size, from its runs if any are near it.
+
+        Returns:
+            tuple[float, float]: The mean and the standard deviation.
+        """
+        if (cached := self._startup_priors.get(digits)) is not None:
+            return cached
+
+        if self.startup is None or (estimate := self.startup.estimate(digits)) is None or estimate.run_interval is None:
+            prior = (math.log(ECM_DEFAULT_STARTUP), ECM_STARTUP_PRIOR_SD)
+        else:
+            prior = (sum(estimate.run_interval) / 2, estimate.half_width / t_quantile(estimate.dof))
+
+        self._startup_priors[digits] = prior
+
+        return prior
+
+    def _slope(
+        self, engines: Engines, b1: int, digits: int, log_n: float
+    ) -> tuple[tuple[float, float, float], FloatArray | None]:
+        """Give the prior of a curve's slope in digits at a B1 and size, as CostFit._slope gives a step's.
+
+        It is drawn toward the slope of a fit over the pair's runs within SLOPE_WINDOW times NEAR_DIGITS, itself drawn
+        toward the asymptotic cost's, which it is taken as where those runs cover fewer than two sizes. That fit is a
+        single one (_EcmWindowFit.quick), as only its slope is needed, and its parameters are where the fit at the size
+        starts from.
+
+        Returns:
+            tuple[tuple[float, float, float], FloatArray | None]: The slope, the prior's deviation, and the centre's
+                own, and the wider fit's parameters, if any.
+        """
+        law = law_slope("ecm", log_n)
+        deviation = slope_sd("ecm", law, law)
+        slope = (law, deviation, deviation)
+        runs = self.pairs[engines]
+        index, weights = runs.near(math.log(b1), digits, SLOPE_WINDOW * NEAR_DIGITS)
+        start: FloatArray | None = None
+
+        if len({runs.digits[i] for i in _indices(index)}) >= 2:  # ruff: ignore[magic-value-comparison] (A slope needs two sizes)
+            window = _EcmWindowFit(
+                runs,
+                (index, weights),
+                (math.log(b1), log_n),
+                startup=self._startup_prior(digits),
+                slope=(law, deviation),
+            )
+            start, covariance = window.quick()
+            centre = _floats(start)[_ECM_SLOPE]
+            centre_sd = math.sqrt(max(_floats(np.diag(covariance))[_ECM_SLOPE], 0.0))
+            slope = (centre, slope_sd("ecm", centre, law, centre_sd), centre_sd)
+
+        return slope, start
+
+    @staticmethod
+    def _predict(solution: _EcmSolution, engines: Engines, curves: int, shift: int = 0) -> EcmEstimate:
+        """Estimate a run of some curves, as YAFU rounds them, from a fit, projected some digits along its slope.
+
+        The start-up's error dominates where a run of the start-up would narrow the interval more than a run of a
+        batch of the curves, of up to ECM_BATCH_CURVES, as tuning makes (_narrowing).
+
+        Returns:
+            EcmEstimate: The estimate.
+        """
+        at_once = ecm_at_once(engines[0])
+        curves = ecm_run_curves(curves, at_once)
+        parameters = _floats(solution.parameters)
+        startup = _exp(parameters[_ECM_STARTUP])
+        curve = _exp(parameters[_ECM_CURVE] + solution.slope[0] * shift)
+        cost = startup + curves * curve
+        point = np.array([startup / cost, curves * curve / cost, 0.0, 0.0], dtype=np.float64)
+        mean_variance = max(sum(_floats(point * (solution.covariance @ point))), 0.0)
+        run_variance = solution.scale * (ECM_NOISE_SHARE**2 + (ECM_NOISE_SECONDS / cost) ** 2)
+        batch = ecm_run_curves(min(curves, ECM_BATCH_CURVES), at_once)
+        t = t_quantile(solution.dof)
+        spread = t * solution.slope[2] * abs(shift) * curves * curve / cost
+        run_error = math.hypot(t * math.sqrt(mean_variance + run_variance), spread)
+
+        return EcmEstimate(
+            CostEstimate(
+                math.log(cost) + run_variance / 2,
+                math.hypot(t * math.sqrt(mean_variance), spread),
+                solution.dof,
+                solution.extrapolated or shift != 0,
+                (math.log(cost) - run_error, math.log(cost) + run_error),
+                0 if shift else solution.runs,
+            ),
+            startup,
+            startup_dominates=_startup_dominates(point, solution, startup, (batch, curve)),
+            engines=engines,
+        )
+
+
+@dataclass(frozen=True, eq=False)
+class EcmLevelFit:
+    """ECM's cost at a level's B1 as a step: a run of the level's curves (EcmFit), from the pair of the nearest runs."""
+
+    step: Step
+    ecm: EcmFit
+
+    # The curves a run of the level asks for.
+    curves: int
+
+    @property
+    def b1(self) -> int:
+        """The level's B1."""
+        return self.step.b1 or 0
+
+    @property
+    def sizes(self) -> tuple[int, ...]:
+        """The sizes of the runs within ECM_B1_WINDOW of the B1, in order."""
+        return self.ecm.sizes(self.b1)
+
+    def reaches(self, digits: int) -> bool:
+        """Whether a size has runs within reach of it and the B1, and so an estimate.
+
+        Returns:
+            bool: True if it has.
+        """
+        return self.ecm.reaches(self.b1, digits)
+
+    def estimate(self, digits: int, log_n: float | None = None, threads: int = 1) -> CostEstimate | None:
+        """Estimate the cost of a run of the level at a size (EcmFit.estimate), on one thread, as ECM runs.
+
+        Returns:
+            CostEstimate | None: The estimate, or None if no runs are within reach.
+        """
+        del threads
+        estimate = self.ecm.estimate(self.b1, self.curves, digits, log_n=log_n)
+
+        return None if estimate is None else estimate.total
+
+    def project(self, digits: int, threads: int = 1) -> CostEstimate:
+        """Estimate the cost of a run of the level at a size, projected there if no runs are near it (EcmFit.project).
 
         Returns:
             CostEstimate: The estimate.
         """
-        batch, startup, batches = self.batch, self.startup, self.batches
-        cost = batches * batch.cost - (batches - 1) * startup.cost
+        del threads
 
-        if batches == 1 or not cost > batch.cost:
-            return batch
-
-        return CostEstimate(
-            math.log(cost),
-            math.hypot(*self._errors()) / cost,
-            min(batch.dof, startup.dof),
-            batch.extrapolated or startup.extrapolated,
-            runs=batch.runs,
-        )
-
-    @property
-    def startup_dominates(self) -> bool:
-        """Whether the start-up's error adds more to the interval of the total than the batch's."""
-        batch_error, startup_error = self._errors()
-
-        return startup_error > batch_error
-
-    def _errors(self) -> tuple[float, float]:
-        """Give each part's error in the total, in seconds of a CPU: the batch's, then the start-up's.
-
-        Returns:
-            tuple[float, float]: The errors.
-        """
-        batch, startup, batches = self.batch, self.startup, self.batches
-
-        return batches * batch.cost * batch.half_width, (batches - 1) * startup.cost * startup.half_width
+        return self.ecm.project(self.b1, self.curves, digits).total
 
 
-def ecm_parts(
-    fits: Mapping[Step, CostFit], b1: int, curves: int, digits: int, *, extrapolate: bool = False
-) -> EcmParts | None:
-    """Give the parts of the estimate of running curves of ECM with a B1 in full: a tuning run, and the start-up.
+# A step's fit: ECM's levels' are views of the one fit of ECM's cost.
+type StepFit = CostFit | EcmLevelFit
 
-    A tuning run is a batch of up to ECM_BATCH_CURVES of the curves, and YAFU runs as many at once as a run of the
-    start-up does, given one, as AVX-ECM runs them in batches, so the curves run as the batch that many times over.
+
+def usable_runs(runs: Iterable[CostRun]) -> list[CostRun]:
+    """Give the runs whose costs are their steps', and so are fitted: those that didn't stop early, finding a factor.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    return [run for run in runs if not run.stopped]
+
+
+def fit_costs(runs: Iterable[CostRun]) -> dict[Step, StepFit]:
+    """Gather the runs of every step with usable runs (usable_runs) to fit its cost from.
+
+    The curves of ECM are fitted as one (EcmFit), and each level of the schedule whose B1 has runs within ECM_B1_WINDOW
+    of it is given as a step of its own, whose cost is that of a run of its curves (EcmLevelFit).
+
+    Returns:
+        dict[Step, StepFit]: The fits, by step.
+    """
+    runs = usable_runs(runs)
+    fits: dict[Step, StepFit] = {}
+
+    for step in dict.fromkeys(run.step for run in runs if run.step.method != "ecm"):
+        if (fit := CostFit.fit(step, runs)) is not None:  # pragma: no branch (each step here has runs)
+            fits[step] = fit
+
+    startup = fits.get(ECM_STARTUP)
+    ecm = EcmFit.fit(runs, startup if isinstance(startup, CostFit) else None)
+
+    if ecm is not None:
+        for curves, b1 in ECM_CURVES.values():
+            if ecm.sizes(b1):
+                fits[Step("ecm", b1)] = EcmLevelFit(Step("ecm", b1), ecm, curves)
+
+    return fits
+
+
+def ecm_level_fit(fits: Mapping[Step, StepFit], b1: int) -> EcmLevelFit | None:
+    """Give the fit of ECM's cost at a B1, if it has one.
+
+    Returns:
+        EcmLevelFit | None: The fit.
+    """
+    fit = fits.get(Step("ecm", b1))
+
+    return fit if isinstance(fit, EcmLevelFit) else None
+
+
+def ecm_estimate(
+    fits: Mapping[Step, StepFit],
+    b1: int,
+    curves: int,
+    digits: int,
+    *,
+    extrapolate: bool = False,
+) -> EcmEstimate | None:
+    """Estimate the cost of a run of curves of ECM with a B1, YAFU's start-up included (EcmFit).
 
     Args:
         fits: The fit of each step that has one.
         b1: The B1.
         curves: The curves.
         digits: The size.
-        extrapolate: Whether to project estimates to a size with no runs near it (CostFit.project).
+        extrapolate: Whether to project the estimate to a size with no runs near it (EcmFit.project).
 
     Returns:
-        EcmParts | None: The parts, or None if the start-up or the B1 has no estimate at the size.
+        EcmEstimate | None: The estimate, or None if no runs of ECM are within reach of the B1 and size.
     """
-    if (batch_fit := fits.get(Step("ecm", b1))) is None or (startup_fit := fits.get(ECM_STARTUP)) is None:
+    if (fit := ecm_level_fit(fits, b1)) is None:
         return None
 
-    if extrapolate:
-        batch: CostEstimate | None = batch_fit.project(digits)
-        startup: CostEstimate | None = startup_fit.project(digits)
-    else:
-        batch, startup = batch_fit.estimate(digits), startup_fit.estimate(digits)
-
-    if batch is None or startup is None:
-        return None
-
-    at_once = startup_fit.units
-    batches = ecm_run_curves(curves, at_once) / ecm_run_curves(min(curves, ECM_BATCH_CURVES), at_once)
-
-    return EcmParts(batch, startup, batches)
-
-
-def ecm_estimate(
-    fits: Mapping[Step, CostFit], b1: int, curves: int, digits: int, *, extrapolate: bool = False
-) -> CostEstimate | None:
-    """Estimate the cost of running curves of ECM with a B1 in full, YAFU's start-up included.
-
-    Returns:
-        CostEstimate | None: The estimate, or None if the start-up or the B1 has no estimate at the size.
-    """
-    parts = ecm_parts(fits, b1, curves, digits, extrapolate=extrapolate)
-
-    return None if parts is None else parts.total()
+    return fit.ecm.project(b1, curves, digits) if extrapolate else fit.ecm.estimate(b1, curves, digits)

@@ -18,7 +18,16 @@ import pytest
 
 from factortool.chances import ecm_chance
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
-from factortool.costs import ECM_BATCH_CURVES, ECM_STARTUP, NEAR_DIGITS, CostRun, Step, Versions, ecm_run_curves
+from factortool.costs import (
+    ECM_BATCH_CURVES,
+    ECM_STARTUP,
+    NEAR_DIGITS,
+    CostRun,
+    Engines,
+    Step,
+    Versions,
+    ecm_run_curves,
+)
 from factortool.model import (
     DEFAULT_NFS_DIGITS,
     FIRST_ECM_STAGE,
@@ -39,8 +48,9 @@ from .helpers import make_config
 
 PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
 
-# The curves YAFU runs at once in the synthetic costs.
+# The curves YAFU runs at once in the synthetic costs, which AVX-ECM runs.
 AT_ONCE = 8
+AVX: Engines = ("avx-ecm", "avx-ecm")
 
 
 def log_n(digits: int) -> float:
@@ -86,7 +96,7 @@ def realistic_runs() -> list[CostRun]:
                     CostRun(Step("tf"), digits, log_n(digits), None, 0.002 * jitter),
                     CostRun(Step("rho"), digits, log_n(digits), None, 0.03 * scale * jitter),
                     CostRun(Step("pm1"), digits, log_n(digits), None, 0.08 * scale * jitter),
-                    CostRun(ECM_STARTUP, digits, log_n(digits), None, 0.04 * scale * jitter, units=AT_ONCE),
+                    CostRun(ECM_STARTUP, digits, log_n(digits), None, 0.04 * scale * jitter, AT_ONCE, engines=AVX),
                     CostRun(Step("siqs"), digits, log_n(digits), None, siqs_cost(digits) * jitter),
                 )
             )
@@ -97,7 +107,7 @@ def realistic_runs() -> list[CostRun]:
 
                 batch = ecm_run_curves(min(curves, ECM_BATCH_CURVES), AT_ONCE)
                 cost = (0.04 + batch * b1 * 2.5e-6) * scale * jitter
-                runs.append(CostRun(Step("ecm", b1), digits, log_n(digits), None, cost, units=batch))
+                runs.append(CostRun(Step("ecm", b1), digits, log_n(digits), None, cost, batch, engines=AVX))
 
     return runs
 
@@ -369,24 +379,30 @@ def test_tuning_and_production_runs_are_one_source() -> None:
     assert model.step_estimate(Step("siqs"), 120) is None
 
 
-def test_production_runs_of_whole_levels_of_ecm_stand_in_for_tuning_batches() -> None:
-    """Test that a level of ECM is costed from tuning's batches with the start-up, or failing those, whole levels."""
+def test_tuning_batches_and_production_levels_of_ecm_are_one_source() -> None:
+    """Test that a level of ECM is costed from tuning's batches and production's whole levels alike, curve by curve.
+
+    Production makes no runs of the start-up, so its runs alone cost a level where tuning has none.
+    """
     curves, b1 = ECM_CURVES[30]
+    level = ecm_run_curves(curves, AT_ONCE)
     batch = ecm_run_curves(min(curves, ECM_BATCH_CURVES), AT_ONCE)
     runs = [
-        *(CostRun(ECM_STARTUP, d, log_n(d), None, 0.04, units=AT_ONCE) for d in (60, 61)),
-        *(CostRun(Step("ecm", b1), d, log_n(d), None, 0.04 + batch * 0.01, units=batch) for d in (60, 61)),
-        *(CostRun(Step("ecm", b1), d, log_n(d), None, 99.0, units=curves, level=True) for d in (60, 90)),
+        *(CostRun(ECM_STARTUP, d, log_n(d), None, 0.04, AT_ONCE, engines=AVX) for d in (60, 61)),
+        *(CostRun(Step("ecm", b1), d, log_n(d), None, 0.04 + batch * 0.01, batch, engines=AVX) for d in (60, 61)),
+        *(CostRun(Step("ecm", b1), d, log_n(d), None, 0.04 + level * 0.01, level, engines=AVX) for d in (60, 90)),
     ]
     model = FactoringModel(make_config(), CostSource.from_runs(runs))
     stage = STAGES[FIRST_ECM_STAGE + 30 - ECM_MIN_LEVEL]
-    tuned = model.stage_estimate(stage, 60)
-    whole = model.stage_estimate(stage, 90)
+    pooled = model.stage_estimate(stage, 60)
+    production = model.stage_estimate(stage, 90)
 
-    assert tuned is not None
-    assert tuned.cost < 99.0 / 2
-    assert whole is not None
-    assert whole.cost == pytest.approx(99.0, rel=0.05)
+    assert pooled is not None
+    assert pooled.runs == 3
+    assert pooled.cost == pytest.approx(0.04 + level * 0.01, rel=0.05)
+    assert production is not None
+    assert production.runs == 1
+    assert production.cost == pytest.approx(0.04 + level * 0.01, rel=0.1)
 
 
 def test_children_cost_more_the_larger_they_are(costs: CostSource) -> None:
@@ -489,6 +505,31 @@ def test_a_stage_with_no_cost_near_the_size_follows_the_built_in_policy() -> Non
     assert model.decide(after_tf.after("rho")) != Decision(stage=1)
 
 
+def test_a_level_of_ecm_is_costed_from_the_runs_of_the_engines_it_is_planned_with() -> None:
+    """Test that a level's reach and a cofactor's clamped size follow the runs of the pair it plans, not another's.
+
+    A machine with runs of AVX-ECM at smaller sizes and of GMP-ECM at larger ones, now running GMP-ECM, costs a level
+    only near the latter's runs, and a small cofactor's at their smallest size.
+    """
+    curves, b1 = ECM_CURVES[30]
+    gmp: Engines = ("gmp-ecm", "gmp-ecm")
+    runs = [
+        *(CostRun(Step("ecm", b1), 48, log_n(48), None, 0.04 + 8 * 0.01, 8, engines=AVX) for _ in range(3)),
+        *(CostRun(Step("ecm", b1), 60, log_n(60), None, 0.04 + 8 * 0.15, 8, engines=gmp) for _ in range(3)),
+    ]
+    bounds = {b1: [EcmBound(60, 100 * b1, gmp)]}
+    model = FactoringModel(make_config(), CostSource.from_runs(runs), ecm_bounds=bounds)
+    stage = STAGES[FIRST_ECM_STAGE + 30 - ECM_MIN_LEVEL]
+    at_sixty = model.stage_estimate(stage, 60)
+    cofactor = model.stage_estimate(stage, 30, strict=False)
+
+    assert model.stage_estimate(stage, 52) is None
+    assert model.stage_estimate(stage, 57) is not None
+    assert at_sixty is not None
+    assert cofactor == at_sixty
+    assert at_sixty.cost == pytest.approx(0.04 + curves * 0.15, rel=0.1)
+
+
 def test_planned_ecm_uses_the_b2_and_engines_runs_had(database: StateDatabase) -> None:
     """Test that planned curves of a B1 are taken to have the B2 and engines of its runs nearest the size."""
     curves, b1 = ECM_CURVES[10]
@@ -509,8 +550,9 @@ def test_planned_ecm_uses_the_b2_and_engines_runs_had(database: StateDatabase) -
     stage = FIRST_ECM_STAGE + 10 - ECM_MIN_LEVEL
 
     assert sorted((x.digits, x.b2) for x in bounds[b1]) == [(50, 100 * b1), (90, 150 * b1)]
-    assert model._detect(stage, 85) == pytest.approx(ecm_chance(b1, 150 * b1, curves))
-    assert model._detect(stage, 55) == pytest.approx(ecm_chance(b1, 100 * b1, curves))
+    # AVX-ECM runs no fewer than AT_ONCE curves.
+    assert model._detect(stage, 85) == pytest.approx(ecm_chance(b1, 150 * b1, ecm_run_curves(curves, AT_ONCE)))
+    assert model._detect(stage, 55) == pytest.approx(ecm_chance(b1, 100 * b1, ecm_run_curves(curves, AT_ONCE)))
 
 
 def test_decisions_are_cached_by_the_depth_weights_too(costs: CostSource) -> None:
@@ -605,9 +647,7 @@ def test_the_report_names_a_sample_apart_from_the_plan(costs: CostSource) -> Non
 def test_any_step_with_a_cost_near_a_size_counts_as_data() -> None:
     """Test that a model with only a level of ECM costed near a size has costs there, and one with none hasn't."""
     curves, b1 = ECM_CURVES[20]
-    runs = [
-        CostRun(Step("ecm", b1), d, log_n(d), None, 5.0, units=curves, level=True) for d in (60, 62) for _ in range(2)
-    ]
+    runs = [CostRun(Step("ecm", b1), d, log_n(d), None, 5.0, units=curves) for d in (60, 62) for _ in range(2)]
     model = FactoringModel(make_config(), CostSource.from_runs(runs))
 
     assert model.has_costs(61)
