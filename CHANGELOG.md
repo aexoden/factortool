@@ -61,11 +61,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   composite and whether it came from the backend as it is or as a factor of one
   factortool split, the method, its threads, the CPUs its job held and the most
   jobs running at once while it ran, when it started, how long it took and the
-  CPU time it used (including that of helper processes a tool waited for, but
-  not CADO-NFS's workers), how it ended (a split, no factor, a tool failure or
-  abandoned) and the factors it found. ECM records B1, B2, the curves run and
-  the engine of each stage (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM
-  chooses it where it runs stage 2 to its default, which YAFU doesn't report.
+  CPU time it used (including that of its helper processes, among them
+  CADO-NFS's workers, which leave its process tree, though a CADO-NFS run's is
+  left unrecorded on systems other than Linux and Windows), how it ended (a
+  split, no factor, a tool failure or abandoned) and the factors it found. ECM
+  records B1, B2, the curves run and the engine of each stage (AVX-ECM or
+  GMP-ECM), with B2 worked out as GMP-ECM chooses it where it runs stage 2 to
+  its default, which YAFU doesn't report.
   The pretests record the parameters they're given, YAFU's NFS the large prime
   bounds it chose, and CADO-NFS its parameter file. Each invocation records its
   backend, fetch options, the CPU it ran on, and the versions of YAFU (with the
@@ -180,7 +182,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   in scripts and shell loops.
 - Repeated interrupts escalate: the first stops fetching (and ends any wait for
   work at once), the second stops starting factorizations, the third abandons
-  the running tool, killing its helper processes too, and a fourth exits
+  the running tool, killing its helper processes too (other than CADO-NFS's
+  workers on systems other than Linux and Windows), and a fourth exits
   immediately. Short of the fourth, the results in hand are submitted before
   exiting, though after the third, not if that means waiting out a rate limit.
   SIGTERM, SIGHUP and, on Windows, Ctrl-Break act as the third.

@@ -5,14 +5,6 @@ dropped as findings change the priorities.
 
 ## Factoring Changes After the Migration
 
-- Count the CPU time of CADO-NFS's workers, and kill them when a run is
-  abandoned. `cado-nfs-client.py` daemonizes and calls `setsid()`, so its `las`
-  and polynomial selection leave CADO-NFS's process tree: `wait4` misses them (a
-  65-digit run recorded 6.9 s of 32.1 s), and killing the tool's process group
-  at the third interrupt probably leaves them running. CADO-NFS logs each
-  worker's PID. On Linux factortool could become a child subreaper and wait for
-  those PIDs; CADO-NFS's own "Total cpu" line is a portable fallback that leaves
-  out its Python overhead. Windows's job object should already hold them.
 - Measure the memory YAFU NFS and CADO-NFS need at the sizes factortool runs
   them, alone and alongside each other, and decide how to keep concurrent NFS
   jobs within the machine's memory: a setting capping them, a cap worked out

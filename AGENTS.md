@@ -32,7 +32,7 @@ also document exceptions that callees raise through a function.
 
 CI runs the tests on Linux, Windows and macOS: signal handling, file locking and
 killing external processes are platform-specific (see `interrupt.py`, `lock.py`,
-and the Windows job-object code in `tools.py`).
+the Windows job-object code in `tools.py`, and the Linux-only `reaper.py`).
 
 ## Conventions
 
@@ -192,10 +192,13 @@ chosen, once per size in a session, as the costs aren't refitted until the next.
 temporary directory under `work_path` (`util.get_work_dir`, which copies and
 rewrites `yafu.ini`). It tracks running processes so `abandon_tools` can kill
 their whole trees (a Windows job object, or a POSIX process group), enforces
-deadlines (`tool_deadline`), and warns about long runs. `tool_failures` is a
-module-level singleton counting consecutive failures per method across runs;
-three in a row raise `ToolError` (exit 4). `tests/conftest.py` resets it for
-every test.
+deadlines (`tool_deadline`), and warns about long runs. CADO-NFS's workers
+daemonize, leaving its tree, so on Linux it runs under `reaper.py`
+(`detached_helpers`), a child subreaper that kills and reaps them, counting
+their CPU time; elsewhere on POSIX, that run's CPU time is unknown.
+`tool_failures` is a module-level singleton counting consecutive failures per
+method across runs; three in a row raise `ToolError` (exit 4).
+`tests/conftest.py` resets it for every test.
 
 **Backends** (`backends/`): the `Backend` protocol plus `BaseBackend`, which
 implements fetching, resuming retained work, and a background submission worker

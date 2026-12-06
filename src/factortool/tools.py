@@ -182,12 +182,21 @@ def _describe_tool_failure(error: OSError | subprocess.CalledProcessError) -> st
 
 
 # External tools currently running in any thread, each with the handle of the Windows job it was placed in, if any.
-_running_tools: dict[subprocess.Popen[str], int | None] = {}
+_running_tools: dict[_ToolProcess, int | None] = {}
 
 # External tools that abandon_tools has killed.
-_abandoned_tools: set[subprocess.Popen[str]] = set()
+_abandoned_tools: set[_ToolProcess] = set()
+
+# The script that runs a tool whose helpers leave its process tree, on Linux.
+REAPER_PATH = Path(__file__).with_name("reaper.py")
+
+# How long the reaper is given to kill a tool and its helpers before it is killed itself.
+REAPER_GRACE = 10.0
 
 _tools_lock = threading.Lock()
+
+# Guards arming each reaper's timer, as both abandon_tools and run_tool may kill it.
+_reaper_timer_lock = threading.Lock()
 
 if sys.platform == "win32":
     import ctypes
@@ -334,13 +343,19 @@ class _ToolProcess(subprocess.Popen[str]):
 
     cpu_time: float | None = None
 
+    # Whether the process is the reaper script running the tool, which kills the tool and its helpers on SIGTERM.
+    reaper: bool = False
+
+    # The timer that kills the reaper should it not exit once asked to, armed the first time it is.
+    reaper_timer: threading.Timer | None = None
+
     if sys.platform != "win32":
 
         def _try_wait(self, wait_flags: int) -> tuple[int, int]:
             """Wait for the process as Popen does, but with wait4, which also gives the resources it used.
 
             The resources include those of every descendant the process waited for, but not of those it left to run
-            on, such as CADO-NFS's workers, which leave its process tree.
+            on, such as CADO-NFS's workers, which leave its process tree, unless the process is the reaper script.
             Popen calls this, with its lock held, whenever it waits for the process, so it is a private method
             of CPython's that this replaces, and the CPU time stays unknown should a later version stop calling it.
 
@@ -371,7 +386,7 @@ def _tool_cpu_time(process: _ToolProcess, job: int | None) -> float | None:
     return process.cpu_time
 
 
-def _kill_tool(process: subprocess.Popen[str], job: int | None) -> None:
+def _kill_tool(process: _ToolProcess, job: int | None) -> None:
     """Kill a tool along with every helper process it may have started."""
     if sys.platform == "win32":
         if job is not None and _terminate_job(job):
@@ -383,6 +398,19 @@ def _kill_tool(process: subprocess.Popen[str], job: int | None) -> None:
             capture_output=True,
             check=False,
         )
+    elif process.reaper:
+        # The reaper kills the tool and everything it left behind, and then exits, which SIGKILL would stop it doing.
+        # Unlike os.kill, this leaves alone a reaper already waited for, whose id may now name another process.
+        process.send_signal(signal.SIGTERM)
+
+        # Should it not exit, as when a helper it waits for can't be killed, the tool is no longer waited for, though
+        # what it left behind may run on. Abandonment repeats until the run ends, but the reaper's time runs from the
+        # first request.
+        with _reaper_timer_lock:
+            if process.reaper_timer is None:
+                process.reaper_timer = threading.Timer(REAPER_GRACE, process.send_signal, (signal.SIGKILL,))
+                process.reaper_timer.daemon = True
+                process.reaper_timer.start()
     else:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
@@ -471,8 +499,14 @@ def _tool_environment(threads: int) -> dict[str, str]:
     return env
 
 
-def run_tool(
-    cmd: list[str], cwd: Path, threads: int, *, stdin: str | None = None, description: str | None = None
+def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keyword)
+    cmd: list[str],
+    cwd: Path,
+    threads: int,
+    *,
+    stdin: str | None = None,
+    description: str | None = None,
+    detached_helpers: bool = False,
 ) -> CompletedTool:
     """Run an external tool in its own process group, capturing its output and the CPU time it used.
 
@@ -483,16 +517,22 @@ def run_tool(
     allowed, as anything built with OpenMP otherwise uses every available core, and factortool's virtual environment,
     which is removed from PATH.
 
+    A tool with detached_helpers starts helpers that leave its process tree, as CADO-NFS's workers do. On Linux, it is
+    run by the reaper script (reaper.py), which kills those helpers once the tool has ended or is killed, and counts
+    their CPU time. Windows's job holds them anyway.
+
     The CPU time is that of the tool and every helper process it waited for, from wait4 on POSIX and from the job's
     accounting on Windows, which also counts a helper that outlived it until the tool ended. It is unknown on Windows
-    if the tool couldn't be placed in a job.
+    if the tool couldn't be placed in a job, and for a tool with detached_helpers on POSIX systems other than Linux,
+    which can't count them.
 
     Returns:
         CompletedTool: The finished process, its output and the CPU time it used.
 
     Raises:
         OSError: If the tool cannot be started.
-        subprocess.CalledProcessError: If the tool exits with a non-zero status.
+        subprocess.CalledProcessError: If the tool exits with a non-zero status, or, run by the reaper, cannot be
+            started, when the status is 127 and its error output says why.
         Interrupted: If abandon_tools killed the tool while it was running.
         ToolDeadlineExceeded: If the tool was killed for still running at the deadline set by tool_deadline.
     """
@@ -504,10 +544,15 @@ def run_tool(
     description = description or Path(cmd[0]).name
     logger.debug("Running {} in {}", shlex.join(cmd), cwd)
     start_time = time.monotonic()
+    reaper = detached_helpers and sys.platform == "linux"
+
+    # Elsewhere on POSIX, the CPU time of detached helpers can't be counted, and Windows's job counts them anyway.
+    uncounted = detached_helpers and not reaper and sys.platform != "win32"
 
     try:
+        # Isolated mode keeps factortool's own modules, such as http, from shadowing the standard library's.
         process = _ToolProcess(
-            cmd,
+            [sys.executable, "-I", str(REAPER_PATH), *cmd] if reaper else cmd,
             cwd=cwd,
             env=_tool_environment(threads),
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -524,6 +569,7 @@ def run_tool(
 
         raise
 
+    process.reaper = reaper
     job: int | None = None
 
     with process:
@@ -540,7 +586,7 @@ def run_tool(
             raise
         else:
             # On Windows, it is read from the job before its handle is closed.
-            cpu_time = _tool_cpu_time(process, job)
+            cpu_time = None if uncounted else _tool_cpu_time(process, job)
         finally:
             with _tools_lock:
                 _ = _running_tools.pop(process, None)
@@ -873,7 +919,9 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
                 "--workdir",
                 str(work_dir.absolute()),
             ]
-            result = run_tool(cmd, work_dir, threads, description=f"{method} on {format_number(n)}")
+            result = run_tool(
+                cmd, work_dir, threads, description=f"{method} on {format_number(n)}", detached_helpers=True
+            )
             version = read_cado_nfs_revision(work_dir)
             parameter_set = parse_cado_nfs_parameter_set(result.stderr)
     except (OSError, subprocess.CalledProcessError) as e:

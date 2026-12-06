@@ -243,6 +243,53 @@ def make_tool_with_helper(heartbeat_path: Path) -> list[str]:
     return [sys.executable, "-c", _TOOL, str(heartbeat_path)]
 
 
+# Starts a helper in a session of its own and exits, leaving it orphaned, as cado-nfs-client.py daemonizes.
+_LAUNCHER = """
+import subprocess, sys
+_ = subprocess.Popen(
+    sys.argv[1:],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+"""
+
+# Starts a detached helper through the launcher, then waits for the given file to appear, or exits at once without one.
+_DETACHING_TOOL = """
+import os, subprocess, sys, time
+done = sys.argv[1]
+subprocess.run([sys.executable, "-c", sys.argv[2], *sys.argv[3:]], check=True)
+for _ in range(600):
+    if not done or os.path.exists(done):
+        break
+    time.sleep(0.05)
+"""
+
+
+def make_tool_with_detached_helper(helper: list[str], done_path: Path | None = None) -> list[str]:
+    """Build a command for a stand-in tool whose helper leaves its process tree and process group, as CADO-NFS's do.
+
+    Args:
+        helper: The helper's command.
+        done_path: A file the tool waits to appear before exiting, as CADO-NFS waits for its workers' results, or None
+            for it to exit once the helper has started.
+
+    Returns:
+        list[str]: The command to run the stand-in tool.
+    """
+    return [sys.executable, "-c", _DETACHING_TOOL, str(done_path or ""), _LAUNCHER, *helper]
+
+
+def make_heartbeat(heartbeat_path: Path) -> list[str]:
+    """Build a command for a helper that appends to heartbeat_path until it is killed or half a minute passes.
+
+    Returns:
+        list[str]: The command.
+    """
+    return [sys.executable, "-c", _HEARTBEAT, str(heartbeat_path)]
+
+
 def wait_for_heartbeat(heartbeat_path: Path) -> None:
     """Wait until a stand-in tool's helper has started."""
     deadline = time.monotonic() + TOOL_STOP_TIMEOUT

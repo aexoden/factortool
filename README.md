@@ -139,7 +139,10 @@ stops it sooner:
   YAFU or CADO-NFS runs on the number: on its other composite factors, on the
   cofactors a run leaves, or with another final method after one fails.
   Unfinished work is handled as described under [Backends](#backends).
-- The third abandons the runs under way.
+- The third abandons the runs under way, killing every process they started.
+  On systems other than Linux and Windows, this misses CADO-NFS's workers,
+  which leave its process tree, and keep trying to reach it until killed by
+  hand.
 - A fourth exits immediately, without saving anything further or submitting the
   remaining results.
 

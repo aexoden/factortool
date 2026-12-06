@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 from pathlib import Path
@@ -16,6 +18,7 @@ import pytest
 
 from factortool import tools
 from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.interrupt import Interrupted
 from factortool.tools import (
     CadoNfsError,
     CompletedTool,
@@ -38,7 +41,15 @@ from factortool.tools import (
 if TYPE_CHECKING:
     from factortool.database import StateDatabase
 
-from .helpers import TOOL_STOP_TIMEOUT, heartbeat_stopped, make_config, make_tool_with_helper
+from .helpers import (
+    TOOL_STOP_TIMEOUT,
+    heartbeat_stopped,
+    make_config,
+    make_heartbeat,
+    make_tool_with_detached_helper,
+    make_tool_with_helper,
+    wait_for_heartbeat,
+)
 
 
 def test_yafu_factors_are_read_whatever_their_primality_label() -> None:
@@ -381,6 +392,158 @@ def test_the_cpu_time_of_a_run_of_yafu_or_cado_nfs_is_returned(monkeypatch: pyte
     monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, "3 5\n", "", 4.0)))
 
     assert run_cado_nfs("CADO-NFS", 15, 2, Path("cado-nfs.py"), tmp_path).cpu_time == pytest.approx(4.0)
+
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Only Linux can reap a tool's detached helpers")
+
+
+@linux_only
+def test_a_tools_detached_helpers_are_counted_in_its_cpu_time(tmp_path: Path) -> None:
+    """Test that the CPU time of helpers that leave the tool's process tree, as CADO-NFS's workers do, is counted."""
+    done = tmp_path / "done"
+    helper = BURN_CPU.format(seconds=0.5) + f"open({str(done)!r}, 'w').close()\n"
+    cmd = make_tool_with_detached_helper([sys.executable, "-c", helper], done)
+
+    assert (run_tool(cmd, tmp_path, 1).cpu_time or 0.0) < 0.45
+    done.unlink()
+
+    result = run_tool(cmd, tmp_path, 1, detached_helpers=True)
+
+    assert result.cpu_time is not None
+    assert result.cpu_time >= 0.45
+
+
+@linux_only
+@pytest.mark.parametrize("nested", [False, True], ids=["helper", "helpers-child"])
+def test_a_tools_detached_helpers_are_killed_when_it_ends(tmp_path: Path, *, nested: bool) -> None:
+    """Test that helpers a tool leaves running are killed once it has ended, rather than running on unwatched.
+
+    A detached helper may run its own child, as CADO-NFS's client runs las.
+    """
+    heartbeat = tmp_path / "heartbeat"
+    script = "import sys; print(sys.stdin.read().upper())"
+    helper = make_tool_with_helper(heartbeat) if nested else make_heartbeat(heartbeat)
+    cmd = make_tool_with_detached_helper(helper, heartbeat)
+
+    result = run_tool(cmd, tmp_path, 1, detached_helpers=True)
+    assert result.returncode == 0
+    assert heartbeat_stopped(heartbeat)
+
+    piped = run_tool([sys.executable, "-c", script], tmp_path, 1, stdin="factors", detached_helpers=True)
+    assert piped.stdout.strip() == "FACTORS"
+
+
+@linux_only
+def test_a_tools_detached_helpers_are_killed_at_its_deadline(tmp_path: Path) -> None:
+    """Test that the deadline kills the helpers that left the tool's process tree, too."""
+    heartbeat = tmp_path / "heartbeat"
+    cmd = make_tool_with_detached_helper(make_heartbeat(heartbeat), tmp_path / "never")
+    start = time.monotonic()
+
+    with tool_deadline(start + 1.0), pytest.raises(ToolDeadlineExceeded):
+        _ = run_tool(cmd, tmp_path, 1, detached_helpers=True)
+
+    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+    assert heartbeat_stopped(heartbeat)
+
+
+@linux_only
+def test_an_abandoned_tools_detached_helpers_are_killed(tmp_path: Path) -> None:
+    """Test that abandoning the running tools kills the helpers that left a tool's process tree."""
+    heartbeat = tmp_path / "heartbeat"
+    cmd = make_tool_with_detached_helper(make_heartbeat(heartbeat), tmp_path / "never")
+
+    def abandon() -> None:
+        wait_for_heartbeat(heartbeat)
+        tools.abandon_tools()
+
+    thread = threading.Thread(target=abandon)
+    thread.start()
+    start = time.monotonic()
+
+    with pytest.raises(Interrupted):
+        _ = run_tool(cmd, tmp_path, 1, detached_helpers=True)
+
+    thread.join()
+    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+    assert heartbeat_stopped(heartbeat)
+
+
+@linux_only
+@pytest.mark.parametrize(
+    ("script", "returncode"),
+    [("raise SystemExit(3)", 3), ("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", 128 + signal.SIGTERM)],
+    ids=["status", "signal"],
+)
+def test_a_tool_with_detached_helpers_fails_as_it_exited(tmp_path: Path, script: str, returncode: int) -> None:
+    """Test that a tool run by the reaper fails with its own exit status, or 128 plus the signal that killed it."""
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _ = run_tool([sys.executable, "-c", script], tmp_path, 1, detached_helpers=True)
+
+    assert error.value.returncode == returncode
+    assert cast("list[str]", error.value.cmd) == [sys.executable, "-c", script]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a tool's job instead")
+def test_a_reaper_that_does_not_exit_is_killed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a reaper still running a while after first being asked to end is killed, so its run isn't waited on.
+
+    Abandonment repeats while the run goes on, but the reaper is killed once.
+    """
+    monkeypatch.setattr("factortool.tools.REAPER_GRACE", 0.1, raising=True)
+    process = Mock(spec=tools._ToolProcess, pid=1234, reaper=True, reaper_timer=None)
+
+    tools._kill_tool(process, None)
+    timer = cast("threading.Timer", process.reaper_timer)
+    tools._kill_tool(process, None)
+    tools._kill_tool(process, None)
+
+    assert cast("threading.Timer", process.reaper_timer) is timer
+
+    timer.join(TOOL_STOP_TIMEOUT)
+    send_signal = cast("Mock", process.send_signal)
+
+    assert [call.args for call in send_signal.call_args_list] == [(signal.SIGTERM,)] * 3 + [(signal.SIGKILL,)]
+
+
+@linux_only
+def test_a_tool_with_detached_helpers_does_not_inherit_ignored_signals(tmp_path: Path) -> None:
+    """Test that the tool doesn't inherit the signals Python ignores, SIGPIPE among them, as subprocess ensures."""
+    # Python ignores them itself, so the tool is grep.
+    status = run_tool(["grep", "^SigIgn:", "/proc/self/status"], tmp_path, 1, detached_helpers=True).stdout
+    ignored = int(status.split()[1], 16)
+
+    assert not ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1))
+
+
+@linux_only
+def test_a_tool_with_detached_helpers_that_cannot_start_fails_saying_why(tmp_path: Path) -> None:
+    """Test that a tool the reaper can't start fails with the reason, as its error output."""
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        _ = run_tool([str(tmp_path / "missing")], tmp_path, 1, detached_helpers=True)
+
+    assert "missing" in cast("str", error.value.stderr)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows counts a job's every process")
+def test_a_tool_with_detached_helpers_has_no_cpu_time_where_they_cannot_be_counted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that without a subreaper, as on macOS, the CPU time of a tool with detached helpers is unknown."""
+    monkeypatch.setattr("factortool.tools.sys.platform", "darwin", raising=True)
+
+    assert run_tool([sys.executable, "-c", "pass"], tmp_path, 1, detached_helpers=True).cpu_time is None
+    assert run_tool([sys.executable, "-c", "pass"], tmp_path, 1).cpu_time is not None
+
+
+def test_cado_nfs_is_run_as_a_tool_with_detached_helpers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that CADO-NFS is run so that its workers, which daemonize, are counted and killed with it."""
+    run = Mock(return_value=CompletedTool([], 0, "3 5\n", ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run, raising=True)
+
+    _ = run_cado_nfs("CADO-NFS", 15, 1, Path("cado-nfs.py"), tmp_path)
+
+    assert run.call_args.kwargs["detached_helpers"] is True
 
 
 YAFU_BANNER = (
