@@ -273,14 +273,39 @@ class Planner:
         return self._final_methods.for_digits(digits)
 
     def cheapest_final(self, fits: Mapping[Step, CostFit], digits: int) -> tuple[str, CostEstimate] | None:
-        """Find the final method estimated to be cheapest at a size.
+        """Find the final method estimated to be cheapest at a size, of those with runs near it if any (_cheapest).
 
         Returns:
             tuple[str, CostEstimate] | None: The method and its estimate, or None if an eligible method has no fit.
         """
         estimates = self._final_estimates(fits, digits)
 
-        return None if estimates is None else min(estimates.items(), key=lambda x: x[1].log_cost)
+        return None if estimates is None else self._cheapest(fits, digits, estimates)
+
+    @staticmethod
+    def _near_estimates(
+        fits: Mapping[Step, CostFit], digits: int, estimates: Mapping[str, CostEstimate]
+    ) -> dict[str, CostEstimate]:
+        """Give the final methods' estimates at a size from fits with runs near it (near_runs), which the model uses.
+
+        Returns:
+            dict[str, CostEstimate]: The estimates.
+        """
+        return {method: x for method, x in estimates.items() if near_runs(fits[Step(method)], digits)}
+
+    def _cheapest(
+        self, fits: Mapping[Step, CostFit], digits: int, estimates: Mapping[str, CostEstimate]
+    ) -> tuple[str, CostEstimate]:
+        """Find the final method estimated to be cheapest at a size, of those with runs near it if any are.
+
+        The model takes the cheapest so, as an estimate further from a method's runs may be far too low.
+
+        Returns:
+            tuple[str, CostEstimate]: The method and its estimate.
+        """
+        candidates = self._near_estimates(fits, digits, estimates) or estimates
+
+        return min(candidates.items(), key=lambda x: x[1].log_cost)
 
     def _final_estimates(self, fits: Mapping[Step, CostFit], digits: int) -> dict[str, CostEstimate] | None:
         """Estimate each eligible final method's cost at a size.
@@ -320,26 +345,34 @@ class Planner:
             if (estimates := self._final_estimates(fits, digits)) is None:
                 continue
 
-            for method in self._unsettled_final_methods(estimates):
+            for method in self._unsettled_final_methods(fits, digits, estimates):
                 needed.setdefault(method, []).append(digits)
 
         return needed
 
-    def _unsettled_final_methods(self, estimates: Mapping[str, CostEstimate]) -> list[str]:
+    def _unsettled_final_methods(
+        self, fits: Mapping[Step, CostFit], digits: int, estimates: Mapping[str, CostEstimate]
+    ) -> list[str]:
         """Give the final methods at a size that may be the cheapest but aren't yet known closely.
 
-        A method estimated to cost more than SAMPLE_COST_LIMIT times the cheapest isn't one, however wide its interval,
-        as where it is extrapolated far from its runs, it can be wide enough to reach the cheapest, and a run there
-        could take far longer than any other.
+        A method is one if its interval reaches that of the cheapest with runs near the size (_cheapest), unless it is
+        estimated to cost more than SAMPLE_COST_LIMIT times what another method surely costs at most: the cheapest's
+        estimate, or for a method without runs near the size, whose estimate may be far too low, the top of its
+        interval. Where it is extrapolated far from its runs, a method's interval can be wide enough to reach the
+        cheapest, and a run there could take far longer than any other. Where no method has runs near the size, each is
+        one unless the limit rules it out, and _extension takes it there a few digits at a time.
 
         Returns:
             list[str]: The methods, none if the size is settled.
         """
-        cheapest = min(estimates.values(), key=lambda x: x.log_cost)
+        near = self._near_estimates(fits, digits, estimates)
+        cheapest = self._cheapest(fits, digits, estimates)[1] if near else None
+        tops = [x.high for method, x in estimates.items() if method not in near]
+        limit = SAMPLE_COST_LIMIT * min([*(x.cost for x in near.values()), *tops])
         contenders = [
             method
             for method, estimate in estimates.items()
-            if estimate.low <= cheapest.high and estimate.cost <= SAMPLE_COST_LIMIT * cheapest.cost
+            if estimate.cost <= limit and (cheapest is None or estimate.low <= cheapest.high)
         ]
 
         return [method for method in contenders if not self._settled(estimates[method])]
@@ -360,8 +393,8 @@ class Planner:
         for digits in self._sizes:
             estimates = self._final_estimates(fits, digits)
 
-            if estimates is not None and not self._unsettled_final_methods(estimates):
-                limits[digits] = ECM_FINAL_MARGIN * min(estimates.values(), key=lambda x: x.log_cost).high
+            if estimates is not None and not self._unsettled_final_methods(fits, digits, estimates):
+                limits[digits] = ECM_FINAL_MARGIN * self._cheapest(fits, digits, estimates)[1].high
 
         return limits
 

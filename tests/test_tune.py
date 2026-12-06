@@ -43,7 +43,7 @@ from factortool.database import DatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import FINISH_BATCH, InterruptState
 from factortool.jobs import job_cpus
-from factortool.model import NEAR_DIGITS
+from factortool.model import NEAR_DIGITS, SAMPLE_COST_LIMIT
 from factortool.number import MethodRun
 from factortool.progress import EcmWork
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
@@ -359,6 +359,78 @@ def test_final_methods_that_may_be_cheapest_are_run_until_close_enough() -> None
 
     assert {x.sample.step for x in planner.needs(fitted(siqs_runs, wide), {})} == {cado}
     assert planner.needs(fitted(siqs_runs, close), {}) == []
+
+
+def cheap_cado_fits(siqs_sizes: list[int], siqs_noise: float, *, wide: bool) -> dict[Step, CostFit]:
+    """Fit SIQS at the given sizes, and CADO-NFS from runs at 60-65 digits, costing far less than SIQS.
+
+    CADO-NFS costs a fifth of SIQS at 60 digits, and less still beyond, as SIQS grows faster. A few noisy runs of it
+    leave its estimate beyond them wide, and many close ones narrow.
+
+    Returns:
+        dict[Step, CostFit]: The fits.
+    """
+    siqs, cado = Step("siqs"), Step("nfs_cado")
+    sizes, noise = ([60, 65] * 3, 0.5) if wide else (list(range(60, 66)) * 10, 0.02)
+    runs = [
+        CostRun(cado, run.digits, run.log_n, None, run.cost / 5 * 2 ** (-(run.digits - 60) / 10))
+        for run in make_runs(siqs, sizes, noise=noise, seed=1)
+    ]
+
+    return fitted(make_runs(siqs, siqs_sizes, noise=siqs_noise), runs)
+
+
+def test_a_final_method_is_ruled_out_only_by_the_top_of_an_extrapolated_estimate() -> None:
+    """Test that where no method has runs near a size, one is ruled out only by the top of a cheaper's interval."""
+    siqs, cado = Step("siqs"), Step("nfs_cado")
+    planner = Planner(60, 95, ["siqs", "nfs_cado"], WITH_CADO)
+    far = range(80 + NEAR_DIGITS + 1, 96)
+    wide = cheap_cado_fits(list(range(60, 81)) * 3, 0.05, wide=True)
+    narrow = cheap_cado_fits(list(range(60, 81)) * 3, 0.05, wide=False)
+
+    assert all(SAMPLE_COST_LIMIT * wide[cado].estimate(d).cost < wide[siqs].estimate(d).cost for d in far)
+    assert set(far) <= set(planner._final_sizes(wide)["siqs"])
+    assert all(SAMPLE_COST_LIMIT * narrow[cado].estimate(d).high < narrow[siqs].estimate(d).cost for d in far)
+    assert not set(far) & set(planner._final_sizes(narrow).get("siqs", []))
+
+
+def test_a_final_method_with_runs_near_a_size_is_ruled_out_by_the_top_of_an_extrapolated_estimate() -> None:
+    """Test that a method with runs near a size is ruled out there if it costs far more than another's interval top."""
+    siqs, cado = Step("siqs"), Step("nfs_cado")
+    planner = Planner(60, 95, ["siqs", "nfs_cado"], WITH_CADO)
+    fits = cheap_cado_fits(list(range(60, 81)) * 3, 0.05, wide=False)
+    near = range(81, 81 + NEAR_DIGITS)
+
+    assert all(fits[siqs].estimate(d).extrapolated for d in near)
+    assert all(SAMPLE_COST_LIMIT * fits[cado].estimate(d).high < fits[siqs].estimate(d).cost for d in near)
+    assert not set(near) & set(planner._final_sizes(fits).get("siqs", []))
+
+
+def test_the_cheapest_final_method_is_of_those_with_runs_near_the_size() -> None:
+    """Test that the cheapest final method reported is one with runs near the size, if any is, as the model takes it."""
+    siqs, cado = Step("siqs"), Step("nfs_cado")
+    planner = Planner(60, 95, ["siqs", "nfs_cado"], WITH_CADO)
+    fits = cheap_cado_fits(list(range(60, 81)) * 3, 0.05, wide=False)
+    far = 65 + NEAR_DIGITS + 1
+
+    assert fits[cado].estimate(far).cost < fits[siqs].estimate(far).cost
+    assert planner.cheapest_final(fits, far) == ("siqs", fits[siqs].estimate(far))
+    assert planner.cheapest_final(fits, 60) == ("nfs_cado", fits[cado].estimate(60))
+
+
+def test_a_final_method_is_weighed_against_the_cheapest_with_runs_near_the_size() -> None:
+    """Test that near a method's runs, an extrapolated method estimated to cost far less doesn't rule it out."""
+    siqs, cado = Step("siqs"), Step("nfs_cado")
+    planner = Planner(60, 80, ["siqs", "nfs_cado"], WITH_CADO)
+    fits = cheap_cado_fits([60, 70, 80] * 2, 0.2, wide=True)
+    sizes = [
+        d
+        for d in range(65 + NEAR_DIGITS + 1, 81)
+        if SAMPLE_COST_LIMIT * fits[cado].estimate(d).cost < fits[siqs].estimate(d).cost
+    ]
+
+    assert sizes
+    assert set(sizes) <= set(planner._final_sizes(fits)["siqs"])
 
 
 def test_a_final_method_alone_at_a_size_is_run_until_close_enough() -> None:

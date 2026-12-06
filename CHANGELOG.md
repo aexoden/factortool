@@ -85,8 +85,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   up to the first costing more than finishing the composite outright. ECM runs
   in batches of a few curves, with YAFU's start-up measured apart, so that few
   runs find the factor, and a step that mostly finds it at a size isn't
-  measured there. A final method estimated to cost more than twice the cheapest
-  isn't measured there either. It can run alongside `factortool` on other CPUs.
+  measured there. A final method that costs over twice as much as another at a
+  size, even allowing for the uncertainty of the other's cost there, isn't
+  measured there either. It can run alongside `factortool` on other CPUs.
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs `tune`
   measured and the chance, from theory, that the step finds a factor of each
