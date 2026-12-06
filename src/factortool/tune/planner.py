@@ -1338,6 +1338,10 @@ class PlanState:
         self._unknown: dict[int, float] = {}
         self._spread: dict[int, float] = {}
 
+        # The terms runs have narrowed, in the order they were, each once a run, so that a gain worked out before can
+        # be known to still hold (Planner): a run changes only the terms it narrows, and their sizes' sums.
+        self.narrowed_terms: list[int] = []
+
         for i, term in enumerate(terms):
             self._add(term.digits, i, 1.0)
 
@@ -1405,34 +1409,58 @@ class PlanState:
             self.half_width[i], self.dof[i], self.moments[i], self._variance[i] = self.narrowed(i, runs)
             self.known[i] = True
             self._add(digits, i, 1.0)
+            self.narrowed_terms.append(i)
 
-    def gain(self, informs: Iterable[tuple[int, _Run]]) -> float:
+    def narrowed_part(self, i: int, runs: Sequence[_Run]) -> float:
+        """Give a term's weighted half-width squared as runs informing it would leave it (narrowed).
+
+        Returns:
+            float: The part.
+        """
+        return (self._terms[i].weight * self.narrowed(i, runs)[0]) ** 2
+
+    def gain(
+        self, informs: Iterable[tuple[int, _Run]], part: Callable[[int, Sequence[_Run]], float] | None = None
+    ) -> float:
         """Give how much a run informing some terms would bring their sizes closer to the target.
+
+        Args:
+            informs: The terms the run informs, each with the run as its fit would take it.
+            part: Gives a term's part as the run would leave it, by default narrowed_part, which a caller may have kept
+                from before, the term unchanged since.
 
         Returns:
             float: The reduction in the sizes' excess.
         """
+        part = part or self.narrowed_part
         changes: dict[int, tuple[float, float]] = {}
+        excess: dict[int, float] = {}
 
         for i, runs in _group(informs).items():
             digits = self._terms[i].digits
 
-            if i in self._blocked or self.excess(digits) <= 0:
+            if i in self._blocked:
+                continue
+
+            if (before := excess.get(digits)) is None:
+                before = excess[digits] = self.excess(digits)
+
+            if before <= 0:
                 continue
 
             unknown, spread = changes.get(digits, (self._unknown.get(digits, 0.0), self._spread.get(digits, 0.0)))
-            known, part = self._part(i)
-            new_part = (self._terms[i].weight * self.narrowed(i, runs)[0]) ** 2
+            known, old_part = self._part(i)
+            new_part = part(i, runs)
 
             if known:
-                spread += new_part - part
+                spread += new_part - old_part
             else:
-                unknown -= part
+                unknown -= old_part
                 spread += new_part
 
             changes[digits] = (unknown, spread)
 
-        return sum(self.excess(d) - self.excess(d, *after) for d, after in changes.items())
+        return sum(excess[d] - self.excess(d, *after) for d, after in changes.items())
 
 
 def _group(informs: Iterable[tuple[int, _Run]]) -> dict[int, list[_Run]]:
@@ -1463,6 +1491,21 @@ class Planner:
         self._by_step: dict[Step, dict[int, list[int]]] = {}
         self._informs: dict[Sample, list[tuple[int, _Run]]] = {}
         self._blocked: list[int] = [i for i, x in enumerate(assessment.terms) if (x.digits, x.label) in blocked]
+
+        # The terms as the runs counted so far leave them, those runs in the order they were counted, and how many of
+        # the terms narrowed (PlanState.narrowed_terms) have had what is kept for them dropped, so that each call of
+        # next_run narrows the terms only by the runs started since the last, rather than by every run anew (_count).
+        self._state: PlanState | None = None
+        self._counted: list[Sample] = []
+        self._seen: int = 0
+
+        # Each run's gain from the terms as they are, each term's part as each run would leave it (by term, then run),
+        # the sizes each run informs, and the runs whose gains kept depend on each size, as a gain is kept until a run
+        # narrows a term at a size it informs, and a part until a run narrows its term (_gain).
+        self._gains: dict[Sample, float] = {}
+        self._parts: dict[int, dict[Sample, float]] = {}
+        self._sizes: dict[Sample, frozenset[int]] = {}
+        self._gains_at: dict[int, set[Sample]] = {}
 
         for i, term in enumerate(assessment.terms):
             # Every level of ECM is narrowed by runs of ECM near its B1, so they are indexed together.
@@ -1519,6 +1562,82 @@ class Planner:
 
         return state
 
+    def _count(self, in_flight: Sequence[Sample]) -> PlanState:
+        """Give the terms as the runs being made would leave them (state), narrowing those kept by the runs not counted.
+
+        Where the runs given begin with those counted before, in the same order, the terms kept are narrowed by the
+        rest, in order, which is what narrowing them by every run in turn from the start does, to the last bit, as the
+        same steps are taken on the same values. Otherwise they are worked out anew. The gains and parts kept for the
+        terms the new runs narrow, or for their sizes, are dropped.
+
+        Returns:
+            PlanState: The terms.
+        """
+        counted = len(self._counted)
+        state = self._state
+
+        if state is None or list(in_flight[:counted]) != self._counted:
+            state = self._state = PlanState(self.assessment, self._blocked)
+            self._counted, self._seen, counted = [], 0, 0
+            self._gains.clear()
+            self._parts.clear()
+            self._gains_at.clear()
+
+        for sample in in_flight[counted:]:
+            state.apply(self.informs(sample))
+            self._counted.append(sample)
+
+        terms = self.assessment.terms
+
+        for i in state.narrowed_terms[self._seen :]:
+            _ = self._parts.pop(i, None)
+
+            for sample in self._gains_at.pop(terms[i].digits, ()):
+                _ = self._gains.pop(sample, None)
+
+        self._seen = len(state.narrowed_terms)
+
+        return state
+
+    def _gain(self, state: PlanState, sample: Sample) -> float:
+        """Give how much a run would bring the sizes it informs closer to the target, as kept where it still holds.
+
+        It is PlanState.gain's, worked out by the same steps from the same values, so it is the same to the last bit,
+        but a run informing only settled sizes gains nothing without it, and the parts of the terms a run informs are
+        kept until a run narrows them.
+
+        Returns:
+            float: The gain.
+        """
+        if (gain := self._gains.get(sample)) is not None:
+            return gain
+
+        informs = self.informs(sample)
+
+        if (sizes := self._sizes.get(sample)) is None:
+            sizes = self._sizes[sample] = frozenset(self.assessment.terms[i].digits for i, _ in informs)
+
+        for digits in sizes:
+            self._gains_at.setdefault(digits, set()).add(sample)
+
+        if all(state.excess(digits) <= 0 for digits in sizes):
+            gain = 0.0
+        else:
+
+            def part(i: int, runs: Sequence[_Run]) -> float:
+                parts = self._parts.setdefault(i, {})
+
+                if (kept := parts.get(sample)) is None:
+                    kept = parts[sample] = state.narrowed_part(i, runs)
+
+                return kept
+
+            gain = state.gain(informs, part)
+
+        self._gains[sample] = gain
+
+        return gain
+
     def next_run(self, in_flight: Sequence[Sample] = (), time_left: float | None = None) -> Candidate | None:
         """Choose the next run to make, if any.
 
@@ -1560,14 +1679,14 @@ class Planner:
         if pairs:
             return min(pairs, key=lambda x: (x.cost or 0.0, x.sample.digits))
 
-        state = self.state(in_flight)
+        state = self._count(in_flight)
         best: tuple[float, Candidate] | None = None
 
         for candidate in candidates:
             if candidate.kind != "run" or (cost := candidate.cost) is None or not fits(candidate):
                 continue
 
-            if (gain := state.gain(self.informs(candidate.sample))) <= _MIN_GAIN:
+            if (gain := self._gain(state, candidate.sample)) <= _MIN_GAIN:
                 continue
 
             value = gain / max(cost, RUN_OVERHEAD)
@@ -1673,16 +1792,20 @@ def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what
     made: list[Scheduled] = []
     done: list[Sample] = []
 
+    # The runs counted as made, in the order they started: those started since the last refit, and those running then,
+    # so that the planner counts each new run as it starts (Planner._count).
+    counted: list[Sample] = []
+
     while len(made) < max_runs:
         free = cpus - sum(x.candidate.sample.cpus for x in running)
-        in_flight = [x.candidate.sample for x in running] + done
         time_left = None if time_limit is None else time_limit - clock
-        choice = planner.next_run(in_flight, time_left)
+        choice = planner.next_run(counted, time_left)
 
         if choice is not None and choice.sample.cpus <= free:
             run = Scheduled(choice, clock, duration(choice))
             running.append(run)
             made.append(run)
+            counted.append(choice.sample)
             continue
 
         if not running:
@@ -1698,5 +1821,7 @@ def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what
             guard.observe(planner.assessment, refitted, done)
             planner = Planner(refitted, guard.blocked)
             done.clear()
+            ongoing = {id(x) for x in running}
+            counted = [x.candidate.sample for x in made if id(x) in ongoing]
 
     return made

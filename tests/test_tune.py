@@ -11,6 +11,7 @@ import random
 import signal
 import threading
 
+from collections import Counter
 from concurrent.futures.process import BrokenProcessPool
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
@@ -53,6 +54,7 @@ from factortool.tune.planner import (
     Assessment,
     Candidate,
     Planner,
+    PlanState,
     Sample,
     Scheduled,
     Setup,
@@ -486,6 +488,93 @@ def test_a_run_being_made_counts_as_made() -> None:
     assert planner.state([first.sample]).gain(informs) < planner.state().gain(informs)
 
 
+def anew(chosen: Callable[..., Candidate | None]) -> Callable[..., Candidate | None]:
+    """Make a planner's next_run choose as one working everything out anew, keeping nothing between calls.
+
+    Returns:
+        Callable[..., Candidate | None]: The next_run.
+    """
+
+    def next_run(self: Planner, in_flight: Sequence[Sample] = (), time_left: float | None = None) -> Candidate | None:
+        fresh = Planner(self.assessment)
+        fresh._blocked = self._blocked
+        return chosen(fresh, in_flight, time_left)
+
+    return next_run
+
+
+def test_the_planner_chooses_the_runs_working_everything_out_anew_would(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the terms and gains the planner keeps between calls give the very runs it would choose without them.
+
+    At every call, its terms are those the runs being made leave, worked out anew, to the last bit, and each gain it
+    kept is the one worked out from them, and the whole schedule, refits included, is the same.
+    """
+    chosen = Planner.next_run
+    checked = 0
+
+    def checking(self: Planner, in_flight: Sequence[Sample] = (), time_left: float | None = None) -> Candidate | None:
+        nonlocal checked
+        choice = chosen(self, in_flight, time_left)
+
+        assert choice == anew(chosen)(self, in_flight, time_left)
+
+        if (kept := self._state) is not None and self._counted == list(in_flight):
+            state = self.state(in_flight)
+
+            assert (kept.half_width, kept.dof, kept.known) == (state.half_width, state.dof, state.known)
+            assert (kept._unknown, kept._spread) == (state._unknown, state._spread)
+
+            for sample, gain in self._gains.items():
+                assert gain == state.gain(self.informs(sample))
+                checked += 1
+
+        return choice
+
+    def tune(next_run: Callable[..., Candidate | None]) -> list[Scheduled]:
+        with monkeypatch.context() as patch:
+            patch.setattr(Planner, "next_run", next_run)
+            sim = simulation()
+            _ = sim.tune(sim.setup(60, 61, ["tf", "ecm", "siqs"]), refit_every=4)
+            runs, _ = sim.tune(sim.setup(60, 66, ["tf", "rho", "ecm", "siqs"]), refit_every=3)
+
+        return runs
+
+    runs = tune(checking)
+
+    assert checked > 1000
+    assert len(runs) > 10
+    assert runs == tune(anew(chosen))
+
+
+def test_a_forecast_is_the_schedule_working_everything_out_anew_gives(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a forecast, with no refit, makes the very runs a planner keeping nothing between calls would."""
+    sim = simulation(cado=True)
+    _ = sim.tune(sim.setup(60, 62, ["tf", "ecm", "siqs"]), refit_every=4)
+    assessment = sim.assessment(sim.setup(60, 72, ["tf", "rho", "pm1", "ecm", "siqs"]))
+    forecast = simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0)
+
+    monkeypatch.setattr(Planner, "next_run", anew(Planner.next_run))
+
+    assert len(forecast) > 10
+    assert simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0) == forecast
+
+
+def test_a_planner_given_other_runs_works_its_terms_out_anew() -> None:
+    """Test that runs given in another order, or fewer, than before give the terms those runs leave, not those kept."""
+    sim = simulation()
+    _ = sim.tune(sim.setup(60, 61, ["ecm", "siqs"]), refit_every=4)
+    assessment = sim.assessment(sim.setup(60, 64, ["ecm", "siqs"]))
+    planner = Planner(assessment)
+    started: list[Sample] = []
+
+    while len(started) < 6 and (choice := planner.next_run(started)) is not None:
+        started.append(choice.sample)
+
+    for in_flight in (started[::-1], started[2:], started[:3], started):
+        assert planner.next_run(in_flight) == Planner(assessment).next_run(in_flight)
+        assert cast("PlanState", planner._state).half_width == planner.state(in_flight).half_width
+
+
 def test_a_step_whose_runs_mostly_find_the_factor_is_out_of_reach_there_and_below() -> None:
     """Test that a pretest isn't run at or below a size where most of its runs found the factor."""
     sim = simulation()
@@ -771,6 +860,34 @@ def test_tuning_runs_until_every_size_is_settled(
     report(tuner.assessment)
 
     assert "Every size is settled." in capsys.readouterr().out
+
+
+def test_tuning_counts_each_run_once_until_the_next_refit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that tuning gives its planner the runs being made as they started, so it counts each only once.
+
+    Each assessment's planner works out its terms once, and every later call narrows them by the runs started since.
+    """
+    fake_yafu_methods(monkeypatch)
+    tuner = make_tuner(tmp_path, database, arguments())
+    count = Planner._count
+    calls: Counter[Planner] = Counter()
+    rebuilt: Counter[Planner] = Counter()
+
+    def counting(self: Planner, in_flight: Sequence[Sample]) -> PlanState:
+        kept = self._state
+        state = count(self, in_flight)
+        calls[self] += 1
+        rebuilt[self] += state is not kept
+
+        return state
+
+    monkeypatch.setattr(Planner, "_count", counting)
+
+    assert tuner.run() == ExitStatus.SUCCESS
+    assert sum(calls.values()) > 2 * len(calls)
+    assert set(rebuilt.values()) == {1}
 
 
 def test_a_failed_run_is_made_again_on_another_composite(

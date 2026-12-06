@@ -8,6 +8,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import math
+import operator
 import os
 import random
 import signal
@@ -288,6 +289,11 @@ class Tuner:
         self._next_index: dict[int, int] = {}
         self._start: float = time.monotonic()
         self._running: dict[concurrent.futures.Future[None], Candidate] = {}
+
+        # How many runs have started, and when each running run did, as its place among them, so that the runs being
+        # made are given to the planner in the order they started (_counted).
+        self._started: int = 0
+        self._started_at: dict[concurrent.futures.Future[None], int] = {}
         self._tool_error: ToolError | None = None
         self._interrupted: bool = False
         self._unversioned: bool = False
@@ -301,10 +307,14 @@ class Tuner:
 
         self.assessment: Assessment | None = None
 
-        # The runs that ended since the assessment's refit began, which count as being made until the next, and those
-        # of them the refit running began after.
-        self._unassessed: list[Sample] = []
+        # The runs that ended since the assessment's refit began, which count as being made until the next, each with
+        # its place among the runs started, and those of them the refit running began after.
+        self._unassessed: list[tuple[int, Sample]] = []
         self._submitted: int = 0
+
+        # The planner for the assessment, kept between calls of _start_runs so that it counts only the runs started
+        # since the last, until a refit gives another assessment.
+        self._planner: Planner | None = None
 
         # The terms runs don't narrow, given up on.
         self.guard: StallGuard = StallGuard()
@@ -355,7 +365,7 @@ class Tuner:
             raise self._refit_error(e) from e
 
         if before is not None:
-            self.guard.observe(before, self.assessment, self._unassessed[: self._submitted])
+            self.guard.observe(before, self.assessment, [x for _, x in self._unassessed[: self._submitted]])
 
     @staticmethod
     def _refit_error(error: Exception) -> RefitError:
@@ -684,13 +694,16 @@ class Tuner:
         if self.assessment is None:  # pragma: no cover (run refits before it starts any run)
             return
 
-        planner = Planner(self.assessment, self.guard.blocked)
+        if self._planner is None or self._planner.assessment is not self.assessment:
+            self._planner = Planner(self.assessment, self.guard.blocked)
+
+        planner = self._planner
 
         while not self._stopping():
-            running = [x.sample for x in self._running.values()]
-            choice = planner.next_run([*running, *self._unassessed], self._time_left())
+            choice = planner.next_run(self._counted(), self._time_left())
+            busy = sum(x.sample.cpus for x in self._running.values())
 
-            if choice is None or choice.sample.cpus > self._config.max_threads - sum(x.cpus for x in running):
+            if choice is None or choice.sample.cpus > self._config.max_threads - busy:
                 return
 
             sample = choice.sample
@@ -703,11 +716,28 @@ class Tuner:
             else:
                 logger.info("Running {}", sample)
 
-            self._running[executor.submit(self._run, sample, n)] = choice
+            future = executor.submit(self._run, sample, n)
+            self._running[future] = choice
+            self._started_at[future] = self._started
+            self._started += 1
+
+    def _counted(self) -> list[Sample]:
+        """Give the runs counted as being made, those running and those ended since the refit began, as they started.
+
+        So the planner is given the runs it was given before with those started since after them, and narrows its
+        terms by the new ones alone (Planner.next_run), until a run fails, as it is no longer counted.
+
+        Returns:
+            list[Sample]: The runs.
+        """
+        running = [(self._started_at.get(future, -1), x.sample) for future, x in self._running.items()]
+
+        return [sample for _, sample in sorted([*running, *self._unassessed], key=operator.itemgetter(0))]
 
     def _finish_run(self, future: concurrent.futures.Future[None]) -> None:
         """Note how a run ended, logging a failure, and keeping a tool's repeated failure or an interrupt for later."""
         sample = self._running.pop(future).sample
+        started = self._started_at.pop(future, -1)
 
         try:
             future.result()
@@ -719,7 +749,7 @@ class Tuner:
             self._interrupted = True
         else:
             logger.debug("Finished {}", sample)
-            self._unassessed.append(sample)
+            self._unassessed.append((started, sample))
 
 
 def format_duration(seconds: float) -> str:

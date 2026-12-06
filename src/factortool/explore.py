@@ -678,8 +678,9 @@ def explorer_for(  # ruff: ignore[too-many-arguments] (The batch, and what decid
 def notice(explorer: Explorer) -> str | None:
     """Describe the batch's sizes that aren't settled, what they lack, and the tune command that would measure it.
 
-    The time tune would take isn't given: its forecast (tune.planner.simulate) can take minutes where much is lacking,
-    which a batch shouldn't wait for, so the command's --plan is named instead.
+    The time tune would take isn't given: its forecast (tune.planner.simulate) takes seconds where much is lacking, and
+    needs an assessment of the whole range besides the batch's sizes, which a batch shouldn't wait for, so the
+    command's --plan is named instead.
 
     Returns:
         str | None: The description, or None if every size is settled.
