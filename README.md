@@ -267,6 +267,26 @@ earliest step waiting starts first, and among numbers waiting at the same step,
 the largest. The log notes when each step starts on its first number, with how
 many numbers are left.
 
+ECM always runs single-threaded, but a level of it estimated to take more than a
+minute is divided into chunks of about a minute each. The first chunk takes the
+level's place in the order above, and its job goes on to run the chunks still
+waiting, one after another, so the number gets through the level at least as it
+did on one CPU. The other chunks wait behind every other job, final methods
+included, and run on CPUs nothing else wants, so a batch of one or two large
+numbers still keeps every CPU busy during ECM, while other numbers' steps aren't
+held up by it. The number goes on once the level's last chunk ends. The log
+notes each level so divided, with its chunks and their curves, and each chunk is
+recorded as a run of its own. When a chunk finds a factor, the chunks not yet
+started are dropped, those running finish and count as work on the cofactor, and
+the cofactor's ECM is chosen afresh. Each chunk's curves are saved as it ends,
+so a level left unfinished by an interrupt, a time limit or an expiry resumes
+with only the curves left to run, as does a cofactor of a factor ECM found
+partway through a level, and the cost and chances of such a level are those of
+the curves left. A level is divided only where `tune` or earlier runs give an
+estimate of its cost at the size; one without, or estimated to take a minute or
+less, runs as a single job. Should several chunks of a level fail at once, they
+count as one failure toward the three in a row that end a run.
+
 Up to `max_threads` YAFU NFS or CADO-NFS jobs may run at once, each needing its
 own memory, so make sure the machine has enough for that many.
 

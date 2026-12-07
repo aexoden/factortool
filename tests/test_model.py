@@ -31,6 +31,7 @@ from factortool.costs import (
 )
 from factortool.model import (
     DEFAULT_NFS_DIGITS,
+    ECM_CHUNK_SECONDS,
     FIRST_ECM_STAGE,
     MIN_SKIP_RUNS,
     STAGES,
@@ -907,3 +908,126 @@ def test_a_model_loaded_without_chances_fits_only_the_costs(
 
     assert np.array_equal(model.weights, theoretical_weights())
     assert model._sizing.job_limit == pytest.approx(300.0)
+
+
+def ecm_level_model(curve_cost: float, level: int = 30) -> FactoringModel:
+    """Build a model whose runs of a level of ECM at 60 digits cost a start-up of 0.04 s and a cost a curve.
+
+    Returns:
+        FactoringModel: The model.
+    """
+    curves, b1 = ECM_CURVES[level]
+    batches = [ecm_run_curves(min(curves, ECM_BATCH_CURVES), AT_ONCE), ecm_run_curves(curves, AT_ONCE)]
+    runs = [
+        *(CostRun(ECM_STARTUP, d, log_n(d), None, 0.04, AT_ONCE, engines=AVX) for d in (60, 61)),
+        *(
+            CostRun(Step("ecm", b1), d, log_n(d), None, 0.04 + batch * curve_cost, batch, engines=AVX)
+            for d in (60, 61)
+            for batch in batches
+        ),
+    ]
+
+    return FactoringModel(make_config(), CostSource.from_runs(runs))
+
+
+def test_a_level_of_ecm_estimated_within_a_chunk_is_one_chunk_of_its_curves() -> None:
+    """Test that a level estimated to take no longer than a chunk is one, of the curves as asked, which YAFU rounds."""
+    curves = ECM_CURVES[30][0]
+
+    assert ecm_level_model(0.01).ecm_chunks(30, 60, curves) == (curves,)
+
+
+def test_a_long_level_of_ecm_is_divided_into_even_chunks_of_about_a_minute() -> None:
+    """Test that a level estimated to take longer than a chunk is divided into as few even chunks as take a minute.
+
+    Each chunk is a whole number of AVX-ECM's batches, and together they run the curves as YAFU would round them.
+    """
+    curves = ECM_CURVES[30][0]
+    rounded = ecm_run_curves(curves, AT_ONCE)
+    chunks = ecm_level_model(1.0).ecm_chunks(30, 60, curves)
+
+    # A minute is 7.5 batches of 8 curves at a second each, rounded to 8, so the 14 batches make two chunks of 7.
+    assert chunks == (7 * AT_ONCE, 7 * AT_ONCE)
+    assert sum(chunks) == rounded
+    assert all(chunk * 1.0 <= ECM_CHUNK_SECONDS * 1.1 for chunk in chunks)
+
+
+def test_a_level_of_ecm_with_no_estimate_is_one_chunk() -> None:
+    """Test that a level with no estimate at a size isn't divided, as the curves YAFU rounds a chunk to aren't known."""
+    curves = ECM_CURVES[30][0]
+
+    assert FactoringModel(make_config()).ecm_chunks(30, 60, curves) == (curves,)
+    assert ecm_level_model(1.0).ecm_chunks(30, 90, curves) == (curves,)
+
+
+def partly_run(level: int, done: int, n: int) -> CompositeProgress:
+    """Give a composite's progress once it has had every level of ECM below one, and some curves of that one.
+
+    Returns:
+        CompositeProgress: The progress.
+    """
+    work = (*schedule_work(level - 1), *([EcmWork(b1=ECM_CURVES[level][1], curves=done)] if done else []))
+
+    return CompositeProgress(n=n, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=work)
+
+
+def test_a_level_of_ecm_run_in_part_costs_only_the_curves_left() -> None:
+    """Test that a composite at a level of ECM it has run in part is costed for, and given the chances of, the rest."""
+    model = ecm_level_model(1.0)
+    stage = FIRST_ECM_STAGE + 30 - ECM_MIN_LEVEL
+    n = int("1" + "0" * 58 + "1")
+    progress = partly_run(30, 100, n)
+
+    partial = model._partial_stage(progress, 60, stage_position(progress))
+    full = model.stage_estimate(STAGES[stage], 60)
+    left = model._work_estimate(model.planned_work(30, 60, 11), 60, strict=True)
+
+    assert partial is not None
+    assert full is not None
+    assert left is not None
+    assert partial[0] == stage
+    assert partial[1] == left.cost
+    assert partial[1] < full.cost / 4
+    assert float(partial[2].sum()) < float(model._detect(stage, 60).sum())
+
+
+def no_partial_stage(_progress: CompositeProgress, _digits: int, _position: int) -> None:
+    """Stand in for FactoringModel._partial_stage where no level of ECM counts as run in part."""
+
+
+def test_a_composite_at_a_level_of_ecm_not_yet_run_is_costed_as_before(
+    monkeypatch: pytest.MonkeyPatch, costs: CostSource
+) -> None:
+    """Test that a fresh composite, or one at a level it hasn't started, is decided as if no level ran in part."""
+    model = FactoringModel(make_config(), costs)
+    unchanged = FactoringModel(make_config(), costs)
+    monkeypatch.setattr(unchanged, "_partial_stage", no_partial_stage, raising=True)
+
+    for digits in (50, 70, 90):
+        n = int("1" + "0" * (digits - 2) + "1")
+
+        for progress in (CompositeProgress(n=n), partly_run(20, 0, n)):
+            position = stage_position(progress)
+
+            assert model._partial_stage(progress, digits, position) is None
+            assert model._best_plan(progress, digits, position) == unchanged._best_plan(progress, digits, position)
+
+
+def test_a_composite_at_a_level_of_ecm_run_in_part_expects_to_cost_less(
+    monkeypatch: pytest.MonkeyPatch, costs: CostSource
+) -> None:
+    """Test that a composite nearly through a level of ECM expects to cost less than if it were taken to run it all."""
+    model = FactoringModel(make_config(), costs)
+    whole = FactoringModel(make_config(), costs)
+    monkeypatch.setattr(whole, "_partial_stage", no_partial_stage, raising=True)
+    digits = 90
+    level = 25
+    progress = partly_run(level, ECM_CURVES[level][0] - 2, int("1" + "0" * (digits - 2) + "1"))
+    position = stage_position(progress)
+
+    _, cost, _ = model._best_plan(progress, digits, position)
+    _, whole_cost, _ = whole._best_plan(progress, digits, position)
+
+    assert cost is not None
+    assert whole_cost is not None
+    assert cost < whole_cost

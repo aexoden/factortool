@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from factortool.database import StateDatabase
     from factortool.model import ExploreKind
+    from factortool.number import ResultSink
     from factortool.progress import PretestMethod
 
 import pytest
@@ -28,11 +29,19 @@ from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
 from factortool.jobs import job_cpus
-from factortool.model import STAGES, Decision, FactoringModel
-from factortool.number import Number
+from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
+from factortool.number import ChunkedLevel, EcmRun, Number, Outcome
 from factortool.progress import CompositeProgress, EcmWork, schedule_work
 from factortool.runs import RunLog, SessionInfo, start_session
-from factortool.tools import CompletedTool, ToolResult, YafuError, run_tool, tool_failures
+from factortool.tools import (
+    CompletedTool,
+    ToolDeadlineExceeded,
+    ToolFailure,
+    ToolResult,
+    YafuError,
+    run_tool,
+    tool_failures,
+)
 
 from .helpers import (
     TOOL_STOP_TIMEOUT,
@@ -1130,3 +1139,466 @@ def test_a_final_job_is_told_the_time_left_before_the_hard_time_limit(monkeypatc
     assert engine.run([make_number(COMPOSITES[0])], TimeLimits(hard=1000.0)) == EngineStatus.SUCCESS
     assert asked
     assert all(x is not None and 990.0 < x <= 1000.0 for x in asked)
+
+
+# The level of ECM the chunk tests run, its B1, and the work its composites have had before it.
+CHUNKED_LEVEL = 30
+CHUNKED_B1 = ECM_CURVES[CHUNKED_LEVEL][1]
+BEFORE_CHUNKED = schedule_work(CHUNKED_LEVEL - 1)
+
+# Primes, and a composite to be their cofactor, as the chunk tests take them.
+PRIME = 1009
+CHUNKED = 10**40 + 1
+
+# A stand-in for factor_ecm's outcome of a chunk, from its composite, curves and index.
+type ChunkScript = Callable[[int, int, int], EcmRun]
+
+
+def split_evenly(parts: int) -> Callable[[int, int, int], tuple[int, ...]]:
+    """Give a stand-in for FactoringModel.ecm_chunks dividing curves into even chunks, or one if fewer.
+
+    Returns:
+        Callable[[int, int, int], tuple[int, ...]]: The stand-in.
+    """
+
+    def ecm_chunks(_level: int, _digits: int, curves: int) -> tuple[int, ...]:
+        if curves < parts:
+            return (curves,)
+
+        base, extra = divmod(curves, parts)
+        return tuple(base + (i < extra) for i in range(parts))
+
+    return ecm_chunks
+
+
+class ChunkRuns:
+    """The runs of ECM and final methods made by the numbers of a chunk test, as they are made."""
+
+    def __init__(self) -> None:
+        """Initialize with no runs made."""
+        self.lock: threading.Lock = threading.Lock()
+        self.ecm: list[tuple[int, int | None, int]] = []
+        self.finished: list[int] = []
+
+    def parts(self, n: int) -> list[int]:
+        """Give the chunks of ECM run on a composite, by index, in order.
+
+        Returns:
+            list[int]: The indexes.
+        """
+        with self.lock:
+            return sorted(part for x, _, part in self.ecm if x == n)
+
+    def curves(self, n: int) -> int:
+        """Give the curves of ECM asked for on a composite.
+
+        Returns:
+            int: The curves.
+        """
+        with self.lock:
+            return sum(curves or ECM_CURVES[CHUNKED_LEVEL][0] for x, curves, _ in self.ecm if x == n)
+
+
+def chunked_ecm(monkeypatch: pytest.MonkeyPatch, script: ChunkScript) -> ChunkRuns:
+    """Make ECM a stand-in following a script, and the final methods ones that finish a composite as if it were prime.
+
+    Of the numbers the tests use, only PRIME is taken to be prime.
+
+    Returns:
+        ChunkRuns: The runs, filled in as they are made.
+    """
+    runs = ChunkRuns()
+
+    def factor_ecm(n: int, _level: int, *_args: object, curves: int | None = None, part: int = 0) -> EcmRun:
+        with runs.lock:
+            runs.ecm.append((n, curves, part))
+
+        return script(n, curves or ECM_CURVES[CHUNKED_LEVEL][0], part)
+
+    def factor_final(self: Number, n: int, _method: str, **_kwargs: object) -> None:
+        with runs.lock:
+            runs.finished.append(n)
+
+        remaining = list(self.composite_factors)
+        remaining.remove(n)
+        self.prime_factors = [*self.prime_factors, n]
+        self.composite_factors = remaining
+
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", frozenset({PRIME}).__contains__, raising=True)
+    monkeypatch.setattr(Number, "_factor_final", factor_final, raising=True)
+
+    return runs
+
+
+def chunked_number(
+    monkeypatch: pytest.MonkeyPatch,
+    n: int,
+    parts: int,
+    *,
+    model: FactoringModel | None = None,
+    backend: object = None,
+    progress: CompositeProgress | None = None,
+) -> Number:
+    """Build a number whose composite has had ECM up to the level before CHUNKED_LEVEL, which it runs in some parts.
+
+    Returns:
+        Number: The number.
+    """
+    model = model or ecm_to(CHUNKED_LEVEL)
+    monkeypatch.setattr(model, "ecm_chunks", split_evenly(parts), raising=True)
+    progress = progress or CompositeProgress(n=n, completed=PRETESTED, ecm_work=BEFORE_CHUNKED)
+
+    return Number(n, make_config(), model, cast("ResultSink | None", backend), progress=[progress])
+
+
+def chunk_work(curves: int) -> EcmWork:
+    """Give the work of curves of CHUNKED_LEVEL.
+
+    Returns:
+        EcmWork: The work.
+    """
+    return EcmWork(b1=CHUNKED_B1, curves=curves)
+
+
+def finding_nothing(n: int, curves: int, _part: int) -> EcmRun:
+    """Stand in for a chunk of ECM that finds no factor.
+
+    Returns:
+        EcmRun: The outcome.
+    """
+    return EcmRun([n], chunk_work(curves))
+
+
+def test_one_number_runs_a_level_of_ecm_on_every_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a number alone in its batch runs a level of ECM as chunks on every CPU at once, each on one."""
+    cpus = 4
+    all_running = threading.Barrier(cpus, timeout=TOOL_STOP_TIMEOUT)
+    held: list[int] = []
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        held.append(job_cpus())
+        _ = all_running.wait()
+        return finding_nothing(n, curves, part)
+
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, CHUNKED, cpus)
+
+    assert FactorEngine(make_config(max_threads=cpus), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert held == [1] * cpus
+    assert runs.parts(CHUNKED) == list(range(cpus))
+    assert runs.curves(CHUNKED) == ECM_CURVES[CHUNKED_LEVEL][0]
+    assert runs.finished == [CHUNKED]
+    assert number.factored
+
+
+def test_a_level_of_ecm_of_one_chunk_runs_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a level the model doesn't divide runs as one job asking for the level's curves, as before chunks."""
+    runs = chunked_ecm(monkeypatch, finding_nothing)
+    number = chunked_number(monkeypatch, CHUNKED, 1)
+
+    assert FactorEngine(make_config(max_threads=4), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert runs.ecm == [(CHUNKED, None, 0)]
+    assert runs.finished == [CHUNKED]
+
+
+def test_a_factor_found_mid_level_drops_the_chunks_not_started_and_replans_the_cofactor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a chunk finding a factor while another runs drops the rest, and the cofactor runs the curves left.
+
+    The chunk running alongside finds nothing, and its curves count on the cofactor, as do the curves the chunk that
+    found the factor ran.
+    """
+    n = PRIME * CHUNKED
+    second_started = threading.Event()
+    split = threading.Event()
+    apply = Number._apply_ecm_chunk
+
+    def applied(self: Number, level: ChunkedLevel, run: EcmRun) -> None:
+        apply(self, level, run)
+
+        if len(run.factors) > 1:
+            split.set()
+
+    def script(composite: int, curves: int, part: int) -> EcmRun:
+        if composite != n:
+            return finding_nothing(composite, curves, part)
+
+        if part == 0:
+            assert second_started.wait(TOOL_STOP_TIMEOUT)
+            return EcmRun([PRIME, CHUNKED], chunk_work(9), (PRIME,))
+
+        second_started.set()
+        assert split.wait(TOOL_STOP_TIMEOUT)
+        return finding_nothing(composite, curves, part)
+
+    monkeypatch.setattr(Number, "_apply_ecm_chunk", applied, raising=True)
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, n, 4)
+    total = ECM_CURVES[CHUNKED_LEVEL][0]
+
+    assert FactorEngine(make_config(max_threads=2), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert runs.parts(n) == [0, 1]
+    assert runs.curves(CHUNKED) == total - 9 - 28
+    assert runs.parts(CHUNKED) == [0, 1, 2, 3]
+    assert number.prime_factors == [PRIME, CHUNKED]
+    assert runs.finished == [CHUNKED]
+
+
+def test_a_tool_failing_in_a_chunk_drops_the_rest_of_the_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a chunk's tool failure sets its number aside and ends its level once the chunk alongside ends.
+
+    The run goes on without the number, and nothing waits for the chunks not started.
+    """
+    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+    set_aside = threading.Event()
+    original = Number._set_aside
+
+    def noted(self: Number, failure: ToolFailure) -> None:
+        original(self, failure)
+        set_aside.set()
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        _ = both_started.wait()
+
+        if part == 0:
+            message = "YAFU failed"
+            raise ToolFailure(message)
+
+        # It ends only once the failure has dropped the chunks not started, so that its CPU can't start one first.
+        assert set_aside.wait(TOOL_STOP_TIMEOUT)
+        return finding_nothing(n, curves, part)
+
+    monkeypatch.setattr(Number, "_set_aside", noted, raising=True)
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, CHUNKED, 4)
+
+    assert FactorEngine(make_config(max_threads=2), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert number.tool_failed
+    assert runs.parts(CHUNKED) == [0, 1]
+    assert runs.finished == []
+
+
+def test_a_tool_failing_repeatedly_in_a_chunk_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a chunk's repeated tool failures end the run with their error, leaving the chunks not started."""
+
+    def script(_n: int, _curves: int, _part: int) -> EcmRun:
+        message = "YAFU keeps failing"
+        raise YafuError(message)
+
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, CHUNKED, 4)
+
+    with pytest.raises(YafuError):
+        _ = FactorEngine(make_config(), InterruptState()).run([number])
+
+    assert runs.parts(CHUNKED) == [0]
+    assert runs.finished == []
+
+
+def test_an_interrupted_level_resumes_with_the_curves_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the chunks of a level that ended before an interrupt are kept, and a later run runs only the rest."""
+    interrupts = InterruptState()
+    checkpoints: list[tuple[CompositeProgress, ...]] = []
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        if part == 1:
+            interrupts._level = STOP_SOON
+
+        return finding_nothing(n, curves, part)
+
+    runs = chunked_ecm(monkeypatch, script)
+
+    def checkpoint(number: Number) -> None:
+        checkpoints.append(number.progress)
+
+    backend = Mock(checkpoint=Mock(side_effect=checkpoint))
+    number = chunked_number(monkeypatch, CHUNKED, 4, backend=backend)
+    total = ECM_CURVES[CHUNKED_LEVEL][0]
+
+    assert FactorEngine(make_config(), interrupts).run([number]) == EngineStatus.INTERRUPTED
+    assert runs.parts(CHUNKED) == [0, 1]
+    first, second = split_evenly(4)(CHUNKED_LEVEL, 41, total)[:2]
+    assert checkpoints[-1] == (
+        CompositeProgress(
+            n=CHUNKED, completed=PRETESTED, ecm_work=(*BEFORE_CHUNKED, chunk_work(first), chunk_work(second))
+        ),
+    )
+
+    resumed = chunked_number(monkeypatch, CHUNKED, 4, progress=checkpoints[-1][0])
+    runs.ecm.clear()
+
+    assert FactorEngine(make_config(), InterruptState()).run([resumed]) == EngineStatus.SUCCESS
+    assert runs.curves(CHUNKED) == total - first - second
+    assert runs.parts(CHUNKED) == [0, 1, 2, 3]
+    assert runs.finished == [CHUNKED]
+
+
+def test_a_level_explored_as_chunks_is_reported_once_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a level of ECM explored, run as chunks at once, tells the model once that it ran, as its last ends."""
+    stage = FIRST_ECM_STAGE + CHUNKED_LEVEL - ECM_MIN_LEVEL
+
+    def script(progress: CompositeProgress) -> Decision:
+        if stage_position(progress) <= stage:
+            return Decision(stage=stage, explore=True)
+
+        return Decision(final_method="siqs")
+
+    model = ScriptedModel(script)
+    explored = Mock()
+    monkeypatch.setattr(model, "explored", explored, raising=True)
+    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+
+    def ecm(n: int, curves: int, part: int) -> EcmRun:
+        _ = both_started.wait()
+        assert not explored.called
+        return finding_nothing(n, curves, part)
+
+    runs = chunked_ecm(monkeypatch, ecm)
+    number = chunked_number(monkeypatch, CHUNKED, 2, model=model)
+
+    assert FactorEngine(make_config(max_threads=2), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert runs.parts(CHUNKED) == [0, 1]
+    explored.assert_called_once_with(Decision(stage=stage, explore=True), len(str(CHUNKED)), succeeded=True)
+    assert runs.finished == [CHUNKED]
+
+
+def test_a_number_expiring_during_a_chunk_drops_the_rest_of_its_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the chunks not started of a number whose assignment expires during one are dropped, and none waits."""
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        number.expires_at = time.time()
+        return finding_nothing(n, curves, part)
+
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, CHUNKED, 4)
+    number.expires_at = time.time() + 3600.0
+
+    assert FactorEngine(make_config(), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert runs.parts(CHUNKED) == [0]
+    assert number.outcome == Outcome.EXPIRED
+    assert runs.finished == []
+
+
+def test_a_chunk_abandoned_at_the_hard_time_limit_ends_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a chunk whose tool is abandoned at the hard time limit leaves the rest of its level unstarted."""
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+
+    def script(_n: int, _curves: int, _part: int) -> EcmRun:
+        clock.now += 20.0
+        message = "ECM"
+        raise ToolDeadlineExceeded(message)
+
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, CHUNKED, 4)
+
+    status = FactorEngine(make_config(), InterruptState()).run([number], TimeLimits(hard=10.0))
+
+    assert status == EngineStatus.TIME_LIMIT_EXCEEDED
+    assert runs.parts(CHUNKED) == [0]
+    assert not number.factored
+
+
+def test_a_levels_other_chunks_wait_behind_every_other_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the chunks of a level but its first start only once no other number's step, even its final one, waits.
+
+    The larger number runs its level's first chunk on one CPU while the other number runs rho on the other. Rho ends
+    once that chunk has started, and P-1 and the final step, which come after ECM, take the CPU it frees before any of
+    the level's other chunks, which then fill it. The first chunk's job goes on with the chunks still to start.
+    """
+    small = 10**30 + 3
+    first_chunk_started = threading.Event()
+    final_started = threading.Event()
+    seen: dict[str, list[int]] = {}
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        if part == 0:
+            first_chunk_started.set()
+            assert final_started.wait(TOOL_STOP_TIMEOUT)
+
+        return finding_nothing(n, curves, part)
+
+    def factor_yafu(n: int, method: str, *_args: object) -> list[int]:
+        if method == "rho":
+            assert first_chunk_started.wait(TOOL_STOP_TIMEOUT)
+        else:
+            seen["pm1"] = runs.parts(CHUNKED)
+
+        return [n]
+
+    runs = chunked_ecm(monkeypatch, script)
+    factor_final = Number._factor_final
+
+    def recording_final(self: Number, n: int, method: str, *, explored: bool = False) -> None:
+        if n == small:
+            seen["final"] = runs.parts(CHUNKED)
+            final_started.set()
+
+        factor_final(self, n, method, explored=explored)
+
+    monkeypatch.setattr(Number, "_factor_final", recording_final, raising=True)
+    monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
+    large = chunked_number(monkeypatch, CHUNKED, 4)
+    other = chunked_number(
+        monkeypatch,
+        small,
+        1,
+        model=ecm_to(ECM_MIN_LEVEL - 1),
+        progress=CompositeProgress(n=small, completed=frozenset({"tf"})),
+    )
+
+    assert FactorEngine(make_config(max_threads=2), InterruptState()).run([large, other]) == EngineStatus.SUCCESS
+    assert seen == {"pm1": [0], "final": [0]}
+    assert runs.parts(CHUNKED) == [0, 1, 2, 3]
+    assert sorted(runs.finished) == sorted([CHUNKED, small])
+
+
+def test_a_levels_first_chunk_runs_the_rest_on_one_cpu_while_nothing_is_spare(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a level's first chunk's job runs the chunks still to start, so the level goes on as on one CPU.
+
+    The chunks it claims aren't run again by their own jobs.
+    """
+    threads: dict[int, int] = {}
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        threads[part] = threading.get_ident()
+        return finding_nothing(n, curves, part)
+
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, CHUNKED, 4)
+
+    assert FactorEngine(make_config(), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert runs.parts(CHUNKED) == [0, 1, 2, 3]
+    assert len(set(threads.values())) == 1
+    assert runs.curves(CHUNKED) == ECM_CURVES[CHUNKED_LEVEL][0]
+
+
+def test_failing_chunks_of_one_level_count_once_toward_the_tools_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that chunks of one level failing at once set their number aside, counting one failure of the tool.
+
+    They don't end the run as repeated failures would, and the number is said to be left unfactored once.
+    """
+    cpus = MAX_CONSECUTIVE_TOOL_FAILURES + 1
+    all_running = threading.Barrier(cpus, timeout=TOOL_STOP_TIMEOUT)
+
+    def script(_n: int, _curves: int, _part: int) -> EcmRun:
+        _ = all_running.wait()
+        tool_failures.failed(YafuError, "ECM", "YAFU failed")
+
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, CHUNKED, cpus)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}")
+
+    try:
+        status = FactorEngine(make_config(max_threads=cpus), InterruptState()).run([number])
+    finally:
+        logger.remove(sink)
+
+    assert status == EngineStatus.SUCCESS
+    assert number.tool_failed
+    assert runs.parts(CHUNKED) == list(range(cpus))
+    assert tool_failures._streaks == {"ECM": 1}
+    assert sum(1 for x in messages if "unfactored" in x) == 1

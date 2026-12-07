@@ -98,18 +98,34 @@ is a job, which queues the number's next step once it ends, and the earliest
 step queued starts first, then the largest number. A step's first job logs its
 start with how many numbers are left. Each job holds one CPU, and a final method
 or `yafu` mode's job shares any spare ones with the numbers yet to reach theirs
-(ECM is always single-threaded). A final method or `yafu` mode's job also holds
-at least the CPUs the model says it needs (`Number.final_cpus`, the pool's
-`needs`), sized for the method each composite is to run, one explored included:
-an item needing more than are free waits for them, and nothing else starts
-meanwhile. A job's tools read their thread count from `job_cpus()`, which
-`limit_threads` caps for a method the job wasn't sized for (a fallback, or the
-method chosen where the exploration it was sized for could no longer be made,
-`Number._sized`), and `logged_run` records each run's layout through
-`watch_run`. Interrupts, time limits and assignment expiry are checked before
-each job starts, and a number whose final method is sure to outlast its
-assignment (`Number.cannot_finish`) is skipped as expired and its assignment
-dropped (`ResultSink.drop`), so no later run resumes it.
+(ECM is always single-threaded). A level of ECM the model divides into chunks
+(`FactoringModel.ecm_chunks`: only where an estimate says it takes over
+`ECM_CHUNK_SECONDS`, in whole batches of `ecm_at_once` of about that each) is
+returned by `Number.factor_stage` as a `ChunkedLevel`, and its step's job
+returns a `PendingStep` for each chunk (the pool's `work` may return `Several`
+items), one-CPU jobs. The first chunk keeps its step's priority, and its job
+then claims and runs the chunks still to start in turn
+(`Number.claim_ecm_chunk`, checking `_skip` before each), so the level goes on
+at least as on one CPU; the others are the pool's fillers (`filler`): their
+priority puts them after every other step, final included (`_priority`), and
+they don't count in R, queued or running, so they only take CPUs nothing else
+wants. The job that ends the level's last chunk (`Number.end_ecm_chunk` returns
+True) queues the number's step again, so a number has one level in flight. A
+chunk not started that the pool skips, or leaves queued when the run ends (in a
+`finally`, so even if a rule raises), is passed to the pool's `dropped`, which
+counts it as ended unless claimed (`Number.drop_ecm_chunk`), so a level never
+waits for it. A final method or `yafu` mode's job also holds at least the CPUs
+the model says it needs (`Number.final_cpus`, the pool's `needs`), sized for the
+method each composite is to run, one explored included: an item needing more
+than are free waits for them, and nothing else starts meanwhile. A job's tools
+read their thread count from `job_cpus()`, which `limit_threads` caps for a
+method the job wasn't sized for (a fallback, or the method chosen where the
+exploration it was sized for could no longer be made, `Number._sized`), and
+`logged_run` records each run's layout through `watch_run`. Interrupts, time
+limits and assignment expiry are checked before each job starts, and a number
+whose final method is sure to outlast its assignment (`Number.cannot_finish`) is
+skipped as expired and its assignment dropped (`ResultSink.drop`), so no later
+run resumes it.
 
 **Number** (`number.py`): holds `prime_factors` and `composite_factors` for one
 input and runs each method over its remaining composites. It reports progress
@@ -119,12 +135,27 @@ backends. Each composite's next step is `FactoringModel.decide`'s; a level of
 ECM explored runs in its stage step (asked with `only="stage"`, claimed as it
 runs), a final method explored in the final step in place of the one chosen
 (`only="final"`, claimed with the job's `time_left`), and a failed final method
-falls back to those `FactoringModel.fallbacks` allows. A
-composite found with the cofactor by a run of ECM inherits only the work from
-before it (`cofactor_only`): the factors YAFU reports the curves found
+falls back to those `FactoringModel.fallbacks` allows. A composite found with
+the cofactor by a run of ECM inherits only the work from before it
+(`cofactor_only`): the factors YAFU reports the curves found
 (`parse_yafu_ecm_found`), or failing that, all but the largest, and every
 composite but the number itself is noted as inherited, which `RunLog` records as
-not fresh.
+not fresh. A level of ECM runs the curves of it left
+(`progress.level_curves_left`), so one interrupted, or a cofactor's inherited,
+isn't run again in full, and the model costs and values such a level for those
+curves (`FactoringModel._partial_stage`). A level's chunks run at once
+(`run_ecm_chunk`), so the factors, the progress, the `ChunkedLevel` and the
+checkpoints they make are guarded by the number's `_lock`, and the factor lists
+are replaced whole. Each chunk is its own run and checkpoint; one that finds
+nothing adds its curves to every composite of the level's `lineage` still left,
+and one that finds a factor drops the chunks not started and splits each it
+divides (`refine_by_found`) as a single run would, the found parts keeping the
+work from before it. A chunk already running goes on, and its misses count on
+the cofactor. A factor is logged once, as it splits a composite, rather than by
+`factor_ecm` for each chunk. The failures of a level's chunks count once toward
+the tool's streak (`ToolFailures.counted_once`), and only the first sets the
+number aside. The level ends, telling the explorer once, with the last chunk to
+end or be dropped.
 
 **Analyzer** (`analyzer/main.py`): reports `FactoringModel.report` for a size:
 the decisions for a fresh composite whose steps all find nothing (after a

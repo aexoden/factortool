@@ -19,9 +19,9 @@ from loguru import logger
 
 from factortool.constants import ECM_CURVES
 from factortool.interrupt import Interrupted, InterruptState
-from factortool.jobs import CpuPool, job_cpus
+from factortool.jobs import CpuPool, Several, Successors, job_cpus
 from factortool.model import STAGES
-from factortool.number import Number
+from factortool.number import ChunkedLevel, EcmChunk, Number
 from factortool.tools import ToolDeadlineExceeded, abandon_tools, tool_deadline
 from factortool.util import format_count, format_number
 
@@ -55,7 +55,7 @@ class TimeLimits:
 
 @dataclass(frozen=True)
 class Step:
-    """A step of standard mode, run as one job on each number that needs it."""
+    """A step of standard mode, run as one job on each number that needs it, but for the levels of ECM run as chunks."""
 
     # What the log calls the step when its first job starts.
     description: str
@@ -63,7 +63,8 @@ class Step:
     # Whether a number needs the step, as the model decides for its composites.
     needed: Callable[[Number], bool]
 
-    factor: Callable[[Number], None]
+    # Run the step on a number, giving any level of ECM it is to run as chunks before going on (Number.factor_stage).
+    factor: Callable[[Number], ChunkedLevel | None]
 
 
 def _stage_description(stage: int) -> str:
@@ -82,6 +83,11 @@ def _stage_description(stage: int) -> str:
     return f"ECM at t-level {info.level} with {format_count(curves, 'curve')} of B1 = {b1}"
 
 
+def _factor_final(number: Number) -> None:
+    """Finish a number's composites with their final methods (Number.factor_final), which runs no level of ECM."""
+    number.factor_final()
+
+
 def _stage_step(stage: int) -> Step:
     """The step running a stage, or an earlier one, on each composite of a number whose model chooses it.
 
@@ -97,21 +103,23 @@ def _stage_step(stage: int) -> Step:
 
 # The steps of standard mode after trial factoring, which each number goes through in turn, skipping those its
 # composites don't need. Only the last, the final methods, shares the spare CPUs: the earlier steps are single-threaded,
-# and ECM, which gains the most from that, always runs so, as its costs are those the steps are chosen by. A number
-# that still has composites after its final methods, which they left, goes through them again.
+# and ECM, which gains the most from that, always runs so, as its costs are those the steps are chosen by, but a level
+# of ECM long enough is divided into chunks, run as jobs at once. A number that still has composites after its final
+# methods, which they left, goes through them again.
 STEPS: tuple[Step, ...] = (
     *(_stage_step(stage) for stage in range(1, len(STAGES))),
-    Step("final factoring", lambda number: number.needs_final(), lambda number: number.factor_final()),
+    Step("final factoring", lambda number: number.needs_final(), _factor_final),
 )
 
 FINAL_STEP = len(STEPS) - 1
 
 
 class PendingStep(NamedTuple):
-    """A number's next step in standard mode, as an index into STEPS."""
+    """A number's next step in standard mode, as an index into STEPS, or a chunk of a level of ECM of that step."""
 
     number: Number
     step: int
+    chunk: EcmChunk | None = None
 
 
 class FactorEngine:
@@ -185,20 +193,26 @@ class FactorEngine:
 
         return min(deadlines, default=None)
 
-    def _attempt(self, number: Number, factor: Callable[[Number], None]) -> None:
-        """Apply a factoring method to a number, abandoning it if a tool is still running at its deadline."""
+    def _attempt[R](self, number: Number, factor: Callable[[Number], R]) -> R | None:
+        """Apply a factoring method to a number, abandoning it if a tool is still running at its deadline.
+
+        Returns:
+            R | None: What the method returned, or None if it was abandoned.
+        """
         try:
             with tool_deadline(self._tool_deadline(number)):
-                factor(number)
+                return factor(number)
         except ToolDeadlineExceeded as e:
             if self._is_hard_time_limit_exceeded():
                 logger.warning("Abandoned {}, as the hard time limit was reached", e)
-                return
+                return None
 
             with self._expired_lock:
                 self._expired.add(number)
 
             logger.warning("Abandoned {}, as the assignment for {} has expired", e, format_number(number.n))
+
+        return None
 
     def _time_left(self, number: Number) -> float | None:
         """Give the seconds left before a job on a number would be abandoned (_tool_deadline), if it would be.
@@ -366,11 +380,15 @@ class FactorEngine:
         it as concurrent jobs would gain nothing, as they would contend for the GIL, and would only inflate its timings.
 
         Each later step a number needs is a job, which once it ends queues the number's next step, so that every CPU is
-        kept busy until the batch is ending. The earliest step queued starts first and, among numbers at the same step,
-        the one with the largest composite. A number's final method shares the spare CPUs with the numbers yet to reach
-        theirs, as described in CpuPool.run, and its job holds at least the CPUs it needs to finish within the job limit
-        and before its deadline (Number.final_cpus), waiting for them if need be. A number sure to outlast its
-        assignment isn't finished (_skip_final).
+        kept busy until the batch is ending. A level of ECM the model divides into chunks (Number.factor_stage) is
+        instead run as a job for each chunk, and the number's next step is queued by the job of the chunk that ends
+        last (_run_chunk), so that a number has at most one level running. The earliest step queued starts first and,
+        among numbers at the same step, the one with the largest composite. A level's first chunk takes its step's
+        place, and its job runs the chunks still to start in turn, while the others wait behind every step as fillers
+        of the CPUs nothing else wants (_priority). A number's final method shares the spare CPUs with the numbers yet
+        to reach theirs, as described in CpuPool.run, and its job holds at least the CPUs it needs to finish within the
+        job limit and before its deadline (Number.final_cpus), waiting for them if need be. A number sure to outlast
+        its assignment isn't finished (_skip_final).
 
         Returns:
             EngineStatus: The ending status of the factorization run.
@@ -393,26 +411,73 @@ class FactorEngine:
 
             if number.active and not self._skip_expired(number) and number.needs(0):
                 with self._pool.job(1):
-                    self._attempt(number, partial(Number.factor_stage, stage=0))
+                    _ = self._attempt(number, partial(Number.factor_stage, stage=0))
 
         self._pool.run(
             [pending for number in numbers if (pending := self._next_step(number, 0)) is not None],
             partial(self._run_step, numbers=numbers),
             skip=self._skip_pending,
-            priority=lambda pending: (pending.step, -max(pending.number.composite_factors)),
+            priority=self._priority,
             last=lambda pending: pending.step == FINAL_STEP,
             needs=self._pending_cpus,
+            dropped=self._drop_pending,
+            filler=self._is_filler,
         )
 
         return self._end_status(numbers)
 
+    @staticmethod
+    def _is_filler(pending: PendingStep) -> bool:
+        """Whether an item is a chunk of a level of ECM but its first, which fills CPUs nothing else wants.
+
+        Returns:
+            bool: True if it is.
+        """
+        return pending.chunk is not None and pending.chunk.part > 0
+
+    def _priority(self, pending: PendingStep) -> tuple[int, int]:
+        """Give an item's priority: its step, then the size of its number's largest composite, largest first.
+
+        The chunks of a level of ECM but its first come after every step, the final one included, so that they run only
+        on CPUs nothing else wants (_is_filler), while the first takes its step's place, and goes on with the others
+        still to start (_run_chunk), so that the number goes through its level at least as it did on one CPU.
+
+        Returns:
+            tuple[int, int]: The priority.
+        """
+        step = len(STEPS) if self._is_filler(pending) else pending.step
+
+        return (step, -max(pending.number.composite_factors))
+
     def _skip_pending(self, pending: PendingStep) -> bool:
         """Check if a number's step should not be started (_skip, or for its final step, _skip_final).
+
+        A chunk of a level of ECM is also skipped once dropped, as another found a factor, or once its number is set
+        aside.
 
         Returns:
             bool: True if the step should not be started.
         """
+        if pending.chunk is not None:
+            return (
+                not pending.number.chunk_pending(pending.chunk)
+                or not pending.number.active
+                or self._skip(pending.number)
+            )
+
         return self._skip_final(pending.number) if pending.step == FINAL_STEP else self._skip(pending.number)
+
+    @staticmethod
+    def _drop_pending(pending: PendingStep) -> None:
+        """Count a chunk of a level of ECM that won't be started as ended, so that its level isn't left waiting for it.
+
+        A chunk the first chunk's job claimed in the meantime (_run_chunk) is that job's to end. The level may end with
+        one dropped, but the number then has nothing more to run in this run, as a chunk is dropped only once its number
+        is skipped or set aside, or the run is ending, or once another chunk found a factor or was claimed, and then the
+        level ends with a chunk that ran.
+        """
+        if pending.chunk is not None:
+            pending.number.drop_ecm_chunk(pending.chunk)
 
     def _pending_cpus(self, pending: PendingStep) -> int:
         """Give the CPUs a number's step needs: one, or for its final step, what its final methods need.
@@ -433,13 +498,19 @@ class FactorEngine:
             (PendingStep(number, step) for step in range(first, len(STEPS)) if STEPS[step].needed(number)), None
         )
 
-    def _run_step(self, pending: PendingStep, numbers: Collection[Number]) -> PendingStep | None:
+    def _run_step(self, pending: PendingStep, numbers: Collection[Number]) -> Successors[PendingStep]:
         """Run a step on a number, unless it no longer needs it, as its composites' decisions may have changed since.
 
+        A step that comes to a level of ECM to run as chunks gives a job for each, which go on with it once they end
+        (_run_chunk).
+
         Returns:
-            PendingStep | None: The number's next step, if it needs any.
+            Successors[PendingStep]: The number's next step, if it needs any, or the chunks of the level it is to run.
         """
-        number, step = pending
+        number, step, chunk = pending
+
+        if chunk is not None:
+            return self._run_chunk(number, step, chunk)
 
         if STEPS[step].needed(number):
             self._log_first_start(step, numbers)
@@ -447,13 +518,44 @@ class FactorEngine:
             if step == FINAL_STEP and (cpus := job_cpus()) > 1:
                 logger.info("Finishing {} on {}", format_number(number.n), format_count(cpus, "CPU"))
 
-            self._attempt(number, STEPS[step].factor)
+            if (level := self._attempt(number, STEPS[step].factor)) is not None:
+                return Several(PendingStep(number, step, x) for x in level.chunks)
 
         # A final method may leave composites, which go through the steps again if any needs one.
         if step == FINAL_STEP:
             return self._next_step(number, 0) if number.needs(len(STAGES) - 1) else None
 
         return self._next_step(number, step + 1)
+
+    def _run_chunk(self, number: Number, step: int, chunk: EcmChunk) -> PendingStep | None:
+        """Run a chunk of a level of ECM, and once the level's last chunk has ended, go on with the number's step.
+
+        Whether the chunk runs, is abandoned at a deadline, fails or raises, it is counted as ended, so that its level
+        never waits for it. The job of a level's first chunk then claims and runs each chunk still to start in turn
+        (Number.claim_ecm_chunk), checking _skip before each as the pool would, so that the level goes on at least on
+        its CPU while the other chunks wait as fillers (_priority).
+
+        Returns:
+            PendingStep | None: The number's next step, which may be the same one for its stages after the level, if
+                this job ended the level and the number needs any.
+        """
+        leads, claimed = chunk.part == 0, False
+
+        while True:
+            ended = False
+
+            try:
+                _ = self._attempt(number, partial(Number.run_ecm_chunk, chunk=chunk, claimed=claimed))
+            finally:
+                ended = number.end_ecm_chunk(chunk)
+
+            if ended:
+                return self._next_step(number, step)
+
+            if not leads or self._skip(number) or (following := number.claim_ecm_chunk(chunk.level)) is None:
+                return None
+
+            chunk, claimed = following, True
 
     def _log_first_start(self, step: int, numbers: Collection[Number]) -> None:
         """Log the start of a step, with how many numbers are left, if no job has started it yet in this run."""

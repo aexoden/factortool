@@ -60,7 +60,7 @@ from factortool.pretesting import (
     t_level_b1,
     theoretical_weights,
 )
-from factortool.progress import CompositeProgress, EcmWork
+from factortool.progress import CompositeProgress, EcmWork, level_curves_left
 from factortool.scaling import JobSizing, ThreadScaling
 
 if TYPE_CHECKING:
@@ -119,6 +119,10 @@ MIN_SKIP_RUNS = 3
 
 # A step is run only if the plan it begins is cheaper than finishing the composite by at least this share.
 _RUN_MARGIN = 1e-9
+
+# How long, in seconds of a CPU, a chunk of a level of ECM is sized to take (FactoringModel.ecm_chunks). A minute keeps
+# the start-up each chunk pays again, which the level's cost counts once, small beside its curves.
+ECM_CHUNK_SECONDS = 60.0
 
 
 def ecm_max_level(digits: int) -> int:
@@ -522,26 +526,58 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             Estimate | None: The estimate, or None if there is none.
         """
         if stage.level is not None:
-            b1 = ECM_CURVES[stage.level][1]
-
-            if (fit := ecm_level_fit(self._costs.fits, b1)) is None:
-                return None
-
-            work = self.planned_work(stage.level, digits)
-            engines = (work.stage1_engine, work.stage2_engine)
-
-            # The runs of the pair the level is planned with decide whether it has a cost, and where a cofactor's is.
-            if strict and not fit.ecm.reaches(b1, digits, engines):
-                return None
-
-            size = max(digits, next(iter(fit.ecm.sizes(b1, engines)), digits))
-
-            if (estimate := fit.ecm.estimate(b1, work.curves, size, engines)) is None:
-                return None
-
-            return Estimate(estimate.total.cost, estimate.total.runs, estimate.total.run_range)
+            return self._work_estimate(self.planned_work(stage.level, digits), digits, strict=strict)
 
         return self.step_estimate(stage.step, digits, strict=strict)
+
+    def _work_estimate(self, work: EcmWork, digits: int, *, strict: bool) -> Estimate | None:
+        """Estimate the cost of a run of curves of ECM planned at a size, as _stage_estimate does a level's.
+
+        Returns:
+            Estimate | None: The estimate, or None if there is none.
+        """
+        b1 = work.b1
+
+        if (fit := ecm_level_fit(self._costs.fits, b1)) is None:
+            return None
+
+        engines = (work.stage1_engine, work.stage2_engine)
+
+        # The runs of the pair the level is planned with decide whether it has a cost, and where a cofactor's is.
+        if strict and not fit.ecm.reaches(b1, digits, engines):
+            return None
+
+        size = max(digits, next(iter(fit.ecm.sizes(b1, engines)), digits))
+
+        if (estimate := fit.ecm.estimate(b1, work.curves, size, engines)) is None:
+            return None
+
+        return Estimate(estimate.total.cost, estimate.total.runs, estimate.total.run_range)
+
+    def _partial_stage(
+        self, progress: CompositeProgress, digits: int, position: int
+    ) -> tuple[int, float, FloatArray] | None:
+        """Give the cost and chances of the stage a composite is at, if it is a level of ECM it has run in part.
+
+        Such a level runs only the curves of it left (progress.level_curves_left), so that is what it costs and what its
+        chances are of, the curves already run being in the composite's posterior.
+
+        Returns:
+            tuple[int, float, FloatArray] | None: The stage, its cost (infinite if it has none) and its chance of
+                finding a factor of each size bin, or None if the composite is at no level of ECM run in part.
+        """
+        if position >= len(STAGES) or (level := STAGES[position].level) is None:
+            return None
+
+        if (left := level_curves_left(progress, level)) == ECM_CURVES[level][0]:
+            return None
+
+        work = self.planned_work(level, digits, left)
+        estimate = self._work_estimate(work, digits, strict=True)
+        engines = (work.stage1_engine, work.stage2_engine)
+        detect = ecm_chance(work.b1, work.b2, work.curves, self._efficiency.of(engines))
+
+        return position, math.inf if estimate is None else estimate.cost, detect
 
     def step_estimate(self, step: Step, digits: int, *, strict: bool = True, threads: int = 1) -> Estimate | None:
         """Estimate a pretest's or a final method's cost at a size, by default on one thread.
@@ -1013,8 +1049,10 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         best_cost, best_plan = final_cost.cost, list[int]()
         limit = final_cost.cost * (1 - _RUN_MARGIN)
 
+        partial = self._partial_stage(progress, digits, position)
+
         for plan in self._plans(digits, position):
-            values = self._chain_values(posterior, plan, final_cost.cost, digits, strict=True)
+            values = self._chain_values(posterior, plan, final_cost.cost, digits, strict=True, first=partial)
             cost = values[0]
 
             # A cofactor a stage of the plan may leave has no final method's cost near its size, so finding a factor
@@ -1068,7 +1106,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
                 if info.level is None:
                     progress = progress.after(cast("PretestMethod", info.method))
                 else:
-                    progress = progress.after_ecm(self.planned_work(info.level, digits))
+                    progress = progress.after_ecm(
+                        self.planned_work(info.level, digits, level_curves_left(progress, info.level))
+                    )
 
     def report(self, digits: int, reported_t_level: float | None = None) -> Report:
         """Describe what is decided for a fresh composite of a size whose steps all find nothing, for the analyzer.
@@ -1114,7 +1154,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
                 progress = progress.after(cast("PretestMethod", info.method))
             else:
                 # The curves are those production would record, so that the steps after follow as they would there.
-                progress = progress.after_ecm(self.planned_work(info.level, digits))
+                progress = progress.after_ecm(
+                    self.planned_work(info.level, digits, level_curves_left(progress, info.level))
+                )
 
     def _stage_report(self, stage: int, digits: int, posterior: FactorPosterior, *, run: bool) -> StageReport:
         """Describe a stage of a report.
@@ -1286,18 +1328,19 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return detect
 
-    def planned_work(self, level: int, digits: int) -> EcmWork:
+    def planned_work(self, level: int, digits: int, curves: int | None = None) -> EcmWork:
         """Give the curves a level of ECM is taken to run on a composite of a size, as production would record them.
 
-        They are the level's curves as YAFU rounds them for its engine of stage 1 (costs.ecm_at_once), with the B2 and
-        engines the runs of its B1 nearest the size had. Failing any, they have GMP-ECM's default B2 and the engines of
-        the runs of ECM nearest the B1 and size (costs.EcmFit.engines_near), or with none near either, unknown engines,
-        whose efficiency is that of every engine.
+        They are the level's curves, or those given, as YAFU rounds them for its engine of stage 1
+        (costs.ecm_at_once), with the B2 and engines the runs of its B1 nearest the size had. Failing any, they have
+        GMP-ECM's default B2 and the engines of the runs of ECM nearest the B1 and size (costs.EcmFit.engines_near), or
+        with none near either, unknown engines, whose efficiency is that of every engine.
 
         Returns:
             EcmWork: The curves.
         """
-        curves, b1 = ECM_CURVES[level]
+        level_curves, b1 = ECM_CURVES[level]
+        curves = level_curves if curves is None else curves
         engines: Engines = (None, None)
         b2: int | None = None
 
@@ -1315,8 +1358,75 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             stage2_engine=engines[1],
         )
 
-    def _chain_values(
-        self, posterior: FactorPosterior, plan: Sequence[int], final_cost: float, digits: int, *, strict: bool
+    def ecm_chunks(self, level: int, digits: int, curves: int) -> tuple[int, ...]:
+        """Divide curves of a level of ECM on a composite of a size into chunks, each to run as a single-threaded job.
+
+        A level is divided only where an estimate at the size says its curves take longer than ECM_CHUNK_SECONDS in all,
+        start-up included, as without one, the engine and so the curves YAFU rounds a chunk up to aren't known either.
+        A chunk is then a whole number of the curves YAFU runs at once (costs.ecm_at_once) for the engine planned_work
+        gives, sized to take about ECM_CHUNK_SECONDS by the estimate of a curve's cost, and the chunks are as even as
+        can be, and as few as that allows. Curves not divided, as are those that would make only one chunk, are one, of
+        the curves as given, which YAFU rounds itself. Several chunks' curves add up to the curves as YAFU would round
+        them.
+
+        Each chunk pays YAFU's start-up, where the level's cost (stage_estimate) counts it once, which is negligible
+        beside a minute of curves, and the cost model is left to count it once.
+
+        Args:
+            level: The level.
+            digits: The composite's size.
+            curves: The curves to run.
+
+        Returns:
+            tuple[int, ...]: The curves of each chunk.
+        """
+        work = self.planned_work(level, digits)
+        at_once = ecm_at_once(work.stage1_engine)
+        units = -(-curves // at_once)
+        cost = self._ecm_curve_cost(level, digits, work)
+
+        if cost is None or (curve := cost[1]) <= 0 or cost[0] + units * at_once * curve <= ECM_CHUNK_SECONDS:
+            return (curves,)
+
+        per_chunk = max(1, round(ECM_CHUNK_SECONDS / (at_once * curve)))
+
+        if (count := -(-units // per_chunk)) <= 1:
+            return (curves,)
+
+        base, extra = divmod(units, count)
+
+        return tuple((base + (index < extra)) * at_once for index in range(count))
+
+    def _ecm_curve_cost(self, level: int, digits: int, work: EcmWork) -> tuple[float, float] | None:
+        """Estimate YAFU's start-up and a curve's cost in a run of a level of ECM on a composite of a size.
+
+        It is the estimate stage_estimate takes a level's cost from, for the curves planned_work gives.
+
+        Returns:
+            tuple[float, float] | None: The start-up's and a curve's cost, in seconds of a CPU, or None if there is no
+                estimate at the size.
+        """
+        b1 = ECM_CURVES[level][1]
+        engines = (work.stage1_engine, work.stage2_engine)
+
+        if (
+            (fit := ecm_level_fit(self._costs.fits, b1)) is None
+            or not fit.ecm.reaches(b1, digits, engines)
+            or (estimate := fit.ecm.estimate(b1, work.curves, digits, engines)) is None
+        ):
+            return None
+
+        return estimate.startup, max(0.0, estimate.total.cost - estimate.startup) / work.curves
+
+    def _chain_values(  # ruff: ignore[too-many-arguments] (The plan and where it starts from)
+        self,
+        posterior: FactorPosterior,
+        plan: Sequence[int],
+        final_cost: float,
+        digits: int,
+        *,
+        strict: bool,
+        first: tuple[int, float, FloatArray] | None = None,
     ) -> list[float]:
         """Give the expected cost of completing a composite from each point of a plan, by backward induction.
 
@@ -1326,11 +1436,18 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         the stage after it (_child_cost). Where that cofactor's cost isn't known, a cofactor's chain skips the stage,
         and otherwise the cost from that point on isn't known either.
 
+        A plan starting with the stage first gives takes its cost and chances from there, as for a level of ECM run in
+        part (_partial_stage).
+
         Returns:
             list[float]: The cost from each point, the last being the final method's, NaN where it isn't known.
         """
         posteriors = [posterior]
         detects = [self._detect(stage, digits) for stage in plan]
+        first_cost = None
+
+        if first is not None and plan and plan[0] == first[0]:
+            first_cost, detects[0] = first[1], first[2]
 
         for detect in detects[:-1]:
             posteriors.append(posteriors[-1].after_miss(1 - detect))
@@ -1340,7 +1457,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         for i in range(len(plan) - 1, -1, -1):
             current, detect = posteriors[i], detects[i]
             split = current.split_chance(detect)
-            run = self._stage_cost(plan[i], digits, strict=strict)
+            run = first_cost if i == 0 and first_cost is not None else self._stage_cost(plan[i], digits, strict=strict)
             run += self._child_cost(current, detect, plan[i] + 1, digits) + (1 - split) * values[i + 1]
 
             if math.isnan(run):

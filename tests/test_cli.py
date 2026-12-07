@@ -149,7 +149,7 @@ def factoring(outcome: EngineStatus | Exception = EngineStatus.SUCCESS) -> Mock:
 
     def run(numbers: Collection[Number], _limits: TimeLimits) -> EngineStatus:
         for number in numbers:
-            number.factor_stage(TF)
+            assert number.factor_stage(TF) is None
 
         if isinstance(outcome, Exception):
             raise outcome
@@ -510,7 +510,7 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
 
     def run(_self: FactorEngine, numbers: Collection[Number], _limits: TimeLimits) -> EngineStatus:
         for number in numbers:
-            number.factor_stage(TF)
+            assert number.factor_stage(TF) is None
 
         signal.raise_signal(signal.SIGTERM)
         time.sleep(0.5)

@@ -286,13 +286,13 @@ def test_trial_factoring_submits_to_generic_backend_once(config: Config) -> None
     backend = Mock(spec_set=Backend, submit=submit)
     number = Number(15, config, FactoringModel(config), backend)
 
-    number.factor_stage(TF)
+    assert number.factor_stage(TF) is None
 
     assert number.factored
     assert submissions == [(number, [3, 5], [])]
     submit.assert_called_once_with([number])
 
-    number.factor_stage(TF)
+    assert number.factor_stage(TF) is None
 
     assert submissions == [(number, [3, 5], [])]
     submit.assert_called_once_with([number])
@@ -1919,7 +1919,7 @@ def test_work_that_is_not_assigned_is_not_recorded(config: Config) -> None:
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_stage(TF)
+        assert number.factor_stage(TF) is None
 
         assert number.expires_at is None
         assert backend.resume() == set()
@@ -1935,7 +1935,7 @@ def test_progress_on_an_assigned_number_is_recorded_as_it_is_made(config: Config
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_stage(TF)
+        assert number.factor_stage(TF) is None
 
         assert [x.factors for x in retained(config)] == [(2, HARD_COMPOSITES[0])]
     finally:
@@ -1958,7 +1958,7 @@ def test_a_finished_number_is_released_once_its_result_is_stored(
 
     try:
         numbers = sorted(backend.fetch(FetchCriteria(count=2, min_digits=1)))
-        numbers[0].factor_stage(TF)
+        assert numbers[0].factor_stage(TF) is None
 
         assert [x.n for x in retained(config)] == [21]
     finally:
@@ -2022,11 +2022,11 @@ def test_resumed_work_continues_from_the_methods_already_run(monkeypatch: pytest
         (number,) = backend.resume()
         assert number.progress == (saved,)
 
-        number.factor_stage(TF)
-        number.factor_stage(RHO)
+        assert number.factor_stage(TF) is None
+        assert number.factor_stage(RHO) is None
         assert retained(config)[0].progress == (saved,)
 
-        number.factor_stage(PM1)
+        assert number.factor_stage(PM1) is None
         assert calls == ["pm1"]
         assert retained(config)[0].progress == (saved.after("pm1"),)
     finally:
@@ -2071,7 +2071,7 @@ def test_a_resumed_number_skipped_entirely_is_not_started(config: Config) -> Non
 
     try:
         (number,) = backend.resume()
-        number.factor_stage(TF)
+        assert number.factor_stage(TF) is None
 
         assert number.outcome == Outcome.NOT_STARTED
     finally:
@@ -2221,7 +2221,7 @@ def test_factors_found_before_a_method_is_abandoned_are_recorded(
         (number,) = backend.resume()
 
         with pytest.raises(Interrupted):
-            number.factor_stage(RHO)
+            _ = number.factor_stage(RHO)
 
         assert [sorted(x.factors) for x in retained(config)] == [[1000003, 1000033, HARD_COMPOSITES[1]]]
     finally:
@@ -2260,7 +2260,7 @@ def test_a_result_that_fails_to_be_stored_keeps_its_assignment(monkeypatch: pyte
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_stage(TF)
+        assert number.factor_stage(TF) is None
 
         assert [(x.n, x.factors) for x in retained(config)] == [(15, (3, 5))]
     finally:
@@ -2290,7 +2290,7 @@ def test_a_result_that_fails_to_be_stored_is_released_once_submitted(
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_stage(TF)
+        assert number.factor_stage(TF) is None
     finally:
         backend.close()
 
@@ -2307,7 +2307,7 @@ def test_a_result_that_fails_to_be_stored_is_released_once_stored_at_close(
 
     try:
         (number,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
-        number.factor_stage(TF)
+        assert number.factor_stage(TF) is None
         monkeypatch.undo()
     finally:
         close_abandoning_submissions(backend)
@@ -2344,7 +2344,7 @@ def test_progress_is_recorded_before_the_next_cofactor_is_factored(
 
     try:
         (number,) = backend.resume()
-        number.factor_stage(RHO)
+        assert number.factor_stage(RHO) is None
     finally:
         backend.close()
 
@@ -2414,7 +2414,7 @@ def test_fetched_and_resumed_numbers_record_their_runs(config: Config) -> None:
         numbers = backend.resume() | backend.fetch(FetchCriteria(count=1, min_digits=1))
 
         for number in numbers:
-            number.factor_stage(TF)
+            assert number.factor_stage(TF) is None
     finally:
         backend.close()
 

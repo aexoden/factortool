@@ -355,7 +355,7 @@ def test_an_explored_final_method_runs_as_the_final_method(monkeypatch: pytest.M
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", is_prime_unless_c90, raising=True)
 
-    number.factor_stage(FIRST_ECM_STAGE)
+    assert number.factor_stage(FIRST_ECM_STAGE) is None
     run_final.assert_not_called()
     number.factor_final()
 
@@ -750,7 +750,7 @@ def test_an_exploration_does_not_rename_the_method_for_later_composites(monkeypa
 
     monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
 
-    number.factor_stage(FIRST_ECM_STAGE)
+    assert number.factor_stage(FIRST_ECM_STAGE) is None
     number.factor_final()
 
     assert number.methods == ["ECM", "SIQS"]
@@ -821,7 +821,7 @@ def test_ecm_runs_each_composite_up_to_its_own_level(monkeypatch: pytest.MonkeyP
 
     for level in range(2, 7):
         needed.append(number.needs(ecm_stage(level)))
-        number.factor_stage(ecm_stage(level))
+        assert number.factor_stage(ecm_stage(level)) is None
 
     assert needed == [True, True, True, True, False]
     assert calls == [(small, 2), (large, 2), (small, 3), (large, 3), (large, 4), (large, 5)]
@@ -860,7 +860,7 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
     number._model = ScriptedModel(script)
 
     for stage in (RHO, RHO, PM1, ecm_stage(2), ecm_stage(3)):
-        number.factor_stage(stage)
+        assert number.factor_stage(stage) is None
 
     assert calls == [
         ("rho", a * b * c),
@@ -930,8 +930,8 @@ def test_progress_without_a_new_factor_is_checkpointed(monkeypatch: pytest.Monke
     number = Number(1001, make_config(), model, Mock(checkpoint=checkpoint))
     monkeypatch.setattr("factortool.number.factor_yafu", Mock(return_value=[1001]), raising=True)
 
-    number.factor_stage(RHO)
-    number.factor_stage(RHO)
+    assert number.factor_stage(RHO) is None
+    assert number.factor_stage(RHO) is None
 
     checkpoint.assert_called_once_with(number)
     assert number.progress == (CompositeProgress(n=1001, completed=frozenset({"rho"})),)
@@ -973,23 +973,24 @@ def test_ecm_records_the_work_as_it_ran(
 
 
 def test_a_composite_left_partway_through_a_level_catches_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a composite whose work stops short of a level runs that level, and then the one asked for."""
+    """Test that a composite whose work stops short of a level runs the curves left of it, then the one asked for."""
     number = make_number(10**40 + 1)
     curves, b1 = ECM_CURVES[13]
     partial = (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))
     number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=partial)}
     number._model = ecm_to(15)
-    levels: list[int] = []
+    runs: list[tuple[int, int | None]] = []
 
-    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
-        levels.append(level)
-        return ecm_run([n], level)
+    def factor_ecm(n: int, level: int, *_args: object, curves: int | None = None) -> EcmRun:
+        runs.append((level, curves))
+        return EcmRun([n], EcmWork(b1=ECM_CURVES[level][1], curves=curves or ECM_CURVES[level][0]))
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
-    number.factor_stage(ecm_stage(14))
+    assert number.factor_stage(ecm_stage(14)) is None
 
-    assert levels == [13, 14]
+    # The curves of a level asked for in full aren't given, as before levels could be run in part.
+    assert runs == [(13, 1), (14, None)]
     assert number._progress_of(number.n).ecm_level == 14
 
 
@@ -999,16 +1000,16 @@ def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monke
     number = make_number(p * cofactor)
     number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
     number._model = ecm_to(15)
-    calls: list[tuple[int, int]] = []
+    calls: list[tuple[int, int, int | None]] = []
 
-    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
-        calls.append((n, level))
-        curves, b1 = ECM_CURVES[level]
+    def factor_ecm(n: int, level: int, *_args: object, curves: int | None = None) -> EcmRun:
+        calls.append((n, level, curves))
+        level_curves, b1 = ECM_CURVES[level]
 
         if n == number.n:
-            return EcmRun([p, cofactor], EcmWork(b1=b1, curves=curves - 1))
+            return EcmRun([p, cofactor], EcmWork(b1=b1, curves=level_curves - 1))
 
-        return ecm_run([n], level)
+        return EcmRun([n], EcmWork(b1=b1, curves=curves or level_curves))
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
@@ -1017,9 +1018,10 @@ def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monke
 
     monkeypatch.setattr("factortool.number.is_prime", is_prime, raising=True)
 
-    number.factor_stage(ecm_stage(13))
+    assert number.factor_stage(ecm_stage(13)) is None
 
-    assert calls == [(number.n, 13), (cofactor, 13)]
+    # The cofactor inherits the curves run before the factor was found, and runs only those left.
+    assert calls == [(number.n, 13, None), (cofactor, 13, 1)]
     assert number._progress_of(cofactor).ecm_level == 13
 
 
@@ -1032,8 +1034,8 @@ def test_a_level_that_ran_short_without_a_factor_is_not_repeated(monkeypatch: py
     factor_ecm = Mock(return_value=EcmRun([number.n], EcmWork(b1=b1, curves=curves - 1)))
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
-    number.factor_stage(ecm_stage(13))
-    number.factor_stage(ecm_stage(14))
+    assert number.factor_stage(ecm_stage(13)) is None
+    assert number.factor_stage(ecm_stage(14)) is None
 
     factor_ecm.assert_called_once()
     assert number._progress_of(number.n).ecm_work == (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))
@@ -1078,7 +1080,7 @@ def test_an_exploration_waits_for_the_final_step(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.run_yafu", run_yafu, raising=True)
 
-    number.factor_stage(FIRST_ECM_STAGE)
+    assert number.factor_stage(FIRST_ECM_STAGE) is None
 
     factor_yafu.assert_not_called()
     run_yafu.assert_called_once()

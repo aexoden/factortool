@@ -267,10 +267,20 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   the last numbers' final methods, or in `yafu` mode their `factor()`, share any
   CPUs that would otherwise be left idle. The log notes when each step starts on
   its first number, with how many numbers are left, in place of a message for
-  each stage. ECM always runs single-threaded. Up to `max_threads` NFS jobs may
-  now run at once, so make sure there is memory enough for them. A tool that
-  fails three times in a row ends the run once the other numbers being factored
-  have finished.
+  each stage. ECM always runs single-threaded, but a level estimated to take
+  more than a minute is divided into chunks of about a minute: the first takes
+  the level's place and runs the rest in turn, while the others run at once on
+  CPUs no other job wants, so that a batch of a few large numbers keeps every
+  CPU busy during ECM without holding up other numbers. A level without an
+  estimate of its cost isn't divided. A chunk that finds a factor drops those
+  not yet started, and the cofactor's ECM is chosen afresh, counting the curves
+  of the chunks that were running. Each chunk's curves are saved as it ends, so
+  a level cut short, or a cofactor's left partway through one, runs and is
+  costed for only the curves left, and the failures of a level's chunks count as
+  one toward a tool's failures in a row. Up to `max_threads` NFS jobs may now
+  run at once, so make sure there is memory enough for them. A tool that fails
+  three times in a row ends the run once the other numbers being factored have
+  finished.
 - Rho runs 1,000 iterations and P-1 runs with B1 = 100,000 and B2 = 10^7,
   given to YAFU explicitly so that `yafu.ini` no longer changes them. Rho and
   P-1's B1 are YAFU's defaults, but P-1's B2 was GMP-ECM's default of

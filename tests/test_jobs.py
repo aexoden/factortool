@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 import pytest
 
 from factortool.interrupt import Interrupted
-from factortool.jobs import CpuPool, RunLayout, job_cpus, limit_threads, watch_run
+from factortool.jobs import CpuPool, RunLayout, Several, Successors, job_cpus, limit_threads, watch_run
 
 from .helpers import TOOL_STOP_TIMEOUT
 
@@ -553,3 +553,237 @@ def test_what_queued_items_need_is_asked_only_while_spare_cpus_are_shared() -> N
     CpuPool(4).run(range(1000), lambda _item: None, skip=never_skip, needs=needs)
 
     assert asked < 2 * 1000
+
+
+def test_a_job_may_queue_several_items_to_follow_it() -> None:
+    """Test that the items a job returns are each queued by their priority, and in the order given among equals."""
+    started: list[tuple[int, str]] = []
+
+    def work(item: tuple[int, str]) -> Successors[tuple[int, str]]:
+        started.append(item)
+        return Several([(1, "first"), (1, "second"), (0, "urgent")]) if item[1] == "splits" else None
+
+    CpuPool(1).run([(0, "splits"), (1, "queued")], work, skip=never_skip, priority=lambda item: (item[0],))
+
+    assert started == [(0, "splits"), (0, "urgent"), (1, "queued"), (1, "first"), (1, "second")]
+
+
+def test_a_tuple_returned_by_a_job_is_one_item() -> None:
+    """Test that a job returning a tuple, rather than Several, queues it as a single item."""
+    started: list[tuple[int, ...]] = []
+
+    def work(item: tuple[int, ...]) -> tuple[int, ...] | None:
+        started.append(item)
+        return (1, 2) if item == (0,) else None
+
+    items: list[tuple[int, ...]] = [(0,)]
+    CpuPool(1).run(items, work, skip=never_skip)
+
+    assert started == [(0,), (1, 2)]
+
+
+def test_the_branches_of_a_chain_run_at_once_and_the_last_to_end_joins_them() -> None:
+    """Test that several items a job returns run at once on the free CPUs, each holding one, and can be joined."""
+    branches = 3
+    all_started = threading.Barrier(branches, timeout=TOOL_STOP_TIMEOUT)
+    lock = threading.Lock()
+    left = branches
+    held: list[int] = []
+    started: list[str] = []
+
+    def work(item: str) -> Successors[str]:
+        nonlocal left
+
+        with lock:
+            started.append(item)
+
+        if item == "split":
+            return Several(f"branch {i}" for i in range(branches))
+
+        if item.startswith("branch"):
+            held.append(job_cpus())
+            _ = all_started.wait()
+
+            with lock:
+                left -= 1
+                return "joined" if left == 0 else None
+
+        return None
+
+    CpuPool(4).run(["split"], work, skip=never_skip, last=lambda item: item == "joined")
+
+    assert held == [1] * branches
+    assert started[0] == "split"
+    assert started[-1] == "joined"
+    assert started.count("joined") == 1
+
+
+def test_items_skip_rejects_are_dropped_once_each() -> None:
+    """Test that each item skip rejects is passed to dropped once, however it comes to be rejected.
+
+    With CPUs to spare, the items queued that skip rejects are dropped before the last job takes its share.
+    """
+    dropped: list[int] = []
+    started: list[int] = []
+
+    CpuPool(8).run(
+        [1, 2, 3, 4],
+        started.append,
+        skip=lambda item: item % 2 == 0,
+        dropped=dropped.append,
+    )
+
+    assert sorted(started) == [1, 3]
+    assert sorted(dropped) == [2, 4]
+
+
+def test_a_skipped_branch_is_dropped_and_the_rest_run() -> None:
+    """Test that a branch skip rejects as it comes up is dropped, while its siblings run."""
+    started: list[str] = []
+    dropped: list[str] = []
+
+    def work(item: str) -> Successors[str]:
+        started.append(item)
+        return Several(["a", "b", "c"]) if item == "split" else None
+
+    CpuPool(1).run(["split"], work, skip=lambda item: item == "b", dropped=dropped.append)
+
+    assert started == ["split", "a", "c"]
+    assert dropped == ["b"]
+
+
+def test_a_failed_branch_drops_the_branches_not_started() -> None:
+    """Test that a branch's failure ends the run, and the items still queued are dropped rather than started."""
+    started: list[str] = []
+    dropped: list[str] = []
+
+    def work(item: str) -> Successors[str]:
+        started.append(item)
+
+        if item == "split":
+            return Several(["fails", "second", "third"])
+
+        message = "failed"
+        raise RuntimeError(message)
+
+    with pytest.raises(RuntimeError):
+        CpuPool(1).run(
+            ["split", "other"], work, skip=never_skip, dropped=dropped.append, priority=lambda item: (item == "other",)
+        )
+
+    assert started == ["split", "fails"]
+    assert dropped == ["second", "third", "other"]
+
+
+@pytest.mark.parametrize("branch_priority", [-1, 2])
+def test_branches_wait_behind_an_item_waiting_for_cpus(branch_priority: int) -> None:
+    """Test that branches queued while an item waits for the CPUs it needs start only after it, whatever their order.
+
+    The item needing three CPUs of three comes up while two jobs run. One of them returns the branches as it ends,
+    which wait with it until the other ends.
+    """
+    started: list[str] = []
+    held: dict[str, int] = {}
+    lock = threading.Lock()
+    branches_queued = threading.Event()
+    order = {"split": 0, "small": 0, "big": 1, "branch": branch_priority}
+
+    def priority(item: str) -> tuple[int]:
+        # The run asks an item's priority as it queues it.
+        if item == "branch 3":
+            branches_queued.set()
+
+        return (order[item.split(maxsplit=1)[0]],)
+
+    def work(item: str) -> Successors[str]:
+        with lock:
+            started.append(item)
+            held[item] = job_cpus()
+
+        if item == "split":
+            return Several(f"branch {i}" for i in range(4))
+
+        if item == "small":
+            # It ends only once the branches are queued, freeing the last CPU the big item needs.
+            _ = branches_queued.wait(TOOL_STOP_TIMEOUT)
+
+        return None
+
+    CpuPool(3).run(
+        ["split", "small", "big"],
+        work,
+        skip=never_skip,
+        priority=priority,
+        last=lambda item: item == "big",
+        needs=lambda item: 3 if item == "big" else 1,
+    )
+
+    assert sorted(started[:2]) == ["small", "split"]
+    # The branches start together once the big item ends, so the order they are recorded in is the threads'.
+    assert started[2] == "big"
+    assert sorted(started[3:]) == [f"branch {i}" for i in range(4)]
+    assert held["big"] == 3
+
+
+def test_queued_fillers_do_not_shrink_a_last_jobs_share() -> None:
+    """Test that items filler marks, queued after a last job, don't count among the chains the spare CPUs are shared by.
+
+    They start once it ends, each on one CPU.
+    """
+    held: dict[str, int] = {}
+    lock = threading.Lock()
+
+    def work(item: str) -> None:
+        with lock:
+            held[item] = job_cpus()
+
+    CpuPool(4).run(
+        ["final", "filler 1", "filler 2"],
+        work,
+        skip=never_skip,
+        last=lambda item: item == "final",
+        filler=lambda item: item.startswith("filler"),
+    )
+
+    assert held == {"final": 4, "filler 1": 1, "filler 2": 1}
+
+
+def test_a_running_filler_does_not_shrink_a_last_jobs_share() -> None:
+    """Test that a filler running when a last job starts leaves it every free CPU, as it is no chain to share them."""
+    held: dict[str, int] = {}
+    final_started = threading.Event()
+
+    def work(item: str) -> None:
+        held[item] = job_cpus()
+
+        if item == "filler":
+            _ = final_started.wait(TOOL_STOP_TIMEOUT)
+        else:
+            final_started.set()
+
+    CpuPool(4).run(
+        ["filler", "final"],
+        work,
+        skip=never_skip,
+        last=lambda item: item == "final",
+        filler=lambda item: item == "filler",
+    )
+
+    assert held == {"filler": 1, "final": 3}
+
+
+def test_queued_items_are_dropped_even_if_a_rule_raises() -> None:
+    """Test that the items still queued are dropped when one of the run's rules raises on the scheduler's thread."""
+    dropped: list[int] = []
+
+    def skip(item: int) -> bool:
+        if item == 2:
+            message = "bug"
+            raise RuntimeError(message)
+
+        return False
+
+    with pytest.raises(RuntimeError):
+        CpuPool(1).run([1, 2, 3], lambda _item: None, skip=skip, dropped=dropped.append)
+
+    assert dropped == [3]

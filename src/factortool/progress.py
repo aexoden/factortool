@@ -56,6 +56,21 @@ def schedule_work(level: int) -> tuple[EcmWork, ...]:
     return tuple(EcmWork(b1=ECM_CURVES[x][1], curves=ECM_CURVES[x][0]) for x in range(ECM_MIN_LEVEL, level + 1))
 
 
+def level_curves_left(progress: CompositeProgress, level: int) -> int:
+    """Give the curves of a level of ECM left to run on a composite, as a run interrupted may have run some.
+
+    They are the level's curves less those run on it with at least the level's B1, as ecm_level_reached counts them,
+    or all of the level's if that leaves none, as for a level whose lower levels are incomplete.
+
+    Returns:
+        int: The curves.
+    """
+    curves, b1 = ECM_CURVES[level]
+    done = sum(x.curves for x in progress.ecm_work if x.b1 >= b1)
+
+    return curves - done if done < curves else curves
+
+
 class CompositeProgress(BaseModel):
     """The standard-mode methods already run on a composite.
 

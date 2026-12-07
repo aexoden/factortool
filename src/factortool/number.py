@@ -7,8 +7,10 @@ from __future__ import annotations
 import contextlib
 import math
 import re
+import threading
 import time
 
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import cache
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, override
@@ -34,7 +36,7 @@ from factortool.constants import (
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.jobs import job_cpus, limit_threads
 from factortool.model import STAGES, Decision, ExploreKind
-from factortool.progress import CompositeProgress, EcmWork
+from factortool.progress import CompositeProgress, EcmWork, level_curves_left
 from factortool.runs import logged_run
 from factortool.tools import (
     ToolFailure,
@@ -44,6 +46,7 @@ from factortool.tools import (
     run_cado_nfs,
     run_yafu,
     time_left,
+    tool_failures,
 )
 from factortool.util import SMALL_PRIME_LIMIT, format_count, format_number, is_prime, log_factor_result, small_primes
 
@@ -171,8 +174,26 @@ class EcmRun(NamedTuple):
 
 
 @cache
-def factor_ecm(n: int, level: int, yafu: YafuPaths, runs: RunLog | None = None) -> EcmRun:
+def factor_ecm(  # ruff: ignore[too-many-arguments] (The curves and which chunk they are, apart from the run's place)
+    n: int,
+    level: int,
+    yafu: YafuPaths,
+    runs: RunLog | None = None,
+    *,
+    curves: int | None = None,
+    part: int | None = None,
+) -> EcmRun:
     """Factor a number using a level of ECM's schedule via YAFU, with as many threads as the current job's CPUs.
+
+    Args:
+        n: The number.
+        level: The level, whose B1 the curves have.
+        yafu: Where YAFU and its files are.
+        runs: Where to record the run, or None not to record it.
+        curves: The curves to run, or by default the level's.
+        part: Which chunk of a level run as several the curves are (ChunkedLevel), so that chunks of the same curves
+            each run, rather than one being taken from the cache for another, or None for a level run whole. A chunk's
+            factors aren't logged here, as its number logs those that are new to it.
 
     Returns:
         EcmRun: The factors found and the curves run.
@@ -181,10 +202,10 @@ def factor_ecm(n: int, level: int, yafu: YafuPaths, runs: RunLog | None = None) 
         ToolFailure: If YAFU fails.
         YafuError: If ECM has now failed too many times in a row.
     """
-    curves, b1 = ECM_CURVES[level]
-    (factors, _, _), work, found = run_ecm(n, curves, b1, yafu, runs)
+    level_curves, b1 = ECM_CURVES[level]
+    (factors, _, _), work, found = run_ecm(n, level_curves if curves is None else curves, b1, yafu, runs)
 
-    if len(factors) > 1:
+    if len(factors) > 1 and part is None:
         log_factor_result(["ECM"], n, factors)
 
     return EcmRun(factors, work, found)
@@ -520,7 +541,102 @@ def run_tf(n: int, runs: RunLog | None) -> MethodRun:
     return MethodRun(factors, execution_time, 1)
 
 
-class Number:
+@dataclass(eq=False)
+class ChunkedLevel:
+    """A level of ECM run on a composite as several chunks of its curves, each a single-threaded job of its own.
+
+    Its number runs each chunk (Number.run_ecm_chunk) and counts it as ended (Number.end_ecm_chunk), from as many
+    threads at once as there are chunks, under its lock, which guards this state too. The level ends once every chunk
+    has ended or been dropped, and the chunks not yet started are dropped once one finds a factor or its tool fails.
+    """
+
+    # The composite.
+    n: int
+
+    level: int
+
+    # The curves of each chunk (FactoringModel.ecm_chunks).
+    curves: tuple[int, ...]
+
+    # The level of ECM explored, claimed for the whole level, or None if it isn't explored.
+    explore: Decision | None = None
+
+    # The chunks that haven't yet ended, nor been dropped.
+    outstanding: set[int] = field(init=False)
+
+    # The chunks that have started.
+    started: set[int] = field(default_factory=set)
+
+    # The chunks that ran to the end, without their tool failing or being abandoned.
+    ran: set[int] = field(default_factory=set)
+
+    # The composites the chunks' work goes to: the composite, and the composite factors the chunks found of it.
+    lineage: set[int] = field(init=False)
+
+    # The curves run by the chunks that ended.
+    curves_run: int = 0
+
+    # Whether a chunk found a factor.
+    split: bool = False
+
+    # Whether a chunk that was to run didn't run to the end, as it was dropped, its tool failed or it was abandoned.
+    incomplete: bool = False
+
+    def __post_init__(self) -> None:
+        """Count every chunk as outstanding, and the composite as the only one the work goes to."""
+        self.outstanding = set(range(len(self.curves)))
+        self.lineage = {self.n}
+
+    @property
+    def chunks(self) -> tuple[EcmChunk, ...]:
+        """The level's chunks, in order."""
+        return tuple(EcmChunk(self, index) for index in range(len(self.curves)))
+
+
+class EcmChunk(NamedTuple):
+    """A chunk of a level of ECM run as several: the level and the index of its curves."""
+
+    level: ChunkedLevel
+    part: int
+
+
+def _split_by(n: int, factor: int) -> list[int]:
+    """Split a number by its greatest common divisor with a factor, if that is a proper divisor of it.
+
+    Returns:
+        list[int]: The divisor and its cofactor, or the number alone.
+    """
+    common = math.gcd(n, factor)
+
+    return [common, n // common] if 1 < common < n else [n]
+
+
+def refine_by_found(n: int, found: Sequence[int]) -> tuple[list[int], tuple[int, ...]]:
+    """Split a composite by factors found of a number it divides, into the parts made of their primes and the rest.
+
+    The parts made of the found factors' primes are split by each found factor in turn, and the rest, coprime to all of
+    them, is left whole.
+
+    Returns:
+        tuple[list[int], tuple[int, ...]]: Factors of the composite whose product is it, the composite alone if the
+            found factors don't split it, and those of them made of the found factors' primes.
+    """
+    product = math.prod(found)
+    part, rest = 1, n
+
+    while (common := math.gcd(rest, product)) > 1:
+        part *= common
+        rest //= common
+
+    pieces = [part] if part > 1 else []
+
+    for factor in found:
+        pieces = [piece for x in pieces for piece in _split_by(x, factor)]
+
+    return [*pieces, *([rest] if rest > 1 else [])], tuple(pieces)
+
+
+class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kind of step, and a level's chunks)
     """Representation of a number to be factored."""
 
     n: int
@@ -547,6 +663,9 @@ class Number:
     _backend: ResultSink | None
     _runs: RunLog | None
     _submitted: bool
+
+    # Guards the factors, the progress and a level's chunks while chunks of a level of ECM run at once (ChunkedLevel).
+    _lock: threading.RLock
 
     def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (Resuming needs factors and progress)
         self,
@@ -583,6 +702,7 @@ class Number:
 
         self._ecm_runs = set()
         self._sized = {}
+        self._lock = threading.RLock()
 
         if factors and (math.prod(factors) != n or min(factors) <= 1):
             logger.warning(
@@ -850,8 +970,9 @@ class Number:
 
     def _set_aside(self, failure: ToolFailure) -> None:
         """Give up on this number for the rest of the run, after a tool failed on it."""
-        logger.warning("{}. Leaving {} unfactored", failure, format_number(self.n))
-        self.tool_failed = True
+        with self._lock:
+            logger.warning("{}. Leaving {} unfactored", failure, format_number(self.n))
+            self.tool_failed = True
 
     def _replace_composite(  # ruff: ignore[too-many-arguments] (The run's outcome, and whose work it is)
         self,
@@ -883,9 +1004,14 @@ class Number:
             self.methods.append(method)
 
         changed = split or before != progress
-        self.composite_factors.remove(n)
 
-        if n not in self.composite_factors:
+        # The factors are replaced as a whole once done, so that the number never seems factored meanwhile to a thread
+        # looking without its lock.
+        primes = list(self.prime_factors)
+        remaining = list(self.composite_factors)
+        remaining.remove(n)
+
+        if n not in remaining:
             _ = self._progress.pop(n, None)
 
         composites: list[int] = []
@@ -897,7 +1023,7 @@ class Number:
 
         for factor in factors:
             if is_prime(factor):
-                self.prime_factors.append(factor)
+                primes.append(factor)
             else:
                 if not split:
                     inherited = progress
@@ -915,8 +1041,11 @@ class Number:
                 # A factor may equal another remaining composite, whose own progress is kept as well.
                 existing = self._progress.get(factor)
                 self._progress[factor] = inherited if existing is None else existing.merged(inherited)
-                self.composite_factors.append(factor)
+                remaining.append(factor)
                 composites.append(factor)
+
+        self.prime_factors = primes
+        self.composite_factors = remaining
 
         if changed and not self.factored and self._backend is not None:
             self._backend.checkpoint(self)
@@ -1058,7 +1187,13 @@ class Number:
 
         def run(n: int, progress: CompositeProgress) -> MethodOutcome:
             self._ecm_runs.add((n, level))
-            factors, work, found = factor_ecm(n, level, *self._yafu_args)
+            curves = level_curves_left(progress, level)
+
+            if curves == ECM_CURVES[level][0]:
+                factors, work, found = factor_ecm(n, level, *self._yafu_args)
+            else:
+                factors, work, found = factor_ecm(n, level, *self._yafu_args, curves=curves)
+
             after = progress.after_ecm(work)
 
             if len(factors) == 1 and after.ecm_level < level:
@@ -1095,11 +1230,17 @@ class Number:
 
         return factor_yafu(n, method, *self._yafu_args)
 
-    def factor_stage(self, stage: int) -> None:
+    def factor_stage(self, stage: int) -> ChunkedLevel | None:
         """Run the stages the model chooses, up to the given one, on each remaining composite, until none needs one.
 
         A level of ECM to be explored is claimed as it is run, and if it no longer may be, the composite is left to be
-        finished.
+        finished. A level of ECM whose curves the model divides into several chunks (FactoringModel.ecm_chunks) isn't
+        run here, but returned, for the caller to run each of its chunks (run_ecm_chunk, end_ecm_chunk), at once if it
+        likes, and then to call this again for the stages after it. Its curves are those of the level left to run, as
+        are a level's run here (level_curves_left).
+
+        Returns:
+            ChunkedLevel | None: The level to run as chunks, or None once no composite needs a stage up to this one.
         """
         while self.active:
             for n in list(self.composite_factors):
@@ -1116,6 +1257,9 @@ class Number:
                         )
 
                 if decision.stage is not None and decision.stage <= stage:
+                    if (chunked := self._chunked_level(n, decision)) is not None:
+                        return chunked
+
                     if decision.explore:
                         self._run_explored_stage(n, decision)
                     else:
@@ -1126,6 +1270,193 @@ class Number:
                 break
 
         self._finish()
+
+        return None
+
+    def _chunked_level(self, n: int, decision: Decision) -> ChunkedLevel | None:
+        """Give the level of ECM a composite is to run, if the model divides its curves left into several chunks.
+
+        Returns:
+            ChunkedLevel | None: The level, or None if the decision isn't a level of ECM, or is one of one chunk.
+        """
+        if decision.stage is None or (level := STAGES[decision.stage].level) is None:
+            return None
+
+        curves = self._model.ecm_chunks(level, len(str(n)), level_curves_left(self._progress_of(n), level))
+
+        if len(curves) == 1:
+            return None
+
+        self._ecm_runs.add((n, level))
+        logger.info(
+            "Running ECM t{} on {} as {} of up to {}",
+            level,
+            format_number(n),
+            format_count(len(curves), "chunk"),
+            format_count(max(curves), "curve"),
+        )
+
+        return ChunkedLevel(n, level, curves, decision if decision.explore else None)
+
+    def chunk_pending(self, chunk: EcmChunk) -> bool:
+        """Whether a chunk of a level of ECM is still to start, as it hasn't, nor been dropped.
+
+        Returns:
+            bool: True if it is.
+        """
+        with self._lock:
+            return chunk.part in chunk.level.outstanding and chunk.part not in chunk.level.started
+
+    def claim_ecm_chunk(self, level: ChunkedLevel) -> EcmChunk | None:
+        """Claim the first chunk of a level of ECM still to start, for the caller to run (run_ecm_chunk with claimed).
+
+        Returns:
+            EcmChunk | None: The chunk, or None if none is to start, or the number is no longer being factored.
+        """
+        with self._lock:
+            pending = sorted(level.outstanding - level.started)
+
+            if not pending or not self.active:
+                return None
+
+            level.started.add(pending[0])
+            self.started = True
+
+            return EcmChunk(level, pending[0])
+
+    def run_ecm_chunk(self, chunk: EcmChunk, *, claimed: bool = False) -> None:
+        """Run a chunk of a level of ECM, unless it has been dropped or the number is no longer being factored.
+
+        Its curves run on the level's composite, and its work, or the factors it finds, go to whichever of the
+        composites the level's work goes to remain (_apply_ecm_chunk). The number is set aside if its tool fails, and
+        either drops the level's chunks not yet started. Of the failures of a level's chunks, only the first counts
+        toward its tool's streak of failures (ToolFailures.counted_once), as they may all be of one bad composite, and
+        only the first sets the number aside, saying so.
+
+        Args:
+            chunk: The chunk.
+            claimed: Whether the caller claimed it already (claim_ecm_chunk), so that it is run as it is.
+        """
+        level, index = chunk
+
+        with self._lock:
+            if not claimed:
+                if index not in level.outstanding or index in level.started or not self.active:
+                    return
+
+                level.started.add(index)
+                self.started = True
+
+        try:
+            with tool_failures.counted_once(level):
+                run = factor_ecm(level.n, level.level, *self._yafu_args, curves=level.curves[index], part=index)
+        except ToolFailure as e:
+            with self._lock:
+                level.outstanding &= level.started
+
+                if self.tool_failed:
+                    logger.warning("{}", e)
+                else:
+                    self._set_aside(e)
+
+            return
+
+        with self._lock:
+            level.ran.add(index)
+            level.curves_run += run.work.curves
+            self._apply_ecm_chunk(level, run)
+
+    def _apply_ecm_chunk(self, level: ChunkedLevel, run: EcmRun) -> None:
+        """Give a chunk's outcome to the composites the level's work goes to that remain, checkpointing any change.
+
+        A chunk that found no factor ran its curves on each of them, as a factor of the level's composite. One that
+        found a factor splits each of them it divides, as for a single run of ECM (_replace_composite with
+        cofactor_only), the parts made of the factors found inheriting the work from before the chunk, and the rest
+        that work and the chunk's curves. Of those it doesn't split, those coprime to the factors found take its
+        curves too, and the rest, a factor another chunk found already, are left as they are. The composite itself is
+        split by the factors YAFU gave, as a single run's is. A factor found drops the chunks not yet started.
+        """
+        factors, work, found = run
+        targets = sorted(x for x in level.lineage if x in self.composite_factors)
+
+        if len(factors) > 1:
+            level.split = True
+            level.outstanding &= level.started
+
+        found_factors = found if found is not None else tuple(x for x in factors if x != max(factors))
+        checkpoint = False
+
+        for composite in targets:
+            if len(factors) > 1 and composite == level.n:
+                pieces, found_pieces = factors, found
+            else:
+                pieces, found_pieces = refine_by_found(composite, found_factors if len(factors) > 1 else ())
+
+            if len(pieces) > 1:
+                log_factor_result(["ECM"], composite, list(pieces))
+                after = self._progress_of(composite).after_ecm(work)
+                level.lineage.update(
+                    self._replace_composite(
+                        composite, "ECM", pieces, after, cofactor_only=True, found=found_pieces, run=work
+                    )
+                )
+            elif math.gcd(composite, math.prod(found_factors) if len(factors) > 1 else 1) == 1:
+                self._progress[composite] = self._progress_of(composite).after_ecm(work)
+                checkpoint = True
+
+        if checkpoint and not self.factored and self._backend is not None:
+            self._backend.checkpoint(self)
+
+    def drop_ecm_chunk(self, chunk: EcmChunk) -> None:
+        """Count a chunk of a level of ECM that won't be started as ended, unless it has started, as claimed."""
+        with self._lock:
+            if chunk.part not in chunk.level.started:
+                _ = self.end_ecm_chunk(chunk)
+
+    def end_ecm_chunk(self, chunk: EcmChunk) -> bool:
+        """Count a chunk of a level of ECM as ended, whether it ran or not, ending the level if it was the last.
+
+        Once the level ends, the model is told whether a level explored ran (FactoringModel.explored), which it did
+        only if each chunk that was to run did, a level that ran short of its curves without a factor is warned about,
+        and the number is submitted if factored.
+
+        Returns:
+            bool: True if the level ended with this chunk, so that the number's next stages are for its caller to run,
+                False if it had already been counted, or another chunk is still to end.
+        """
+        level, index = chunk
+
+        with self._lock:
+            if index not in level.outstanding:
+                return False
+
+            level.outstanding.remove(index)
+
+            if index not in level.ran:
+                level.incomplete = True
+
+            if level.outstanding:
+                return False
+
+            if level.explore is not None:
+                self._model.explored(level.explore, len(str(level.n)), succeeded=not level.incomplete)
+
+            if (
+                not level.split
+                and not level.incomplete
+                and level.n in self.composite_factors
+                and self._progress_of(level.n).ecm_level < level.level
+            ):
+                logger.warning(
+                    "ECM ran only {} at level {} on {} without finding a factor, so the level is left incomplete",
+                    format_count(level.curves_run, "curve"),
+                    level.level,
+                    format_number(level.n),
+                )
+
+            self._finish()
+
+            return True
 
     def factor_yafu_direct(self) -> None:
         """Factor using YAFU's automatic method selection.

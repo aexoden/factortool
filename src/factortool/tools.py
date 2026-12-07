@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, NoReturn, cast
@@ -102,6 +103,10 @@ class CompletedTool(subprocess.CompletedProcess[str]):
         self.cpu_time: float | None = cpu_time
 
 
+# The group of runs whose failures the current thread's runs count with (ToolFailures.counted_once), if any.
+_failure_group: contextvars.ContextVar[object | None] = contextvars.ContextVar("failure_group", default=None)
+
+
 class ToolFailures:
     """Record of how the external tools have fared."""
 
@@ -110,10 +115,34 @@ class ToolFailures:
         self._lock: threading.Lock = threading.Lock()
         self._streaks: dict[str, int] = {}
 
+        # The methods each group of runs has counted a failure of already (counted_once).
+        self._counted: weakref.WeakKeyDictionary[object, set[str]] = weakref.WeakKeyDictionary()
+
     def reset(self) -> None:
         """Clear all recorded tool outcomes."""
         with self._lock:
             self._streaks.clear()
+            self._counted.clear()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def counted_once(group: object) -> Generator[None]:
+        """Count the failures of the runs made inside the block as one failure of each method with those of its group.
+
+        The runs of a group are attempts at the same work, such as the chunks of a level of ECM run at once, whose
+        failures may all come from one bad composite rather than a broken installation: only the first failure of a
+        method in the group counts toward its streak, and the rest are raised as isolated failures, leaving it as it
+        is. A success still resets the streak. The group is held only weakly.
+
+        Yields:
+            None: Control, for the duration of the runs.
+        """
+        token = _failure_group.set(group)
+
+        try:
+            yield
+        finally:
+            _failure_group.reset(token)
 
     def load(self, database: StateDatabase) -> None:
         """Replace the record with the one saved by a previous run, if any.
@@ -156,7 +185,17 @@ class ToolFailures:
             ToolFailure: If this is an isolated failure.
             ToolError: If the method has failed repeatedly.
         """
+        group = _failure_group.get()
+
         with self._lock:
+            counted = self._counted.setdefault(group, set()) if group is not None else None
+
+            if counted is not None and method in counted:
+                raise ToolFailure(message)
+
+            if counted is not None:
+                counted.add(method)
+
             streak = self._streaks[method] = self._streaks.get(method, 0) + 1
 
         if streak >= MAX_CONSECUTIVE_TOOL_FAILURES:

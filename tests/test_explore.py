@@ -24,13 +24,14 @@ import pytest
 from loguru import logger
 
 from factortool.cli.main import Session, start_exploring
-from factortool.constants import ECM_MIN_LEVEL
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import NEAR_DIGITS, CostRun, Step, Versions
 from factortool.explore import Explorer, explorer_for, load_troubled, notice
 from factortool.model import FIRST_ECM_STAGE, PROBE_SAFETY, STAGES, CostSource, Decision, FactoringModel
-from factortool.number import Number
-from factortool.progress import CompositeProgress
+from factortool.number import EcmRun, Number
+from factortool.progress import CompositeProgress, EcmWork
 from factortool.scaling import ThreadScaling
+from factortool.tools import ToolFailure
 from factortool.tune.planner import Setup, TuningRuns, assess, configured_methods
 
 from .helpers import ecm_run, make_config, state_database
@@ -392,6 +393,15 @@ def test_a_batch_logs_the_notice_once(tmp_path: Path) -> None:
     assert model._explorer is not None
 
 
+def one_chunk(_level: int, _digits: int, curves: int) -> tuple[int, ...]:
+    """Stand in for FactoringModel.ecm_chunks where it runs a level as one chunk.
+
+    Returns:
+        tuple[int, ...]: The curves, as one chunk.
+    """
+    return (curves,)
+
+
 def test_a_number_runs_the_level_of_ecm_explored_in_its_stage_step(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a number's composite runs the level of ECM explored in that level's step, claiming it as it runs."""
     config = make_config()
@@ -405,17 +415,65 @@ def test_a_number_runs_the_level_of_ecm_explored_in_its_stage_step(monkeypatch: 
     monkeypatch.setattr("factortool.number.is_prime", Mock(return_value=False), raising=True)
     factor_ecm = Mock(return_value=ecm_run([progress.n], level))
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+    # The level is run as one chunk, as it is where it is estimated to take no more than a chunk would.
+    monkeypatch.setattr(model, "ecm_chunks", one_chunk, raising=True)
     stage = FIRST_ECM_STAGE + level - ECM_MIN_LEVEL
 
     assert number.needs(stage)
     assert not number.needs(stage - 1)
 
-    number.factor_stage(stage)
+    assert number.factor_stage(stage) is None
 
     factor_ecm.assert_called_once()
     assert factor_ecm.call_args.args[:2] == (progress.n, level)
     assert [x.sample.level for x in explored.made] == [level]
     assert number.needs_final()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_level_of_ecm_explored_as_chunks_is_claimed_and_reported_once(
+    monkeypatch: pytest.MonkeyPatch, *, fails: bool
+) -> None:
+    """Test that a level of ECM explored and run as chunks is claimed once, and reported once, as its last ends.
+
+    It is reported as having run only if no chunk's tool failed.
+    """
+    config = make_config()
+    model = cached_model()
+    progress = finishing(model)
+    explored = explorer(model, config, precision=0.001)
+    level = explored.next_level(DIGITS)
+    assert level is not None
+    number = Number(progress.n, config, model, None)
+    number._progress = {progress.n: progress}
+    monkeypatch.setattr("factortool.number.is_prime", Mock(return_value=False), raising=True)
+    monkeypatch.setattr(model, "ecm_chunks", Mock(return_value=(8, 8, 8)), raising=True)
+    finished = Mock(wraps=explored.finished)
+    monkeypatch.setattr(explored, "finished", finished, raising=True)
+
+    def factor_ecm(n: int, level: int, *_args: object, curves: int, part: int) -> EcmRun:
+        if fails and part == 1:
+            message = "YAFU failed"
+            raise ToolFailure(message)
+
+        return EcmRun([n], EcmWork(b1=ECM_CURVES[level][1], curves=curves))
+
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+    chunked = number.factor_stage(FIRST_ECM_STAGE + level - ECM_MIN_LEVEL)
+    assert chunked is not None
+    assert chunked.explore is not None
+
+    ended: list[bool] = []
+
+    for chunk in chunked.chunks:
+        number.run_ecm_chunk(chunk)
+        ended.append(number.end_ecm_chunk(chunk))
+        assert finished.call_count == (1 if any(ended) else 0)
+
+    # A failure drops the chunk not yet started, so the level ends with the failed one.
+    assert ended == ([False, True, False] if fails else [False, False, True])
+    assert finished.call_args.kwargs["succeeded"] is not fails
+    assert [x.sample.level for x in explored.made] == [level]
 
 
 def test_a_batch_that_cant_be_assessed_is_factored_without_exploring(tmp_path: Path) -> None:
