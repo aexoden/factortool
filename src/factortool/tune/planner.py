@@ -68,7 +68,7 @@ from factortool.scaling import (
     ThreadScaling,
     log_overhead_slope,
 )
-from factortool.util import format_count, format_duration
+from factortool.util import format_count
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -315,17 +315,32 @@ type UnsettledKind = Literal[
 ]
 
 
+# What a reason for a size not being settled does to production's plan there: policy, factortool lacks the step's cost,
+# so its built-in policy decides there (from the point the step is weighed); unchosen, a final method with no cost
+# there, which factortool therefore never weighs against those it has costs for; ecm_depth, the level of ECM beyond
+# those planned has no cost, so the plan stops before it; precision, the plan is from measured costs, known less closely
+# than the precision asked for.
+type UnsettledEffect = Literal["policy", "unchosen", "ecm_depth", "precision"]
+
+# Why no run tuning may make narrows a step (Unsettled.detail): engines, factortool plans a level of ECM with other
+# engines than tuning's runs had; model, factortool has no cost for it though tuning has an estimate; given_up, the runs
+# made for it gave it no estimate, and tuning gave up on it (StallGuard).
+type UnmeasurableDetail = Literal["engines", "model", "given_up"]
+
+
 @dataclass(frozen=True)
 class Unsettled:
     """Why a size isn't settled: the kind of reason, the step it is about, and the numbers that say how far off it is.
 
     The kinds are: no_runs, the step has no runs near the size; too_wide, more runs are needed, as its interval is
-    half_width wide (in the log) for share of the cost, where target would do; always_split, the step's runs there
-    find the factor, so its cost can't be measured, yet the model needs it; too_noisy, runs aimed at it didn't narrow
-    it, its runs varying by spread (in the log); unmeasurable, no run tuning may make gives it what the model needs,
-    for the reason detail gives, if any; excluded, its method isn't among those tuned; first_run_too_long, its method's
-    first run would take about seconds; cofactors, the cofactors a stage may leave, up to digits, have no final
-    method's cost, so the built-in policy decides; time_limit, tuning stopped at its time limit.
+    half_width wide (in the log) for share of the cost, where target would do; always_split, the step's runs there find
+    the factor, so its cost can't be measured, yet the model needs it; too_noisy, runs aimed at it didn't narrow it, its
+    runs varying by spread (in the log); unmeasurable, no run tuning may make gives it what the model needs, for the
+    reason detail gives, if any; excluded, its method isn't among those tuned; first_run_too_long, its method's first
+    run, at digits, would take about seconds, the method being eligible from eligible_from; cofactors, the cofactors a
+    stage may leave, up to digits, have no final method's cost, so the built-in policy decides; time_limit, tuning
+    stopped at its time limit. The effect is what it does to production's plan at the size (UnsettledEffect). The report
+    words them (tune.report).
     """
 
     kind: UnsettledKind
@@ -336,29 +351,32 @@ class Unsettled:
     spread: float | None = None
     seconds: float | None = None
     digits: int | None = None
-    detail: str | None = None
+    detail: UnmeasurableDetail | None = None
+    effect: UnsettledEffect = "precision"
+    eligible_from: int | None = None
 
-    @override
-    def __str__(self) -> str:
-        """Describe the reason for the report.
 
-        Returns:
-            str: The description.
-        """
-        width = f"±{math.expm1(self.half_width or 0.0):.0%}"
-        spread = f"±{math.expm1(self.spread or 0.0):.0%}"
-        details: dict[UnsettledKind, str] = {
-            "no_runs": "no runs near",
-            "too_wide": f"{width}, {self.share or 0.0:.0%} of the cost",
-            "always_split": "its runs find the factor here, so its cost can't be measured",
-            "too_noisy": f"cannot be settled by more runs, which vary by {spread}",
-            "unmeasurable": "no run tuning can make narrows it" + (f", as {self.detail}" if self.detail else ""),
-            "excluded": "chosen here, but not tuned",
-            "first_run_too_long": f"not measured, as a first run would take about {format_duration(self.seconds or 0)}",
-            "cofactors": f"no cost for a cofactor of up to {self.digits} digits a stage may leave; tune smaller sizes",
-        }
+# What tuning leaves unmeasured beyond the sizes' reasons (PlanNote).
+type PlanNoteKind = Literal["first_run_too_long", "growth_run_too_long", "above_range"]
 
-        return "time limit reached" if self.kind == "time_limit" else f"{self.step}: {details[self.kind]}"
+
+@dataclass(frozen=True)
+class PlanNote:
+    """A final method tuning leaves unmeasured, or measures only in part, and why.
+
+    The kinds are: first_run_too_long, the method has no runs, and its first run, at digits, would take about seconds,
+    too long to make, the method being eligible from eligible_from (which may be below the range); growth_run_too_long,
+    it has runs only at measured digits, and the run at digits that would measure how its cost grows would take about
+    seconds; above_range, it has runs only at measured digits, above the range, so how its cost grows is assumed, digits
+    being those runs' size too. The report words them (tune.report).
+    """
+
+    kind: PlanNoteKind
+    step: str
+    digits: int
+    seconds: float | None = None
+    measured: int | None = None
+    eligible_from: int | None = None
 
 
 @dataclass(frozen=True)
@@ -486,11 +504,6 @@ class SizeSummary:
     unsplit: float = 0.0
 
     @property
-    def unsettled(self) -> tuple[str, ...]:
-        """What keeps the expected cost from the precision asked for, described."""
-        return tuple(str(x) for x in self.reasons)
-
-    @property
     def settled(self) -> bool:
         """Whether the expected cost is known closely enough."""
         return not self.reasons
@@ -508,7 +521,7 @@ class Assessment:
     # The final methods tuning isn't running that are eligible in the range with no runs, or chosen at a size, which
     # leave the choice of final method unknown, and what else tuning leaves unmeasured, and why.
     unrun: tuple[str, ...] = ()
-    notes: tuple[str, ...] = ()
+    notes: tuple[PlanNote, ...] = ()
 
     # The chance a run of a step that stops once it finds a factor is usable at a size, where it is below one, for the
     # runs it may make (_Assessor.usable), and the terms no run it may make narrows, by index.
@@ -610,8 +623,8 @@ class _Assessor:
         # be made; where one couldn't be made, as it would take too long, its size and time; and what tuning leaves
         # unmeasured.
         self.final_probes: dict[str, Candidate] = {}
-        self.too_long: dict[str, tuple[int, float]] = {}
-        self.notes: list[str] = []
+        self.too_long: dict[str, tuple[int, float, int]] = {}
+        self.notes: list[PlanNote] = []
 
         self._pairs: Mapping[str, Sequence[tuple[int, int, int]]] = tuning.pairs
 
@@ -714,11 +727,14 @@ class _Assessor:
 
                 digits = eligible[0]
                 wall = self._probe(method, digits, self.rough_final(method, digits)).wall or 0.0
-                self.too_long[method] = (digits, wall)
-                self.notes.append(
-                    f"{name} not measured: a first run at {digits} digits is expected to take about "
-                    f"{format_duration(wall)}; tune smaller sizes first"
-                )
+                lowest = digits
+
+                # Below the range, it may be eligible at smaller sizes, where its first run would be shorter.
+                while lowest > 1 and method in self._model.eligible_final_methods(lowest - 1):
+                    lowest -= 1
+
+                self.too_long[method] = (digits, wall, lowest)
+                self.notes.append(PlanNote("first_run_too_long", name, digits, seconds=wall, eligible_from=lowest))
             elif len(sizes := fit.sizes) == 1:
                 (only,) = sizes
                 top = min(max(only + NEAR_DIGITS, setup.min_digits), setup.max_digits)
@@ -726,10 +742,7 @@ class _Assessor:
 
                 if not above:
                     if only > setup.max_digits:
-                        self.notes.append(
-                            f"{name} measured only at {only} digits, above the range, so how its cost grows is "
-                            f"assumed; tune up to {only} digits to measure it"
-                        )
+                        self.notes.append(PlanNote("above_range", name, only, measured=only))
 
                     continue
 
@@ -738,10 +751,7 @@ class _Assessor:
                     continue
 
                 wall = self._probe(method, above[0], fit.project(above[0]).cost).wall or 0.0
-                self.notes.append(
-                    f"{name} measured only at {only} digits: a run at {above[0]} digits, to measure how its cost "
-                    f"grows, is expected to take about {format_duration(wall)}"
-                )
+                self.notes.append(PlanNote("growth_run_too_long", name, above[0], seconds=wall, measured=only))
 
     def _first_short(self, method: str, sizes: Sequence[int]) -> Candidate | None:
         """Give the run of a final method at the first of some sizes where it is short enough to make, if any (_short).
@@ -1164,8 +1174,10 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     final_weight = 0.0 if final_forecast is None else reached * final_forecast.cost / total
     terms.extend(_final_terms(assessor, model, setup, digits, final, contenders, (reached / total, final_weight)))
 
-    # The final method chosen, which tuning doesn't run, leaves the size unknown.
-    reasons = [Unsettled("excluded", METHOD_NAMES[final])] if final not in methods else []
+    # The final method chosen, which tuning doesn't run, leaves the size unknown, and if the model lacks its cost, has
+    # the built-in policy decide there.
+    effect: UnsettledEffect = "policy" if Step(final) in plan.lacking else "precision"
+    reasons = [Unsettled("excluded", METHOD_NAMES[final], effect=effect)] if final not in methods else []
     reasons.extend(x for x in _needed(assessor, setup, plan, digits, terms) if x not in reasons)
 
     pretests = tuple(METHOD_NAMES[STAGES[x.stage].method] for x in plan.stages if x.stage < FIRST_ECM_STAGE)
@@ -1201,15 +1213,16 @@ def _needed(assessor: _Assessor, setup: Setup, plan: FreshPlan, digits: int, ter
         matched = [i for i, x in enumerate(terms) if x.label == name and x.role != "next"]
 
         if final and step.method in assessor.too_long and step.method in setup.methods:
-            reasons.append(Unsettled("first_run_too_long", name, seconds=assessor.too_long[step.method][1]))
+            first, seconds, lowest = assessor.too_long[step.method]
+            reasons.append(
+                Unsettled(
+                    "first_run_too_long", name, seconds=seconds, digits=first, effect="policy", eligible_from=lowest
+                )
+            )
 
         if any(terms[i].known for i in matched):
-            detail = (
-                "factortool plans it with other engines than tuning's runs had"
-                if step.method == "ecm"
-                else "factortool has no cost for it here, though tuning has an estimate"
-            )
-            reasons.append(Unsettled("unmeasurable", name, detail=detail))
+            detail: UnmeasurableDetail = "engines" if step.method == "ecm" else "model"
+            reasons.append(Unsettled("unmeasurable", name, detail=detail, effect="policy"))
         elif matched:
             # A level of ECM whose start-up dominated its uncertainty needs runs of its own curves to have a cost.
             for i in matched:
@@ -1219,16 +1232,16 @@ def _needed(assessor: _Assessor, setup: Setup, plan: FreshPlan, digits: int, ter
         elif step.method not in setup.methods:
             excluded.append(name)
         elif not final and digits <= assessor.reach(step):
-            reasons.append(Unsettled("always_split", name))
+            reasons.append(Unsettled("always_split", name, effect="policy"))
         elif not (final and step.method in assessor.too_long):
             role: Literal["plan", "final"] = "final" if final else "plan"
             threads = assessor.job_threads(step.method, digits) if final else 1
             terms.append(dataclasses.replace(assessor.term(digits, step, name, 0.0, None, role, threads), needed=True))
 
     if plan.cofactors:
-        reasons.append(Unsettled("cofactors", "Cofactors", digits=plan.cofactors))
+        reasons.append(Unsettled("cofactors", "Cofactors", digits=plan.cofactors, effect="policy"))
 
-    return [*(Unsettled("excluded", x) for x in collapse_levels(excluded)), *reasons]
+    return [*(Unsettled("excluded", x, effect="policy") for x in collapse_levels(excluded)), *reasons]
 
 
 def _final_terms(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The size, its plan's final method and its contenders' shares)
@@ -1280,10 +1293,15 @@ def _summary(setup: Setup, terms: Sequence[Term], planned: SizeSummary) -> SizeS
     """
     precision = math.log1p(setup.precision)
     named = {x.step for x in planned.reasons}
-    unknown = [term.label for term in terms if not term.known and term.matters(precision) and term.label not in named]
+    unknown = [term for term in terms if not term.known and term.matters(precision) and term.label not in named]
     counted = [term for term in terms if term.known or not term.matters(precision)]
     spread = math.sqrt(sum((term.weight * term.half_width) ** 2 for term in counted))
-    reasons = [*planned.reasons, *(Unsettled("no_runs", label) for label in collapse_levels(unknown))]
+    reasons = list(planned.reasons)
+    effects: dict[UnsettledEffect, None] = {_term_effect(term, planned.final_method): None for term in unknown}
+
+    for effect in effects:
+        labels = [term.label for term in unknown if _term_effect(term, planned.final_method) == effect]
+        reasons.extend(Unsettled("no_runs", label, effect=effect) for label in collapse_levels(labels))
 
     if spread > precision:
         # The terms that, largest first, take the spread above the precision.
@@ -1298,6 +1316,21 @@ def _summary(setup: Setup, terms: Sequence[Term], planned: SizeSummary) -> SizeS
         uncertainty=math.inf if unknown or planned.reasons else math.expm1(spread),
         reasons=tuple(reasons),
     )
+
+
+def _term_effect(term: Term, final: str) -> UnsettledEffect:
+    """Give what a term with no estimate near its size does to production's plan there (UnsettledEffect).
+
+    A step the plan runs, or the final method chosen, has the built-in policy decide (FreshPlan.lacking), the next
+    level of ECM stops the plan before it, and another final method is never weighed against those with costs.
+
+    Returns:
+        UnsettledEffect: The effect.
+    """
+    if term.needed or term.role == "plan" or (term.role == "final" and term.step == Step(final)):
+        return "policy"
+
+    return "ecm_depth" if term.role == "next" else "unchosen"
 
 
 def collapse_levels(labels: Iterable[str]) -> list[str]:
@@ -1548,25 +1581,14 @@ def unsettled_reasons(
     """Give why each size isn't settled, as the assessment says, with the terms given up on and the time limit.
 
     A term given up on (StallGuard), by size and label, is why its size isn't settled where, but for being given up on,
-    it would keep it from settling: it has no estimate and matters (Term.matters), or its part of the spread is over a
-    tenth of the precision. Tuning that stopped at its time limit leaves each size it didn't settle for that reason too.
+    it would keep it from settling (_given_up); one given up on at a settled size, or that doesn't matter, is no reason.
+    Tuning that stopped at its time limit leaves each size it didn't settle for want of runs (no_runs, too_wide) for
+    that reason too.
 
     Returns:
         dict[int, tuple[Unsettled, ...]]: The reasons, by size, for each size that isn't settled.
     """
-    precision = math.log1p(assessment.setup.precision)
-    given_up: defaultdict[int, list[Unsettled]] = defaultdict(list)
-
-    for term in assessment.terms:
-        if (term.digits, term.label) in blocked and (
-            (not term.known and term.matters(precision)) or term.weight * term.half_width > precision / 10
-        ):
-            given_up[term.digits].append(
-                Unsettled("too_noisy", term.label, term.half_width, term.weight, spread=term.noise)
-                if term.known
-                else Unsettled("unmeasurable", term.label, detail="the runs made for it gave it no estimate")
-            )
-
+    given_up = _given_up(assessment, blocked)
     reasons: dict[int, tuple[Unsettled, ...]] = {}
 
     for summary in assessment.sizes:
@@ -1581,6 +1603,46 @@ def unsettled_reasons(
             reasons[summary.digits] = tuple(unsettled)
 
     return reasons
+
+
+def _given_up(assessment: Assessment, blocked: Collection[tuple[int, str]]) -> defaultdict[int, list[Unsettled]]:
+    """Give why each size isn't settled for the terms given up on (StallGuard), by size and label.
+
+    A term given up on keeps its size from settling where the size isn't settled, and the term has no estimate and
+    matters (Term.matters), or the size's spread is beyond the precision and the term's part of it over a tenth of the
+    precision, as _summary names them.
+
+    Returns:
+        defaultdict[int, list[Unsettled]]: The reasons, by size.
+    """
+    precision = math.log1p(assessment.setup.precision)
+    given_up: defaultdict[int, list[Unsettled]] = defaultdict(list)
+    by_size: defaultdict[int, list[Term]] = defaultdict(list)
+    finals = {x.digits: x.final_method for x in assessment.sizes if not x.settled}
+
+    for term in assessment.terms:
+        by_size[term.digits].append(term)
+
+    for digits, terms in by_size.items():
+        if digits not in finals or not any((digits, x.label) in blocked for x in terms):
+            continue
+
+        counted = [x for x in terms if x.known or not x.matters(precision)]
+        wide = math.sqrt(sum((x.weight * x.half_width) ** 2 for x in counted)) > precision
+
+        for term in terms:
+            if (term.digits, term.label) not in blocked:
+                continue
+
+            if term.known and wide and term.weight * term.half_width > precision / 10:
+                given_up[digits].append(
+                    Unsettled("too_noisy", term.label, term.half_width, term.weight, spread=term.noise)
+                )
+            elif not term.known and term.matters(precision):
+                effect = _term_effect(term, finals[digits])
+                given_up[digits].append(Unsettled("unmeasurable", term.label, detail="given_up", effect=effect))
+
+    return given_up
 
 
 def _stuck(terms: Sequence[Term], candidates: Iterable[Candidate]) -> frozenset[int]:
@@ -1645,7 +1707,10 @@ def _unmeasurable(
 
         labels = {x.label for x in blocking}
         reasons = [x for x in summary.reasons if x.step not in labels or x.kind not in {"no_runs", "too_wide"}]
-        reasons.extend(Unsettled("unmeasurable", label) for label in sorted(labels))
+        effects: dict[str, UnsettledEffect] = {
+            x.label: "precision" if x.known else _term_effect(x, summary.final_method) for x in blocking
+        }
+        reasons.extend(Unsettled("unmeasurable", label, effect=effects[label]) for label in sorted(labels))
         summaries.append(dataclasses.replace(summary, reasons=tuple(reasons)))
 
     return summaries

@@ -776,9 +776,9 @@ starts. No run is started that is expected to end after `--time-limit`. The
 first run of a step, which has no runs to predict it from, is predicted from a
 rough built-in guess at its cost, allowing it three times that. A cost that runs
 don't narrow, after several in a row aimed at it, is given up on rather than run
-for ever, and the report says it can't be settled by more runs, and how much
-those runs vary. No one run is repeated more often between refits of the costs
-than its own size needs, however cheap it is.
+for ever, and where that keeps a size from settling, the report says so. Running
+`tune` again tries it again. No one run is repeated more often between refits of
+the costs than its own size needs, however cheap it is.
 
 Rho, P-1 and ECM stop once they find a factor, and a run that stops early doesn't
 measure the step's cost. At the smallest sizes these steps find a balanced
@@ -798,38 +798,55 @@ can't foresee runs changing which final methods may be the cheapest, so where
 one has no runs near a size, it may list several times more runs than are made,
 or several times fewer.
 
-Tuning ends with a table giving, for each size, the steps chosen for a fresh
-composite, the final method and its threads, the expected cost and how closely
-it is known, and what keeps it from being known closely enough, if anything. A
-size is settled once every step that matters to its expected cost is measured
-closely enough near it, and `factortool` chooses each of its steps from those
-costs, none by the built-in policy for want of one. A step with no runs near a
-size whose share of the cost could move it by less than a tenth of the
-precision doesn't keep it from settling. What keeps a size from settling is one
-of:
+Tuning ends with a table giving, for each size, the pretests chosen for a fresh
+composite, the highest level of ECM, the final method and its threads, the
+expected cost in seconds of a CPU and how closely it is known, then a line
+summarizing the final method chosen by range of sizes and the threads
+`factortool` gives it there. A size is settled once every step that matters to
+its expected cost is measured closely enough near it, and `factortool` chooses
+each of its steps from those costs, none by the built-in policy for want of one.
+A step with no runs near a size whose share of the cost could move it by less
+than a tenth of the precision doesn't keep it from settling. Where every size is
+settled, the report says so and nothing more.
 
-- `no runs near`: a step that matters has no runs within a few digits;
-- `±N%, M% of the cost`: a step's cost needs more runs to narrow it;
-- `cannot be settled by more runs, which vary by ±N%`: runs aimed at it haven't
-  narrowed it, as its runs vary that much, and it was given up on;
-- `its runs find the factor here`: `factortool` needs the step's cost at this
-  size, but its runs here find the factor, so it can't be measured;
-- `no run tuning can make narrows it`: no run in the range informs it, or runs
-  can't give `factortool` the cost it needs, for the reason given;
-- `chosen here, but not tuned`: a step `--methods` leaves out, which the
-  built-in policy decides at this size;
-- `not measured, as a first run would take about T`: a final method whose first
-  run would be too long in the range (tune smaller sizes first);
-- `no cost for a cofactor of up to N digits`: a factor a step may find leaves a
-  cofactor with no final method's cost at or above its size (tune smaller
-  sizes);
-- `time limit reached`: `--time-limit` stopped tuning first.
+Where a size isn't settled, its row ends with the one reason that matters most,
+in a few words (such as `SIQS not measured` or `SIQS ±245%`, with `(+2)` if
+there are more). On a terminal, a reason too long for its width is given more
+shortly, or as `see below`; when the output isn't a terminal, it is given in
+full. A size whose cost is `built-in` is planned by the built-in policy. Below
+the table, each reason is explained once for all the sizes it affects: what
+keeps them from settling, what that means for `factortool`'s plan there, and
+what to do about it, where something is sure to help. What it means is one of:
 
-A final method enabled in the configuration but left out with `--methods`, which
-has no runs or is the one chosen at a size, is named at the end, as the choice of
-final method can't be settled without it. Where only steps left out with
-`--methods` keep the sizes from settling, the report says every size is settled
-but for those.
+- the built-in policy, not measured costs, decides there, for want of a step's
+  cost: a step with no runs near the size, one `--methods` leaves out, a final
+  method whose first run would take too long in the range, a step whose runs
+  there nearly always find the factor and stop early, a level of ECM
+  `factortool` plans with other ECM engines than tuning's runs used, a step
+  whose runs gave no usable measurement before tuning stopped making them, or a
+  factor found leaving a cofactor whose size has no final method's cost (tune
+  smaller sizes);
+- a final method with no runs near the size, which `factortool` won't choose
+  there, as it can't compare its cost (with `explore_share` above 0 it may run
+  it now and then to measure it);
+- the next level of ECM with no runs near the size, before which `factortool`
+  stops ECM there;
+- the expected cost is known less closely than `--precision` asks, and where the
+  plan is from measured costs, it may not pick the cheaper of two choices that
+  cost about the same: a step needing more runs, or one whose runs didn't narrow
+  it, so tuning stopped making them (running `tune` again tries again but may
+  not help; otherwise accept it, or ask for less with `--precision`).
+
+Where `--time-limit` stopped tuning before the runs some sizes need, the report
+says so once: run `tune` again to carry on, or with a longer limit. Where a tool
+failed, it says that instead. A final method whose first run is too long is to
+be tuned from smaller sizes first where it is eligible below the size named;
+where it isn't, only a larger `max_job_duration` may let `tune` make it. A final
+method enabled in the configuration but left out with `--methods`, with no runs
+where it is eligible, is named at the end, as `factortool` can't weigh it
+against the others there. Where only steps left out with `--methods` keep the
+sizes from settling, the table lists them as left out, and the report says every
+size is settled but for those.
 
 Time lost to other work slows the runs, and only those slowed down a lot are
 left out of the costs, so tune on the CPUs `factortool` uses, with as little

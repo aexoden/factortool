@@ -241,11 +241,17 @@ methods are costed on the threads tuning can run them on (production's capped at
 tuning's CPUs), so no term rests on a serial share no run can measure; the
 report and `--plan` say where production would use more. A size is settled once
 no term that matters lacks an estimate and their root sum of squares is within
-`--precision`; `SizeSummary.reasons` says why not (`Unsettled`, a kind and its
-numbers; `unsettled_reasons` adds the terms given up on and the time limit for
-the report). A step that mostly finds the factor at a size isn't a term there or
-below (`FactoringModel.reach`, one rule for tune and production, from tuning
-runs only, `CostSource.made`/`split`: `REACH_RUNS` runs near, a run more likely
+`--precision`; `SizeSummary.reasons` says why not (`Unsettled`, a kind, its
+numbers and its effect on production's plan; `unsettled_reasons` adds the terms
+given up on, only where they keep a size unsettled, and the time limit). The
+planner gives reasons and notes (`PlanNote`) as data; `tune/report.py` words
+them: the report's table gives a size one short status (`status`), shortened,
+never cut, to fit a terminal's width, and below it each reason is explained once
+for its sizes (`group_reasons`, `explain`: what keeps them, what it means, what
+to do, `Tuner.failure` replacing the time limit where a tool failed). A step
+that mostly finds the factor at a size isn't a term there or below
+(`FactoringModel.reach`, one rule for tune and production, from tuning runs
+only, `CostSource.made`/`split`: `REACH_RUNS` runs near, a run more likely
 than not to find it; a level of ECM wherever a lower one is), and the model
 costs it there as at the smallest size its runs went in full, if within
 `FOUND_CLAMP_DIGITS` of the reach (`FactoringModel._found`); nor is one

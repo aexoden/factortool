@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
-# ruff:file-ignore[print] (print() used for output)
 """The tune command, which measures the cost of each factoring step on generated composites."""
 
 from __future__ import annotations
@@ -9,7 +8,6 @@ import concurrent.futures
 import ctypes
 import dataclasses
 import itertools
-import math
 import multiprocessing
 import multiprocessing.process
 import operator
@@ -28,7 +26,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     import contextlib
 
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from factortool.config import Config
@@ -68,15 +66,14 @@ from factortool.tune.planner import (
     PlanSession,
     Sample,
     Setup,
-    SizeSummary,
     TuneMethod,
     assess,
     configured_methods,
     load_tuning,
-    simulate,
     unsettled_reasons,
 )
-from factortool.util import format_count, format_duration, remove_stale_work_dirs, setup_logger
+from factortool.tune.report import print_forecast, report
+from factortool.util import format_count, format_duration, pluralize, remove_stale_work_dirs, setup_logger
 
 # The smallest size tuned, below which every step takes next to no time.
 MIN_TUNE_DIGITS = 20
@@ -799,46 +796,75 @@ class Tuner:
 
     @property
     def timed_out(self) -> bool:
-        """Whether tuning stopped starting runs at its time limit."""
-        return self._timed_out
+        """Whether tuning stopped at its time limit: it passed it, or the runs still needed would end after it.
+
+        Tuning interrupted, or stopped as a tool failed, didn't stop at its time limit, whatever runs remain.
+        """
+        if self._interrupted or self._interrupts.interrupted or self.failure is not None:
+            return False
+
+        return self._timed_out or (self._args.time_limit is not None and self.outcome is not None and self.outcome.more)
+
+    @property
+    def failure(self) -> str | None:
+        """Why tuning stopped as a tool failed, if it did."""
+        if self._tool_error is not None:
+            return str(self._tool_error)
+
+        return "CADO-NFS's revision couldn't be read" if self._unversioned else None
 
     def _log_outcome(self) -> None:
-        """Log whether every size was settled, and if not, why tuning stopped."""
+        """Log whether every size was settled, and if not, why tuning stopped, as the report gives it in full.
+
+        The terms given up on are warned of only where they keep a size from settling (unsettled_reasons).
+        """
         assessment = self.assessment
 
         if assessment is None or self.outcome is None:  # pragma: no cover (run refits before it makes any run)
             return
 
-        reasons = unsettled_reasons(assessment, self.blocked, timed_out=self._timed_out or self.outcome.more)
+        reasons = unsettled_reasons(assessment, self.blocked, timed_out=self.timed_out)
         excluded = [d for d, x in reasons.items() if all(r.kind == "excluded" for r in x)]
         unsettled = [d for d in reasons if d not in excluded]
+        given_up = {
+            (d, r.step)
+            for d, x in reasons.items()
+            for r in x
+            if r.kind == "too_noisy" or (r.kind == "unmeasurable" and r.detail == "given_up")
+        }
 
         if not reasons:
-            logger.info("The expected cost of every size is known closely enough")
+            logger.info("Every size is settled")
         elif not unsettled:
             logger.info(
-                "The expected cost of every size is known closely enough but for steps the methods tuned leave out, "
-                "which the built-in policy decides at {}",
+                "Every size is settled but for the steps --methods leaves out, at {}",
                 format_count(len(excluded), "size"),
             )
-        elif self._timed_out or self.outcome.more:
-            logger.info("Stopped at the time limit, with {} not yet settled", format_count(len(unsettled), "size"))
+        elif any(r.kind == "time_limit" for x in reasons.values() for r in x):
+            logger.info("Stopped at the time limit with {} not settled", format_count(len(unsettled), "size"))
         else:
             logger.warning(
-                "Stopped with {} not settled, which no run tuning may make would settle",
-                format_count(len(unsettled), "size"),
+                "Stopped with {} not settled, which more runs wouldn't settle", format_count(len(unsettled), "size")
             )
 
-        if self.blocked:
+        if given_up:
             logger.warning(
-                "{} couldn't be narrowed by the runs made for them, and were given up on",
-                format_count(len(self.blocked), "cost", "costs"),
+                "Runs didn't narrow the cost of {} enough to settle {}, so tuning stopped making them",
+                ", ".join(sorted({x for _, x in given_up})),
+                format_count(len({d for d, _ in given_up}), "size"),
+            )
+        elif self.blocked:
+            logger.debug(
+                "Gave up on {} that runs didn't narrow, none of which keeps a size from settling",
+                format_count(len(self.blocked), "cost"),
             )
 
         if assessment.unrun:
-            logger.warning(
-                "{} has no runs and isn't being run, so the choice of final method is unknown where it is eligible",
+            logger.info(
+                "{} {} among the methods tuned, so {} cost isn't measured where it is eligible",
                 ", ".join(METHOD_NAMES[x] for x in assessment.unrun),
+                pluralize(len(assessment.unrun), "isn't", "aren't"),
+                pluralize(len(assessment.unrun), "its", "their"),
             )
 
     def _make_runs(self) -> None:
@@ -1061,179 +1087,6 @@ class Tuner:
             self._unassessed.append((started, sample, held))
 
 
-def format_table(rows: Sequence[Sequence[str]]) -> list[str]:
-    """Lay out a table in columns as wide as their contents, the last left-aligned and the others right-aligned.
-
-    Returns:
-        list[str]: The lines of the table.
-    """
-    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
-    last = len(widths) - 1
-
-    return [
-        (
-            "  "
-            + "  ".join(
-                x.ljust(w) if i == last else x.rjust(w) for i, (x, w) in enumerate(zip(row, widths, strict=True))
-            )
-        ).rstrip()
-        for row in rows
-    ]
-
-
-def format_uncertainty(summary: SizeSummary) -> str:
-    """Format how closely a size's expected cost is known, for the report.
-
-    Returns:
-        str: The interval as a percentage, or "?" where a step has no runs near the size.
-    """
-    if math.isinf(summary.uncertainty):
-        return "?"
-
-    return f"±{summary.uncertainty * 100:.0f}%"
-
-
-def format_threads(summary: SizeSummary) -> str:
-    """Format the threads a size's final method is measured on, and production's where it gives it more.
-
-    Returns:
-        str: The threads.
-    """
-    if summary.production_threads > summary.threads:
-        return f"{summary.threads} ({summary.production_threads})"
-
-    return str(summary.threads)
-
-
-def threads_note(assessment: Assessment) -> str | None:
-    """Say where production would run a final method on more threads than tuning measured it on, if anywhere.
-
-    Returns:
-        str | None: The note, or None if nowhere.
-    """
-    more = [x.digits for x in assessment.sizes if x.production_threads > x.threads]
-
-    if not more:
-        return None
-
-    return (
-        f"At {min(more)}-{max(more)} digits, factortool would run the final method on more threads than tuning's "
-        f"{format_count(assessment.setup.cpus, 'CPU')}, given in brackets: its cost is measured on tuning's, and "
-        "how it scales beyond them is assumed, not measured."
-    )
-
-
-def report(
-    assessment: Assessment | None, blocked: Collection[tuple[int, str]] = (), *, timed_out: bool = False
-) -> None:
-    """Print, for each size, the plan for a fresh composite, its expected cost, and what keeps it from settling.
-
-    Args:
-        assessment: The assessment, if any was made.
-        blocked: The terms given up on, by size and label, as runs didn't narrow them (StallGuard).
-        timed_out: Whether tuning stopped at its time limit.
-    """
-    if assessment is None:
-        return
-
-    reasons = unsettled_reasons(assessment, blocked, timed_out=timed_out)
-    rows = [
-        ["Digits", "Pretests", "ECM to", "Final", "Threads", "Cost", "Known", "Unsettled by"],
-        *(
-            [
-                str(x.digits),
-                ", ".join(x.pretests) or "-",
-                f"t{x.ecm_level}" if x.ecm_level else "-",
-                METHOD_NAMES[x.final_method],
-                format_threads(x),
-                "built-in" if x.cost is None else f"{x.cost:.3g}s",
-                format_uncertainty(x),
-                "; ".join(str(r) for r in reasons.get(x.digits, ())) or "-",
-            ]
-            for x in assessment.sizes
-        ),
-    ]
-
-    print(
-        "The plan for a fresh composite of each size, its expected cost in seconds of a CPU, how closely that is known "
-        "(95% interval), and what keeps it from being known to within "
-        f"{assessment.setup.precision:.0%}:"
-    )
-
-    for line in format_table(rows):
-        print(line)
-
-    print("  built-in: a step the plan runs has no cost near the size, so the built-in policy decides there.")
-
-    if (note := threads_note(assessment)) is not None:
-        print(f"  {note}")
-
-    print()
-
-    unsettled = [d for d, x in reasons.items() if any(r.kind != "excluded" for r in x)]
-
-    if unsettled:
-        print(f"{format_count(len(unsettled), 'size is', 'sizes are')} not yet settled.")
-    elif reasons:
-        print(
-            "Every size is settled, but for the steps the methods tuned leave out, which the built-in policy decides "
-            f"at {format_count(len(reasons), 'size')}."
-        )
-    else:
-        print("Every size is settled.")
-
-    if assessment.unrun:
-        names = ", ".join(METHOD_NAMES[x] for x in assessment.unrun)
-        print(f"{names} must be tuned too, where eligible or chosen, to settle the choice of final method.")
-
-    for note in assessment.notes:
-        print(f"{note}.")
-
-
-def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None) -> None:
-    """Print the runs tuning would make from an assessment, in order, with their predicted times."""
-    runs = simulate(assessment, cpus=cpus, time_limit=time_limit, duration=lambda candidate: candidate.wall or 0.0)
-    print(
-        "A forecast of the runs tuning would make, from the costs measured so far. Each run changes the costs, and "
-        "with them the runs that follow, so the runs made will differ. It can't foresee runs changing which final "
-        "methods may be the cheapest, so where one has no runs near a size, it may list several times more runs than "
-        "are made, or several times fewer."
-    )
-
-    if not runs:
-        print("No runs are needed.")
-    else:
-        rows = [["#", "Start", "Time", "Run"]]
-
-        for i, run in enumerate(runs, 1):
-            rough = "~" if run.candidate.kind == "probe" else ""
-            rows.append(
-                [str(i), format_duration(run.start), rough + format_duration(run.wall), str(run.candidate.sample)]
-            )
-
-        for line in format_table(rows):
-            print(line)
-
-        cpu_time = sum(x.wall * x.candidate.sample.cpus for x in runs)
-        end = max(x.end for x in runs)
-        print(
-            f"{format_count(len(runs), 'run')}, about {format_duration(end)} on {format_count(cpus, 'CPU')} "
-            f"({format_duration(cpu_time)} of CPU time)."
-        )
-
-        if any(x.candidate.kind == "probe" for x in runs):
-            print(
-                "~: the first run of a step with no runs, whose time is only a rough guess, and after which the "
-                "forecast can't see how the step's other runs will go."
-            )
-
-    if (note := threads_note(assessment)) is not None:
-        print(note)
-
-    for note in assessment.notes:
-        print(f"{note}.")
-
-
 def lock_tuning(config: Config) -> contextlib.ExitStack:
     """Claim tuning's working directory, exiting if another tuning session is using it.
 
@@ -1313,7 +1166,7 @@ def tune(
         status = ExitStatus.INTERNAL_ERROR
 
     runs.raise_if_failed()
-    report(tuner.assessment, tuner.blocked, timed_out=tuner.timed_out)
+    report(tuner.assessment, tuner.blocked, timed_out=tuner.timed_out, failure=tuner.failure)
 
     return status
 

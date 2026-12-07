@@ -307,9 +307,8 @@ def test_a_method_with_no_runs_is_probed_only_where_its_first_run_is_short(job_l
 
     assert explored is not None
     assert (explored.rough_cost("nfs_cado", 70) is not None) == probed
-    assert any(x.startswith("CADO-NFS not measured: a first run at 70 digits") for x in explored.assessment.notes) != (
-        probed
-    )
+    notes = explored.assessment.notes
+    assert any((x.kind, x.step, x.digits) == ("first_run_too_long", "CADO-NFS", 70) for x in notes) != probed
 
 
 def test_a_method_with_no_estimate_near_is_explored_once_over_the_budget() -> None:
@@ -445,7 +444,7 @@ def test_the_notice_names_each_step_lacking_once_in_the_order_they_run() -> None
 
     assert sizes == list(range(40, 111))
     assert labels == ["TF", "Rho", "P-1", "ECM t2\u2013t37", "CADO-NFS", "SIQS"]
-    assert any(x.startswith("YAFU NFS not measured: a first run at 85 digits") for x in explored.assessment.notes)
+    assert any((x.kind, x.step, x.digits) == ("first_run_too_long", "YAFU NFS", 85) for x in explored.assessment.notes)
 
 
 def test_the_notice_names_a_final_method_chosen_but_not_tuned() -> None:

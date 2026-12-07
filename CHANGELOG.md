@@ -106,16 +106,21 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   with no runs near that couldn't move its expected cost by a tenth of the
   precision doesn't keep it from settling.
   `--plan` lists the runs it would make and their predicted time without making
-  any. It ends with each size's plan, expected cost, and what keeps it from
-  being known closely enough: a step with no runs near, one needing more runs,
-  one whose runs vary too much to narrow it, one whose runs find the factor, one
-  no run can measure, one left out with `--methods`, a final method whose first
-  run would take too long, cofactors with no final method's cost below the
-  range, or the time limit. A run of at least a second that spent too little of
-  its time on its CPUs, as other work competed for them, is warned about and
-  left out of the costs. Its own work, fitting the costs and choosing the runs,
-  never shares a CPU with the runs it times. It can run alongside `factortool`
-  on other CPUs.
+  any. It ends with a table of each size's plan, expected cost and how closely
+  that is known, and a summary of the final method chosen by range of sizes.
+  Where every size is settled, it says so and nothing more; where some aren't,
+  each row gives the main reason in a few words, and below the table each reason
+  is explained once for all its sizes: what keeps them from settling (such as a
+  step with no runs near, one left out with `--methods`, or one the runs made
+  didn't narrow), what it means for `factortool`'s plan there (the built-in
+  policy deciding, a final method it won't choose, or a plan from costs known
+  less closely than asked), and what to do about it, such as tuning smaller
+  sizes first or a longer `--time-limit`; where a tool failure stopped it, it
+  says so. On a terminal the table fits its width, shortening a reason rather
+  than cutting it. A run of at least a second that spent too little of its time
+  on its CPUs, as other work competed for them, is warned about and left out of
+  the costs. Its own work, fitting the costs and choosing the runs, never shares
+  a CPU with the runs it times. It can run alongside `factortool` on other CPUs.
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs
   measured and the chance, from theory, that the step finds a factor of each

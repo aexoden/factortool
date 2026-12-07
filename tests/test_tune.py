@@ -64,9 +64,6 @@ from factortool.tune import main as tune_main
 from factortool.tune.main import (
     Arguments,
     Tuner,
-    format_table,
-    print_forecast,
-    report,
     validate_arguments,
 )
 from factortool.tune.planner import (
@@ -100,9 +97,10 @@ from factortool.tune.planner import (
     load_tuning,
     simulate,
 )
+from factortool.tune.report import format_table, print_forecast, report, short_reason
 from factortool.util import format_duration
 
-from .helpers import fake_time, make_config
+from .helpers import fake_time, flat, make_config
 from .test_model import realistic_runs
 
 #
@@ -406,9 +404,11 @@ def test_a_challenger_is_first_run_at_its_smallest_size_where_a_run_is_short() -
     assessment = sim.assessment(sim.setup(120, 130, ["siqs", "nfs_cado"]))
 
     assert not [x for x in assessment.candidates if x.kind == "probe" and x.sample.step.method != "tf"]
-    assert (
-        "CADO-NFS not measured: a first run at 120 digits is expected to take about 36m; tune smaller sizes first"
-        in assessment.notes
+    assert any(
+        x.kind == "first_run_too_long"
+        and (x.step, x.digits) == ("CADO-NFS", 120)
+        and format_duration(x.seconds or 0.0) == "36m"
+        for x in assessment.notes
     )
     assert any(
         x.kind == "first_run_too_long" and x.step == "CADO-NFS" for size in assessment.sizes for x in size.reasons
@@ -457,7 +457,7 @@ def test_a_method_projected_from_far_off_contends_only_on_evidence() -> None:
 
     assert all(x.sample.step != Step("siqs") for x in assessment.candidates)
     assert not any(x.kind == "probe" and x.sample.step == Step("nfs_cado") for x in assessment.candidates)
-    assert any(x.startswith("CADO-NFS not measured: a first run at 130 digits") for x in assessment.notes)
+    assert any((x.kind, x.step, x.digits) == ("first_run_too_long", "CADO-NFS", 130) for x in assessment.notes)
 
 
 def test_a_method_tuning_doesnt_run_blocks_nothing() -> None:
@@ -543,7 +543,7 @@ def test_a_final_method_is_measured_on_the_threads_tuning_has(capsys: pytest.Cap
 
     report(assessment)
 
-    assert "how it scales beyond them is assumed" in capsys.readouterr().out
+    assert "how it scales beyond them is assumed" in flat(capsys.readouterr().out)
 
 
 def test_terms_runs_dont_narrow_are_given_up_on() -> None:
@@ -987,7 +987,7 @@ def test_a_term_no_run_narrows_counts_for_nothing_in_choosing_runs_but_keeps_its
         assert stuck == {1}
         assert (Planner(Assessment(setup, terms, candidates, (blocked,), stuck=stuck)).next_run() is not None) == chosen
         assert Unsettled("unmeasurable", "SIQS") in blocked.reasons
-        assert "SIQS: no run tuning can make narrows it" in blocked.unsettled
+        assert "SIQS can't be measured" in {short_reason(x) for x in blocked.reasons}
 
 
 def test_a_sample_is_chosen_no_more_often_than_its_terms_need_before_a_refit() -> None:
@@ -1057,7 +1057,7 @@ def test_a_size_whose_cofactors_have_no_final_cost_says_so_and_draws_no_runs_for
 
     assert fresh.lacking == ()
     assert fresh.cofactors == model.cofactor_gap(90) == 56
-    assert all(Unsettled("cofactors", "Cofactors", digits=56) in x.reasons for x in assessment.sizes)
+    assert all(Unsettled("cofactors", "Cofactors", digits=56, effect="policy") in x.reasons for x in assessment.sizes)
     assert not any(x.needed for x in assessment.terms)
     assert all(x.step != Step("nfs_cado") for x in started)
 
@@ -1100,7 +1100,7 @@ def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_n
 
     assert terms == [term]
     assert [x.kind for x in reasons] == ["unmeasurable"]
-    assert "other engines" in str(reasons[0])
+    assert (reasons[0].detail, reasons[0].effect) == ("engines", "policy")
 
 
 def test_a_level_of_ecm_runs_a_batch_of_its_curves() -> None:
@@ -1122,7 +1122,7 @@ def test_a_forecast_lists_the_runs_it_expects_and_their_time(capsys: pytest.Capt
     sim = simulation()
     _ = sim.tune(sim.setup(60, 62, ["siqs"]))
     print_forecast(sim.assessment(sim.setup(60, 70, ["siqs"])), 2, None)
-    output = capsys.readouterr().out
+    output = flat(capsys.readouterr().out)
 
     assert "forecast" in output
     assert "SIQS at 70 digits" in output
@@ -1135,7 +1135,7 @@ def test_a_forecast_with_nothing_to_run_says_so(capsys: pytest.CaptureFixture[st
     _ = sim.tune(sim.setup(60, 62, ["siqs"]))
     print_forecast(sim.assessment(sim.setup(60, 62, ["siqs"])), 2, None)
 
-    assert "No runs are needed." in capsys.readouterr().out
+    assert "No runs are needed." in flat(capsys.readouterr().out)
 
 
 def test_a_forecast_of_steps_with_no_runs_marks_their_time_rough(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1143,7 +1143,7 @@ def test_a_forecast_of_steps_with_no_runs_marks_their_time_rough(capsys: pytest.
     sim = simulation()
     print_forecast(sim.assessment(sim.setup(60, 62, ["tf", "siqs"])), 2, None)
 
-    assert "only a rough guess" in capsys.readouterr().out
+    assert "only a rough guess" in flat(capsys.readouterr().out)
 
 
 def test_consecutive_levels_of_ecm_are_named_together() -> None:
@@ -1165,14 +1165,14 @@ def test_the_report_gives_each_sizes_plan_and_what_keeps_it_from_settling(capsys
     """Test that the report gives each size's final method, cost and uncertainty, and why it isn't settled."""
     sim = simulation(cado=True)
     _ = sim.tune(sim.setup(60, 60, ["siqs"]))
-    report(sim.assessment(sim.setup(60, 62, ["tf", "siqs", "nfs_cado"])), {(61, "SIQS")})
-    output = capsys.readouterr().out
+    report(sim.assessment(sim.setup(60, 62, ["tf", "siqs", "nfs_cado"])), {(61, "SIQS")}, width=200)
+    output = flat(capsys.readouterr().out)
 
-    assert "SIQS" in output
-    assert "TF: no runs near" in output
-    assert "SIQS: cannot be settled by more runs, which vary by" in output
-    assert "Rho: chosen here, but not tuned" in output
-    assert "3 sizes are not yet settled." in output
+    assert "Rho not tuned (+5)" in output
+    assert "TF has no measured cost there, so factortool's built-in policy" in output
+    assert "61 digits: the runs tuning made for SIQS didn't narrow its cost below" in output
+    assert "--methods leaves out Rho, P-1 and ECM" in output
+    assert "3 sizes aren't settled (60\u201362 digits)." in output
 
 
 def test_a_final_method_chosen_but_not_tuned_leaves_its_sizes_unsettled() -> None:
@@ -1190,15 +1190,18 @@ def test_the_report_says_when_every_size_is_settled(capsys: pytest.CaptureFixtur
     sim = simulation(cado=True)
     _, assessment = sim.tune(sim.setup(60, 62, ["siqs"]))
     report(assessment)
-    output = capsys.readouterr().out
+    output = flat(capsys.readouterr().out)
 
-    assert "Every size is settled, but for the steps the methods tuned leave out" in output
-    assert "CADO-NFS must be tuned too" in output
+    assert "Every size is settled, but for the steps --methods leaves out" in output
+    assert "CADO-NFS has no runs and --methods leaves it out" in output
 
     _, assessment = sim.tune(sim.setup(60, 62, ["tf", "rho", "pm1", "ecm", "siqs"]), refit_every=4)
     report(assessment)
+    output = flat(capsys.readouterr().out)
 
-    assert "Every size is settled." in capsys.readouterr().out
+    assert "Every size is settled." in output
+    assert "Not settled" not in output
+    assert "built-in" not in output
 
 
 @pytest.mark.parametrize(
@@ -1409,7 +1412,7 @@ def test_tuning_runs_until_every_size_is_settled(
 
     report(tuner.assessment)
 
-    assert "Every size is settled, but for the steps the methods tuned leave out" in capsys.readouterr().out
+    assert "Every size is settled, but for the steps --methods leaves out" in flat(capsys.readouterr().out)
 
 
 def test_tuning_counts_each_run_once_until_the_next_refit(
@@ -1563,7 +1566,7 @@ def test_the_time_limit_stops_new_runs(
 
     assert tuner.run() == ExitStatus.SUCCESS
     run_tf.assert_not_called()
-    assert "time limit" in cast("str", info.call_args.args[0])
+    assert any("time limit" in cast("str", call.args[0]) for call in info.call_args_list)
 
 
 def test_a_long_run_is_logged_with_its_expected_time(
@@ -1629,7 +1632,7 @@ def test_runs_without_their_cpu_time_are_costed(
     assert tuner.run() == ExitStatus.SUCCESS
     assert tuner.assessment is not None
     # SIQS, chosen but not tuned, keeps the sizes from settling, but trial factoring's costs are known.
-    assert all(not any(x.startswith("TF") for x in size.unsettled) for size in tuner.assessment.sizes)
+    assert all(not any(x.step.startswith("TF") for x in size.reasons) for size in tuner.assessment.sizes)
 
 
 def test_a_run_that_cannot_be_recorded_ends_tuning(
@@ -1720,7 +1723,7 @@ def test_the_plan_option_forecasts_and_runs_nothing(
     config = make_config(work_path=tmp_path, state_path=database.path.parent)
 
     assert tune_main.tune(arguments(plan=True), config, database, InterruptState()) == ExitStatus.SUCCESS
-    assert "forecast" in capsys.readouterr().out
+    assert "forecast" in flat(capsys.readouterr().out)
     assert all(not mock.called for mock in run_functions.values())
     assert database.path not in tune_main._refit_databases
 
@@ -1737,7 +1740,7 @@ def test_a_tuning_session_is_recorded_run_and_reported(
     config = make_config(work_path=tmp_path, state_path=database.path.parent, max_threads=2)
 
     assert tune_main.tune(arguments(), config, database, InterruptState()) == ExitStatus.SUCCESS
-    assert "Every size is settled, but for the steps" in capsys.readouterr().out
+    assert "Every size is settled, but for the steps" in flat(capsys.readouterr().out)
 
     with database.transaction() as db:
         assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
@@ -1898,19 +1901,62 @@ def test_an_interrupted_run_ends_tuning_as_interrupted(tmp_path: Path, database:
 def test_sizes_no_run_would_settle_are_warned_about(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
 ) -> None:
-    """Test that tuning that stops with sizes unsettled, and nothing it could run, says so, and what it gave up on."""
-    warning = Mock()
+    """Test that tuning that stops with sizes unsettled, and nothing it could run, says so, and what it gave up on.
+
+    A cost given up on is warned of only where it keeps its size from settling: not at a settled size.
+    """
+    warning, debug, info = Mock(), Mock(), Mock()
     monkeypatch.setattr("factortool.tune.main.logger.warning", warning, raising=True)
+    monkeypatch.setattr("factortool.tune.main.logger.debug", debug, raising=True)
+    monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
     tuner = make_tuner(tmp_path, database, arguments())
+    siqs = Term(30, Step("siqs"), "SIQS", 1.0, 0.4, 5.0, known=True, cost=1.0, role="final")
     summary = SizeSummary(30, (), 0, "siqs", 1, 1, 1.0, 0.5, (Unsettled("too_wide", "SIQS", 0.4, 1.0, 0.1),))
-    tuner._assessment = Assessment(tuner.setup, (), (), (summary,), ("nfs_cado",))
+    tuner._assessment = Assessment(tuner.setup, (siqs,), (), (summary,), ("nfs_cado",))
     tuner.outcome = PlanOutcome(frozenset({(30, "SIQS")}), more=False)
     tuner._log_outcome()
     messages = [cast("str", call.args[0]) for call in warning.call_args_list]
 
-    assert any("no run tuning may make would settle" in x for x in messages)
-    assert any("given up on" in x for x in messages)
-    assert any("has no runs and isn't being run" in x for x in messages)
+    assert any("which more runs wouldn't settle" in x for x in messages)
+    assert any("Runs didn't narrow the cost of" in x for x in messages)
+    assert any("among the methods tuned" in cast("str", call.args[0]) for call in info.call_args_list)
+
+    warning.reset_mock()
+    settled_summary = dataclasses.replace(summary, uncertainty=0.05, reasons=())
+    tuner._assessment = Assessment(tuner.setup, (dataclasses.replace(siqs, half_width=0.05),), (), (settled_summary,))
+    tuner._log_outcome()
+
+    assert not warning.called
+    assert any("none of which keeps a size from settling" in cast("str", call.args[0]) for call in debug.call_args_list)
+
+
+def test_only_a_time_limit_set_and_reached_counts_as_timing_out(tmp_path: Path, database: StateDatabase) -> None:
+    """Test that runs left to make count as stopping at the time limit only with one set, and never once a tool fails.
+
+    A tool failing, or CADO-NFS's revision unread, stops tuning with runs left, which the report blames on the failure.
+    """
+
+    def stopped(tuner: Tuner) -> tuple[bool, str | None]:
+        return tuner.timed_out, tuner.failure
+
+    tuner = make_tuner(tmp_path, database, arguments())
+    tuner.outcome = PlanOutcome(frozenset(), more=True)
+
+    assert stopped(tuner) == (False, None)
+
+    limited = make_tuner(tmp_path, database, arguments(time_limit=60.0))
+    limited.outcome = PlanOutcome(frozenset(), more=True)
+
+    assert stopped(limited) == (True, None)
+
+    limited._tool_error = YafuError("YAFU has failed 3 times in a row")
+
+    assert stopped(limited) == (False, "YAFU has failed 3 times in a row")
+
+    limited._tool_error = None
+    limited._unversioned = True
+
+    assert stopped(limited) == (False, "CADO-NFS's revision couldn't be read")
 
 
 def test_the_refitting_process_leaves_terminal_signals_to_tuning(monkeypatch: pytest.MonkeyPatch) -> None:

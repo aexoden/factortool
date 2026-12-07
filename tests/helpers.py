@@ -29,6 +29,15 @@ from factortool.number import EcmRun, Number
 from factortool.progress import EcmWork
 
 
+def flat(text: str) -> str:
+    """Join the lines of printed text with single spaces, so that what it says can be found however it was wrapped.
+
+    Returns:
+        str: The text.
+    """
+    return " ".join(text.split())
+
+
 def fake_time(**overrides: object) -> SimpleNamespace:
     """Build a stand-in for the time module, for one module under test to use in place of the shared one.
 

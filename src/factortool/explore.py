@@ -716,7 +716,7 @@ def notice(explorer: Explorer) -> str | None:
         return None
 
     low, high = min(sizes), max(sizes)
-    where = f"{low} digits" if low == high else f"{low}-{high} digits"
+    where = f"{low} digits" if low == high else f"{low}\u2013{high} digits"
     count = format_count(len(sizes), "size")
 
     return (
