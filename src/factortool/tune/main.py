@@ -74,8 +74,9 @@ from factortool.tune.planner import (
     configured_methods,
     load_tuning,
     simulate,
+    unsettled_reasons,
 )
-from factortool.util import format_count, remove_stale_work_dirs, setup_logger
+from factortool.util import format_count, format_duration, remove_stale_work_dirs, setup_logger
 
 # The smallest size tuned, below which every step takes next to no time.
 MIN_TUNE_DIGITS = 20
@@ -490,6 +491,10 @@ class Tuner:
         self._exhausted: bool = False
         self._waiting: bool = False
 
+        # What free CPUs last waited for, as last logged (_log_idle): the CPUs free, the runs being made, and whether
+        # a refit was running.
+        self._idle: tuple[int, int, bool] | None = None
+
         # The latest assessment as the refit pickled it, and unpickled, only once asked for (assessment).
         self._assessment_data: bytes | None = None
         self._assessment: Assessment | None = None
@@ -550,23 +555,32 @@ class Tuner:
         """
         return sum(x.sample.cpus for x in self._running.values()) + (self._pending is not None)
 
-    def _refit_due(self) -> bool:
-        """Whether a refit is due.
+    def _refit_due(self) -> str | None:
+        """Give why a refit is due, if one is.
 
         One is due once nothing is running or the planner chooses no run, as only a refit can give it more to run, or
         once the runs ended since the last began have held REFIT_SPACING times the CPU time it took, or numbered
         REFIT_RUNS_PER_CPU a CPU (at least REFIT_MIN_RUNS). None is due while one runs, or no run has ended.
 
         Returns:
-            bool: True if one is due.
+            str | None: Why, for the log, or None if none is due.
         """
         if self._pending is not None or not self._unassessed:
-            return False
+            return None
 
-        if not self._running or self._exhausted or len(self._unassessed) >= self._refit_runs:
-            return True
+        if not self._running:
+            return "nothing is running"
 
-        return sum(x[2] for x in self._unassessed) >= REFIT_SPACING * self._refit_time
+        if self._exhausted:
+            return "the planner has nothing to run until it refits"
+
+        if len(self._unassessed) >= self._refit_runs:
+            return "enough runs have ended"
+
+        if sum(x[2] for x in self._unassessed) >= REFIT_SPACING * self._refit_time:
+            return "the runs ended have held enough CPU time"
+
+        return None
 
     def _start_refit(self) -> None:
         """Start a refit if one is due and a CPU is free for it, unless a run chosen waits for CPUs to come free.
@@ -574,7 +588,8 @@ class Tuner:
         Raises:
             RefitError: If the process can't be started.
         """
-        if self._refit_due() and not self._waiting and self._held() < self._config.max_threads:
+        if (reason := self._refit_due()) is not None and not self._waiting and self._held() < self._config.max_threads:
+            logger.debug("Refitting after {} ended, as {}", format_count(len(self._unassessed), "run"), reason)
             self._pending, self._submitted = self._submit_refit(), len(self._unassessed)
 
     def _take_refit(self, future: concurrent.futures.Future[Refit]) -> None:
@@ -782,6 +797,11 @@ class Tuner:
 
         return ExitStatus.SUCCESS
 
+    @property
+    def timed_out(self) -> bool:
+        """Whether tuning stopped starting runs at its time limit."""
+        return self._timed_out
+
     def _log_outcome(self) -> None:
         """Log whether every size was settled, and if not, why tuning stopped."""
         assessment = self.assessment
@@ -789,10 +809,18 @@ class Tuner:
         if assessment is None or self.outcome is None:  # pragma: no cover (run refits before it makes any run)
             return
 
-        unsettled = [x.digits for x in assessment.sizes if not x.settled]
+        reasons = unsettled_reasons(assessment, self.blocked, timed_out=self._timed_out or self.outcome.more)
+        excluded = [d for d, x in reasons.items() if all(r.kind == "excluded" for r in x)]
+        unsettled = [d for d in reasons if d not in excluded]
 
-        if not unsettled:
+        if not reasons:
             logger.info("The expected cost of every size is known closely enough")
+        elif not unsettled:
+            logger.info(
+                "The expected cost of every size is known closely enough but for steps the methods tuned leave out, "
+                "which the built-in policy decides at {}",
+                format_count(len(excluded), "size"),
+            )
         elif self._timed_out or self.outcome.more:
             logger.info("Stopped at the time limit, with {} not yet settled", format_count(len(unsettled), "size"))
         else:
@@ -951,9 +979,13 @@ class Tuner:
             if (free := self._config.max_threads - self._held()) <= 0:
                 return
 
-            choice = self._choose(self._counted(), self._time_left())
+            in_flight = self._counted()
+            choice = self._choose(in_flight, self._time_left())
             self._exhausted = choice is None
             self._waiting = choice is not None and choice.sample.cpus > free
+
+            if choice is None:
+                self._log_idle(free, len(in_flight))
 
             if choice is None or self._waiting:
                 return
@@ -973,6 +1005,28 @@ class Tuner:
             self._started_at[future] = self._started
             self._began[future] = time.monotonic()
             self._started += 1
+
+    def _log_idle(self, free: int, in_flight: int) -> None:
+        """Log why free CPUs wait, as the planner chose no run, once for each change of what they wait for.
+
+        They wait either for the refit running, or for the runs being made, which are expected to narrow what runs can
+        until the next refit.
+        """
+        state = (free, in_flight, self._pending is not None)
+
+        if state == self._idle:
+            return
+
+        self._idle = state
+
+        if self._pending is not None:
+            logger.debug("No run to start on {} until the refit running ends", format_count(free, "free CPU"))
+        else:
+            logger.debug(
+                "No run to start on {}: the {} being made are expected to do what runs can until the next refit",
+                format_count(free, "free CPU"),
+                format_count(in_flight, "run"),
+            )
 
     def _counted(self) -> list[Sample]:
         """Give the runs counted as being made, those running and those ended since the refit began, as they started.
@@ -1005,23 +1059,6 @@ class Tuner:
         else:
             logger.debug("Finished {}", sample)
             self._unassessed.append((started, sample, held))
-
-
-def format_duration(seconds: float) -> str:
-    """Format a time for the log and the forecast: seconds to a few digits, or hours and minutes once long.
-
-    Returns:
-        str: The time.
-    """
-    if seconds < 100:  # ruff: ignore[magic-value-comparison] (Up to three significant digits of seconds)
-        return f"{seconds:.3g}s"
-
-    minutes = round(seconds / 60)
-
-    if minutes < 60:  # ruff: ignore[magic-value-comparison] (Minutes in an hour)
-        return f"{minutes}m"
-
-    return f"{minutes // 60}h {minutes % 60:02d}m"
 
 
 def format_table(rows: Sequence[Sequence[str]]) -> list[str]:
@@ -1086,23 +1123,23 @@ def threads_note(assessment: Assessment) -> str | None:
     )
 
 
-def report(assessment: Assessment | None, blocked: Collection[tuple[int, str]] = ()) -> None:
+def report(
+    assessment: Assessment | None, blocked: Collection[tuple[int, str]] = (), *, timed_out: bool = False
+) -> None:
     """Print, for each size, the plan for a fresh composite, its expected cost, and what keeps it from settling.
 
     Args:
         assessment: The assessment, if any was made.
         blocked: The terms given up on, by size and label, as runs didn't narrow them (StallGuard).
+        timed_out: Whether tuning stopped at its time limit.
     """
     if assessment is None:
         return
 
-    rows = [["Digits", "Pretests", "ECM to", "Final", "Threads", "Cost", "Known", "Unsettled by"]]
-
-    for x in assessment.sizes:
-        given_up = [
-            f"{label}: cannot be settled by more runs" for digits, label in sorted(blocked) if digits == x.digits
-        ]
-        rows.append(
+    reasons = unsettled_reasons(assessment, blocked, timed_out=timed_out)
+    rows = [
+        ["Digits", "Pretests", "ECM to", "Final", "Threads", "Cost", "Known", "Unsettled by"],
+        *(
             [
                 str(x.digits),
                 ", ".join(x.pretests) or "-",
@@ -1111,9 +1148,11 @@ def report(assessment: Assessment | None, blocked: Collection[tuple[int, str]] =
                 format_threads(x),
                 "built-in" if x.cost is None else f"{x.cost:.3g}s",
                 format_uncertainty(x),
-                "; ".join([*given_up, *x.unsettled]) or "-",
+                "; ".join(str(r) for r in reasons.get(x.digits, ())) or "-",
             ]
-        )
+            for x in assessment.sizes
+        ),
+    ]
 
     print(
         "The plan for a fresh composite of each size, its expected cost in seconds of a CPU, how closely that is known "
@@ -1131,10 +1170,15 @@ def report(assessment: Assessment | None, blocked: Collection[tuple[int, str]] =
 
     print()
 
-    unsettled = sum(1 for x in assessment.sizes if not x.settled)
+    unsettled = [d for d, x in reasons.items() if any(r.kind != "excluded" for r in x)]
 
     if unsettled:
-        print(f"{format_count(unsettled, 'size is', 'sizes are')} not yet settled.")
+        print(f"{format_count(len(unsettled), 'size is', 'sizes are')} not yet settled.")
+    elif reasons:
+        print(
+            "Every size is settled, but for the steps the methods tuned leave out, which the built-in policy decides "
+            f"at {format_count(len(reasons), 'size')}."
+        )
     else:
         print("Every size is settled.")
 
@@ -1269,7 +1313,7 @@ def tune(
         status = ExitStatus.INTERNAL_ERROR
 
     runs.raise_if_failed()
-    report(tuner.assessment, tuner.blocked)
+    report(tuner.assessment, tuner.blocked, timed_out=tuner.timed_out)
 
     return status
 

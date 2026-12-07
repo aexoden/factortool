@@ -155,7 +155,7 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
 ) -> None:
     """Test that each step is shown with its cost, chance and decision, and each final method with its status.
 
-    CADO-NFS, never run, isn't explored at this size, where it would cost far more than SIQS.
+    CADO-NFS, never run, is explored at this size, where a first run is short, though it may cost far more than SIQS.
     """
     record_tuning(tmp_path)
 
@@ -184,7 +184,7 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
     assert float(finals[0].split()[1].removesuffix("s")) == pytest.approx(siqs_cost(DIGITS), rel=0.25)
     assert finals[0].split()[5] == "1"
     assert finals[0].split()[6] == finals[0].split()[1]
-    assert finals[1] == f"CADO-NFS          N/A  none        {'-':<23}        1  {'-':>11}  eligible"
+    assert finals[1] == f"CADO-NFS          N/A  none        {'-':<23}        1  {'-':>11}  explored (no runs at all)"
     assert finals[2] == (
         f"YAFU NFS          N/A  none        {'-':<23}        -  {'-':>11}  not used (use_nfs_yafu is disabled)"
     )

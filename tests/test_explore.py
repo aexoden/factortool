@@ -294,6 +294,24 @@ def test_a_method_with_no_runs_is_probed_once_even_over_the_budget() -> None:
     assert model.decide(progress, claim=True, only="final") == Decision(final_method="siqs")
 
 
+@pytest.mark.parametrize(("job_limit", "probed"), [(600.0, True), (60.0, False)])
+def test_a_method_with_no_runs_is_probed_only_where_its_first_run_is_short(job_limit: float, *, probed: bool) -> None:
+    """Test that a cold start of a final method with no runs is made only where its first run is short, as tune's is.
+
+    At 70 digits no final method has a cost, and CADO-NFS's rough cost, a minute or so, is short within a job limit of
+    ten minutes, but not of one, so there it isn't probed, and the assessment says why.
+    """
+    config = make_config(**CADO)
+    model = cached_model(job_limit=job_limit, settings=CADO)
+    explored = explorer_for(model, config, [70], TuningRuns())
+
+    assert explored is not None
+    assert (explored.rough_cost("nfs_cado", 70) is not None) == probed
+    assert any(x.startswith("CADO-NFS not measured: a first run at 70 digits") for x in explored.assessment.notes) != (
+        probed
+    )
+
+
 def test_a_method_with_no_estimate_near_is_explored_once_over_the_budget() -> None:
     """Test that a final method with no estimate near the size is explored once over the budget, then within it."""
     model = cado_model(1.6, cado_sizes=range(84, 85), count=3, spread=0.05)
@@ -413,7 +431,11 @@ def test_the_notice_names_what_is_lacking_and_the_tune_command() -> None:
 
 
 def test_the_notice_names_each_step_lacking_once_in_the_order_they_run() -> None:
-    """Test that with no runs at all, the notice names the steps lacking once each, in order, levels of ECM joined."""
+    """Test that with no runs at all, the notice names the steps lacking once each, in order, levels of ECM joined.
+
+    YAFU NFS, which the built-in policy never chooses, as it chooses CADO-NFS, and whose first run would take too long
+    here to explore, isn't lacking.
+    """
     config = make_config(use_nfs_yafu=True, **CADO)
     explored = explorer_for(FactoringModel(config), config, list(range(40, 111)), TuningRuns())
 
@@ -422,7 +444,8 @@ def test_the_notice_names_each_step_lacking_once_in_the_order_they_run() -> None
     sizes, labels = explored.lacking()
 
     assert sizes == list(range(40, 111))
-    assert labels == ["TF", "Rho", "P-1", "ECM t2\u2013t37", "CADO-NFS", "SIQS", "YAFU NFS"]
+    assert labels == ["TF", "Rho", "P-1", "ECM t2\u2013t37", "CADO-NFS", "SIQS"]
+    assert any(x.startswith("YAFU NFS not measured: a first run at 85 digits") for x in explored.assessment.notes)
 
 
 def test_the_notice_names_a_final_method_chosen_but_not_tuned() -> None:

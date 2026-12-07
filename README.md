@@ -437,7 +437,8 @@ assessed as [`tune`](#tuning) assesses its range, at its default precision of
 may run:
 
 - another final method in place of the cheapest, where that method may be the
-  cheapest but its cost is uncertain there, or it has never run at all; or
+  cheapest but its cost is uncertain there, or it has never run at all and a
+  first run there is short, by the rule `tune` follows; or
 - the next level of ECM beyond those chosen for a composite of its size, once it
   has had them, where that level's cost is uncertain.
 
@@ -742,29 +743,52 @@ factor covers most cofactors.
 Each run is chosen to bring the sizes closest to that target per second of CPU
 time it is expected to take. That measures the smallest sizes first, which cost
 least, and moves up, so that tuning stopped early is complete for a smaller
-range. Every step is first run once where it is cheapest. A final method with
-no runs is first run at the smallest size where it may be chosen (SIQS up to 95
-digits, NFS wherever it is eligible) and it isn't expected to cost over twice as
-much as another final method, by its rough cost; the report says
-when a method isn't measured and why. After that, a final method
-is run only where it is expected to cost no more than twice the cheapest, and so
-through where it becomes the cheapest. A final method runs on the threads
-`factortool` would give it at that size (the fewest on which it takes no longer
-than `max_job_duration` with the configuration's `max_threads`), up to the CPUs
-tuning has, and where that number of threads changes from one size to the next,
-one composite is run on both, to measure how the method scales there.
-Everything else runs on one CPU, each run on a CPU of its own. Where
-`factortool` would give a final method more threads than tuning has, its cost is
-measured on tuning's, and how it scales beyond them is assumed, which the report
-and `--plan` say; tune on as many CPUs as `factortool` uses to measure it.
+range. Every step is first run once where it is cheapest.
+
+Whether a final method may be the cheapest is decided only from its own runs,
+never from a guess at its cost. A final method with no runs is first run at the
+smallest size in the range where it is eligible, as long as that first run is
+short: no more than a third of `max_job_duration` (ten minutes by default) by a
+rough built-in guess at its time, or no more than twice what another final
+method measured there costs. Where it isn't short, it is first run at the
+smallest size where it is, and where it is nowhere in the range, it isn't run,
+and the report says so with how long a first run would take: tune smaller sizes
+first. A final method with runs at only one size is then run once more, five
+digits above them (or at the top of the range, if nearer), or failing that at
+the nearest size between where such a run is short, to measure how its cost
+grows; where its only runs are above the range, the report says its growth is
+assumed. After that, a final method is run only where it is expected to cost no
+more than twice the cheapest, and so through where it becomes the cheapest.
+`factortool` explores a final method with no runs in production by the same
+rule. A final method runs on the threads `factortool` would give it at that size
+(the fewest on which it takes no longer than `max_job_duration` with the
+configuration's `max_threads`), up to the CPUs tuning has, and where that number
+of threads changes from one size to the next, one composite is run on both, to
+measure how the method scales there. Everything else runs on one CPU, each run
+on a CPU of its own. Where `factortool` would give a final method more threads
+than tuning has, its cost is measured on tuning's, and how it scales beyond them
+is assumed, which the report and `--plan` say; tune on as many CPUs as
+`factortool` uses to measure it.
 
 Every run's time is predicted before it starts, from the runs already made, and
 one expected to take more than a few minutes is logged with its estimate as it
 starts. No run is started that is expected to end after `--time-limit`. The
 first run of a step, which has no runs to predict it from, is predicted from a
-rough built-in guess at its cost, allowing it three times that. A size whose
-cost runs don't narrow, after several in a row aimed at it, is given up on
-rather than run for ever, and the report says it can't be settled by more runs.
+rough built-in guess at its cost, allowing it three times that. A cost that runs
+don't narrow, after several in a row aimed at it, is given up on rather than run
+for ever, and the report says it can't be settled by more runs, and how much
+those runs vary. No one run is repeated more often between refits of the costs
+than its own size needs, however cheap it is.
+
+Rho, P-1 and ECM stop once they find a factor, and a run that stops early doesn't
+measure the step's cost. At the smallest sizes these steps find a balanced
+semiprime's factor nearly every time, so a run there is valued by its chance of
+going in full: at first by theory's chance of the step finding such a factor,
+and then by how often its runs at and near that size did. Where its runs there
+mostly found the factor, the step isn't measured there or below: the composite's
+factor is within its reach there, so its cost run in full doesn't matter, and
+`factortool` costs it there, at any size below, as at the smallest size where its
+runs went in full, if that is within 15 digits.
 
 `--plan` lists the runs tuning would make, in order, with each one's predicted
 time and the total, and makes none. It is a forecast from the costs measured so
@@ -777,10 +801,35 @@ or several times fewer.
 Tuning ends with a table giving, for each size, the steps chosen for a fresh
 composite, the final method and its threads, the expected cost and how closely
 it is known, and what keeps it from being known closely enough, if anything. A
-final method enabled in the configuration but left out with `--methods`, which
-has no runs or is the one chosen at a size, is named at the end, as the choice
-of final method can't be settled without it, and a size whose chosen final
-method is left out isn't settled.
+size is settled once every step that matters to its expected cost is measured
+closely enough near it, and `factortool` chooses each of its steps from those
+costs, none by the built-in policy for want of one. A step with no runs near a
+size whose share of the cost could move it by less than a tenth of the
+precision doesn't keep it from settling. What keeps a size from settling is one
+of:
+
+- `no runs near`: a step that matters has no runs within a few digits;
+- `±N%, M% of the cost`: a step's cost needs more runs to narrow it;
+- `cannot be settled by more runs, which vary by ±N%`: runs aimed at it haven't
+  narrowed it, as its runs vary that much, and it was given up on;
+- `its runs find the factor here`: `factortool` needs the step's cost at this
+  size, but its runs here find the factor, so it can't be measured;
+- `no run tuning can make narrows it`: no run in the range informs it, or runs
+  can't give `factortool` the cost it needs, for the reason given;
+- `chosen here, but not tuned`: a step `--methods` leaves out, which the
+  built-in policy decides at this size;
+- `not measured, as a first run would take about T`: a final method whose first
+  run would be too long in the range (tune smaller sizes first);
+- `no cost for a cofactor of up to N digits`: a factor a step may find leaves a
+  cofactor with no final method's cost at or above its size (tune smaller
+  sizes);
+- `time limit reached`: `--time-limit` stopped tuning first.
+
+A final method enabled in the configuration but left out with `--methods`, which
+has no runs or is the one chosen at a size, is named at the end, as the choice of
+final method can't be settled without it. Where only steps left out with
+`--methods` keep the sizes from settling, the report says every size is settled
+but for those.
 
 Time lost to other work slows the runs, and only those slowed down a lot are
 left out of the costs, so tune on the CPUs `factortool` uses, with as little

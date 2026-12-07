@@ -212,59 +212,88 @@ one ECM model (`EcmLevelFit`, below), and a level whose start-up error would
 narrow more from a start-up run than a batch's (`EcmEstimate.startup_dominates`)
 is a term of the start-up's runs, so runs of the start-up are made for it. Runs
 of rho, P-1 and ECM that found a factor stopped early, so they count as made but
-aren't fitted. After runs end, a refit in a process of its own (`refit_pickled`;
-holding the GIL here would delay the threads timing the runs) builds
-production's `FactoringModel` from every run (the production configuration's
-`max_threads` and job limit, not `--max-threads`) and assesses it
-(`tune/planner.py`, `assess`). The target is each size's expected cost:
+aren't fitted; a run of such a step is valued, and counted while being made, as
+the share of a run it is usable (`FactoringModel.usable`: the tuning runs near
+the size that went in full, `_NEIGHBOURS`, beside theory's chance for a balanced
+semiprime as `USABLE_PRIOR_RUNS`, scaling `_Moments`' sums and a term's chance
+of an estimate, `PlanState.found`). After runs end, a refit in a process of its
+own (`refit_pickled`; holding the GIL here would delay the threads timing the
+runs) builds production's `FactoringModel` from every run (the production
+configuration's `max_threads` and job limit, not `--max-threads`) and assesses
+it (`tune/planner.py`, `assess`). The target is each size's expected cost:
 `FactoringModel.fresh_plan` gives the stages a fresh composite runs, and each
 stage, the next ECM level and every final method that may be the cheapest is a
 `Term` weighted by its share of the plan's own cost (the cofactors left out run
 the same steps a little smaller; a contender weighs no more than the method
 chosen), its half-width that of its estimate, or `MAX_HALF_WIDTH` with none near
-the size. Final methods are costed on the threads tuning can run them on
-(production's capped at tuning's CPUs), so no term rests on a serial share no
-run can measure; the report and `--plan` say where production would use more. A
-size is settled once no term lacks an estimate and their root sum of squares is
-within `--precision`. A step that mostly finds the factor at a size isn't a term
-there or below (`REACH_RUNS`; a level of ECM wherever a lower one is), nor is
-one `--methods` leaves out (`Assessment.unrun` names such final methods, and a
-size whose chosen method is left out isn't settled). `Planner.next_run` takes a
-probe first (a step with no runs, where it is cheapest; a final method where it
-may be chosen, SIQS up to 95 digits and NFS wherever eligible, and not where its
-rough cost, `ROUGH_COSTS`, is over `SAMPLE_COST_LIMIT` times another's, sized
-and time-bounded by that rough cost times `PROBE_SAFETY`; `Assessment.notes`
-says what isn't probed), then a pair due (a final method on both thread counts
-where its count changes between sizes, on one composite), then the run that most
-reduces the sizes' excess per CPU-second predicted (at least `RUN_OVERHEAD`),
-estimating its effect on each term by a local intercept-and-slopes fit of the
-term's window (`_Moments`, sandwich variance as in `costs.py`, with a final
-method's serial share, so a run on the term's threads pins down what the share
-leaves unknown there), the runs being made counted as made. A final method is
-run only where it may be the cheapest (`_Assessor.final_contenders`: within
-`SAMPLE_COST_LIMIT` of the cheapest, its projection's interval reaching the
-cheapest's), waiting for its CPUs as production's jobs do; no run starts whose
-predicted longest time passes `--time-limit`. `StallGuard` gives up on a term
-that `STALL_REFITS` refits in a row after runs aimed at it haven't narrowed. The
-runs are chosen in another process (`PlanSession`, which holds the planner and
-the stall guard, called through `plan_adopt`, `plan_next_run` and
-`plan_outcome`; the assessment passes through the tuner pickled), so the tuner
-does next to nothing but wait. Tune's own work never shares a CPU with a run it
-times: a refit holds a CPU like a run (`Tuner._held`), taking the next to come
-free before any run unless a run chosen waits for CPUs, and the chooser is asked
-only when a CPU is free for the run. A refit is due (`_refit_due`) once nothing
-runs or no run is chosen, or once the runs ended since the last began have held
+the size. A term with no estimate keeps its size unsettled only if it matters
+(`Term.matters`: its step has no runs at all, its weight times `MAX_HALF_WIDTH`
+is over `NEGLIGIBLE_SHARE` of the precision, or it is `needed`), and otherwise
+counts at `MAX_HALF_WIDTH`. A step whose lack of a cost has the model defer to
+the built-in policy anywhere in the fresh plan (`FreshPlan.lacking`,
+`FactoringModel.lacking`) is a `needed` term (`_needed`), which counts at least
+the precision until it has an estimate, so a size settles only once the model
+decides every step itself; one tuning has an estimate for but the model lacks
+(as ECM planned with other engines) is `unmeasurable` instead, and a policy
+decision for cofactors with no final cost (`FreshPlan.cofactors`,
+`FactoringModel.cofactor_gap`) is reason `cofactors`, with no term. Final
+methods are costed on the threads tuning can run them on (production's capped at
+tuning's CPUs), so no term rests on a serial share no run can measure; the
+report and `--plan` say where production would use more. A size is settled once
+no term that matters lacks an estimate and their root sum of squares is within
+`--precision`; `SizeSummary.reasons` says why not (`Unsettled`, a kind and its
+numbers; `unsettled_reasons` adds the terms given up on and the time limit for
+the report). A step that mostly finds the factor at a size isn't a term there or
+below (`FactoringModel.reach`, one rule for tune and production, from tuning
+runs only, `CostSource.made`/`split`: `REACH_RUNS` runs near, a run more likely
+than not to find it; a level of ECM wherever a lower one is), and the model
+costs it there as at the smallest size its runs went in full, if within
+`FOUND_CLAMP_DIGITS` of the reach (`FactoringModel._found`); nor is one
+`--methods` leaves out, which, if the model needs it, leaves its size unsettled
+as `excluded` (`Assessment.unrun` names final methods left out).
+`Planner.next_run` takes a probe first (a step with no runs, where it is
+cheapest; a final method with no runs at the smallest eligible size where its
+first run is short, and one with runs at one size once more `NEAR_DIGITS` above,
+`_Assessor.plan_final_probes`: `PROBE_SAFETY` times its time, from `ROUGH_COSTS`
+or its projection, within the job limit, or its cost within `SAMPLE_COST_LIMIT`
+times another's estimate there, so `ROUGH_COSTS` only bounds a first run's time;
+`Assessment.notes` says what isn't probed and how long it would take), then a
+pair due (a final method on both thread counts where its count changes between
+sizes, on one composite), then the run that most reduces the sizes' excess per
+CPU-second predicted (at least `RUN_OVERHEAD`), estimating its effect on each
+term by a local intercept-and-slopes fit of the term's window (`_Moments`,
+sandwich variance as in `costs.py`, with a final method's serial share, so a run
+on the term's threads pins down what the share leaves unknown there), the runs
+being made counted as made. A final method is run only where it may be the
+cheapest (`_Assessor.final_contenders`: within `SAMPLE_COST_LIMIT` of the
+cheapest, its projection's interval reaching the cheapest's), waiting for its
+CPUs as production's jobs do; no run starts whose predicted longest time passes
+`--time-limit`. A term with an estimate but no runs in its window combines a run
+with its estimate's own variance, so a run never widens it. A term no run may
+make informs (`Assessment.stuck`) counts for nothing in choosing (`PlanState`),
+as one given up on does, so its size's other terms are narrowed only to the
+precision, and no sample is chosen more often since the refit than its own terms
+need (`Planner.need`, up to `MAX_REPEATS`). `StallGuard` gives up on a term that
+`STALL_REFITS` refits in a row after runs aimed at it haven't narrowed. The runs
+are chosen in another process (`PlanSession`, which holds the planner and the
+stall guard, called through `plan_adopt`, `plan_next_run` and `plan_outcome`;
+the assessment passes through the tuner pickled), so the tuner does next to
+nothing but wait. Tune's own work never shares a CPU with a run it times: a
+refit holds a CPU like a run (`Tuner._held`), taking the next to come free
+before any run unless a run chosen waits for CPUs, and the chooser is asked only
+when a CPU is free for the run. A refit is due (`_refit_due`) once nothing runs
+or no run is chosen, or once the runs ended since the last began have held
 `REFIT_SPACING` times its CPU time or number `REFIT_RUNS_PER_CPU` a CPU (at
-least `REFIT_MIN_RUNS`), which bounds the runs chosen from a stale assessment.
-Both processes also take the lowest priority (`start_worker`: SCHED_IDLE on
-Linux, niceness 19, or Windows's idle class), ignore SIGINT, SIGTERM and SIGHUP,
-and end with tuning (`PR_SET_PDEATHSIG` on Linux, and a thread waiting on the
-parent); a call to the chooser gives up after `PLAN_TIMEOUT`. The refit runs
-while runs go on, the runs ended since it began counting as being made, and
-tuning ends only once a refit after every run needs none. `simulate` runs the
-planner in simulated time: `--plan`'s forecast (no refits), and the tests'
-simulations against a synthetic cost law (refits as runs end, or every few runs
-to save time).
+least `REFIT_MIN_RUNS`), which bounds the runs chosen from a stale assessment;
+the debug log says why each refit starts and why free CPUs wait. Both processes
+also take the lowest priority (`start_worker`: SCHED_IDLE on Linux, niceness 19,
+or Windows's idle class), ignore SIGINT, SIGTERM and SIGHUP, and end with tuning
+(`PR_SET_PDEATHSIG` on Linux, and a thread waiting on the parent); a call to the
+chooser gives up after `PLAN_TIMEOUT`. The refit runs while runs go on, the runs
+ended since it began counting as being made, and tuning ends only once a refit
+after every run needs none. `simulate` runs the planner in simulated time:
+`--plan`'s forecast (no refits), and the tests' simulations against a synthetic
+cost law (refits as runs end, or every few runs to save time).
 
 **Costs** (`costs.py`, `scaling.py`): `load_cost_runs` reads tuning and
 production runs alike on the same CPU model and tool versions, each costing wall
@@ -335,7 +364,12 @@ infinite), and where the built-in policy runs the next stage and it has no cost,
 the policy decides. Planned ECM takes the B2 and engines of its B1's runs
 (`load_ecm_bounds`, `planned_work`), or failing those the engines of the nearest
 runs of ECM, and its curves as that engine rounds them; a level is costed for
-those curves and that pair. A fit isn't extrapolated below its runs (`_clamp`).
+those curves and that pair. A fit isn't extrapolated below its runs (`_clamp`),
+but a stage out of reach at the size (`reach`, `_found`) is costed there as a
+cofactor's, at the smallest size its runs went in full.
+`fresh_plan` takes a plan's stages together but decides again at a point where
+the built-in policy would (`defers`), recording why (`FreshPlan.lacking`), so
+that it matches `report` and production.
 Decisions are cached by state, depth weights included. A step's chance comes
 from `pretesting.FactorPosterior`: prime factors as a Poisson process over digit
 bins (Mertens), up to half the composite's size, conditioned on its being

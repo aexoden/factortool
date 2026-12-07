@@ -9,14 +9,15 @@ size in place of the method chosen, and the next level of ECM beyond those the p
 runs, run on a composite that has had them and is to be finished. What real work can't measure, such as YAFU's start-up,
 the efficiency of ECM's curves, how a final method scales with threads, and sizes outside the batch, is left to tune.
 
-Each exploration is valued as tuning values a run: by how much it brings the batch's sizes closer to the target, by
-the assessment's own model of how a run narrows an estimate (tune.planner.PlanState), per second of its surplus, the
-CPU time it costs beyond the work chosen: a final method's estimated cost less the chosen method's; for one with no
-estimate near the size, the most it plausibly costs, its projection times e to its half-width, as its projection may be
-far too low; for one with no runs at all (a probe), its rough cost on the CPUs its job will have, likewise; and a level
-of ECM's estimated cost. A composite to be finished explores the most valuable it can, a probe first: a level of ECM as
-it reaches the stage step of that level, if that is the most valuable, and a final method as it reaches the final step,
-if its job, sized for it or with CPUs enough, can run it.
+Each exploration is valued as tuning values a run: by how much it brings the batch's sizes closer to the target, by the
+assessment's own model of how a run narrows an estimate (tune.planner.PlanState), per second of its surplus, the CPU
+time it costs beyond the work chosen: a final method's estimated cost less the chosen method's; for one with no estimate
+near the size, the most it plausibly costs, its projection times e to its half-width, as its projection may be far too
+low; for one with no runs at all (a probe), its rough cost on the CPUs its job will have, likewise, a probe being made
+only where its first run is short, as tune's first run of a method is (tune.planner._Assessor.plan_final_probes); and a
+level of ECM's estimated cost. A composite to be finished explores the most valuable it can, a probe first: a level of
+ECM as it reaches the stage step of that level, if that is the most valuable, and a final method as it reaches the final
+step, if its job, sized for it or with CPUs enough, can run it.
 
 Budget: the surplus is at most Config.explore_share of the cost of the batch's composites were their planned steps all
 to find nothing (SizeSummary.unsplit), on average across batches. Within a batch, a measurement whose surplus is more
@@ -209,10 +210,16 @@ class Explorer:
         self._probes: dict[int, list[Candidate]] = {}
         self._rough: dict[tuple[str, int], float] = {}
 
+        # A method with runs at one size, which tuning runs once more to measure its growth, is explored as any other.
         for candidate in assessment.candidates:
             sample = candidate.sample
 
-            if candidate.kind == "probe" and sample.step.method in FINAL_METHOD_NAMES and candidate.wall is not None:
+            if (
+                candidate.kind == "probe"
+                and sample.step.method in FINAL_METHOD_NAMES
+                and candidate.wall is not None
+                and sample.step not in model.fits
+            ):
                 self._probes.setdefault(sample.digits, []).append(candidate)
                 rough = candidate.wall / ThreadScaling().wall_factor(sample.threads)
                 self._rough[sample.step.method, sample.digits] = rough
@@ -563,18 +570,25 @@ class Explorer:
         precision = math.log1p(self.assessment.setup.precision)
         labels: set[str] = set()
 
-        # As the report names them (tune.planner._summary): each term with no estimate near its size, and where the
-        # known terms' spread is beyond the precision, each whose part of it is over a tenth of the precision.
+        # As the report names them (tune.planner._summary, SizeSummary.reasons): each term with no estimate near its
+        # size that matters, where the counted terms' spread is beyond the precision each whose part of it is over a
+        # tenth of the precision, and the steps of the size's other reasons.
         for summary in unsettled:
             terms = self._terms.get(summary.digits, [])
-            spread = math.sqrt(sum((x.weight * x.half_width) ** 2 for x in terms if x.known))
+            counted = [x for x in terms if x.known or not x.matters(precision)]
+            spread = math.sqrt(sum((x.weight * x.half_width) ** 2 for x in counted))
 
             for term in terms:
-                if not term.known or (spread > precision and term.weight * term.half_width > precision / 10):
+                if (not term.known and term.matters(precision)) or (
+                    term in counted and spread > precision and term.weight * term.half_width > precision / 10
+                ):
                     labels.add(term.label.removesuffix(" (the next level)"))
 
-            if summary.final_method not in self.assessment.setup.methods:
-                labels.add(FINAL_METHOD_NAMES[summary.final_method])
+            labels.update(
+                x.step.removesuffix(" (the next level)")
+                for x in summary.reasons
+                if x.kind not in {"no_runs", "too_wide", "cofactors"}
+            )
 
         return [x.digits for x in unsettled], collapse_levels(sorted(labels, key=_label_order))
 
@@ -590,8 +604,8 @@ def _label_order(label: str) -> tuple[int, int, str]:
     if label in order:
         return (0, order[label], label)
 
-    if label.startswith("ECM t") and label[5:].isdigit():
-        return (1, int(label[5:]), label)
+    if label.startswith("ECM t") and (level := label[5:].split("\u2013", maxsplit=1)[0]).isdigit():
+        return (1, int(level), label)
 
     return (2, 0, label)
 

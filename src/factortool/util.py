@@ -88,6 +88,23 @@ def pluralize(count: int, singular: str, plural: str | None = None) -> str:
     return plural if plural is not None else f"{singular}s"
 
 
+def format_duration(seconds: float) -> str:
+    """Format a time for the log and the forecast: seconds to a few digits, or hours and minutes once long.
+
+    Returns:
+        str: The time.
+    """
+    if seconds < 100:  # ruff: ignore[magic-value-comparison] (Up to three significant digits of seconds)
+        return f"{seconds:.3g}s"
+
+    minutes = round(seconds / 60)
+
+    if minutes < 60:  # ruff: ignore[magic-value-comparison] (Minutes in an hour)
+        return f"{minutes}m"
+
+    return f"{minutes // 60}h {minutes % 60:02d}m"
+
+
 def format_count(count: int, singular: str, plural: str | None = None) -> str:
     """Format a count followed by the form of a word that agrees with it, such as "1 number" or "2 numbers".
 

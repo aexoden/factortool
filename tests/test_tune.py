@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
 import itertools
 import math
 import os
@@ -32,12 +33,29 @@ from pathlib import Path
 import pytest
 
 from factortool.constants import ECM_CURVES
-from factortool.costs import ECM_STARTUP, ECM_STARTUP_B1, CostFit, CostRun, Step, Versions, noise_sd
+from factortool.costs import (
+    ECM_STARTUP,
+    ECM_STARTUP_B1,
+    CostFit,
+    CostRun,
+    Step,
+    Versions,
+    load_tuning_runs,
+    noise_sd,
+)
 from factortool.database import DatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import FINISH_BATCH, Interrupted, InterruptState
 from factortool.jobs import CpuPool, job_cpus
-from factortool.model import SAMPLE_COST_LIMIT, CostSource, FactoringModel
+from factortool.model import (
+    PROBE_SAFETY,
+    REACH_RUNS,
+    SAMPLE_COST_LIMIT,
+    STAGES,
+    CostSource,
+    FactoringModel,
+    ecm_batch,
+)
 from factortool.number import MethodRun
 from factortool.progress import EcmWork
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
@@ -46,7 +64,6 @@ from factortool.tune import main as tune_main
 from factortool.tune.main import (
     Arguments,
     Tuner,
-    format_duration,
     format_table,
     print_forecast,
     report,
@@ -54,8 +71,8 @@ from factortool.tune.main import (
 )
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
+    MAX_HALF_WIDTH,
     PAIR_DIGITS,
-    REACH_RUNS,
     Assessment,
     Candidate,
     Planner,
@@ -67,18 +84,26 @@ from factortool.tune.planner import (
     Setup,
     SizeSummary,
     StallGuard,
+    Term,
     TuneMethod,
     TuningRuns,
+    Unsettled,
+    _Assessor,  # ruff: ignore[import-private-name] (Tested directly)
     _Moments,  # ruff: ignore[import-private-name] (Tested directly)
+    _needed,  # ruff: ignore[import-private-name] (Tested directly)
+    _stuck,  # ruff: ignore[import-private-name] (Tested directly)
+    _summary,  # ruff: ignore[import-private-name] (Tested directly)
+    _unmeasurable,  # ruff: ignore[import-private-name] (Tested directly)
     assess,
     collapse_levels,
-    ecm_batch,
     ecm_step,
     load_tuning,
     simulate,
 )
+from factortool.util import format_duration
 
 from .helpers import fake_time, make_config
+from .test_model import realistic_runs
 
 #
 # A synthetic cost law, and tuning simulated against it
@@ -125,13 +150,15 @@ class Simulation:
     does in a process of its own, but without the database.
     """
 
-    def __init__(self, config: Config, cpus: int = 4, seed: int = 0) -> None:
-        """Start with no runs, on some CPUs, with the noise seeded."""
+    def __init__(
+        self, config: Config, cpus: int = 4, seed: int = 0, found: Callable[[Step, int], float] | None = None
+    ) -> None:
+        """Start with no runs, on some CPUs, with the noise seeded, and the chance a step finds the factor, if any."""
         self.config: Config = config
         self.cpus: int = cpus
         self.runs: list[CostRun] = []
-        self.made: dict[Step, list[int]] = {}
         self.pairs: dict[str, list[tuple[int, int, int]]] = {}
+        self.found: Callable[[Step, int], float] | None = found
         self._random: random.Random = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
         self._walls: dict[int, list[list[float]]] = {}
         self.guard: StallGuard = StallGuard()
@@ -149,15 +176,21 @@ class Simulation:
             self.config.model_dump_json(),
             setup,
             tuple(self.runs),
-            tuple((step, tuple(sizes)) for step, sizes in self.made.items()),
             tuple((method, tuple(pairs)) for method, pairs in self.pairs.items()),
         )
 
         if (assessment := ASSESSMENTS.get(key)) is None:
-            model = FactoringModel(self.config, CostSource.from_runs(self.runs), job_limit=self.config.job_limit)
-            assessment = ASSESSMENTS[key] = assess(model, setup, TuningRuns(self.made, {}, self.pairs))
+            assessment = ASSESSMENTS[key] = assess(self.model(), setup, TuningRuns(self.pairs))
 
         return assessment
+
+    def model(self) -> FactoringModel:
+        """Build the model from the runs made so far, as a refit does.
+
+        Returns:
+            FactoringModel: The model.
+        """
+        return FactoringModel(self.config, CostSource.from_runs(self.runs), job_limit=self.config.job_limit)
 
     def setup(self, min_digits: int, max_digits: int, methods: Sequence[str], precision: float = 0.1) -> Setup:
         """Give a setup on the simulation's CPUs.
@@ -197,8 +230,11 @@ class Simulation:
         units = sample.curves if sample.step.method.startswith("ecm") else 1
 
         for count, wall in zip(threads, self._walls[id(run.candidate)].pop(0), strict=True):
-            self.runs.append(CostRun(sample.step, sample.digits, log_n, None, wall * count, units, threads=count))
-            self.made.setdefault(sample.step, []).append(sample.digits)
+            # A run that finds the factor stops early, so its cost is only part of the step's.
+            stopped = self.found is not None and self._random.random() < self.found(sample.step, sample.digits)
+            self.runs.append(
+                CostRun(sample.step, sample.digits, log_n, None, wall * count, units, stopped, count, tuning=True)
+            )
 
         if sample.pair is not None:
             self.pairs.setdefault(sample.step.method, []).append(
@@ -260,6 +296,15 @@ def of(runs: Sequence[Scheduled], method: str, kind: str | None = None) -> list[
     return [x for x in runs if x.candidate.sample.step.method == method and kind in {None, x.candidate.kind}]
 
 
+def settled(assessment: Assessment) -> bool:
+    """Whether every size is settled, but for the steps the methods tuned leave out, which the built-in policy decides.
+
+    Returns:
+        bool: True if it is.
+    """
+    return all(all(x.kind == "excluded" for x in size.reasons) for size in assessment.sizes)
+
+
 def test_simulated_tuning_settles_every_size_sweeping_upward() -> None:
     """Test that tuning reaches the target at every size, measuring the smallest sizes first, and flat steps little."""
     sim = simulation()
@@ -295,23 +340,29 @@ def test_no_run_starts_that_is_expected_to_end_after_the_time_limit() -> None:
 
 
 def test_a_challenger_is_probed_a_few_times_and_measured_only_where_it_may_be_the_cheapest() -> None:
-    """Test that a final method far dearer where it is first run is measured only near where it is the cheapest."""
+    """Test that a final method far dearer where it is first run is measured only near where it is the cheapest.
+
+    CADO-NFS is first run where its first run is short, twice, and its projection from those decides where it may be the
+    cheapest.
+    """
     sim = simulation(cado=True)
+    first, _ = sim.tune(sim.setup(57, 62, ["siqs", "nfs_cado"]), refit_every=4)
     runs, assessment = sim.tune(sim.setup(90, 100, ["siqs", "nfs_cado"]), refit_every=8)
+
+    assert [x.candidate.sample.digits for x in of(first, "nfs_cado")] == [57, 62]
 
     def ratio(run: Scheduled) -> float:
         digits = run.candidate.sample.digits
         return true_cost(Step("nfs_cado"), digits) / true_cost(Step("siqs"), digits)
 
     cado = of(runs, "nfs_cado")
-    probes = of(runs, "nfs_cado", "probe")
 
-    assert assessment.settled
-    assert len(probes) == 1
+    assert settled(assessment)
+    assert not of(runs, "nfs_cado", "probe")
     # The limit is on its predicted cost, which a few noisy runs leave out by a fraction.
-    assert all(ratio(x) <= SAMPLE_COST_LIMIT * 1.3 for x in cado if x.candidate.kind != "probe")
-    assert sum(ratio(x) > SAMPLE_COST_LIMIT for x in cado) <= len(probes) + 1
-    assert len(cado) > len(probes)
+    assert all(ratio(x) <= SAMPLE_COST_LIMIT * 1.3 for x in cado)
+    assert sum(ratio(x) > SAMPLE_COST_LIMIT for x in cado) <= 1
+    assert cado
     assert {x.digits: x.final_method for x in assessment.sizes}[90] == "siqs"
     assert {x.digits: x.final_method for x in assessment.sizes}[100] == "nfs_cado"
 
@@ -324,23 +375,44 @@ def test_a_challenger_is_probed_a_few_times_and_measured_only_where_it_may_be_th
         assert max(weights.values()) == pytest.approx(weights["SIQS" if chosen == "siqs" else "CADO-NFS"])
 
 
-def test_a_challenger_dearer_everywhere_is_not_run() -> None:
-    """Test that a final method expected to cost more than twice as much across the range isn't run, and is noted."""
+def test_a_challenger_dearer_everywhere_is_measured_twice_and_no_more() -> None:
+    """Test that a final method that costs more than twice as much across the range is run only to measure it.
+
+    Its two first runs, at the smallest size and five digits above, are short, and show it is far dearer, so it isn't
+    run again, whatever its rough cost says.
+    """
     sim = simulation(cado=True)
-    runs, assessment = sim.tune(sim.setup(60, 63, ["siqs", "nfs_cado"]))
+    runs, assessment = sim.tune(sim.setup(60, 66, ["siqs", "nfs_cado"]))
 
-    assert assessment.settled
-    assert not of(runs, "nfs_cado")
-    assert any(x.startswith("CADO-NFS not measured: expected to cost over 2 times") for x in assessment.notes)
+    assert settled(assessment)
+    assert [(x.candidate.kind, x.candidate.sample.digits) for x in of(runs, "nfs_cado")] == [
+        ("probe", 60),
+        ("probe", 65),
+    ]
 
 
-def test_a_challenger_is_first_run_where_it_may_come_within_twice_the_cheapest() -> None:
-    """Test that a final method with no runs is first run where its rough cost is within twice another's."""
+def test_a_challenger_is_first_run_at_its_smallest_size_where_a_run_is_short() -> None:
+    """Test that a final method with no runs is first run at the smallest size it is eligible at, whatever its cost.
+
+    Where a first run would be too long there, it is first run at the smallest size where it isn't, and with none, it
+    isn't run, and a note says so and how long it would take.
+    """
     sim = simulation(cado=True)
     assessment = sim.assessment(sim.setup(60, 100, ["siqs", "nfs_cado"]))
     probes = {x.sample.step.method: x.sample.digits for x in assessment.candidates if x.kind == "probe"}
 
-    assert probes == {"siqs": 60, "nfs_cado": 83}
+    assert probes == {"siqs": 60, "nfs_cado": 60}
+
+    assessment = sim.assessment(sim.setup(120, 130, ["siqs", "nfs_cado"]))
+
+    assert not [x for x in assessment.candidates if x.kind == "probe" and x.sample.step.method != "tf"]
+    assert (
+        "CADO-NFS not measured: a first run at 120 digits is expected to take about 36m; tune smaller sizes first"
+        in assessment.notes
+    )
+    assert any(
+        x.kind == "first_run_too_long" and x.step == "CADO-NFS" for size in assessment.sizes for x in size.reasons
+    )
 
 
 def test_a_projected_challenger_contends_within_twice_the_cheapest() -> None:
@@ -378,12 +450,14 @@ def test_a_method_projected_from_far_off_contends_only_on_evidence() -> None:
     assert max(finals.values()) <= 12
     assert cado > 0.9 * sum(x.candidate.cost or 0.0 for x in forecast)
 
-    # With no runs of CADO-NFS at all, SIQS is weighed against its rough cost, and it is probed instead.
+    # With no runs of CADO-NFS at all, SIQS is weighed against its rough cost, and CADO-NFS's first run would be too
+    # long to make there.
     sim.runs = sim.runs[:-2]
     assessment = sim.assessment(sim.setup(130, 133, ["siqs", "nfs_cado"]))
 
     assert all(x.sample.step != Step("siqs") for x in assessment.candidates)
-    assert any(x.kind == "probe" and x.sample.step == Step("nfs_cado") for x in assessment.candidates)
+    assert not any(x.kind == "probe" and x.sample.step == Step("nfs_cado") for x in assessment.candidates)
+    assert any(x.startswith("CADO-NFS not measured: a first run at 130 digits") for x in assessment.notes)
 
 
 def test_a_method_tuning_doesnt_run_blocks_nothing() -> None:
@@ -391,9 +465,10 @@ def test_a_method_tuning_doesnt_run_blocks_nothing() -> None:
     sim = simulation(cado=True)
     runs, assessment = sim.tune(sim.setup(60, 64, ["siqs"]))
 
-    assert assessment.settled
+    assert settled(assessment)
     assert not of(runs, "nfs_cado")
     assert assessment.unrun == ("nfs_cado",)
+    assert all(x.step != "CADO-NFS" for size in assessment.sizes for x in size.reasons)
 
 
 def test_a_single_size_settles_from_runs_at_it() -> None:
@@ -401,7 +476,7 @@ def test_a_single_size_settles_from_runs_at_it() -> None:
     sim = simulation()
     runs, assessment = sim.tune(sim.setup(65, 65, ["tf", "siqs"]), refit_every=3)
 
-    assert assessment.settled
+    assert settled(assessment)
     assert [x.digits for x in assessment.sizes] == [65]
     assert {x.candidate.sample.digits for x in runs} == {65}
 
@@ -413,7 +488,7 @@ def test_a_wider_range_reuses_the_runs_of_a_narrower_one() -> None:
     second, assessment = sim.tune(sim.setup(60, 72, ["siqs"]), refit_every=2)
     inside = [x for x in second if 64 <= x.candidate.sample.digits <= 68]
 
-    assert assessment.settled
+    assert settled(assessment)
     assert len(inside) < len(first) / 2
     assert len(second) - len(inside) > len(inside)
 
@@ -424,21 +499,21 @@ def test_a_narrower_range_after_a_wider_one_leaves_the_rest_settled() -> None:
     _, wide = sim.tune(sim.setup(60, 70, ["siqs"]), refit_every=2)
     runs, narrow = sim.tune(sim.setup(64, 66, ["siqs"]))
 
-    assert wide.settled
-    assert narrow.settled
+    assert settled(wide)
+    assert settled(narrow)
     assert runs == []
-    assert sim.assessment(sim.setup(60, 70, ["siqs"])).settled
+    assert settled(sim.assessment(sim.setup(60, 70, ["siqs"])))
 
 
 def test_a_final_method_is_run_in_pairs_where_its_threads_change() -> None:
     """Test that where production's thread count for a final method changes, one composite is run on both counts."""
-    sim = simulation(job_limit=5.0, threads=4)
+    sim = simulation(job_limit=7.0, threads=4)
     runs, assessment = sim.tune(sim.setup(60, 72, ["siqs"]), refit_every=2)
     pairs = of(runs, "siqs", "pair")
     threads = {x.digits: x.threads for x in assessment.sizes}
     changes = [d for d in range(61, 73) if threads[d] != threads[d - 1]]
 
-    assert assessment.settled
+    assert settled(assessment)
     assert changes
     assert pairs
 
@@ -459,9 +534,10 @@ def test_a_final_method_is_measured_on_the_threads_tuning_has(capsys: pytest.Cap
     """
     sim = simulation(threads=16, job_limit=5.0)
     sim.cpus = 2
+    _ = sim.tune(sim.setup(50, 51, ["siqs"]))
     runs, assessment = sim.tune(sim.setup(70, 74, ["siqs"]))
 
-    assert assessment.settled
+    assert settled(assessment)
     assert {x.candidate.sample.cpus for x in runs} <= {1, 2}
     assert any(x.production_threads > x.threads == 2 for x in assessment.sizes)
 
@@ -473,8 +549,8 @@ def test_a_final_method_is_measured_on_the_threads_tuning_has(capsys: pytest.Cap
 def test_terms_runs_dont_narrow_are_given_up_on() -> None:
     """Test that tuning stops making runs for terms that refits show they don't narrow, and the report says so."""
     sim = simulation()
-    _ = sim.tune(sim.setup(60, 60, ["siqs"]))
-    stuck = sim.assessment(sim.setup(60, 64, ["siqs"]))
+    _ = sim.tune(sim.setup(60, 61, ["siqs"]))
+    stuck = sim.assessment(sim.setup(60, 66, ["siqs"]))
     guard = StallGuard()
     runs = simulate(stuck, cpus=2, duration=lambda _: 1.0, finished=lambda _: stuck, max_runs=500, guard=guard)
 
@@ -497,37 +573,35 @@ def test_steps_with_no_runs_are_probed_first_in_the_order_they_run() -> None:
     while (choice := planner.next_run(started)) is not None and choice.kind == "probe":
         started.append(choice.sample)
 
-    # CADO-NFS is expected to cost over twice as much as SIQS everywhere, so it isn't probed.
+    # Each final method's first run is short at the smallest size, so each is probed there, however dear.
     assert started == [
         Sample(Step("tf"), 60),
         Sample(ECM_STARTUP, 60),
         Sample(ecm_step(20), 60, level=20),
         Sample(Step("siqs"), 60),
+        Sample(Step("nfs_cado"), 60),
     ]
 
 
-def test_a_first_run_of_a_final_method_is_where_it_may_be_chosen_and_bounded() -> None:
-    """Test that with no runs at all, a final method is first run only where it may be chosen, within its time."""
-    config = make_config(max_threads=16, use_nfs_cado=True, cado_nfs_path="cado-nfs.py", use_nfs_yafu=True)
-    sim = Simulation(config, cpus=16)
-    setup = sim.setup(120, 130, ["tf", "rho", "pm1", "ecm", "siqs", "nfs_cado", "nfs_yafu"])
-    assessment = sim.assessment(setup)
+def test_a_first_run_of_a_final_method_is_bounded_by_its_rough_time() -> None:
+    """Test that a final method's first run takes at most PROBE_SAFETY times its rough time, and only starts in time."""
+    sim = simulation(cado=True)
+    assessment = sim.assessment(sim.setup(60, 70, ["siqs", "nfs_cado"]))
     probes = {x.sample.step.method: x for x in assessment.candidates if x.kind == "probe"}
+    cado = probes["nfs_cado"]
 
-    assert "siqs" not in probes
-    assert any(x.startswith("SIQS not measured") for x in assessment.notes)
-    assert probes["nfs_cado"].sample == Sample(Step("nfs_cado"), 120, 16)
-    assert probes["nfs_cado"].longest == pytest.approx(3 * cast("float", probes["nfs_cado"].wall))
+    assert cado.sample == Sample(Step("nfs_cado"), 60)
+    assert cado.longest == pytest.approx(PROBE_SAFETY * cast("float", cado.wall))
 
     planner = Planner(assessment)
     started: list[Sample] = []
+    time_left = 0.9 * cast("float", cado.longest)
 
-    while (choice := planner.next_run(started, time_left=3600.0)) is not None and choice.kind == "probe":
+    while (choice := planner.next_run(started, time_left=time_left)) is not None and choice.kind == "probe":
         started.append(choice.sample)
 
-    assert Sample(Step("nfs_cado"), 120, 16) in started
-    assert cast("float", probes["nfs_yafu"].longest) > 3600
-    assert all(x.step.method != "nfs_yafu" for x in started)
+    assert Sample(Step("siqs"), 60) in started
+    assert cado.sample not in started
 
 
 def test_a_run_being_made_counts_as_made() -> None:
@@ -582,7 +656,7 @@ def test_the_planner_chooses_the_runs_working_everything_out_anew_would(monkeypa
             assert (kept._unknown, kept._spread) == (state._unknown, state._spread)
 
             for sample, gain in self._gains.items():
-                assert gain == state.gain(self.informs(sample))
+                assert gain == state.gain(self.informs(sample), share=self.usable(sample))
                 checked += 1
 
         return choice
@@ -607,7 +681,7 @@ def test_a_forecast_is_the_schedule_working_everything_out_anew_gives(monkeypatc
     """Test that a forecast, with no refit, makes the very runs a planner keeping nothing between calls would."""
     sim = simulation(cado=True)
     _ = sim.tune(sim.setup(60, 62, ["tf", "ecm", "siqs"]), refit_every=4)
-    assessment = sim.assessment(sim.setup(60, 66, ["tf", "rho", "pm1", "ecm", "siqs"]))
+    assessment = sim.assessment(sim.setup(60, 72, ["tf", "rho", "pm1", "ecm", "siqs"]))
     forecast = simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0)
 
     monkeypatch.setattr(Planner, "next_run", anew(Planner.next_run))
@@ -620,7 +694,7 @@ def test_a_forecast_of_final_methods_on_several_threads_is_the_schedule_working_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test that a forecast whose final method runs on several threads, its serial share in its terms, is the same."""
-    sim = simulation(job_limit=5.0, threads=4)
+    sim = simulation(job_limit=7.0, threads=4)
     _ = sim.tune(sim.setup(60, 62, ["siqs"]))
     assessment = sim.assessment(sim.setup(60, 70, ["siqs"]))
     variance4 = _Moments._variance4
@@ -723,13 +797,23 @@ def test_the_serial_share_plays_no_part_where_no_run_nor_the_estimate_is_on_seve
     assert _Moments((), (1.0, 1.0), point=1.0, serial_precision=1.0).variance() == math.inf
 
 
+def stopped_run(step: Step, digits: int) -> CostRun:
+    """Make a tuning run of a step at a size that found the factor and stopped early.
+
+    Returns:
+        CostRun: The run.
+    """
+    units = ECM_CURVES[15][0] if step.method == "ecm" else 1
+
+    return CostRun(step, digits, (digits - 0.5) * math.log(10), None, 0.01, units, stopped=True, tuning=True)
+
+
 def test_a_step_whose_runs_mostly_find_the_factor_is_out_of_reach_there_and_below() -> None:
     """Test that a pretest isn't run at or below a size where most of its runs found the factor."""
     sim = simulation()
     _ = sim.tune(sim.setup(60, 62, ["rho", "siqs"]), refit_every=6)
-    tuning = TuningRuns({Step("rho"): [62] * REACH_RUNS}, {Step("rho"): [62] * (REACH_RUNS // 2 + 1)})
-    model = FactoringModel(sim.config, CostSource.from_runs(sim.runs), job_limit=sim.config.job_limit)
-    assessment = assess(model, sim.setup(60, 66, ["rho", "siqs"]), tuning)
+    sim.runs += [stopped_run(Step("rho"), 62)] * REACH_RUNS
+    assessment = sim.assessment(sim.setup(60, 66, ["rho", "siqs"]))
     rho = [x.sample.digits for x in assessment.candidates if x.sample.step == Step("rho")]
 
     assert rho
@@ -741,9 +825,8 @@ def test_a_level_of_ecm_is_out_of_reach_wherever_a_lower_level_is() -> None:
     """Test that once a level of ECM mostly finds the factor at a size, no higher level is run there or below."""
     sim = simulation()
     _ = sim.tune(sim.setup(60, 61, ["ecm", "siqs"]), refit_every=4)
-    tuning = TuningRuns({ecm_step(15): [62] * REACH_RUNS}, {ecm_step(15): [62] * REACH_RUNS})
-    model = FactoringModel(sim.config, CostSource.from_runs(sim.runs), job_limit=sim.config.job_limit)
-    assessment = assess(model, sim.setup(60, 64, ["ecm", "siqs"]), tuning)
+    sim.runs += [stopped_run(ecm_step(15), 62)] * REACH_RUNS
+    assessment = sim.assessment(sim.setup(60, 64, ["ecm", "siqs"]))
     levels = [x for x in assessment.candidates if x.sample.level is not None and x.sample.level >= 15]
 
     assert levels
@@ -762,6 +845,262 @@ def test_a_level_whose_start_up_dominates_is_narrowed_by_start_up_runs() -> None
     assert {i for i, _ in planner.informs(Sample(ECM_STARTUP, 61))} >= {
         i for i in startup if abs(assessment.terms[i].digits - 61) <= 5
     }
+
+
+def rho_finds_the_factor_up_to_63_digits(step: Step, digits: int) -> float:
+    """Give the chance a run finds a balanced semiprime's factor: rho's at 63 digits or below, every time.
+
+    Returns:
+        float: The chance.
+    """
+    return 1.0 if step == Step("rho") and digits <= 63 else 0.0
+
+
+def test_a_run_likely_to_find_the_factor_counts_as_the_share_of_a_run_it_is_usable() -> None:
+    """Test that a run of a step whose runs there found the factor is worth only the chance it goes in full.
+
+    Theory gives rho next to no chance of finding a factor of 30 digits, but its two tuning runs at 60 digits each
+    found one, so a run there is usable with a chance of about a third, one a digit away with more, and SIQS's always
+    are; production's runs, on composites that aren't balanced, don't count. A run chosen or being made narrows its
+    terms as that share of a run.
+    """
+    sim = simulation()
+    _ = sim.tune(sim.setup(60, 62, ["siqs"]), refit_every=6)
+    setup = sim.setup(60, 64, ["rho", "siqs"])
+    production = dataclasses.replace(stopped_run(Step("rho"), 61), tuning=False)
+    sim.runs += [stopped_run(Step("rho"), 60)] * 2 + [production] * 5
+    model = sim.model()
+
+    assert model.usable(Step("rho"), 60) == pytest.approx(1 / 3, rel=1e-3)
+    assert model.usable(Step("rho"), 60) < model.usable(Step("rho"), 61) < model.usable(Step("rho"), 63)
+    assert model.usable(Step("siqs"), 60) == pytest.approx(1.0)
+
+    assessment = sim.assessment(setup)
+    sample = Sample(Step("siqs"), 63)
+    planner = Planner(dataclasses.replace(assessment, usable={(sample.step, sample.digits): 1 / 3}))
+    i, run = next((i, run) for i, run in planner.informs(sample) if run[1] == 0)
+    state = planner.state()
+
+    assert state.narrowed(i, [run], 1 / 3)[0] > state.narrowed(i, [run])[0]
+    assert planner.state([sample]).half_width[i] == state.narrowed(i, [run], 1 / 3)[0]
+    assert state.gain(planner.informs(sample), share=1 / 3) < state.gain(planner.informs(sample))
+
+
+def test_a_step_that_finds_the_factor_is_seldom_run_where_it_does_and_needs_no_cost_there() -> None:
+    """Test that runs that would find the factor are seldom made, and the sizes where they do settle without them.
+
+    Rho finds the factor at 63 digits and below, so its cost can't be measured there, and its runs there are made only
+    until they show it, a few: its terms there go, and the model costs it as at the smallest size it has usable runs
+    at, rather than defer to the built-in policy.
+    """
+    sim = Simulation(make_config(max_threads=8), found=rho_finds_the_factor_up_to_63_digits)
+    runs, assessment = sim.tune(sim.setup(60, 68, ["tf", "rho", "pm1", "ecm", "siqs"]), refit_every=4)
+    model = sim.model()
+    below = [x for x in of(runs, "rho") if x.candidate.sample.digits <= 63]
+
+    assert assessment.settled
+    assert len(below) <= 3 * REACH_RUNS
+    assert len(of(runs, "rho")) > len(below)
+    assert not any(x.step == Step("rho") and x.digits <= 61 for x in assessment.terms)
+
+    for digits in range(60, 69):
+        assert model.fresh_plan(digits).lacking == ()
+        assert model.stage_estimate(STAGES[1], digits) is not None
+
+
+def test_a_negligible_term_with_no_estimate_settles_and_a_needed_one_doesnt() -> None:
+    """Test that a term with no estimate keeps its size from settling only if it may matter or the model needs it.
+
+    One whose share times MAX_HALF_WIDTH is within a tenth of the precision counts at MAX_HALF_WIDTH, as if known that
+    roughly; one the model needs counts at least the precision, so that a run for it is chosen.
+    """
+    setup = Setup(60, 60, frozenset({"tf", "ecm"}), 4)
+    known = Term(60, Step("tf"), "TF", 0.9, 0.01, 10.0, known=True, cost=1.0, window=((1.0, 0, 0.0, 0.0),) * 10)
+    tiny = Term(60, ecm_step(13), "ECM t13 (the next level)", 1e-7, MAX_HALF_WIDTH, 1.0, known=False, cost=0.1)
+    outline = SizeSummary(60, ("TF",), 0, "siqs", 1, 1, 1.0, 0.0, ())
+    candidates = (Candidate(Sample(ecm_step(13), 60, level=13), "run", 0.1, 0.1),)
+
+    for needed in (False, True):
+        terms = (known, dataclasses.replace(tiny, needed=needed))
+        summary = _summary(setup, terms, outline)
+        assessment = Assessment(setup, terms, candidates, (summary,))
+
+        assert summary.settled != needed
+        assert (PlanState(assessment).excess(60) > 0) == needed
+        assert (Planner(assessment).next_run() is not None) == needed
+
+
+def test_after_a_simulated_tune_settles_the_model_decides_every_step_itself() -> None:
+    """Test that once tuning settles a range, the model's plan for a fresh composite of each size is its own.
+
+    No step of it, nor its final method, is decided by the built-in policy for lack of a cost, as the analyzer shows.
+    """
+    sim = simulation()
+    _, assessment = sim.tune(sim.setup(58, 62, ["tf", "rho", "pm1", "ecm", "siqs"]), refit_every=4)
+    model = sim.model()
+
+    assert assessment.settled
+
+    for digits in range(58, 63):
+        assert model.fresh_plan(digits).lacking == ()
+        assert model.report(digits).cost is not None
+        assert all(x.estimate is not None for x in model.report(digits).stages if x.run)
+
+
+def test_a_known_estimate_with_no_runs_near_is_narrowed_by_a_run_not_widened() -> None:
+    """Test that a run informing a term whose estimate has no runs near in its fit narrows it rather than widens it.
+
+    Such is a level of ECM whose cost is mostly its start-up's, which has no runs near: a first run of the start-up
+    there adds to what the estimate knows. Taken as the only thing known, it made the term wider, so that no run was
+    ever chosen for it, and the size, never settling, drew cheap runs of other steps without end.
+    """
+    setup = Setup(60, 60, frozenset({"ecm"}), 4)
+    term = Term(60, ECM_STARTUP, "ECM t2", 0.5, 0.2, 5.0, known=True, cost=1.0, noise=0.05)
+    assessment = Assessment(setup, (term,), (), ())
+    state = PlanState(assessment)
+    narrowed = [state.narrowed(0, [(1.0, 0, 0.0, 0.0)] * n)[0] for n in (1, 2, 8)]
+
+    assert narrowed[0] < 0.2
+    assert narrowed[0] > narrowed[1] > narrowed[2]
+
+
+def test_a_term_no_run_narrows_counts_for_nothing_in_choosing_runs_but_keeps_its_size_unsettled() -> None:
+    """Test that a term no run tuning may make narrows neither draws runs for its size's other terms nor stops them.
+
+    A cheap run of trial factoring would narrow its own term a little, for ever, but never settle the size, which the
+    term no run narrows keeps beyond the precision alone: it is run only while its own term is beyond the precision, as
+    runs of a size's other terms may yet end what keeps that term from being measured, and the size is reported as kept
+    by that term.
+    """
+    setup = Setup(60, 60, frozenset({"tf", "siqs"}), 4)
+    siqs = Term(60, Step("siqs"), "SIQS", 0.5, 0.5, 5.0, known=True, cost=1.0, role="final")
+    candidates = (Candidate(Sample(Step("tf"), 60), "run", 0.01, 0.01),)
+    outline = SizeSummary(60, ("TF",), 0, "siqs", 1, 1, 1.0, 0.0, ())
+
+    for half_width, chosen in ((0.05, False), (0.4, True)):
+        window = ((1.0, 0, 0.0, 0.0),) * 5
+        tf = Term(60, Step("tf"), "TF", 0.5, half_width, 5.0, known=True, cost=0.01, window=window)
+        terms = (tf, siqs)
+        stuck = _stuck(terms, candidates)
+        (blocked,) = _unmeasurable(setup, terms, [_summary(setup, terms, outline)], stuck)
+
+        assert stuck == {1}
+        assert (Planner(Assessment(setup, terms, candidates, (blocked,), stuck=stuck)).next_run() is not None) == chosen
+        assert Unsettled("unmeasurable", "SIQS") in blocked.reasons
+        assert "SIQS: no run tuning can make narrows it" in blocked.unsettled
+
+
+def test_a_sample_is_chosen_no_more_often_than_its_terms_need_before_a_refit() -> None:
+    """Test that a forecast, with no refit, makes no run more often than its own terms are found to need."""
+    sim = simulation()
+    _ = sim.tune(sim.setup(60, 61, ["tf", "siqs"]), refit_every=4)
+    assessment = sim.assessment(sim.setup(60, 66, ["tf", "siqs"], precision=0.02))
+    planner = Planner(assessment)
+    counts = Counter(x.candidate.sample for x in simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0))
+
+    assert max(counts.values()) > 1
+    assert all(count <= max(planner.need(sample), 1) for sample, count in counts.items())
+
+
+def pretests_find_the_factor_up_to_70_digits(step: Step, digits: int) -> float:
+    """Give the chance a run finds a balanced semiprime's factor: rho's and P-1's at 70 digits or below, every time.
+
+    Returns:
+        float: The chance.
+    """
+    return 1.0 if step.method in {"rho", "pm1"} and digits <= 70 else 0.0
+
+
+def test_widening_a_range_downward_below_where_a_step_finds_the_factor_settles() -> None:
+    """Test that the sizes below where a step's runs find the factor settle with no runs of it, the model costing it.
+
+    Tuning 64-76 digits finds rho and P-1 out of reach at 70 digits and below, and so at every size below; tuning
+    50-76 then makes none of their runs below, and the model, sharing that rule, costs them there as at their smallest
+    runs in full, rather than defer to the built-in policy for want of a cost no run can measure.
+    """
+    sim = Simulation(make_config(max_threads=8), found=pretests_find_the_factor_up_to_70_digits)
+    methods = ["tf", "rho", "pm1", "ecm", "siqs"]
+    _ = sim.tune(sim.setup(64, 76, methods), refit_every=4)
+    runs, assessment = sim.tune(sim.setup(50, 76, methods), refit_every=4)
+    model = sim.model()
+
+    assert assessment.settled
+    assert not [x for x in runs if x.candidate.sample.step.method in {"rho", "pm1"}]
+
+    for digits in range(50, 77):
+        assert model.fresh_plan(digits).lacking == ()
+
+
+def test_a_size_whose_cofactors_have_no_final_cost_says_so_and_draws_no_runs_for_it() -> None:
+    """Test that where the model defers to the built-in policy as cofactors have no final cost, that is the reason.
+
+    SIQS has runs only up to 30 digits and CADO-NFS at 85-100, so a 90-digit composite's cofactors up to 56 digits have
+    no final method's cost. CADO-NFS, which has its estimate at 90 digits, isn't taken as lacking, and no run of it is
+    made for what only runs of smaller sizes can measure.
+    """
+    runs = [run for run in realistic_runs() if run.step != Step("siqs") or run.digits <= 30]
+    runs += [
+        CostRun(Step("nfs_cado"), d, (d - 0.5) * math.log(10), None, 60 * math.exp(0.09 * (d - 90)))
+        for d in range(85, 101)
+        for _ in range(3)
+    ]
+    config = make_config(use_nfs_cado=True, cado_nfs_path="cado-nfs.py")
+    model = FactoringModel(config, CostSource.from_runs(runs), job_limit=config.job_limit)
+    fresh = model.fresh_plan(90)
+    setup = Setup(88, 96, frozenset({"tf", "rho", "pm1", "ecm", "siqs", "nfs_cado"}), 8)
+    assessment = assess(model, setup, TuningRuns())
+    planner = Planner(assessment)
+    started: list[Sample] = []
+
+    while len(started) < 12 and (choice := planner.next_run(started)) is not None:
+        started.append(choice.sample)
+
+    assert fresh.lacking == ()
+    assert fresh.cofactors == model.cofactor_gap(90) == 56
+    assert all(Unsettled("cofactors", "Cofactors", digits=56) in x.reasons for x in assessment.sizes)
+    assert not any(x.needed for x in assessment.terms)
+    assert all(x.step != Step("nfs_cado") for x in started)
+
+
+def test_a_run_that_may_not_be_usable_gives_a_term_with_no_estimate_one_only_with_that_chance() -> None:
+    """Test that a run likely to find the factor gains a term with no estimate only its chance of giving it one."""
+    setup = Setup(60, 60, frozenset({"rho", "siqs"}), 4)
+    run = (1.0, 0, 0.0, 0.0)
+
+    for weight, needed in ((0.3, False), (0.01, True)):
+        term = Term(60, Step("rho"), "Rho", weight, MAX_HALF_WIDTH, 1.0, known=False, cost=0.2, needed=needed)
+        state = PlanState(Assessment(setup, (term,), (), ()))
+        gains = [state.gain([(0, run)], share=share) for share in (1.0, 0.1, 0.001)]
+
+        assert gains[0] > gains[1] > gains[2] > 0
+        assert gains[2] < gains[0] / 100
+
+        state.apply([(0, run)], share=0.5)
+
+        assert state.found[0] == pytest.approx(0.5)
+        assert state.excess(60) > 0
+
+
+def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_not_needed() -> None:
+    """Test that a step the model lacks a cost for, though tuning has an estimate, gets a reason, not runs.
+
+    So it is for a level of ECM the model plans with engines tuning's runs didn't have: more runs of tuning's own
+    engines wouldn't give the model its cost.
+    """
+    sim = simulation()
+    _ = sim.tune(sim.setup(60, 61, ["tf", "ecm", "siqs"]), refit_every=4)
+    model = sim.model()
+    setup = sim.setup(60, 61, ["tf", "ecm", "siqs"])
+    assessor = _Assessor(model, setup, TuningRuns())
+    step = ecm_step(5)
+    term = Term(60, step, "ECM t5", 0.1, 0.2, 5.0, known=True, cost=0.1, window=((1.0, 0, 0.0, 0.0),) * 5)
+    terms = [term]
+    plan = dataclasses.replace(model.fresh_plan(60), lacking=(step,))
+    reasons = _needed(assessor, setup, plan, 60, terms)
+
+    assert terms == [term]
+    assert [x.kind for x in reasons] == ["unmeasurable"]
+    assert "other engines" in str(reasons[0])
 
 
 def test_a_level_of_ecm_runs_a_batch_of_its_curves() -> None:
@@ -831,9 +1170,9 @@ def test_the_report_gives_each_sizes_plan_and_what_keeps_it_from_settling(capsys
 
     assert "SIQS" in output
     assert "TF: no runs near" in output
-    assert "SIQS: cannot be settled by more runs" in output
+    assert "SIQS: cannot be settled by more runs, which vary by" in output
+    assert "Rho: chosen here, but not tuned" in output
     assert "3 sizes are not yet settled." in output
-    assert "CADO-NFS not measured" in output
 
 
 def test_a_final_method_chosen_but_not_tuned_leaves_its_sizes_unsettled() -> None:
@@ -853,8 +1192,13 @@ def test_the_report_says_when_every_size_is_settled(capsys: pytest.CaptureFixtur
     report(assessment)
     output = capsys.readouterr().out
 
-    assert "Every size is settled." in output
+    assert "Every size is settled, but for the steps the methods tuned leave out" in output
     assert "CADO-NFS must be tuned too" in output
+
+    _, assessment = sim.tune(sim.setup(60, 62, ["tf", "rho", "pm1", "ecm", "siqs"]), refit_every=4)
+    report(assessment)
+
+    assert "Every size is settled." in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1053,7 +1397,7 @@ def test_tuning_runs_until_every_size_is_settled(
 
     assert tuner.run() == ExitStatus.SUCCESS
     assert tuner.assessment is not None
-    assert tuner.assessment.settled
+    assert settled(tuner.assessment)
 
     with database.transaction() as db:
         rows = cast(
@@ -1065,7 +1409,7 @@ def test_tuning_runs_until_every_size_is_settled(
 
     report(tuner.assessment)
 
-    assert "Every size is settled." in capsys.readouterr().out
+    assert "Every size is settled, but for the steps the methods tuned leave out" in capsys.readouterr().out
 
 
 def test_tuning_counts_each_run_once_until_the_next_refit(
@@ -1393,7 +1737,7 @@ def test_a_tuning_session_is_recorded_run_and_reported(
     config = make_config(work_path=tmp_path, state_path=database.path.parent, max_threads=2)
 
     assert tune_main.tune(arguments(), config, database, InterruptState()) == ExitStatus.SUCCESS
-    assert "Every size is settled." in capsys.readouterr().out
+    assert "Every size is settled, but for the steps" in capsys.readouterr().out
 
     with database.transaction() as db:
         assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
@@ -1484,9 +1828,10 @@ def test_tuning_runs_record_where_steps_found_the_factor_and_were_paired(
             entry.finish([3, n // 3], 1.0, float(threads))
 
     result = load_tuning(database, tuner._versions)
+    costs = CostSource.from_runs(load_tuning_runs(database, tuner._versions))
 
-    assert result.made[Step("rho")] == [30, 30]
-    assert result.split == {Step("rho"): [30]}
+    assert costs.made == {Step("rho"): {30: 2}}
+    assert costs.split == {Step("rho"): {30: 1}}
     assert result.pairs == {"siqs": [(30, 1, 2)]}
 
 
@@ -1557,7 +1902,7 @@ def test_sizes_no_run_would_settle_are_warned_about(
     warning = Mock()
     monkeypatch.setattr("factortool.tune.main.logger.warning", warning, raising=True)
     tuner = make_tuner(tmp_path, database, arguments())
-    summary = SizeSummary(30, (), 0, "siqs", 1, 1, 1.0, 0.5, ("SIQS: ±50%, 100% of the cost",))
+    summary = SizeSummary(30, (), 0, "siqs", 1, 1, 1.0, 0.5, (Unsettled("too_wide", "SIQS", 0.4, 1.0, 0.1),))
     tuner._assessment = Assessment(tuner.setup, (), (), (summary,), ("nfs_cado",))
     tuner.outcome = PlanOutcome(frozenset({(30, "SIQS")}), more=False)
     tuner._log_outcome()

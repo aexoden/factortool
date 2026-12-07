@@ -10,11 +10,13 @@ finding a factor comes from what is known of the composite's factors (pretesting
 the first of the plan with the lowest expected cost: the remaining pretests, each run or skipped, then ECM level by
 level from the next until a final method is cheaper.
 
-Costs come from the runs near a size, tuning and production runs alike (costs.CostFit), and for a level of ECM, from
-the runs of ECM near its B1 and the size (costs.EcmFit). Where a step has no cost near a size, the built-in policy
-decides: every pretest, ECM up to a third of the composite's digits, and NFS above
-DEFAULT_NFS_DIGITS. Production may explore, running another final method or a further level of ECM than the one chosen
-where its costs are uncertain (explore.Explorer, attached by explore_with).
+Costs come from the runs near a size, tuning and production runs alike (costs.CostFit), and for a level of ECM, from the
+runs of ECM near its B1 and the size (costs.EcmFit). A step that stops once it finds a factor, where tuning's runs show
+it out of reach, is costed there as at the smallest size its runs went in full, as its cost there can't be measured
+(FactoringModel.reach, _clamp). Where a step has no cost near a size, the built-in policy decides: every
+pretest, ECM up to a third of the composite's digits, and NFS above DEFAULT_NFS_DIGITS. Production may explore, running
+another final method or a further level of ECM than the one chosen where its costs are uncertain (explore.Explorer,
+attached by explore_with).
 
 A final method's job runs on the fewest threads on which it is estimated to take no longer than the job limit
 (Config.job_limit, scaling.JobSizing), and wherever final methods' costs are compared, each is costed on those threads
@@ -27,7 +29,8 @@ import itertools
 import math
 import threading
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 import numpy as np
@@ -35,7 +38,12 @@ import numpy as np
 from factortool.chances import MAX_FACTOR_DIGITS, FloatArray, ecm_chance, miss_chance, pretest_chance
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
+    ECM_BATCH_CURVES,
+    ECM_STARTUP,
+    ECM_STARTUP_B1,
     NEAR_DIGITS,
+    SLOPE_WINDOW,
+    STOPS_ON_FACTOR,
     CostEstimate,
     CostFit,
     CostRun,
@@ -128,6 +136,44 @@ _RUN_MARGIN = 1e-9
 # How long, in seconds of a CPU, a chunk of a level of ECM is sized to take (FactoringModel.ecm_chunks). A minute keeps
 # the start-up each chunk pays again, which the level's cost counts once, small beside its curves.
 ECM_CHUNK_SECONDS = 60.0
+
+
+# The runs a step that stops once it finds a factor needs at and near a size (_NEIGHBOURS) before it can be found out of
+# reach there, as a run there is more likely than not to find the factor (FactoringModel.usable). Its cost there can't
+# be measured, as too few of its runs go in full, and the composite's factor is within its reach there, so its cost run
+# in full doesn't matter.
+REACH_RUNS = 3
+
+# How much a run of such a step at a size one or two digits away counts beside one at the size, in the chance that a
+# run there is usable: its chance of finding a balanced semiprime's factor falls fast as the factors grow.
+_NEIGHBOURS: dict[int, float] = {0: 1.0, 1: 0.5, 2: 0.25}
+
+# The runs that theory's chance of such a step finding a balanced semiprime's factor counts as, beside those made, so
+# that a size not yet tried takes theory's, and a few runs override it, as theory may be far off for a tool's settings.
+USABLE_PRIOR_RUNS = 1.0
+
+# How far in digits above the largest size where a step is out of reach its smallest runs that went in full may be,
+# for a composite at or below that size to be costed as at that smallest size (FactoringModel._found): as far as their
+# slope's prior reaches, so that a size the step could be measured at isn't passed over.
+FOUND_CLAMP_DIGITS = SLOPE_WINDOW * NEAR_DIGITS
+
+
+def stops_on_factor(step: Step) -> bool:
+    """Whether a step's runs stop once they find a factor, as rho's, P-1's and ECM's do, its start-up's included.
+
+    Returns:
+        bool: True if they do.
+    """
+    return step.method in STOPS_ON_FACTOR or step == ECM_STARTUP
+
+
+def ecm_batch(level: int) -> int:
+    """Give the curves a tuning run of a level of ECM asks for: the level's, up to ECM_BATCH_CURVES.
+
+    Returns:
+        int: The curves.
+    """
+    return min(ECM_CURVES[level][0], ECM_BATCH_CURVES)
 
 
 def ecm_max_level(digits: int) -> int:
@@ -243,10 +289,17 @@ class Explorer(Protocol):
 
 @dataclass(frozen=True)
 class CostSource:
-    """The costs to estimate steps from: the fit of each step's runs, tuning and production alike, and their sizes."""
+    """The costs to estimate steps from: the fit of each step's runs, tuning and production alike, and their sizes.
+
+    The sizes are those of every run. Of the tuning runs of each step that stops once it finds a factor, made counts
+    those at each size, and split those that found the factor, which show where the step is out of reach
+    (FactoringModel.reach).
+    """
 
     fits: Mapping[Step, StepFit]
     sizes: Mapping[Step, frozenset[int]]
+    made: Mapping[Step, Mapping[int, int]] = field(default_factory=dict[Step, "Mapping[int, int]"])
+    split: Mapping[Step, Mapping[int, int]] = field(default_factory=dict[Step, "Mapping[int, int]"])
 
     @classmethod
     def from_runs(cls, runs: Sequence[CostRun]) -> CostSource:
@@ -256,11 +309,19 @@ class CostSource:
             CostSource: The costs.
         """
         sizes: dict[Step, set[int]] = {}
+        made: dict[Step, Counter[int]] = {}
+        split: dict[Step, Counter[int]] = {}
 
         for run in runs:
             sizes.setdefault(run.step, set()).add(run.digits)
 
-        return cls(fit_costs(runs), {step: frozenset(digits) for step, digits in sizes.items()})
+            if run.tuning and stops_on_factor(run.step):
+                made.setdefault(run.step, Counter())[run.digits] += 1
+
+                if run.stopped:
+                    split.setdefault(run.step, Counter())[run.digits] += 1
+
+        return cls(fit_costs(runs), {step: frozenset(digits) for step, digits in sizes.items()}, made, split)
 
 
 @dataclass(frozen=True)
@@ -371,6 +432,12 @@ class FreshPlan:
     # The expected cost of completing such a composite, or None where the built-in policy makes the first decision.
     cost: float | None
 
+    # The steps whose lack of a cost near the size has the built-in policy decide at any point of the plan, in the
+    # order the plan meets them (FactoringModel.lacking), and where it decides as a cofactor a stage may leave has no
+    # final method's cost, the largest such cofactor's size (FactoringModel.cofactor_gap), or zero.
+    lacking: tuple[Step, ...] = ()
+    cofactors: int = 0
+
 
 @dataclass(frozen=True)
 class Estimate:
@@ -428,6 +495,8 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         self._decisions: dict[tuple[object, ...], Decision] = {}
         self._stage_estimates: dict[tuple[int, int, bool], Estimate | None] = {}
         self._detects: dict[tuple[int, int], FloatArray] = {}
+        self._usable: dict[tuple[Step, int], float] = {}
+        self._reach: dict[Step, int] = {}
 
     @classmethod
     def load(  # ruff: ignore[too-many-arguments] (What the model is fitted from, and what it fits)
@@ -527,9 +596,14 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
     def _stage_estimate(self, stage: Stage, digits: int, *, strict: bool) -> Estimate | None:
         """Estimate a stage's cost at a size, as stage_estimate does, without the cache.
 
+        A stage out of reach at the size (_found) is estimated as a cofactor's, as its cost there can't be measured,
+        and is at most that at the smallest size its runs went in full.
+
         Returns:
             Estimate | None: The estimate, or None if there is none.
         """
+        strict = strict and not self._found(stage, digits)
+
         if stage.level is not None:
             return self._work_estimate(self.planned_work(stage.level, digits), digits, strict=strict)
 
@@ -558,6 +632,151 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             return None
 
         return Estimate(estimate.total.cost, estimate.total.runs, estimate.total.run_range)
+
+    def _found(self, stage: Stage, digits: int) -> bool:
+        """Whether a stage is out of reach at a size (reach), with runs that went in full near enough to cost it from.
+
+        Those runs, for a level of ECM those of the pair of engines it is planned with, must start within
+        FOUND_CLAMP_DIGITS of the largest size it is out of reach at, so that it is costed as at the smallest of them
+        only where no size between could be measured.
+
+        Returns:
+            bool: True if it is.
+        """
+        if digits > (reach := self.reach(stage.step)):
+            return False
+
+        sizes: Sequence[int] = ()
+
+        if stage.level is not None:
+            work = self.planned_work(stage.level, digits)
+
+            if (level_fit := ecm_level_fit(self._costs.fits, work.b1)) is not None:
+                sizes = level_fit.ecm.sizes(work.b1, (work.stage1_engine, work.stage2_engine))
+        elif (fit := self._costs.fits.get(stage.step)) is not None:
+            sizes = fit.sizes
+
+        return bool(sizes) and sizes[0] - reach <= FOUND_CLAMP_DIGITS
+
+    def usable(self, step: Step, digits: int) -> float:
+        """Give the chance that a tuning run of a step at a size is usable, not finding the factor and stopping early.
+
+        A step that doesn't stop once it finds a factor always is. For one that does, it is the share of its tuning
+        runs, on balanced semiprimes, at and near the size (_NEIGHBOURS) that went in full, with theory's chance
+        (_found_chance) counting as USABLE_PRIOR_RUNS more, so that a size not yet tried takes theory's, and a few
+        runs override it.
+
+        Returns:
+            float: The chance.
+        """
+        if not stops_on_factor(step):
+            return 1.0
+
+        with self._lock:
+            cached = self._usable.get((step, digits))
+
+        if cached is None:
+            runs, unsplit = self._runs_near(step, digits)
+            prior = 1 - self._found_chance(step, digits)
+            cached = (unsplit + USABLE_PRIOR_RUNS * prior) / (runs + USABLE_PRIOR_RUNS)
+
+            with self._lock:
+                self._usable[step, digits] = cached
+
+        return cached
+
+    def reach(self, step: Step) -> int:
+        """Give the largest size at which a step that stops once it finds a factor is out of reach, or 0 if none.
+
+        It is out of reach at a size once it has REACH_RUNS tuning runs at and near it (_NEIGHBOURS) and a run there is
+        more likely than not to find the factor (usable), and so at any size below, whose factors are smaller still. A
+        level of ECM is out of reach wherever a lower level is, as its curves find a factor at least as readily. Tuning
+        measures it nowhere it is out of reach, and the model costs it there as at the smallest size it went in full
+        (_found).
+
+        Returns:
+            int: The size.
+        """
+        if not stops_on_factor(step):
+            return 0
+
+        with self._lock:
+            cached = self._reach.get(step)
+
+        if cached is None:
+            steps = [step]
+
+            if step.method == "ecm" and step.b1 is not None:
+                steps = [Step("ecm", b1) for _, b1 in ECM_CURVES.values() if b1 <= step.b1]
+
+            cached = max((self._own_reach(x) for x in steps), default=0)
+
+            with self._lock:
+                self._reach[step] = cached
+
+        return cached
+
+    def _own_reach(self, step: Step) -> int:
+        """Give the largest size at which a step's own tuning runs put it out of reach (reach), or 0 if none.
+
+        Returns:
+            int: The size.
+        """
+        if not (made := self._costs.made.get(step)):
+            return 0
+
+        sizes = range(min(made) - max(_NEIGHBOURS), max(made) + max(_NEIGHBOURS) + 1)
+
+        return max(
+            (d for d in sizes if self._runs_near(step, d)[0] >= REACH_RUNS and 2 * self.usable(step, d) < 1),
+            default=0,
+        )
+
+    def _runs_near(self, step: Step, digits: int) -> tuple[float, float]:
+        """Count a step's tuning runs at and near a size, by distance (_NEIGHBOURS), and those that went in full.
+
+        Returns:
+            tuple[float, float]: The runs, and the runs that didn't find the factor.
+        """
+        made = self._costs.made.get(step, {})
+        split = self._costs.split.get(step, {})
+        runs = unsplit = 0.0
+
+        for distance, weight in _NEIGHBOURS.items():
+            for size in {digits - distance, digits + distance}:
+                runs += weight * made.get(size, 0)
+                unsplit += weight * (made.get(size, 0) - split.get(size, 0))
+
+        return runs, unsplit
+
+    def _found_chance(self, step: Step, digits: int) -> float:
+        """Give theory's chance that a tuning run of a step finds a factor of a balanced semiprime of a size.
+
+        A level of ECM runs a batch of its curves (ecm_batch), with the bounds and engines planned there, and the
+        start-up one curve of ECM_STARTUP_B1. Its two factors have about half the size's digits each.
+
+        Returns:
+            float: The chance, zero for a step that doesn't stop once it finds a factor.
+        """
+        levels = {b1: level for level, (_, b1) in ECM_CURVES.items()}
+
+        if step == ECM_STARTUP:
+            chance = ecm_chance(ECM_STARTUP_B1, None, 1)
+        elif step.method == "ecm" and step.b1 in levels:
+            level = levels[step.b1]
+            work = self.planned_work(level, digits, ecm_batch(level))
+            efficiency = self._efficiency.of((work.stage1_engine, work.stage2_engine))
+            chance = ecm_chance(work.b1, work.b2, work.curves, efficiency)
+        elif step.method in {"rho", "pm1"}:
+            chance = pretest_chance(cast("PretestMethod", step.method))
+        else:
+            return 0.0
+
+        chances = cast("list[float]", chance.tolist())
+        small = min(max(digits // 2, 1), len(chances))
+        large = min(max(digits - digits // 2, 1), len(chances))
+
+        return 1 - (1 - chances[small - 1]) * (1 - chances[large - 1])
 
     def _partial_stage(
         self, progress: CompositeProgress, digits: int, position: int
@@ -1180,10 +1399,11 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """Give the steps a fresh composite of a size runs while they find nothing, as decide would choose them.
 
         Where a plan is chosen, its stages are taken together, as deciding again at each would choose them too, the plan
-        being the best continuation from each of its points, and the composite decides again where it ends, as the
-        stages a plan could include stop at the first with no cost. Where the built-in policy decides, a stage is taken
-        at a time. Each stage's chance is that of finding a factor where it runs, the stages before it having found
-        none. This is what report gives, for far fewer decisions.
+        being the best continuation from each of its points, but for a point where the built-in policy would decide, as
+        the stage it runs next there has no cost (defers), where the composite decides again, as it does where the plan
+        ends, the stages a plan could include stopping at the first with no cost. Where the built-in policy decides, a
+        stage is taken at a time. Each stage's chance is that of finding a factor where it runs, the stages before it
+        having found none. This is what report gives, for far fewer decisions.
 
         Returns:
             FreshPlan: The plan.
@@ -1192,9 +1412,12 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         stages: list[PlannedStage] = []
         first_cost: float | None = None
         first = True
+        lacking: list[Step] = []
+        cofactors = 0
 
         while True:
-            decision, cost, plan = self._best_plan(progress, digits, stage_position(progress))
+            position = stage_position(progress)
+            decision, cost, plan = self._best_plan(progress, digits, position)
 
             if first:
                 first_cost, first = cost, False
@@ -1202,10 +1425,19 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             if plan is None:
                 plan = [] if decision.stage is None else [decision.stage]
 
-            if not plan:
-                return FreshPlan(tuple(stages), decision.final_method or self.final_order(digits)[0], first_cost)
+                if not self.defers(digits, position):
+                    cofactors = max(cofactors, self.cofactor_gap(digits))
+                elif (step := self.lacking(digits, position)) not in lacking:
+                    lacking.append(step)
 
-            for stage in plan:
+            if not plan:
+                final = decision.final_method or self.final_order(digits)[0]
+                return FreshPlan(tuple(stages), final, first_cost, tuple(lacking), cofactors)
+
+            for index, stage in enumerate(plan):
+                if index and self.defers(digits, stage_position(progress)):
+                    break
+
                 posterior = self.posterior(progress, digits)
                 stages.append(PlannedStage(stage, posterior.split_chance(self._detect(stage, digits))))
                 info = STAGES[stage]
@@ -1274,6 +1506,56 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         return StageReport(
             stage, self.stage_estimate(STAGES[stage], digits), posterior.split_chance(self._detect(stage, digits)), run
         )
+
+    def defers(self, digits: int, position: int) -> bool:
+        """Whether the built-in policy decides for a fresh composite of a size at a position, for lack of a cost.
+
+        It does where no final method has a cost near the size, or the stage it runs next has none (_best_plan).
+
+        Returns:
+            bool: True if it does.
+        """
+        final = self.final_order(digits)[0]
+
+        if self.final_estimate(final, digits) is None:
+            return True
+
+        default = self._default_decision(digits, position, final)
+
+        return default.stage is not None and self.stage_estimate(STAGES[default.stage], digits) is None
+
+    def lacking(self, digits: int, position: int) -> Step:
+        """Give the step whose lack of a cost has the built-in policy decide for a composite of a size at a position.
+
+        It is the final method, where none has a cost near the size, or else the stage the policy runs next, where that
+        has none (defers); where neither lacks one, the policy decides for a cofactor's sake (cofactor_gap).
+
+        Returns:
+            Step: The step.
+        """
+        final = self.final_order(digits)[0]
+        default = self._default_decision(digits, position, final)
+
+        if (
+            self.final_estimate(final, digits) is not None
+            and default.stage is not None
+            and self.stage_estimate(STAGES[default.stage], digits) is None
+        ):
+            return STAGES[default.stage].step
+
+        return Step(final)
+
+    def cofactor_gap(self, digits: int) -> int:
+        """Give the largest size below a size whose cofactors have no final method's cost (children_values).
+
+        Returns:
+            int: The size, or zero if every smaller size has one.
+        """
+        for size in range(digits - 1, 1, -1):
+            if math.isnan(cast("list[float]", self.children_values(size).tolist())[-1]):
+                return size
+
+        return 0
 
     @staticmethod
     def _default_decision(digits: int, position: int, final: str) -> Decision:

@@ -1070,9 +1070,12 @@ def exploring(config: Config, model: FactoringModel) -> FactoringModel:
 
 
 def test_an_exploration_waits_for_the_final_step(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that a final method to be explored doesn't replace ECM, but the final method once ECM is done."""
+    """Test that a final method to be explored doesn't replace ECM, but the final method once ECM is done.
+
+    CADO-NFS has no runs, and its first run is short within the job limit of an hour, so it is explored.
+    """
     config = make_config(work_path=tmp_path, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
-    model = exploring(config, FactoringModel(config))
+    model = exploring(config, FactoringModel(config, job_limit=3600.0))
     number = Number(C90, config, model, None)
     number._progress = {C90: CompositeProgress(n=C90, completed=PRETESTED)}
     factor_yafu = Mock(return_value=C90_SPLIT)

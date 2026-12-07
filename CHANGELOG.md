@@ -82,23 +82,37 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   stops are measured closely and the cheap steps only a run or two near each
   size. ECM runs in batches of a few curves, with YAFU's start-up measured
   apart, so that few runs find the factor, and each run informs the levels near
-  its B1 too. A step that mostly finds the factor at a size isn't measured
-  there. Each run is the one that brings the sizes closest to that per second of
-  CPU time, so the smallest sizes are measured first, and a range already tuned
-  needs no runs when tuned again. A final method dearer than another is measured
-  only where it is expected to cost no more than twice as much, and so through
-  where it becomes the cheapest; it runs on the threads `factortool` would give
-  it, and where that number of threads changes between sizes, one composite is
-  run on both. A final method with no runs is first run where the built-in
-  policy would choose it, and not where it is expected to cost over twice as
-  much as another. Every run's time is predicted (a step's first run from a
-  rough guess), a long run is logged with its estimate, and none is started that
-  is expected to end after `--time-limit`. A size runs don't narrow is given up
-  on rather than run for ever.
+  its B1 too. A run of rho, P-1 or ECM is valued by its chance of not finding
+  the factor and stopping early, from theory and then from how often its runs
+  near the size did, and a step whose runs mostly find the factor at a size
+  isn't measured there or below, where `factortool`, by the same rule, costs it
+  as at the smallest size its runs went in full, so that tuning a range downward
+  needs no runs of it there. Each run is the one that brings the sizes closest
+  to that per second of CPU time, so the smallest sizes are measured first, and
+  a range already tuned needs no runs when tuned again; no run is repeated more
+  often between refits than its own size needs. A final method's first run is
+  made at the smallest size where it is short, and a method with runs at one
+  size is run once more about five digits above, so that whether it may be the
+  cheapest is decided from its own runs; where no first run is short enough, it
+  isn't run, and the report says how long one would take. A final method dearer
+  than another is measured only where it is expected to cost no more than twice
+  as much, and so through where it becomes the cheapest; it runs on the threads
+  `factortool` would give it, and where that number of threads changes between
+  sizes, one composite is run on both. Every run's time is predicted (a step's
+  first run from a rough guess), a long run is logged with its estimate, and
+  none is started that is expected to end after `--time-limit`. A cost runs
+  don't narrow is given up on rather than run for ever. A size is settled only
+  once `factortool` chooses each of its steps from measured costs, and a step
+  with no runs near that couldn't move its expected cost by a tenth of the
+  precision doesn't keep it from settling.
   `--plan` lists the runs it would make and their predicted time without making
   any. It ends with each size's plan, expected cost, and what keeps it from
-  being known closely enough. A run of at least a second that spent too little
-  of its time on its CPUs, as other work competed for them, is warned about and
+  being known closely enough: a step with no runs near, one needing more runs,
+  one whose runs vary too much to narrow it, one whose runs find the factor, one
+  no run can measure, one left out with `--methods`, a final method whose first
+  run would take too long, cofactors with no final method's cost below the
+  range, or the time limit. A run of at least a second that spent too little of
+  its time on its CPUs, as other work competed for them, is warned about and
   left out of the costs. Its own work, fitting the costs and choosing the runs,
   never shares a CPU with the runs it times. It can run alongside `factortool`
   on other CPUs.
@@ -126,22 +140,23 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - `factortool` measures for itself what its batch's sizes still lack, as real
   work that may still find factors: once a composite is to be finished, it may
   run another final method that may be the cheapest but whose cost there is
-  uncertain, or has never run, in place of the cheapest, or the next level of
-  ECM beyond those chosen. The sizes are assessed as `tune` assesses its range,
-  and the measurement that brings them closest to being settled per second of
-  extra CPU time is made, for as long as they are uncertain. On average across
-  batches, exploring is charged at most the new `explore_share` setting's share
-  (5% by default; 0 turns it off) of what the batch's composites would cost if
-  their steps before the final method found nothing; a method with no cost near
-  a size is charged ten times its projection, and run there at most once a
-  batch. The first time a batch measures a final method with no cost near the
-  size, it may go over that, unless the method's recent runs there failed or
-  were slowed by other work. A method is never run expected to cost more than
-  twice the cheapest, where it may not end before its number's assignment
-  expires or `--hard-time-limit`, or in a job holding too few CPUs for it, and
-  one that fails isn't tried again in the batch. When the batch's sizes aren't
-  settled, the log says once what they lack and the `tune` command that would
-  measure it. The analyzer shows what is measured at its size and why.
+  uncertain, or has never run and a first run there is short, as `tune` judges
+  it, in place of the cheapest, or the next level of ECM beyond those chosen.
+  The sizes are assessed as `tune` assesses its range, and the measurement that
+  brings them closest to being settled per second of extra CPU time is made, for
+  as long as they are uncertain. On average across batches, exploring is charged
+  at most the new `explore_share` setting's share (5% by default; 0 turns it
+  off) of what the batch's composites would cost if their steps before the final
+  method found nothing; a method with no cost near a size is charged ten times
+  its projection, and run there at most once a batch. The first time a batch
+  measures a final method with no cost near the size, it may go over that,
+  unless the method's recent runs there failed or were slowed by other work. A
+  method is never run expected to cost more than twice the cheapest, where it
+  may not end before its number's assignment expires or `--hard-time-limit`, or
+  in a job holding too few CPUs for it, and one that fails isn't tried again in
+  the batch. When the batch's sizes aren't settled, the log says once what they
+  lack and the `tune` command that would measure it. The analyzer shows what is
+  measured at its size and why.
 - How much pretesting a backend's composites have had elsewhere, which isn't
   reported, is fitted to what `factortool`'s work finds on them, favouring the
   latest, so that ECM is cut short on composites that are likely pretested

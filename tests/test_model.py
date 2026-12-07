@@ -34,6 +34,7 @@ from factortool.model import (
     ECM_CHUNK_SECONDS,
     ESTIMATE_SAFETY,
     FIRST_ECM_STAGE,
+    FOUND_CLAMP_DIGITS,
     MIN_SKIP_RUNS,
     PROBE_SAFETY,
     STAGES,
@@ -439,6 +440,62 @@ def test_a_stage_with_no_cost_near_the_size_follows_the_built_in_policy() -> Non
 
     assert model.decide(after_tf) == Decision(stage=1)
     assert model.decide(after_tf.after("rho")) != Decision(stage=1)
+
+
+def test_a_fresh_plan_follows_the_built_in_policy_where_it_decides_within_a_plan() -> None:
+    """Test that a fresh plan, which takes a plan's stages together, decides again where the built-in policy would.
+
+    With no cost for rho, the plan from the start skips it, but deciding again after trial factoring, as a composite
+    does, the built-in policy runs it, and the plan says rho's lack of a cost is why, as the analyzer shows.
+    """
+    runs = [run for run in realistic_runs() if run.step.method != "rho"]
+    model = FactoringModel(make_config(), CostSource.from_runs(runs))
+    fresh = model.fresh_plan(70)
+
+    assert [x.stage for x in fresh.stages][:2] == [0, 1]
+    assert fresh.lacking == (Step("rho"),)
+    assert any(x.stage == 1 and x.run and x.estimate is None for x in model.report(70).stages)
+
+
+def test_a_stage_out_of_reach_is_costed_as_at_its_smallest_full_runs_wherever_below() -> None:
+    """Test that a stage whose tuning runs mostly found the factor is costed there and below, not by the policy.
+
+    Rho's three tuning runs at 60 digits each found the factor, so it is out of reach there and at every size below,
+    whose factors are smaller still, and is costed as at 66 digits, the smallest it ran in full at, even far below. A
+    level of ECM is out of reach wherever a lower level is. Production's runs that found a factor, on composites that
+    aren't balanced, show nothing, and runs in full more than FOUND_CLAMP_DIGITS above leave the stage with no cost.
+    """
+    rho = [
+        *(CostRun(Step("rho"), 60, log_n(60), None, 0.01, stopped=True, tuning=True) for _ in range(3)),
+        *(CostRun(Step("rho"), d, log_n(d), None, 0.2) for d in range(66, 71) for _ in range(2)),
+        *(CostRun(Step("pm1"), 60, log_n(60), None, 0.01, stopped=True) for _ in range(3)),
+        *(CostRun(Step("pm1"), d, log_n(d), None, 0.05) for d in range(66, 71) for _ in range(2)),
+    ]
+    low_b1, b1 = ECM_CURVES[5][1], ECM_CURVES[10][1]
+    ecm = [
+        *(
+            CostRun(Step("ecm", low_b1), 60, log_n(60), None, 0.01, 8, stopped=True, engines=AVX, tuning=True)
+            for _ in range(3)
+        ),
+        *(CostRun(Step("ecm", b1), d, log_n(d), None, 0.1, 8, engines=AVX) for d in range(66, 71) for _ in range(2)),
+    ]
+    bounds = {b1: [EcmBound(66, 100 * b1, AVX)]}
+    model = FactoringModel(make_config(), CostSource.from_runs([*rho, *ecm]), ecm_bounds=bounds)
+    level = STAGES[FIRST_ECM_STAGE + 10 - ECM_MIN_LEVEL]
+
+    assert model.reach(Step("rho")) == 60
+    assert model.stage_estimate(STAGES[1], 60) == model.stage_estimate(STAGES[1], 66)
+    assert model.stage_estimate(STAGES[1], 40) == model.stage_estimate(STAGES[1], 66)
+    assert model.stage_estimate(STAGES[2], 60) is None
+    assert model.reach(Step("ecm", b1)) == 60
+    assert model.stage_estimate(level, 60) == model.stage_estimate(level, 66)
+    assert model.stage_estimate(STAGES[FIRST_ECM_STAGE + 4 - ECM_MIN_LEVEL], 60) is None
+
+    far = [run for run in rho if run.step == Step("rho") and run.stopped] + [
+        CostRun(Step("rho"), d, log_n(d), None, 0.2) for d in range(60 + FOUND_CLAMP_DIGITS + 1, 80)
+    ]
+
+    assert FactoringModel(make_config(), CostSource.from_runs(far)).stage_estimate(STAGES[1], 60) is None
 
 
 def test_a_level_of_ecm_is_costed_from_the_runs_of_the_engines_it_is_planned_with() -> None:
