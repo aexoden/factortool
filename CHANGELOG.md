@@ -74,7 +74,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   GMP-ECM and GMP it was built with) and CADO-NFS, the latter as the revision
   its programs report once it has run.
 - A `tune` utility, which measures how long each step of `standard` mode takes
-  over a range of sizes (or a single size) on generated balanced semiprimes, and
+  over a range of sizes (or a single size) on generated balanced semiprimes,
+  from 20 digits to `--max-digits` unless `--min-digits` starts it higher, and
   records the runs in the state database as tuning runs. It runs until the
   expected cost of factoring a composite of each size is known to within 10%, or
   a precision given with `--precision`, each step's uncertainty counting by its
@@ -230,7 +231,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   measured afresh.
 - **Breaking:** The statistics in `stats.json` are no longer read or written,
   as the steps are chosen from the costs `tune` measures instead. Run `tune`
-  over the sizes you factor; until then, the costs come from production runs as
+  up to the sizes you factor; until then, the costs come from production runs as
   they are made. `stats.json` can be deleted. `max_siqs_digits` is rejected, as
   SIQS is chosen by its cost at any size; remove the setting.
 - **Breaking:** Results files are no longer written, and `result_output_path`

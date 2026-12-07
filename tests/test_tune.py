@@ -65,11 +65,13 @@ from factortool.tune import main as tune_main
 from factortool.tune.main import (
     Arguments,
     Tuner,
+    parse_arguments,
     validate_arguments,
 )
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
     MAX_HALF_WIDTH,
+    MIN_TUNE_DIGITS,
     PAIR_DIGITS,
     Assessment,
     Candidate,
@@ -1318,6 +1320,12 @@ def test_invalid_arguments_are_rejected(
 
     assert raised.value.code == ExitStatus.INVALID_INPUT
     assert message in cast("str", error.call_args.args[0])
+
+
+def test_the_range_starts_at_the_smallest_size_by_default() -> None:
+    """Test that without --min-digits the range starts at the smallest size tune measures, and that it may be given."""
+    assert parse_arguments(["--max-digits", "90"]).min_digits == MIN_TUNE_DIGITS
+    assert parse_arguments(["--min-digits", "60", "--max-digits", "90"]).min_digits == 60
 
 
 def test_a_range_of_one_size_is_accepted(tmp_path: Path) -> None:

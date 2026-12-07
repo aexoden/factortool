@@ -339,7 +339,7 @@ start. That is by estimate: a job that runs longer, say as a factor it finds
 leaves a cofactor to work on, delays the waiting job by as much, and where a job
 it waits for has no estimate, or runs past it, nothing starts meanwhile and the
 CPUs that free up idle until there are enough. That costs throughput, so it
-pays to `tune` the sizes you factor. A job holds any spare CPUs it would
+pays to `tune` up to the sizes you factor. A job holds any spare CPUs it would
 otherwise have had, too. The log notes each number finished, or in `yafu` mode
 factored, on more than one CPU.
 
@@ -370,7 +370,7 @@ is skipped, it isn't run on that composite later.
 A step's cost is the CPU time it holds, its wall time times its threads,
 estimated at each size from the runs within five digits of it, nearer ones
 counting more: those of [`tune`](#tuning) and those `factortool` itself made
-alike, leaving out any that other work slowed down. So tune over the sizes you
+alike, leaving out any that other work slowed down. So tune up to the sizes you
 factor, and again after upgrading YAFU or CADO-NFS or moving to another CPU. How
 a final method's cost changes with its threads is fitted from runs on different
 numbers of threads near the size. A level of ECM costs YAFU's start-up and its
@@ -468,10 +468,11 @@ holding fewer CPUs than it needs. The log says why each exploration is run.
 `yafu` mode chooses nothing, so it explores nothing.
 
 When the batch's sizes aren't settled, the log says so once, with what they lack
-and the `tune` command that would measure it all (`--plan` shows how long it
-would take). `tune` is still needed for what real work can't measure, such as
-YAFU's start-up, the efficiency of ECM's curves and how a final method scales
-with threads, for sizes ahead of those you factor, and to measure them quickly.
+and the `tune` command that would measure it, at sizes of 20 digits and up
+(`--plan` shows how long it would take). `tune` is still needed for what real
+work can't measure, such as YAFU's start-up, the efficiency of ECM's curves and
+how a final method scales with threads, for sizes ahead of those you factor, and
+to measure them quickly.
 
 ## Backends
 
@@ -710,16 +711,16 @@ sizes, which the steps are chosen from, as described under [Choosing the
 Steps](#choosing-the-steps):
 
 ```sh
-taskset -c 12-15 uv run tune --min-digits 60 --max-digits 100
+taskset -c 12-15 uv run tune --max-digits 100
 ```
 
 It factors generated balanced semiprimes with the tools and options `factortool`
 uses, on `max_threads` CPUs (or `--max-threads`), until the expected cost of
-factoring a composite of each size in the range is known to within 10% (or
-`--precision`, a percentage) at 95% confidence. `--min-digits` and
-`--max-digits` may be the same, to tune a single size. `--methods` limits the
-methods run (by default every one the configuration enables), and `--time-limit`
-stops it starting runs after that many seconds.
+factoring a composite of each size from 20 digits (or `--min-digits`) to
+`--max-digits` is known to within 10% (or `--precision`, a percentage) at 95%
+confidence. `--min-digits` and `--max-digits` may be the same, to tune a single
+size. `--methods` limits the methods run (by default every one the configuration
+enables), and `--time-limit` stops it starting runs after that many seconds.
 
 What counts is a size's expected cost, not each step's: a step's uncertainty
 counts in proportion to its share of what factoring a composite of that size is
@@ -734,11 +735,15 @@ measuring some sizes leaves the others as they were, and a range already tuned
 needs no runs when tuned again, or when a range inside it is.
 
 A step that finds a factor leaves a smaller cofactor, whose steps are chosen from
-the costs at its own size. Tuning measures only the sizes in its range, so a
-cofactor smaller than `--min-digits` is costed from the runs there are near its
-size, or failing those, as at the smallest size measured, and with no costs at
-all, by the built-in policy. Starting a few digits below the smallest size you
-factor covers most cofactors.
+the costs at its own size, so even composites of a few sizes leave cofactors of
+any smaller size. The small sizes cost little to tune, which is why the range
+starts at 20 digits by default. Tuning measures only the sizes in its range, so
+a cofactor smaller than `--min-digits` is costed from the runs there are near
+its size, or failing those, as at the smallest size measured, and with no costs
+at all, by the built-in policy. Raising `--min-digits` is worth it only to skip
+sizes that are costly to tune and that few of your composites' cofactors reach,
+such as those from about 90 digits up to the composites you factor, when they
+are large and already well pretested.
 
 Each run is chosen to bring the sizes closest to that target per second of CPU
 time it is expected to take. That measures the smallest sizes first, which cost

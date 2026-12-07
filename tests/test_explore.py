@@ -32,7 +32,7 @@ from factortool.number import EcmRun, Number
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.scaling import ThreadScaling
 from factortool.tools import ToolFailure
-from factortool.tune.planner import Setup, TuningRuns, assess, configured_methods, unsplit_cost
+from factortool.tune.planner import MIN_TUNE_DIGITS, Setup, TuningRuns, assess, configured_methods, unsplit_cost
 
 from .helpers import ecm_run, make_config, state_database
 from .test_model import log_n, realistic_runs, siqs_cost
@@ -427,6 +427,31 @@ def test_the_notice_names_what_is_lacking_and_the_tune_command() -> None:
 
     assert explored is not None
     assert notice(explored) is None
+
+
+@pytest.mark.parametrize(
+    ("sizes", "command"),
+    [
+        ([MIN_TUNE_DIGITS, DIGITS], f"`tune --max-digits {DIGITS}` would measure them all"),
+        ([15, DIGITS], f"`tune --max-digits {DIGITS}` would measure those from {MIN_TUNE_DIGITS} digits"),
+        ([15, 18], None),
+    ],
+    ids=["from-the-default", "partly-below", "all-below"],
+)
+def test_the_notice_names_only_a_tune_command_tune_accepts(sizes: list[int], command: str | None) -> None:
+    """Test that the notice's tune command starts where tune does by default, and names no sizes tune can't measure."""
+    explored = explorer_for(cado_model(1.3), make_config(**CADO), sizes, TuningRuns())
+
+    assert explored is not None
+    text = notice(explored)
+
+    assert text is not None
+    assert f"({min(sizes)}\u2013{max(sizes)} digits)" in text
+
+    if command is None:
+        assert "`tune" not in text
+    else:
+        assert command in text
 
 
 def test_the_notice_names_each_step_lacking_once_in_the_order_they_run() -> None:

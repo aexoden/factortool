@@ -100,6 +100,9 @@ ECM_LEVELS: dict[int, int] = {b1: level for level, (_, b1) in ECM_CURVES.items()
 # How close a size's expected cost must be known, as a share of it, unless tuning is asked for another precision.
 DEFAULT_PRECISION = 0.1
 
+# The smallest size tuned, and the default start of the range: below it every step takes next to no time.
+MIN_TUNE_DIGITS = 20
+
 # A term with no estimate whose share of the cost, times MAX_HALF_WIDTH, is within this share of the precision can't
 # keep its size from settling: it is counted at MAX_HALF_WIDTH, as if known that roughly.
 NEGLIGIBLE_SHARE = 0.1

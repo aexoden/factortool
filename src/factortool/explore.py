@@ -62,6 +62,7 @@ from factortool.scaling import ThreadScaling
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
     MAX_HALF_WIDTH,
+    MIN_TUNE_DIGITS,
     RUN_OVERHEAD,
     Planner,
     Sample,
@@ -701,7 +702,7 @@ def explorer_for(  # ruff: ignore[too-many-arguments] (The batch, and what decid
 
 
 def notice(explorer: Explorer) -> str | None:
-    """Describe the batch's sizes that aren't settled, what they lack, and the tune command that would measure it.
+    """Describe the batch's sizes that aren't settled, what they lack, and the tune command that would measure them.
 
     The time tune would take isn't given: its forecast (tune.planner.simulate) takes seconds where much is lacking, and
     needs an assessment of the whole range besides the batch's sizes, which a batch shouldn't wait for, so the
@@ -718,10 +719,20 @@ def notice(explorer: Explorer) -> str | None:
     low, high = min(sizes), max(sizes)
     where = f"{low} digits" if low == high else f"{low}\u2013{high} digits"
     count = format_count(len(sizes), "size")
-
-    return (
+    lacking = (
         f"The costs at {count} of this batch ({where}) are still uncertain, as {', '.join(labels)} "
         f"{'is' if len(labels) == 1 else 'are'} measured too thinly. Production explores what it can within "
-        f"explore_share; `tune --min-digits {low} --max-digits {high}` would measure them all (add --plan to see how "
-        "long it would take)"
+        "explore_share"
+    )
+
+    # Tune measures no size below MIN_TUNE_DIGITS, and starts there unless told otherwise.
+    if high < MIN_TUNE_DIGITS:
+        return lacking
+
+    start = f"--min-digits {low} " if low > MIN_TUNE_DIGITS else ""
+    measured = "them all" if low >= MIN_TUNE_DIGITS else f"those from {MIN_TUNE_DIGITS} digits"
+
+    return (
+        f"{lacking}; `tune {start}--max-digits {high}` would measure {measured} (add --plan to see how long it would "
+        "take)"
     )

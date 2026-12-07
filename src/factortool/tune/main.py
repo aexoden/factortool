@@ -59,6 +59,7 @@ from factortool.tools import ToolError, ToolFailure, abandon_tools, yafu_version
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
     METHOD_NAMES,
+    MIN_TUNE_DIGITS,
     TUNE_METHODS,
     Assessment,
     Candidate,
@@ -74,9 +75,6 @@ from factortool.tune.planner import (
 )
 from factortool.tune.report import print_forecast, report
 from factortool.util import format_count, format_duration, pluralize, remove_stale_work_dirs, setup_logger
-
-# The smallest size tuned, below which every step takes next to no time.
-MIN_TUNE_DIGITS = 20
 
 # A run expected to take at least this many seconds is logged with its estimate as it starts.
 LONG_RUN_TIME = 180.0
@@ -117,7 +115,13 @@ COMMAND = click.Command(
     context_settings=CONTEXT_SETTINGS,
     params=[
         click.Option(
-            ["--min-digits"], type=click.IntRange(min=MIN_TUNE_DIGITS), required=True, help="Smallest size to tune"
+            ["--min-digits"],
+            type=click.IntRange(min=MIN_TUNE_DIGITS),
+            default=MIN_TUNE_DIGITS,
+            show_default=True,
+            help=(
+                "Smallest size to tune; small sizes cost little and cover the cofactors left when a step finds a factor"
+            ),
         ),
         click.Option(
             ["--max-digits"],
