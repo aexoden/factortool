@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock, call
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
     from factortool.config import Config
@@ -30,6 +30,7 @@ from factortool.cli.main import (
     COMMAND,
     Cleanup,
     acquire_numbers,
+    fit_seeded_batch,
     get_sizing_duration,
     get_time_limits,
     load_model,
@@ -86,10 +87,16 @@ class FakeBackend:
     assignment_lifetime: float = 3600.0
 
     def __init__(
-        self, *, assigns_work: bool = True, accepts_partial_results: bool = True, resumed: Collection[int] = ()
+        self,
+        *,
+        assigns_work: bool = True,
+        accepts_partial_results: bool = True,
+        resumed: Collection[int] = (),
+        fetched: Sequence[int] = FETCHED,
     ) -> None:
-        """Initialize the fake backend, which resumes the given composites."""
+        """Initialize the fake backend, which resumes the given composites and fetches from the others given."""
         self.assigns_work: bool = assigns_work
+        self.fetched: Sequence[int] = fetched
         self.accepts_partial_results: bool = accepts_partial_results
         self.resumed: Collection[int] = resumed
         self.requested: list[int] = []
@@ -116,7 +123,7 @@ class FakeBackend:
         config = make_config()
         model = make_model()
 
-        return {Number(n, config, model, None) for n in FETCHED[: criteria.count]}
+        return {Number(n, config, model, None) for n in self.fetched[: criteria.count]}
 
     def submit(self, numbers: Collection[Number]) -> None:
         """Record a factorization instead of reporting it anywhere."""
@@ -662,6 +669,253 @@ def test_an_automatic_batch_of_assigned_work_is_fetched_for_the_capped_duration(
     main()
 
     assert backend.requested == [1800]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "assigns_work", "cost", "sized_at", "requested"),
+    [
+        (["--min-digits", "70"], False, 60.0, 70, 10),
+        (["--min-digits", "70", "--max-digits", "80"], False, 60.0, 70, 10),
+        (["--min-digits", "70", "--max-digits", "80"], True, 60.0, 80, 10),
+        (["--min-digits", "70", "--max-threads", "4"], False, 60.0, 70, 40),
+        (["--min-digits", "70"], False, None, 70, 1),
+        (["--min-digits", "70", "--batch-size", "3"], False, 60.0, None, 3),
+        (["--min-digits", "70", "--factoring-mode", "yafu"], False, 60.0, None, 1),
+    ],
+    ids=["min-digits", "range", "assigned-range", "threads", "no-cost", "given-size", "yafu"],
+)
+def test_a_first_batch_is_sized_from_the_models_cost_of_a_number(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    arguments: list[str],
+    cost: float | None,
+    sized_at: int | None,
+    requested: int,
+    *,
+    assigns_work: bool,
+) -> None:
+    """Test that an automatic batch with no measurement is sized from the cost of a number at the size it assumes.
+
+    That is --min-digits, or on a backend assigning work from a range, --max-digits. A batch of a given size, or in yafu
+    mode, isn't, and without a cost near the size, the batch is of one, as before.
+    """
+    write_config(tmp_path)
+    backend = FakeBackend(assigns_work=assigns_work)
+    estimate = Mock(return_value=cost)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool", *arguments])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
+    monkeypatch.setattr("factortool.cli.main.unsplit_cost", estimate)
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
+
+    main()
+
+    assert backend.requested == [requested]
+    # The seed is asked first, and the fit of what is fetched then asks the cost at its sizes.
+    assert [c.args[1] for c in estimate.call_args_list][:1] == ([] if sized_at is None else [sized_at])
+
+
+def sized(digits: int, count: int) -> list[int]:
+    """Give even, so composite, numbers of a size.
+
+    Returns:
+        list[int]: The numbers, in increasing order.
+    """
+    return [10 ** (digits - 1) + 2 * i for i in range(count)]
+
+
+def cost_by_size(_model: object, digits: int, _cpus: int) -> float | None:
+    """Give a stand-in for unsplit_cost: 60 seconds a number up to 80 digits, 300 from 95, and none between.
+
+    Returns:
+        float | None: The cost.
+    """
+    return 60.0 if digits <= 80 else 300.0 if digits >= 95 else None
+
+
+def run_seeded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    backend: FakeBackend,
+    arguments: Sequence[str],
+    cost: Callable[[object, int, int], float | None] = cost_by_size,
+) -> list[int]:
+    """Run a batch seeded from a cost of a number by size, with the arguments given.
+
+    Returns:
+        list[int]: The numbers the engine was given to factor.
+    """
+    write_config(tmp_path)
+    run = Mock(return_value=EngineStatus.SUCCESS)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool", *arguments])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
+    monkeypatch.setattr("factortool.cli.main.unsplit_cost", cost)
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", run, raising=True)
+
+    main()
+
+    numbers = cast("list[Number]", run.call_args.args[0])
+
+    return sorted(x.n for x in numbers)
+
+
+def test_a_seeded_batch_fetched_larger_than_assumed_keeps_what_fits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a batch seeded at 80 digits but fetched at 95 keeps the smallest numbers whose costs fit its duration.
+
+    The seed is ten numbers at 60 seconds each, but at 300 seconds, two fill the 600 seconds of its one CPU.
+    """
+    fetched = sized(95, 10)
+    backend = FakeBackend(assigns_work=False, fetched=fetched[::-1])
+
+    assert run_seeded(monkeypatch, tmp_path, backend, ["--min-digits", "80"]) == fetched[:2]
+    assert backend.requested == [10]
+
+
+def test_a_seeded_batch_fetched_at_the_size_assumed_is_kept(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a seeded batch whose numbers are of the size assumed keeps them all."""
+    backend = FakeBackend(assigns_work=False, fetched=sized(80, 12))
+
+    assert run_seeded(monkeypatch, tmp_path, backend, ["--min-digits", "80"]) == sized(80, 10)
+
+
+def test_resumed_work_is_kept_and_counted_in_a_seeded_batch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that numbers resumed into a seeded batch are kept, and leave only what fits of those fetched."""
+    resumed = sized(95, 1)
+    backend = FakeBackend(assigns_work=False, resumed=resumed, fetched=sized(80, 10))
+
+    assert run_seeded(monkeypatch, tmp_path, backend, ["--min-digits", "80"]) == sorted([*resumed, *sized(80, 5)])
+    assert backend.requested == [9]
+
+
+def test_a_seeded_batch_on_a_backend_assigning_work_keeps_what_it_fetched(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a backend assigning work, whose batch is seeded at --max-digits, keeps every number assigned.
+
+    Its numbers here cost five times what the seed assumed, which would trim a batch from a backend not assigning work.
+    """
+    fetched = sized(95, 10)
+    backend = FakeBackend(assigns_work=True, fetched=fetched)
+
+    numbers = run_seeded(monkeypatch, tmp_path, backend, ["--min-digits", "70", "--max-digits", "80"])
+
+    assert numbers == fetched
+    assert backend.requested == [10]
+
+
+def test_an_unseeded_batch_keeps_what_it_fetched(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a batch of a given size, or with no cost to seed it, keeps every number fetched."""
+    fetched = sized(95, 4)
+
+    given = FakeBackend(assigns_work=False, fetched=fetched)
+    numbers = run_seeded(monkeypatch, tmp_path, given, ["--min-digits", "80", "--batch-size", "4"])
+    assert numbers == fetched
+
+    unseeded = FakeBackend(assigns_work=False, fetched=fetched)
+
+    assert run_seeded(monkeypatch, tmp_path, unseeded, ["--min-digits", "85"]) == fetched[:1]
+    assert unseeded.requested == [1]
+
+
+def test_a_seed_on_a_backend_assigning_work_uses_the_sizing_duration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a short assignment lifetime sizes the seed for half of it, not the target duration."""
+    backend = FakeBackend(assigns_work=True, fetched=sized(80, 20))
+    backend.assignment_lifetime = 600.0
+
+    numbers = run_seeded(monkeypatch, tmp_path, backend, ["--min-digits", "70", "--max-digits", "80"])
+
+    assert backend.requested == [5]
+    assert len(numbers) == 5
+
+
+@pytest.mark.parametrize(
+    ("resumed", "fetched", "kept"),
+    [
+        ((), (85, 86, 87), (85,)),
+        ((86,), (85, 87), ()),
+        ((), (80, 85, 95), (80, 85)),
+        ((95,), (80, 80, 80), (80,)),
+    ],
+    ids=["no-cost-keeps-one", "no-cost-keeps-the-resumed", "unknown-costs-the-dearest", "resumed-counts"],
+)
+def test_a_seeded_batch_is_fitted_by_the_costs_known(
+    monkeypatch: pytest.MonkeyPatch, resumed: tuple[int, ...], fetched: tuple[int, ...], kept: tuple[int, ...]
+) -> None:
+    """Test the fit of a seeded batch to a budget of 400 CPU seconds, where some of its sizes have no cost.
+
+    With no cost at any size, a single number is kept, or only those resumed. A size with no cost counts at the dearest
+    known among the batch's: 300 seconds for 85 digits beside 95, so 80 and 85 digits fit, but not 95 as well. The
+    numbers resumed count first.
+    """
+    monkeypatch.setattr("factortool.cli.main.unsplit_cost", cost_by_size)
+    numbers = [make_number(sized(digits, i + 1)[i]) for i, digits in enumerate(fetched)]
+    held = [make_number(sized(digits, 1)[0] + 10**6) for digits in resumed]
+
+    chosen = fit_seeded_batch(make_model(), 1, 400.0, held, numbers)
+
+    assert sorted(len(str(x.n)) for x in chosen) == list(kept)
+
+
+def test_a_measured_batch_is_not_sized_from_the_models_cost(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a selection with a measurement is sized by it, without asking the model for a cost."""
+    write_config(tmp_path)
+    key = BatchKey(backend="factordb", factoring_mode="standard", max_threads=1, min_digits=1)
+    measurement = BatchMeasurement(key=key, last_update=time.time(), numbers=1.0, seconds=100.0, largest_batch=100)
+    database = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    with database.transaction() as db:
+        save_measurements(db, [measurement])
+
+    database.close()
+    backend = FakeBackend(assigns_work=False)
+    estimate = Mock(return_value=1.0)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool"])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
+    monkeypatch.setattr("factortool.cli.main.unsplit_cost", estimate)
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
+
+    main()
+
+    assert backend.requested == [6]
+    assert not estimate.called
+
+
+def test_a_cost_that_cant_be_assessed_leaves_the_first_batch_unseeded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a failure to assess the cost of a number is warned about, and the batch sized as without a cost."""
+    write_config(tmp_path)
+    backend = FakeBackend(assigns_work=False)
+    warning = Mock()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool"])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=backend))
+    error = ValueError("singular")
+    monkeypatch.setattr("factortool.cli.main.unsplit_cost", Mock(side_effect=error))
+    monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
+
+    main()
+
+    assert backend.requested == [1]
+    assert (
+        call("Not sizing the first batch from the model's costs, as they couldn't be assessed: {}", error)
+        in warning.call_args_list
+    )
 
 
 @pytest.mark.parametrize(

@@ -448,7 +448,10 @@ class FactorEngine:
 
         The chunks of a level of ECM but its first come after every step, the final one included, so that they run only
         on CPUs nothing else wants (_is_filler), while the first takes its step's place, and goes on with the others
-        still to start (_run_chunk), so that the number goes through its level at least as it did on one CPU.
+        still to start (_run_chunk), so that the number goes through its level at least as it did on one CPU. Taking the
+        largest number's next step first instead was simulated (tests/test_job_order.py): it cuts idle CPUs and
+        completion times in batches of mid-size numbers, but is rejected for delaying the smaller numbers of batches of
+        mixed sizes.
 
         Returns:
             tuple[int, int]: The priority.

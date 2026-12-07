@@ -258,7 +258,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   mode, thread count, digit range, skip count and fetch order, and each keeps
   its own measurement, so a run with different settings no longer starts the
   usual measurement over. The job limit isn't among them: the measurement
-  follows a change to it within the hour.
+  follows a change to it within the hour. In `standard` mode, a selection with
+  no measurement yet no longer starts with a batch of one where the costs of
+  its steps are known near its size: its first batch is as many numbers as the
+  CPUs can factor in the target duration, at what a number costs if its steps
+  before the final method find nothing, up to 1,000. It assumes numbers of
+  `--min-digits` (on mersenne.ca, of `--max-digits`), and on FactorDB keeps
+  only the smallest composites fetched whose costs at their own sizes fit, so
+  that larger composites than assumed don't leave the batch unfinished.
 - Each ECM level, the final methods and, in `yafu` mode, YAFU's `factor()` run
   on every number at once as jobs of one CPU each (or more for one that would
   take too long, as above), up to `max_threads` at a time, as rho and P-1

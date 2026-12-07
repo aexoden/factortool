@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 
 from typing import TYPE_CHECKING
@@ -16,6 +17,7 @@ import pytest
 from factortool.batch import (
     BATCH_MAX_GROWTH,
     BATCH_RESET_AGE,
+    BATCH_SEED_MAX,
     BatchController,
     BatchKey,
     BatchMeasurement,
@@ -195,3 +197,49 @@ def test_the_expected_duration_follows_the_measured_throughput(database: StateDa
 def test_no_duration_is_expected_without_a_measured_throughput(database: StateDatabase) -> None:
     """Test that a selection with no measured throughput gives no expected duration."""
     assert BatchController(TARGET_DURATION, KEY, database).expected_duration(50) is None
+
+
+@pytest.mark.parametrize(
+    ("cost", "expected"),
+    [(120.0, 10), (100.0, 12), (1e9, 1), (TARGET_DURATION * 2 / (BATCH_SEED_MAX + 1), BATCH_SEED_MAX)],
+    ids=["exact", "rounded-down", "at-least-one", "at-most-the-maximum"],
+)
+def test_a_first_batch_is_sized_from_the_cost_of_a_number(database: StateDatabase, cost: float, expected: int) -> None:
+    """Test that a selection not yet measured has a first batch whose cost takes the target duration on every CPU."""
+    controller = BatchController(TARGET_DURATION, KEY, database)
+    controller.seed(cost, 60)
+
+    assert not controller.measured
+    assert controller.batch_size == expected
+
+
+@pytest.mark.parametrize("cost", [0.0, -1.0, math.inf, math.nan])
+def test_a_cost_that_sizes_no_batch_leaves_the_first_at_one(database: StateDatabase, cost: float) -> None:
+    """Test that a cost that isn't a positive number of seconds leaves the first batch as it would be unseeded."""
+    controller = BatchController(TARGET_DURATION, KEY, database)
+    controller.seed(cost, 60)
+
+    assert controller.batch_size == 1
+
+
+@pytest.mark.parametrize("factored", [0, 5])
+def test_a_measured_throughput_wins_over_the_cost_of_a_number(database: StateDatabase, factored: int) -> None:
+    """Test that a selection with a batch measured, even one that factored nothing, is sized as before."""
+    BatchController(TARGET_DURATION, KEY, database).record_batch(factored, 30.0)
+    unseeded = BatchController(TARGET_DURATION, KEY, database).batch_size
+
+    controller = BatchController(TARGET_DURATION, KEY, database)
+    controller.seed(1.0, 60)
+
+    assert controller.measured
+    assert controller.batch_size == unseeded
+
+
+def test_a_seeded_first_batch_is_measured_as_any_other(database: StateDatabase) -> None:
+    """Test that once a seeded batch is recorded, its throughput and the growth limit size the next as before."""
+    controller = BatchController(TARGET_DURATION, KEY, database)
+    controller.seed(120.0, 60)
+    controller.record_batch(controller.batch_size, 1.0)
+
+    assert controller.batch_size == BATCH_MAX_GROWTH * 10
+    assert BatchController(TARGET_DURATION, KEY, database).batch_size == BATCH_MAX_GROWTH * 10

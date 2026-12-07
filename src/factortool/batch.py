@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 from loguru import logger
 from pydantic import BaseModel
 
+from factortool.util import format_count
+
 # The fraction of the measured numbers and seconds forgotten per second, so the throughput follows changes in the work.
 BATCH_DECAY_RATE = 2 / 1800
 
@@ -28,6 +30,11 @@ BATCH_RESET_AGE = 7200
 # can be far off (a number with a small factor finishes much faster than the rest), and too large a batch costs much
 # more than too small a one, so the batch size grows step by step while the measurement improves.
 BATCH_MAX_GROWTH = 2
+
+# The most numbers a first batch sized from the model's costs may have (BatchController.seed). The model counts only
+# factoring, not fetching, submitting or trial factoring, which take a larger share the smaller the numbers, where it
+# would size the largest batches, and the measured rate takes over from the first batch on.
+BATCH_SEED_MAX = 1000
 
 
 class BatchKey(BaseModel):
@@ -136,10 +143,14 @@ class BatchController:
     """Controller for adaptive batch sizing.
 
     A throughput is kept for each work selection, so a run with a different selection leaves the others' throughputs
-    alone. One that has not been updated for BATCH_RESET_AGE seconds is discarded.
+    alone. One that has not been updated for BATCH_RESET_AGE seconds is discarded. Until a selection has one, its first
+    batch may be sized from the model's costs (seed).
     """
 
     _measurement: BatchMeasurement
+
+    # The size of the first batch, from the model's costs, while no batch of the selection is measured.
+    _seed: int | None = None
 
     def __init__(self, target_duration: float, key: BatchKey, database: StateDatabase) -> None:
         """Initialize the batch controller.
@@ -170,9 +181,49 @@ class BatchController:
             save_measurements(db, [self._measurement])
 
     @property
+    def measured(self) -> bool:
+        """Whether a batch of the selection has been measured, recently enough for its throughput to be kept."""
+        return self._measurement.seconds > 0 or self._measurement.numbers > 0
+
+    @property
+    def seeded(self) -> bool:
+        """Whether the batch is sized from the model's costs (seed) rather than from a measurement."""
+        return self._seed is not None and not self.measured
+
+    def seed(self, cost: float, digits: int) -> None:
+        """Size the first batch of a selection not yet measured from the CPU time a number is expected to cost.
+
+        The batch is the numbers whose cost takes the target duration on every CPU of the selection, from one to
+        BATCH_SEED_MAX. Once a batch is measured, its throughput sizes the batches as before.
+
+        Args:
+            cost: The CPU time a number is expected to cost, in seconds.
+            digits: The size the cost is for, to log.
+        """
+        if self.measured or not math.isfinite(cost) or cost <= 0:
+            return
+
+        cpus = self._measurement.key.max_threads
+        self._seed = max(1, min(BATCH_SEED_MAX, int(self._target_duration * cpus / cost)))
+        logger.info(
+            "Sizing the first batch for this selection at {} from the expected cost of {:.0f} CPU seconds a number "
+            "at {} digits",
+            format_count(self._seed, "number"),
+            cost,
+            digits,
+        )
+
+    @property
     def batch_size(self) -> int:
-        """Current batch size: the number expected to take the target duration, limited by BATCH_MAX_GROWTH."""
+        """Current batch size: the number expected to take the target duration, limited by BATCH_MAX_GROWTH.
+
+        A selection not yet measured has a batch of one, or the size seed gave it.
+        """
         measurement = self._measurement
+
+        if self._seed is not None and self.seeded:
+            return self._seed
+
         expected = int(measurement.items_per_second * self._target_duration)
 
         return max(1, min(expected, BATCH_MAX_GROWTH * measurement.largest_batch))

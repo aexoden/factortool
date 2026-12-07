@@ -32,7 +32,7 @@ from factortool.number import EcmRun, Number
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.scaling import ThreadScaling
 from factortool.tools import ToolFailure
-from factortool.tune.planner import Setup, TuningRuns, assess, configured_methods
+from factortool.tune.planner import Setup, TuningRuns, assess, configured_methods, unsplit_cost
 
 from .helpers import ecm_run, make_config, state_database
 from .test_model import log_n, realistic_runs, siqs_cost
@@ -354,6 +354,31 @@ def test_the_budget_is_a_share_of_the_cost_of_the_batch_were_its_steps_to_find_n
     surplus = explored.options(DIGITS, "siqs", None)[0].surplus
     assert 0 < surplus <= explored.budget
     assert model.decide(finishing(model), claim=True, only="final") == Decision(final_method="nfs_cado", explore=True)
+
+
+def test_the_cost_of_a_number_is_that_the_budget_is_a_share_of() -> None:
+    """Test that the cost a first batch is sized by is a size's cost were its steps to find nothing, as budgeted."""
+    model = cado_model(1.3)
+    config = make_config(**CADO)
+    setup = Setup(DIGITS, DIGITS, frozenset(configured_methods(config)), config.max_threads)
+    summary = assess(model, setup, TuningRuns()).sizes[0]
+
+    assert unsplit_cost(model, DIGITS, config.max_threads) == pytest.approx(summary.unsplit)
+
+
+@pytest.mark.parametrize("digits", [DIGITS - 4 * NEAR_DIGITS, DIGITS + 4 * NEAR_DIGITS])
+def test_a_number_has_no_cost_where_its_steps_have_no_estimate_near_its_size(digits: int) -> None:
+    """Test that no cost is given far from the runs (within 2 NEAR_DIGITS of DIGITS), where the summary projects one."""
+    model = cado_model(1.3)
+    summary = assess(model, Setup(digits, digits, frozenset(), 1), TuningRuns()).sizes[0]
+
+    assert summary.unsplit > 0
+    assert unsplit_cost(model, digits, 1) is None
+
+
+def test_a_number_has_no_cost_without_runs() -> None:
+    """Test that a model with no runs gives no cost, where the built-in policy decides."""
+    assert unsplit_cost(FactoringModel(make_config()), DIGITS, 1) is None
 
 
 def test_the_notice_names_what_is_lacking_and_the_tune_command() -> None:

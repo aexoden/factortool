@@ -77,7 +77,14 @@ loads the tool failure streaks; `record_session` starts the session the runs
 belong to, and `load_model` builds the `FactoringModel` from the runs recorded)
 → `run_batch`. A batch: `BatchController` picks a size (adapted toward
 `--target-duration`, persisted per backend/mode/threads/digit range/skip
-count/fetch order) → `acquire_numbers` (retained work, then a fetch) →
+count/fetch order; with no measurement yet, `seed_batch_size` sizes the first
+batch in `standard` mode from `planner.unsplit_cost` at `--min-digits`, or
+`--max-digits` on a backend that assigns work, where every part of it is
+estimated near that size, using the model already loaded) →
+`acquire_numbers` (retained work, then a fetch; a seeded batch on a backend
+that doesn't assign work keeps, through `batch_fit`/`fit_seeded_batch`, only
+the smallest numbers fetched whose costs at their sizes fit, the retained work
+always kept and counted) →
 `start_exploring` (in `standard` mode, `explore.explorer_for` assesses the sizes
 of the batch's composites and attaches an `Explorer` to the model, logging once
 what unsettled sizes lack; it costs about two seconds, nearly all of it the
@@ -443,3 +450,11 @@ at once. SIGTERM and SIGHUP act as level 3. Code checks `stop_fetching` and
   module, which would affect every thread, pytest's included.
 - Tests may access private members (allowed by the Ruff and basedpyright
   settings for `tests/`).
+- `tests/simulation.py` runs batches of standard mode's jobs through the pool's
+  own scheduling (`jobs._RunState`) on a simulated clock, with stand-ins for
+  the engine's numbers, steps and chunks, to compare job orders on scenarios of
+  batch sizes and estimates (`tests/test_job_order.py`). Ordering by each
+  number's size before its step cut idle CPUs and completion times in batches
+  of mid-size numbers (more so on 8 CPUs than 16), but was rejected for delaying
+  the smaller numbers of mixed batches (mean completion 6-24% later on 16 CPUs,
+  far later on 8).

@@ -100,10 +100,23 @@ thread count (as well as for each digit range, skip count and fetch order). Each
 combination keeps its own measurement, so a run with different settings doesn't
 disturb the others, and a measurement not updated for two hours is discarded.
 Every number factored counts equally toward the measured rate, with recent ones
-counting more than older ones. A new measurement starts with a batch of one, and
-each batch is at most twice the most numbers factored in one batch so far, so
-the batch size works up to the target duration over several runs rather than
-trusting the first few numbers.
+counting more than older ones. Each batch is at most twice the most numbers
+factored in one batch so far, so the batch size works up to the target duration
+over several runs rather than trusting the first few numbers.
+
+A new measurement starts with a batch of one, except in `standard` mode where
+`tune` or earlier runs give the cost of each step near the size, as described
+under [Choosing the Steps](#choosing-the-steps). Then the first batch is as
+many numbers as `max_threads` CPUs can factor in the target duration (or, on
+`mersenne_ca`, the shorter duration above), up to 1,000, at what a number would
+cost if its steps before the final method all found nothing, which few do. The
+sizes aren't known before fetching, so a number is taken to be of
+`--min-digits`, the smallest FactorDB gives, or on `mersenne_ca`, of
+`--max-digits`, the largest it may assign. On FactorDB, where the composites
+fetched may be larger than that, the first batch then keeps only the smallest
+of them whose costs at their own sizes fit the target duration (at least one),
+and leaves the rest unworked, so that it doesn't end at its time limit with
+nothing finished. Numbers resumed into a batch are always kept.
 
 Log messages are written to standard error. The `log_level` setting (`INFO` by
 default) chooses the least severe messages that are shown. `INFO` shows each

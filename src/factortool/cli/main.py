@@ -9,6 +9,7 @@ import time
 
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, get_args
 
 if TYPE_CHECKING:
@@ -40,7 +41,7 @@ from factortool.model import FactoringModel
 from factortool.number import Number, Outcome
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import ToolError, tool_failures, yafu_version
-from factortool.tune.planner import load_tuning
+from factortool.tune.planner import load_tuning, unsplit_cost
 from factortool.util import format_count, format_number, remove_stale_work_dirs, setup_logger
 
 if TYPE_CHECKING:
@@ -275,8 +276,21 @@ def report_summary(numbers: Collection[Number]) -> None:
         )
 
 
-def acquire_numbers(backend: Backend, criteria: FetchCriteria, *, fetch: bool = True) -> set[Number]:
+def acquire_numbers(
+    backend: Backend,
+    criteria: FetchCriteria,
+    *,
+    fetch: bool = True,
+    fit: Callable[[Collection[Number], Collection[Number]], set[Number]] | None = None,
+) -> set[Number]:
     """Collect a batch of numbers to work on by resuming retained assignments and optionally fetching new work.
+
+    Args:
+        backend: The backend.
+        criteria: What to fetch, the count including the numbers resumed.
+        fetch: Whether to fetch new work.
+        fit: If given, chooses which of the numbers fetched to keep, given those resumed and those fetched, so that the
+            numbers resumed are always kept.
 
     Returns:
         set[Number]: A set of numbers to factor, which may be empty.
@@ -288,9 +302,87 @@ def acquire_numbers(backend: Backend, criteria: FetchCriteria, *, fetch: bool = 
     remaining = criteria.count - len(numbers)
 
     if fetch and remaining > 0:
-        numbers |= backend.fetch(replace(criteria, count=remaining))
+        fetched = backend.fetch(replace(criteria, count=remaining))
+        numbers |= fetched if fit is None else fit(numbers, fetched)
 
     return numbers
+
+
+def fit_seeded_batch(
+    model: FactoringModel, cpus: int, budget: float, resumed: Collection[Number], fetched: Collection[Number]
+) -> set[Number]:
+    """Keep the smallest numbers fetched whose costs, with those of the numbers resumed, fit a seeded batch's budget.
+
+    A batch seeded from the cost of a number at the size assumed (seed_batch_size) may be fetched larger, as when the
+    service has no composites that small, and the batch would then end at its time limit with nothing finished. So each
+    number is costed at its composites' actual sizes (planner.unsplit_cost), a composite with no cost near its size at
+    the dearest cost known among the batch's, and the numbers fetched are kept, smallest first, while the total fits the
+    budget, keeping at least one number in all. If no composite of the batch has a cost, a single number is kept, or
+    only those resumed. This is for a backend that doesn't assign work, which loses nothing by dropping the rest.
+
+    Args:
+        model: The model.
+        cpus: The CPUs a final method's job may hold.
+        budget: The CPU time the batch is sized for, in seconds: its sizing duration on every CPU.
+        resumed: The numbers resumed, which are all kept.
+        fetched: The numbers fetched.
+
+    Returns:
+        set[Number]: The numbers fetched to keep.
+    """
+    costs: dict[int, float | None] = {}
+
+    def cost_at(digits: int) -> float | None:
+        if digits not in costs:
+            try:
+                costs[digits] = unsplit_cost(model, digits, cpus)
+            except ValueError:
+                costs[digits] = None
+
+        return costs[digits]
+
+    ordered = sorted(fetched, key=lambda number: number.n)
+    sizes = {number: [len(str(n)) for n in number.composite_factors] for number in [*resumed, *ordered]}
+    known = [cost for digits in {d for x in sizes.values() for d in x} if (cost := cost_at(digits)) is not None]
+
+    if not known:
+        first: set[Number] = set() if resumed else set(ordered[:1])
+
+        if len(first) < len(ordered):
+            logger.info(
+                "Keeping {} of the {} fetched, as their sizes have no costs to fit the batch to",
+                format_count(len(first), "number"),
+                len(ordered),
+            )
+
+        return first
+
+    dearest = max(known)
+
+    def cost_of(number: Number) -> float:
+        return sum(c if (c := cost_at(d)) is not None else dearest for d in sizes[number])
+
+    total = sum(cost_of(number) for number in resumed)
+    kept: set[Number] = set()
+
+    for number in ordered:
+        total += cost_of(number)
+
+        if total > budget and (kept or resumed):
+            break
+
+        kept.add(number)
+
+    if len(kept) < len(ordered):
+        logger.info(
+            "Keeping the smallest {} of the {} fetched, as the costs of the numbers at their sizes fill the batch's "
+            "{:.0f} CPU seconds",
+            format_count(len(kept), "number"),
+            len(ordered),
+            budget,
+        )
+
+    return kept
 
 
 def start_backend(
@@ -370,6 +462,54 @@ def get_sizing_duration(args: Arguments, backend: Backend) -> float:
     return min(args.target_duration, backend.assignment_lifetime / TIME_LIMIT_FACTOR)
 
 
+def seed_batch_size(args: Arguments, session: Session, batch_controller: BatchController) -> None:
+    """Size the first automatic batch of a selection not yet measured from the model's costs (BatchController.seed).
+
+    A number is taken to cost what one whose planned steps all find nothing does (planner.unsplit_cost), which a number
+    is expected to cost at most. The sizes aren't known before fetching, so it is taken to be of --min-digits, the
+    smallest FactorDB gives, or on a backend that assigns work from a range, of --max-digits, the dearest it may assign,
+    so that the batch doesn't outlast its assignments. Where any of the cost has no estimate near that size, or in yafu
+    mode, which chooses no steps, or if the cost can't be found, the batch is sized as if it weren't seeded.
+    """
+    config = session.config
+
+    if args.batch_size > 0 or args.no_new_work or config.factoring_mode != "standard" or batch_controller.measured:
+        return
+
+    digits = args.max_digits if session.backend.assigns_work and args.max_digits > 0 else args.min_digits
+
+    try:
+        cost = unsplit_cost(session.model, digits, config.max_threads)
+    except ValueError as e:
+        logger.warning("Not sizing the first batch from the model's costs, as they couldn't be assessed: {}", e)
+        return
+
+    if cost is not None:
+        batch_controller.seed(cost, digits)
+
+
+def batch_fit(
+    args: Arguments, session: Session, batch_controller: BatchController
+) -> Callable[[Collection[Number], Collection[Number]], set[Number]] | None:
+    """Give how a batch's numbers fetched are fitted to its costs at their sizes, if they are (fit_seeded_batch).
+
+    They are for a batch seeded from the model's costs, on a backend that doesn't assign work, as one that does was
+    seeded at the dearest size it may assign.
+
+    Returns:
+        Callable[[Collection[Number], Collection[Number]], set[Number]] | None: What acquire_numbers fits the numbers
+            fetched with, or None if they aren't fitted.
+    """
+    config, backend = session.config, session.backend
+
+    if args.batch_size > 0 or not batch_controller.seeded or backend.assigns_work:
+        return None
+
+    budget = get_sizing_duration(args, backend) * config.max_threads
+
+    return partial(fit_seeded_batch, session.model, config.max_threads, budget)
+
+
 def warn_if_assignments_may_expire(backend: Backend, args: Arguments, batch_controller: BatchController) -> None:
     """Warn if a batch is sized to avoid outlasting its assignments, or if a batch of a given size may outlast them.
 
@@ -447,6 +587,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
         logger.error("Unable to read the batch state in {}: {}", config.state_path, e)
         return ExitStatus.INVALID_INPUT
 
+    seed_batch_size(args, session, batch_controller)
     batch_size = args.batch_size if args.batch_size > 0 else batch_controller.batch_size
 
     if args.no_new_work:
@@ -465,6 +606,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
                 sequential=args.fetch_sequentially,
             ),
             fetch=not args.no_new_work,
+            fit=batch_fit(args, session, batch_controller),
         )
     except PermanentHttpError as e:
         logger.error("Unable to fetch numbers: {}", e)

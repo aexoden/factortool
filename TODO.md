@@ -33,7 +33,11 @@ dropped as findings change the priorities.
   retained-work handling in the comparison.
 - Consider a depth-first standard mode if it offers benefits beyond yafu mode
   and retained progress. Evaluate its effect on concurrency and interrupted
-  work.
+  work. The job-order simulation (`tests/simulation.py`) found that taking the
+  largest number's next step first cuts idle CPUs and completion times in
+  batches of similar sizes but delays the smaller numbers of mixed ones, so a
+  hybrid that orders by size only within a batch of uniform sizes may be worth
+  adding.
 - Support mersenne.ca's ECM-only pretest assignments, reusing per-composite
   progress tracking and the revised ECM schedule.
 

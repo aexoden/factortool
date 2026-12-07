@@ -379,7 +379,8 @@ class SizeSummary:
 
     # The cost of a composite of the size whose planned steps all find nothing: each stage's and the final method's, on
     # the threads it is measured on, from its estimate, or with none near the size its projection, or with no runs at
-    # all its rough cost. It is what production budgets its exploring by (explore.explorer_for).
+    # all its rough cost. It is what production budgets its exploring by (explore.explorer_for), and where every part
+    # of it is estimated near the size, sizes a first batch by (unsplit_cost).
     unsplit: float = 0.0
 
     @property
@@ -799,6 +800,31 @@ class _Assessor:
 
         return ((noise / deviation) ** 2, 1.0), noise
 
+    def unsplit(self, plan: FreshPlan, digits: int) -> tuple[float, bool]:
+        """Give the cost of a fresh composite of a size whose planned steps all find nothing (SizeSummary.unsplit).
+
+        It is each planned stage's cost and the final method's, on the threads production runs it on, each from its
+        estimate, or with none near the size its projection, or with no runs at all its rough cost.
+
+        Returns:
+            tuple[float, bool]: The cost, in seconds of a CPU, and whether each part of it is from an estimate near the
+                size.
+        """
+        cost, near = 0.0, True
+
+        for planned in plan.stages:
+            stage = STAGES[planned.stage]
+            curves = 1 if stage.level is None else self._model.planned_work(stage.level, digits).curves
+            forecast = self.forecast(stage.step, digits, curves=curves)
+            cost += rough_cost(stage.step, digits, curves) if forecast is None else forecast.cost
+            near = near and forecast is not None and forecast.estimate is not None
+
+        final = plan.final_method
+        forecast = self.forecast(Step(final), digits, self.job_threads(final, digits))
+        cost += rough_cost(Step(final), digits) if forecast is None else forecast.cost
+
+        return cost, near and forecast is not None and forecast.estimate is not None
+
     def term(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The step, its share and what it is)
         self,
         digits: int,
@@ -918,7 +944,6 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     reached = 1.0
     parts: list[tuple[Step, str, float, _Forecast | None]] = []
     last_ecm = ECM_MIN_LEVEL - 1
-    unsplit = 0.0
 
     for planned in plan.stages:
         stage = STAGES[planned.stage]
@@ -931,7 +956,6 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
 
         forecast = assessor.forecast(step, digits, curves=curves)
         parts.append((step, _stage_label(planned.stage), reached, forecast))
-        unsplit += rough_cost(step, digits, curves) if forecast is None else forecast.cost
 
         reached *= 1 - planned.chance
 
@@ -941,7 +965,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     final_forecast = contenders.get(final) or assessor.forecast(Step(final), digits, final_threads)
     planned_total = sum(share * forecast.cost for _, _, share, forecast in parts if forecast is not None)
     total = planned_total + (0.0 if final_forecast is None else reached * final_forecast.cost)
-    unsplit += rough_cost(Step(final), digits) if final_forecast is None else final_forecast.cost
+    unsplit, _ = assessor.unsplit(plan, digits)
     total = total if total > 0 else 1.0
     terms: list[Term] = []
 
@@ -1209,6 +1233,26 @@ def _runs(assessor: _Assessor, setup: Setup, terms: Sequence[Term], model: Facto
                 candidates.append(Candidate(sample, "run", forecast.cost / threads, forecast.longest / threads))
 
     return candidates
+
+
+def unsplit_cost(model: FactoringModel, digits: int, cpus: int) -> float | None:
+    """Give the cost of a fresh composite of a size whose planned steps all find nothing, if it is known near the size.
+
+    It is what SizeSummary.unsplit gives, what factoring a composite is expected to cost at most, but only where each of
+    its parts is from an estimate near the size.
+
+    Args:
+        model: The model, built from the costs fitted so far.
+        digits: The size.
+        cpus: The most CPUs a final method's job may hold.
+
+    Returns:
+        float | None: The cost, in seconds of a CPU, or None where any part of it has no estimate near the size.
+    """
+    assessor = _Assessor(model, Setup(digits, digits, frozenset(), cpus), TuningRuns())
+    cost, near = assessor.unsplit(model.fresh_plan(digits), digits)
+
+    return cost if near else None
 
 
 def assess(model: FactoringModel, setup: Setup, tuning: TuningRuns | None = None) -> Assessment:
