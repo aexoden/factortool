@@ -230,15 +230,17 @@ that mostly finds the factor at a size isn't a term there or below
 (`REACH_RUNS`; a level of ECM wherever a lower one is), nor is one `--methods`
 leaves out (`Assessment.unrun` names such final methods, and a size whose chosen
 method is left out isn't settled). `Planner.next_run` takes a probe first (a
-step with no runs, where it is cheapest; a final method where the built-in
-policy would choose it, and not where its rough cost, `ROUGH_COSTS`, is over
-`SAMPLE_COST_LIMIT` times another's, sized and time-bounded by that rough cost
-times `PROBE_SAFETY`; `Assessment.notes` says what isn't probed), then a pair due
-(a final method on both thread counts where its count changes between sizes, on
-one composite), then the run that most reduces the sizes' excess per CPU-second
-predicted (at least `RUN_OVERHEAD`), estimating its effect on each term by a
-local intercept-and-slopes fit of the term's window (`_Moments`, sandwich
-variance as in `costs.py`), the runs being made counted as made. A final method
+step with no runs, where it is cheapest; a final method where it may be chosen,
+SIQS up to 95 digits and NFS wherever eligible, and not where its rough cost,
+`ROUGH_COSTS`, is over `SAMPLE_COST_LIMIT` times another's, sized and
+time-bounded by that rough cost times `PROBE_SAFETY`; `Assessment.notes` says
+what isn't probed), then a pair due (a final method on both thread counts where
+its count changes between sizes, on one composite), then the run that most
+reduces the sizes' excess per CPU-second predicted (at least `RUN_OVERHEAD`),
+estimating its effect on each term by a local intercept-and-slopes fit of the
+term's window (`_Moments`, sandwich variance as in `costs.py`, with a final
+method's serial share, so a run on the term's threads pins down what the share
+leaves unknown there), the runs being made counted as made. A final method
 is run only where it may be the cheapest (`_Assessor.final_contenders`: within
 `SAMPLE_COST_LIMIT` of the cheapest, its projection's interval reaching the
 cheapest's), waiting for its CPUs as production's jobs do; no run starts whose
@@ -387,8 +389,8 @@ first exploration in the batch, no estimate near, no troubled runs near:
 run in the `PlanState`; `Number` reports how it ended (`FactoringModel.explored`
 → `Explorer.finished`), and a failure uncounts it and blocks the method for the
 batch. Ranks are cached until a claim or failure, all under a lock. `notice` is
-the thin-data line; the tune forecast's time is left out, as `simulate` can take
-minutes.
+the thin-data line; the tune forecast's time is left out, as `simulate` takes
+seconds where much is lacking, which a batch shouldn't wait for.
 
 **External tools** (`tools.py`): `run_tool` runs YAFU and CADO-NFS in a
 temporary directory under `work_path` (`util.get_work_dir`, which copies and

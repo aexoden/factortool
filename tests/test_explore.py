@@ -270,6 +270,18 @@ def test_the_next_level_of_ecm_is_explored_on_a_composite_that_has_had_the_level
     assert model.decide(after, only="stage") == Decision(final_method="siqs")
 
 
+def test_a_level_of_ecm_is_explored_only_where_it_is_the_most_valuable() -> None:
+    """Test that a composite at the next level's stage doesn't explore it while a final method is worth more."""
+    model = cado_model(1.3)
+    progress = finishing(model)
+    explored = explorer(model, make_config(**CADO))
+    options = explored.options(DIGITS, "siqs", explored.next_level(DIGITS))
+
+    assert [x.sample.level is not None for x in options] == [False, True]
+    assert model.decide(progress, only="stage") == Decision(final_method="siqs")
+    assert model.decide(progress, only="final") == Decision(final_method="nfs_cado", explore=True)
+
+
 def test_a_method_with_no_runs_is_probed_once_even_over_the_budget() -> None:
     """Test that a final method with no runs at all is explored once at a size, though the budget is spent."""
     config = make_config(**CADO)
@@ -398,6 +410,28 @@ def test_the_notice_names_what_is_lacking_and_the_tune_command() -> None:
 
     assert explored is not None
     assert notice(explored) is None
+
+
+def test_the_notice_names_each_step_lacking_once_in_the_order_they_run() -> None:
+    """Test that with no runs at all, the notice names the steps lacking once each, in order, levels of ECM joined."""
+    config = make_config(use_nfs_yafu=True, **CADO)
+    explored = explorer_for(FactoringModel(config), config, list(range(40, 111)), TuningRuns())
+
+    assert explored is not None
+
+    sizes, labels = explored.lacking()
+
+    assert sizes == list(range(40, 111))
+    assert labels == ["TF", "Rho", "P-1", "ECM t2\u2013t37", "CADO-NFS", "SIQS", "YAFU NFS"]
+
+
+def test_the_notice_names_a_final_method_chosen_but_not_tuned() -> None:
+    """Test that a final method chosen at a size but not among the methods measured is named as lacking."""
+    model = cado_model(1.3)
+    assessment = assess(model, Setup(DIGITS, DIGITS, frozenset({"nfs_cado"}), 1), TuningRuns())
+
+    assert all(x.label != "SIQS" for x in assessment.terms)
+    assert "SIQS" in Explorer(model, assessment, 0.0).lacking()[1]
 
 
 def test_a_batch_logs_the_notice_once(tmp_path: Path) -> None:
@@ -582,6 +616,19 @@ def test_a_failed_exploration_isnt_counted_and_its_method_isnt_explored_again() 
     assert model.decide(progress, claim=True, only="final") == Decision(final_method="siqs")
 
 
+def test_an_exploration_not_claimed_ending_changes_nothing() -> None:
+    """Test that the end of an exploration that wasn't claimed, or was already ended, is ignored."""
+    model = cado_model(1.3)
+    progress = finishing(model)
+    explored = explorer(model, make_config(**CADO))
+    options = explored.options(DIGITS, "siqs", None)
+
+    model.explored(Decision(final_method="nfs_cado", explore=True), DIGITS, succeeded=False)
+
+    assert explored.options(DIGITS, "siqs", None) == options
+    assert model.decide(progress, only="final") == Decision(final_method="nfs_cado", explore=True)
+
+
 def test_a_successful_exploration_counts_as_made() -> None:
     """Test that an exploration that succeeds stays counted as made, so the method is valued less."""
     model = cado_model(1.3)
@@ -645,6 +692,24 @@ def test_a_measurement_over_the_budget_left_is_made_with_a_chance_of_the_budget_
     assert model.decide(progress, claim=True, only="final").explore == explored
     assert len(budgeted.made) == int(explored)
     assert model.decide(progress, claim=True, only="final") == Decision(final_method="siqs")
+
+
+def test_only_the_first_measurement_over_the_budget_left_is_drawn_for() -> None:
+    """Test that once a measurement over the budget left has lost the draw, none other is made over it.
+
+    The level of ECM would win a draw of its own, but CADO-NFS, worth more, was drawn for first.
+    """
+    model = cado_model(1.5)
+    progress = finishing(model)
+    explored = explorer(model, make_config(**CADO), budget=50.0, draw=0.5)
+    cado, ecm = explored.options(DIGITS, "siqs", explored.next_level(DIGITS))
+
+    assert (cado.method, ecm.method) == ("nfs_cado", "ecm")
+    assert explored.draw >= explored.budget / cado.surplus
+    assert explored.budget / ecm.surplus > explored.draw
+    assert ecm.surplus > explored.budget
+    assert model.decide(progress, claim=True) == Decision(final_method="siqs")
+    assert explored.made == []
 
 
 def test_the_draw_is_seeded_by_the_session() -> None:

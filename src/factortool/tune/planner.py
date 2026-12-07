@@ -59,7 +59,13 @@ from factortool.model import (
     default_ecm_level,
     ecm_max_level,
 )
-from factortool.scaling import ThreadScaling
+from factortool.scaling import (
+    DEFAULT_SERIAL_FRACTION,
+    SCALED_METHODS,
+    SERIAL_PRIOR_SD,
+    ThreadScaling,
+    log_overhead_slope,
+)
 from factortool.util import format_count
 
 if TYPE_CHECKING:
@@ -139,8 +145,10 @@ STALL_NARROWING = 0.01
 # level or two.
 STALL_AIM = 0.5
 
-# A run as a term's fit takes it: its weight, and its distance from the term in digits and in the log of B1.
-type _Run = tuple[float, float, float]
+# A run as a term's fit takes it: its weight, its distance from the term in digits and in the log of B1, and how fast
+# the log of its cost grows with the serial share at its threads (scaling.log_overhead_slope), zero for a step that
+# doesn't scale with threads.
+type _Run = tuple[float, float, float, float]
 
 # The least reduction of the target a run must bring to be made, below which it is rounding.
 _MIN_GAIN = 1e-12
@@ -323,14 +331,36 @@ class Term:
     cost: float | None = None
     role: Literal["plan", "next", "final"] = "plan"
 
-    # The runs near the size its estimate is from, each as its weight in the fit and its distance in digits and, for a
-    # level of ECM, in the log of B1.
-    window: tuple[tuple[float, float, float], ...] = ()
+    # The runs near the size its estimate is from, each as its fit takes it (_Run).
+    window: tuple[_Run, ...] = ()
 
     # The precisions of the priors of the fit's slopes in size and in the log of B1, in units of its runs' noise, and
-    # that noise, in the log.
+    # that noise, in the log: the one its fit found near the size, or without an estimate there, the method's.
     slope_precision: tuple[float, float] = (1.0, 1.0)
     noise: float = 0.1
+
+    # For a final method, the threads its cost is on, and the serial share its fit has at the size, about which the
+    # fit's term for the share is taken as linear; None for a step that doesn't scale with threads.
+    threads: int = 1
+    serial: float | None = None
+
+    @property
+    def thread_slope(self) -> float:
+        """How fast the log of its cost grows with the serial share on its threads, zero if it doesn't scale."""
+        return 0.0 if self.serial is None else log_overhead_slope(self.serial, self.threads)
+
+    @property
+    def serial_precision(self) -> float:
+        """The precision of the serial share's prior (SERIAL_PRIOR_SD), in units of its runs' noise, or zero."""
+        return 0.0 if self.serial is None else (self.noise / SERIAL_PRIOR_SD) ** 2
+
+    def run_slope(self, threads: int) -> float:
+        """Give how fast the log of a run's cost on some threads grows with the term's serial share (_Run).
+
+        Returns:
+            float: The rate, zero for a step that doesn't scale with threads.
+        """
+        return 0.0 if self.serial is None else log_overhead_slope(self.serial, threads)
 
 
 @dataclass(frozen=True)
@@ -601,11 +631,11 @@ class _Assessor:
     def plan_final_probes(self) -> None:
         """Decide where each final method tuning runs that has no runs is first run, if anywhere (_probes).
 
-        It is first run at the smallest size in the range where the built-in policy would choose it, or where it is the
-        only one eligible (SIQS up to DEFAULT_NFS_DIGITS, and NFS from where it is eligible), and its rough cost is no
-        more than SAMPLE_COST_LIMIT times another eligible method's, estimated or rough, as elsewhere it can't be the
-        cheapest. Its threads are those its rough cost would have it run on, as tuning's CPUs allow, and its
-        longest time is PROBE_SAFETY times its rough time. Where it isn't run, a note says why.
+        It is first run at the smallest size in the range where it may be chosen (SIQS up to DEFAULT_NFS_DIGITS, or
+        where it is the only one eligible, and NFS wherever it is eligible), and its rough cost is no more than
+        SAMPLE_COST_LIMIT times another eligible method's, estimated or rough, as elsewhere it can't be the cheapest.
+        Its threads are those its rough cost would have it run on, as tuning's CPUs allow, and its longest time is
+        PROBE_SAFETY times its rough time. Where it isn't run, a note says why.
         """
         setup = self._setup
 
@@ -743,8 +773,13 @@ class _Assessor:
 
         return _Forecast(cost, cost, None)
 
-    def window(self, step: Step, digits: int) -> list[_Run]:
-        """Give the runs a step's estimate at a size is from, each as its weight and distance in its fit (_Run).
+    def window(self, step: Step, digits: int, serial: float | None = None) -> list[_Run]:
+        """Give the runs a step's estimate at a size is from, each as its fit takes them (_Run).
+
+        Args:
+            step: The step.
+            digits: The size.
+            serial: The serial share the fit has at the size, for a step that scales with threads.
 
         Returns:
             list[_Run]: The runs.
@@ -760,23 +795,25 @@ class _Assessor:
             log_b1s = cast("list[float]", runs.log_b1.tolist())
 
             return [
-                (weight, runs.digits[i] - digits, log_b1s[i] - math.log(step.b1))
+                (weight, runs.digits[i] - digits, log_b1s[i] - math.log(step.b1), 0.0)
                 for i, weight in zip(sizes, cast("list[float]", weights.tolist()), strict=True)
             ]
 
         if isinstance(fit := self._fits.get(step), CostFit):
             return [
-                (weight, run.digits - digits, 0.0)
+                (weight, run.digits - digits, 0.0, 0.0 if serial is None else log_overhead_slope(serial, run.threads))
                 for run in fit.runs
                 if (weight := _size_weight(run.digits, digits)) > 0
             ]
 
         return []
 
-    def slope_prior(self, step: Step, digits: int) -> tuple[tuple[float, float], float]:
+    def slope_prior(self, step: Step, digits: int, fitted: float | None = None) -> tuple[tuple[float, float], float]:
         """Give the precisions of the priors of a step's slopes at a size, in units of its runs' noise, and that noise.
 
-        The slopes are in size and, for ECM, in the log of B1 (costs.ECM_B1_EXPONENT_SD); other steps have no B1.
+        The slopes are in size and, for ECM, in the log of B1 (costs.ECM_B1_EXPONENT_SD); other steps have no B1. The
+        noise is the one the step's fit found near the size, if given, as the fit weighs its priors against it, and
+        otherwise the method's (noise_sd).
 
         Returns:
             tuple[tuple[float, float], float]: The precisions and the noise.
@@ -790,7 +827,7 @@ class _Assessor:
 
             return precisions, ECM_NOISE_SHARE
 
-        noise = noise_sd(step.method)
+        noise = noise_sd(step.method) if fitted is None else fitted
 
         if isinstance(fit := self._fits.get(step), CostFit):
             deviation = fit.slope_prior(digits)[1]
@@ -833,15 +870,24 @@ class _Assessor:
         weight: float,
         forecast: _Forecast | None,
         role: Literal["plan", "next", "final"] = "plan",
+        threads: int = 1,
     ) -> Term:
-        """Give a step's term at a size, narrowed by the runs of the step given.
+        """Give a step's term at a size, narrowed by the runs of the step given, its cost on some threads.
+
+        A final method's term has the serial share its fit has at the size, or with no estimate there the default, so
+        that runs on the term's threads narrow what the share leaves unknown of its cost there, as they do in the fit.
 
         Returns:
             Term: The term.
         """
         estimate = None if forecast is None else forecast.estimate
-        precision, noise = self.slope_prior(step, digits)
+        precision, noise = self.slope_prior(step, digits, None if estimate is None else estimate.noise)
         cost = None if forecast is None else forecast.cost
+        serial: float | None = None
+
+        if step.method in SCALED_METHODS:
+            scaling = None if estimate is None else estimate.scaling
+            serial = DEFAULT_SERIAL_FRACTION if scaling is None else scaling.serial
 
         if estimate is None:
             return Term(
@@ -856,6 +902,8 @@ class _Assessor:
                 role=role,
                 slope_precision=precision,
                 noise=noise,
+                threads=threads,
+                serial=serial,
             )
 
         return Term(
@@ -868,21 +916,24 @@ class _Assessor:
             known=True,
             cost=cost,
             role=role,
-            window=tuple(self.window(step, digits)),
+            window=tuple(self.window(step, digits, serial)),
             slope_precision=precision,
             noise=noise,
+            threads=threads,
+            serial=serial,
         )
 
     def final_contenders(self, digits: int) -> dict[str, _Forecast]:
         """Find the final methods that may be the cheapest at a size, with their costs on production's threads.
 
-        One is if its interval, an estimate's or a projection's, reaches that of the cheapest with runs near the size,
-        unless it is estimated to cost more than SAMPLE_COST_LIMIT times what another surely costs at most: the
-        cheapest's estimate, or for a method without runs near the size, whose projection may be far too low, the top
-        of its interval. So a method projected to cost up to that many times the cheapest is one, as a projection's
-        interval is wide, and is run there, which is never where it is predicted to cost more. A method with no runs at
-        all has no cost to compare. Each is costed on the threads tuning runs it on (job_threads), which its target is
-        measured on, as how it scales on more can't be measured.
+        A method with runs near the size is one if its estimate is within SAMPLE_COST_LIMIT times the cheapest such
+        estimate and its interval reaches that one's. A method projected from runs further away is one only on evidence
+        that it may be the cheapest, as its projection's interval is wide however far off it is: where its projection
+        is within SAMPLE_COST_LIMIT times the cheapest of the estimates near the size and the built-in policy's choice
+        there (default_final), its projection or, with no runs at all, its rough cost; so the policy's choice is one
+        unless a method measured near the size is far cheaper, and is run there, which is never where it is predicted
+        to cost more. A method with no runs at all has no cost to compare. Each is costed on the threads tuning runs it
+        on (job_threads), which its target is measured on, as how it scales on more can't be measured.
 
         Returns:
             dict[str, _Forecast]: The methods' predicted costs.
@@ -899,11 +950,20 @@ class _Assessor:
             return {}
 
         near = {method: x for method, x in forecasts.items() if x.estimate is not None}
-        tops = [x.high for method, x in forecasts.items() if method not in near]
-        limit = SAMPLE_COST_LIMIT * min([*(x.cost for x in near.values()), *tops])
         cheapest = min(near.values(), key=lambda x: x.cost) if near else None
+        policy = self._model.default_final(digits)
+
+        if (chosen := forecasts.get(policy)) is not None:
+            policy_cost = chosen.cost
+        else:
+            threads = self.job_threads(policy, digits)
+            policy_cost = self.rough_final(policy, digits) * ThreadScaling().overhead(threads)
+
+        near_limit = math.inf if cheapest is None else SAMPLE_COST_LIMIT * cheapest.cost
+        far_limit = min(near_limit, SAMPLE_COST_LIMIT * policy_cost)
 
         def contends(forecast: _Forecast) -> bool:
+            limit = near_limit if forecast.estimate is not None else far_limit
             return forecast.cost <= limit and (cheapest is None or forecast.low <= cheapest.high)
 
         contenders = {method: x for method, x in forecasts.items() if contends(x)}
@@ -1030,13 +1090,15 @@ def _final_terms(  # ruff: ignore[too-many-arguments, too-many-positional-argume
         if method not in setup.methods or method not in model.eligible_final_methods(digits):
             continue
 
+        threads = assessor.job_threads(method, digits)
+
         if method in contenders:
             forecast = contenders[method]
             weight = scale * forecast.cost
             weight = weight if method == final else min(weight, final_weight)
-            terms.append(assessor.term(digits, Step(method), METHOD_NAMES[method], weight, forecast, "final"))
+            terms.append(assessor.term(digits, Step(method), METHOD_NAMES[method], weight, forecast, "final", threads))
         elif not assessor.has_fit(Step(method)) and (method == final or method in assessor.final_probes):
-            terms.append(assessor.term(digits, Step(method), METHOD_NAMES[method], 0.0, None, "final"))
+            terms.append(assessor.term(digits, Step(method), METHOD_NAMES[method], 0.0, None, "final", threads))
 
     return terms
 
@@ -1299,17 +1361,28 @@ def assess(model: FactoringModel, setup: Setup, tuning: TuningRuns | None = None
 class _Moments:
     """A local fit's runs as tuning models them: the log of a cost linear in the distance from the size and B1.
 
-    Its intercept is the estimate, and its variance is that of the fit's, the runs' weights not being precisions:
-    A^-1 B A^-1 at the intercept, A summing w v v' over the runs, B w^2 v v', for v = (1, x, z) of a run x digits and z
-    in the log of B1 away, both plus the slopes' priors, in units of the runs' noise. So it shows how a run would narrow
-    an estimate: runs at the size and B1 narrow it most, and runs on one side, as at the end of a range, least.
+    For a final method, it is linear too in the serial share, about the fit's. Its intercept is the estimate, and its
+    variance is that of the fit's, the runs' weights not being precisions: A^-1 B A^-1 at the point estimated, A summing
+    w v v' over the runs, B w^2 v v', for v = (1, x, z, g) of a run x digits and z in the log of B1 away, on threads
+    whose overhead grows as g with the serial share (_Run), each plus the priors of the slopes and of the share, in
+    units of the runs' noise. The point is (1, 0, 0, g) for the term's own threads. So it shows how a run would narrow
+    an estimate: runs at the size and B1 narrow it most, and runs on one side, as at the end of a range, least; and
+    runs on the term's threads narrow most what the share leaves unknown of its cost there where its runs near the size
+    were on others, as the first runs there pin the share down.
     """
 
-    def __init__(self, window: Iterable[_Run], precisions: tuple[float, float]) -> None:
-        """Sum a window's runs."""
-        # The sums' entries 00, 01, 02, 11, 12, 22 of the symmetric matrices A and B.
-        self.a: list[float] = [0.0, 0.0, 0.0, precisions[0], 0.0, precisions[1]]
+    def __init__(
+        self,
+        window: Iterable[_Run],
+        precisions: tuple[float, float],
+        point: float = 0.0,
+        serial_precision: float = 0.0,
+    ) -> None:
+        """Sum a window's runs, the point's thread slope and the share's prior given for a final method."""
+        # The sums' entries 00, 01, 02, 03, 11, 12, 13, 22, 23, 33 of the symmetric matrices A and B.
+        self.a: list[float] = [0.0, 0.0, 0.0, 0.0, precisions[0], 0.0, 0.0, precisions[1], 0.0, serial_precision]
         self.b: list[float] = list(self.a)
+        self.point: float = point
 
         for run in window:
             self.add(run)
@@ -1320,31 +1393,45 @@ class _Moments:
         Returns:
             _Moments: The copy.
         """
-        other = _Moments((), (0.0, 0.0))
+        other = _Moments((), (0.0, 0.0), self.point)
         other.a, other.b = list(self.a), list(self.b)
 
         return other
 
     def add(self, run: _Run) -> None:
         """Add a run."""
-        weight, x, z = run
-        terms = (1.0, x, z, x * x, x * z, z * z)
+        weight, x, z, g = run
+        terms = (1.0, x, z, g, x * x, x * z, x * g, z * z, z * g, g * g)
 
         for i, term in enumerate(terms):
             self.a[i] += weight * term
             self.b[i] += weight * weight * term
 
     def variance(self) -> float:
-        """Give the intercept's variance, in units of the runs' noise.
+        """Give the variance of the estimate at the point, in units of the runs' noise.
 
         Returns:
             float: The variance, infinite with no runs.
         """
         a = self.a
-        cofactors = (a[3] * a[5] - a[4] * a[4], a[2] * a[4] - a[1] * a[5], a[1] * a[4] - a[2] * a[3])
-        determinant = a[0] * cofactors[0] + a[1] * cofactors[1] + a[2] * cofactors[2]
 
-        if not determinant > 0 or a[0] <= 0:
+        if self.point == 0 and a[3] == 0 and a[6] == 0 and a[8] == 0:
+            return self._variance3()
+
+        return self._variance4()
+
+    def _variance3(self) -> float:
+        """Give the intercept's variance where the serial share plays no part: no run nor the point is on its terms.
+
+        Returns:
+            float: The variance, infinite with no runs.
+        """
+        a = self.a
+        a00, a01, a02, a11, a12, a22 = a[0], a[1], a[2], a[4], a[5], a[7]
+        cofactors = (a11 * a22 - a12 * a12, a02 * a12 - a01 * a22, a01 * a12 - a02 * a11)
+        determinant = a00 * cofactors[0] + a01 * cofactors[1] + a02 * cofactors[2]
+
+        if not determinant > 0 or a00 <= 0:
             return math.inf
 
         # The first column of A's inverse, from its cofactors, and B's quadratic form in it.
@@ -1353,10 +1440,65 @@ class _Moments:
 
         return (
             u[0] * u[0] * b[0]
-            + u[1] * u[1] * b[3]
-            + u[2] * u[2] * b[5]
-            + 2 * (u[0] * u[1] * b[1] + u[0] * u[2] * b[2] + u[1] * u[2] * b[4])
+            + u[1] * u[1] * b[4]
+            + u[2] * u[2] * b[7]
+            + 2 * (u[0] * u[1] * b[1] + u[0] * u[2] * b[2] + u[1] * u[2] * b[5])
         )
+
+    def _variance4(self) -> float:
+        """Give the variance at the point with the serial share, solving A u = (1, 0, 0, g) by Cholesky's method.
+
+        Returns:
+            float: The variance, infinite with no runs.
+        """
+        if not self.a[0] > 0:
+            return math.inf
+
+        a, b = _square(self.a), _square(self.b)
+        lower = [[0.0] * 4 for _ in range(4)]
+
+        for i in range(4):
+            for j in range(i + 1):
+                total = a[i][j] - sum(lower[i][k] * lower[j][k] for k in range(j))
+
+                if i == j:
+                    if not total > 0:
+                        return math.inf
+
+                    lower[i][i] = math.sqrt(total)
+                else:
+                    lower[i][j] = total / lower[j][j]
+
+        # Forward and back substitution for u = A^-1 p, then B's quadratic form in it.
+        point = (1.0, 0.0, 0.0, self.point)
+        y = [0.0] * 4
+
+        for i in range(4):
+            y[i] = (point[i] - sum(lower[i][k] * y[k] for k in range(i))) / lower[i][i]
+
+        u = [0.0] * 4
+
+        for i in reversed(range(4)):
+            u[i] = (y[i] - sum(lower[k][i] * u[k] for k in range(i + 1, 4))) / lower[i][i]
+
+        return sum(u[i] * b[i][j] * u[j] for i in range(4) for j in range(4))
+
+
+def _square(entries: Sequence[float]) -> list[list[float]]:
+    """Give the symmetric 4 by 4 matrix whose upper triangle's entries are given row by row (_Moments).
+
+    Returns:
+        list[list[float]]: The matrix.
+    """
+    rows = [[0.0] * 4 for _ in range(4)]
+    index = 0
+
+    for i in range(4):
+        for j in range(i, 4):
+            rows[i][j] = rows[j][i] = entries[index]
+            index += 1
+
+    return rows
 
 
 class PlanState:
@@ -1377,7 +1519,9 @@ class PlanState:
         self.half_width: list[float] = [x.half_width for x in terms]
         self.dof: list[float] = [x.dof for x in terms]
         self.known: list[bool] = [x.known for x in terms]
-        self.moments: list[_Moments] = [_Moments(x.window, x.slope_precision) for x in terms]
+        self.moments: list[_Moments] = [
+            _Moments(x.window, x.slope_precision, x.thread_slope, x.serial_precision) for x in terms
+        ]
         self._variance: list[float] = [x.variance() for x in self.moments]
         self._unknown: dict[int, float] = {}
         self._spread: dict[int, float] = {}
@@ -1559,7 +1703,8 @@ class Planner:
     def informs(self, sample: Sample) -> list[tuple[int, _Run]]:
         """Give the terms a run narrows, each with the run as its fit would take it (_Run).
 
-        A run of ECM narrows the levels near its B1 (ECM_B1_WINDOW), and a pair counts as two runs.
+        A run of ECM narrows the levels near its B1 (ECM_B1_WINDOW), and a pair counts as two runs, one on each of its
+        thread counts.
 
         Returns:
             list[tuple[int, _Run]]: Each term's index and the run.
@@ -1573,22 +1718,23 @@ class Planner:
         by_size = self._by_step.get(Step("ecm") if ecm else step, {})
         informed: list[tuple[int, _Run]] = []
 
-        for digits in range(sample.digits - NEAR_DIGITS, sample.digits + NEAR_DIGITS + 1):
-            if (weight := _size_weight(sample.digits, digits)) <= 0:
-                continue
+        for threads in (sample.threads,) if sample.pair is None else (sample.pair, sample.threads):
+            for digits in range(sample.digits - NEAR_DIGITS, sample.digits + NEAR_DIGITS + 1):
+                if (weight := _size_weight(sample.digits, digits)) <= 0:
+                    continue
 
-            for i in by_size.get(digits, ()):
-                b1 = terms[i].step.b1
-                term_weight, z = weight, 0.0
+                for i in by_size.get(digits, ()):
+                    term = terms[i]
+                    b1 = term.step.b1
+                    term_weight, z = weight, 0.0
 
-                if ecm and step.b1 is not None and b1 is not None:
-                    z = math.log(step.b1 / b1)
-                    term_weight *= _tricube(z, ECM_B1_WINDOW)
+                    if ecm and step.b1 is not None and b1 is not None:
+                        z = math.log(step.b1 / b1)
+                        term_weight *= _tricube(z, ECM_B1_WINDOW)
 
-                if term_weight > 0:
-                    informed.append((i, (term_weight, sample.digits - digits, z)))
+                    if term_weight > 0:
+                        informed.append((i, (term_weight, sample.digits - digits, z, term.run_slope(threads))))
 
-        informed = informed * 2 if sample.pair is not None else informed
         self._informs[sample] = informed
 
         return informed
@@ -1762,7 +1908,7 @@ class StallGuard:
         aimed: dict[tuple[int, str], Term] = {}
 
         for sample in finished:
-            for i, (weight, _, _) in planner.informs(sample):
+            for i, (weight, _, _, _) in planner.informs(sample):
                 if weight >= STALL_AIM:
                     term = before.terms[i]
                     aimed[term.digits, term.label] = term

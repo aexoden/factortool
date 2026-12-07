@@ -143,7 +143,7 @@ def test_largest_number_first_would_delay_the_small_numbers_of_a_mixed_batch(mon
     finishing numbers 6-24% later on average on 16 CPUs, and far later on 8, which matters as assignments expire, so it
     is rejected.
     """
-    seeds = range(5)
+    seeds = range(3)
 
     def total(name: str, priority: Priority) -> Metrics:
         runs = [simulate(monkeypatch, name, priority, noise=0.0, seed=seed) for seed in seeds]

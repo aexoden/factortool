@@ -332,22 +332,16 @@ a time.
 A job needing more CPUs than are free waits for them, and starts ahead of every
 other job as soon as they are, so that a long job never waits behind short ones
 for ever: a job needing every CPU waits for every running job to end, and then
-holds them all for as long as the job limit. Meanwhile, a job queued after it
-starts on the CPUs free if it is estimated to end before the waiting job could
-start: a chunk of ECM, a pretest, or another number's step or final method. The
-waiting job is taken to start once enough running jobs have likely ended to
-free the CPUs it needs, each taken to end as soon as its runs at the size
-likely do. A job is started past it only if even the longest its runs are
-likely to take, or twice its estimate where its runs don't show how they vary
-at the size, ends by then. This is by estimate: a job that runs longer, say as
-a factor it finds leaves a cofactor to work on, or its method fails and another
-is tried, delays the waiting job by as much. Where a running job it waits for
-has no estimate, or is already running past it, nothing starts meanwhile, and
-the CPUs that free up idle until there are enough, as they do when nothing
-queued is short enough. That costs throughput, so it pays to `tune` the sizes
-you factor. A job holds any spare
-CPUs it would otherwise have had, too. The log notes each number finished, or
-in `yafu` mode factored, on more than one CPU.
+holds them all for as long as the job limit. Meanwhile, a job queued after it,
+such as a chunk of ECM, a pretest, or another number's step or final method,
+starts on the CPUs free if it is expected to end before the waiting job could
+start. That is by estimate: a job that runs longer, say as a factor it finds
+leaves a cofactor to work on, delays the waiting job by as much, and where a job
+it waits for has no estimate, or runs past it, nothing starts meanwhile and the
+CPUs that free up idle until there are enough. That costs throughput, so it
+pays to `tune` the sizes you factor. A job holds any spare CPUs it would
+otherwise have had, too. The log notes each number finished, or in `yafu` mode
+factored, on more than one CPU.
 
 A number whose final method is sure to take longer than the time left before its
 assignment expires, even on every CPU, isn't finished, and the log says so: the
@@ -455,8 +449,8 @@ projected cost, as that may be far too low, and is run at most once at a size in
 a batch. The most valuable is run, and counts as made for the rest of the batch
 once it succeeds, so the same thing is valued less each time it is run, and not
 at all once its sizes are settled. One that fails isn't counted, and its method
-isn't explored again in that batch. Unlike a single sample a run, a method is
-measured for as long as its cost is uncertain, even where it has runs nearby.
+isn't explored again in that batch. So a method goes on being explored at a size
+for as long as its cost there is uncertain, even once it has runs nearby.
 
 On average across batches, what is charged for exploring is at most
 `explore_share` (5% by default) of what the batch's composites would cost if
@@ -749,9 +743,9 @@ Each run is chosen to bring the sizes closest to that target per second of CPU
 time it is expected to take. That measures the smallest sizes first, which cost
 least, and moves up, so that tuning stopped early is complete for a smaller
 range. Every step is first run once where it is cheapest. A final method with
-no runs is first run at the smallest size where `factortool`'s built-in policy
-would choose it (SIQS up to 95 digits, NFS from where it is eligible) and it isn't
-expected to cost over twice as much as another final method; the report says
+no runs is first run at the smallest size where it may be chosen (SIQS up to 95
+digits, NFS wherever it is eligible) and it isn't expected to cost over twice as
+much as another final method, by its rough cost; the report says
 when a method isn't measured and why. After that, a final method
 is run only where it is expected to cost no more than twice the cheapest, and so
 through where it becomes the cheapest. A final method runs on the threads
@@ -775,7 +769,10 @@ rather than run for ever, and the report says it can't be settled by more runs.
 `--plan` lists the runs tuning would make, in order, with each one's predicted
 time and the total, and makes none. It is a forecast from the costs measured so
 far: each run changes them, and with them the runs that follow, so the runs
-actually made differ, and the forecast of a range not yet tuned is rough.
+actually made differ, and the forecast of a range not yet tuned is rough. It
+can't foresee runs changing which final methods may be the cheapest, so where
+one has no runs near a size, it may list several times more runs than are made,
+or several times fewer.
 
 Tuning ends with a table giving, for each size, the steps chosen for a fresh
 composite, the final method and its threads, the expected cost and how closely

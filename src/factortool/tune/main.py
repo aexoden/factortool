@@ -896,7 +896,9 @@ def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None) 
     runs = simulate(assessment, cpus=cpus, time_limit=time_limit, duration=lambda candidate: candidate.wall or 0.0)
     print(
         "A forecast of the runs tuning would make, from the costs measured so far. Each run changes the costs, and "
-        "with them the runs that follow, so the runs made will differ."
+        "with them the runs that follow, so the runs made will differ. It can't foresee runs changing which final "
+        "methods may be the cheapest, so where one has no runs near a size, it may list several times more runs than "
+        "are made, or several times fewer."
     )
 
     if not runs:

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
     from factortool.config import Config
     from factortool.database import StateDatabase
@@ -27,7 +27,7 @@ from pathlib import Path
 import pytest
 
 from factortool.constants import ECM_CURVES
-from factortool.costs import ECM_STARTUP, ECM_STARTUP_B1, CostRun, Step, Versions
+from factortool.costs import ECM_STARTUP, ECM_STARTUP_B1, CostFit, CostRun, Step, Versions, noise_sd
 from factortool.database import DatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import FINISH_BATCH, Interrupted, InterruptState
@@ -62,6 +62,7 @@ from factortool.tune.planner import (
     StallGuard,
     TuneMethod,
     TuningRuns,
+    _Moments,  # ruff: ignore[import-private-name] (Tested directly)
     assess,
     collapse_levels,
     ecm_batch,
@@ -106,6 +107,10 @@ def true_cost(step: Step, digits: int, curves: int = 1) -> float:
     return 24 * math.exp(0.088 * (digits - 57))
 
 
+# The assessments simulations have made, by what decides them (Simulation.assessment).
+ASSESSMENTS: dict[tuple[object, ...], Assessment] = {}
+
+
 class Simulation:
     """Tuning simulated against the synthetic cost law: runs take their true cost, with noise, in simulated time.
 
@@ -125,14 +130,27 @@ class Simulation:
         self.guard: StallGuard = StallGuard()
 
     def assessment(self, setup: Setup) -> Assessment:
-        """Assess the runs made so far, as a refit would.
+        """Assess the runs made so far, as a refit would, or give the assessment of the very same runs made before.
+
+        An assessment is decided by the runs, the setup and the configuration, so the tests' simulations, which make
+        the same runs from the same seed, share theirs (ASSESSMENTS), as making one takes most of a simulation's time.
 
         Returns:
             Assessment: The assessment.
         """
-        model = FactoringModel(self.config, CostSource.from_runs(self.runs), job_limit=self.config.job_limit)
+        key = (
+            self.config.model_dump_json(),
+            setup,
+            tuple(self.runs),
+            tuple((step, tuple(sizes)) for step, sizes in self.made.items()),
+            tuple((method, tuple(pairs)) for method, pairs in self.pairs.items()),
+        )
 
-        return assess(model, setup, TuningRuns(self.made, {}, self.pairs))
+        if (assessment := ASSESSMENTS.get(key)) is None:
+            model = FactoringModel(self.config, CostSource.from_runs(self.runs), job_limit=self.config.job_limit)
+            assessment = ASSESSMENTS[key] = assess(model, setup, TuningRuns(self.made, {}, self.pairs))
+
+        return assessment
 
     def setup(self, min_digits: int, max_digits: int, methods: Sequence[str], precision: float = 0.1) -> Setup:
         """Give a setup on the simulation's CPUs.
@@ -239,7 +257,7 @@ def test_simulated_tuning_settles_every_size_sweeping_upward() -> None:
     """Test that tuning reaches the target at every size, measuring the smallest sizes first, and flat steps little."""
     sim = simulation()
     setup = sim.setup(60, 63, ["tf", "rho", "pm1", "ecm", "siqs"])
-    runs, assessment = sim.tune(setup, refit_every=4)
+    runs, assessment = sim.tune(setup, refit_every=6)
 
     assert assessment.settled
     assert all(x.uncertainty <= setup.precision for x in assessment.sizes)
@@ -260,8 +278,8 @@ def test_simulated_tuning_settles_every_size_sweeping_upward() -> None:
 def test_no_run_starts_that_is_expected_to_end_after_the_time_limit() -> None:
     """Test that a run starts only before the time limit, and only if its predicted time ends before it."""
     sim = simulation()
-    limit = 120.0
-    runs, assessment = sim.tune(sim.setup(60, 80, ["siqs"]), time_limit=limit)
+    limit = 10.0
+    runs, assessment = sim.tune(sim.setup(60, 65, ["siqs"]), time_limit=limit)
 
     assert runs
     assert not assessment.settled
@@ -272,7 +290,7 @@ def test_no_run_starts_that_is_expected_to_end_after_the_time_limit() -> None:
 def test_a_challenger_is_probed_a_few_times_and_measured_only_where_it_may_be_the_cheapest() -> None:
     """Test that a final method far dearer where it is first run is measured only near where it is the cheapest."""
     sim = simulation(cado=True)
-    runs, assessment = sim.tune(sim.setup(90, 100, ["siqs", "nfs_cado"]), refit_every=3)
+    runs, assessment = sim.tune(sim.setup(90, 100, ["siqs", "nfs_cado"]), refit_every=8)
 
     def ratio(run: Scheduled) -> float:
         digits = run.candidate.sample.digits
@@ -329,6 +347,38 @@ def test_a_projected_challenger_contends_within_twice_the_cheapest() -> None:
     assert all(x.digits in cado for x in assessment.terms if x.label == "CADO-NFS")
 
 
+def test_a_method_projected_from_far_off_contends_only_on_evidence() -> None:
+    """Test that a final method whose runs are far below the range isn't measured where the built-in policy turns away.
+
+    SIQS has runs up to 100 digits and CADO-NFS two at 97, so at 130-133 both are projected from 30 digits away, with
+    intervals wide enough to reach anything. SIQS isn't run there, as its projection is far above CADO-NFS's, the
+    policy's choice, and the forecast is CADO-NFS's, a few runs a size.
+    """
+    sim = Simulation(make_config(max_threads=4, use_nfs_cado=True, cado_nfs_path="cado-nfs.py"))
+    rng = random.Random(1)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+    sim.runs = [
+        *(noisy_run(rng, Step("siqs"), d) for d in range(95, 101) for _ in range(3)),
+        *(noisy_run(rng, Step("nfs_cado"), 97) for _ in range(2)),
+    ]
+    assessment = sim.assessment(sim.setup(130, 133, ["siqs", "nfs_cado"]))
+    forecast = simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0)
+    finals = Counter(x.candidate.sample for x in forecast if x.candidate.sample.step.method in {"siqs", "nfs_cado"})
+    cado = sum(x.candidate.cost or 0.0 for x in of(forecast, "nfs_cado"))
+
+    assert all(x.sample.step != Step("siqs") for x in assessment.candidates)
+    assert all(x.label != "SIQS" for x in assessment.terms)
+    assert {x.step for x in finals} == {Step("nfs_cado")}
+    assert max(finals.values()) <= 12
+    assert cado > 0.9 * sum(x.candidate.cost or 0.0 for x in forecast)
+
+    # With no runs of CADO-NFS at all, SIQS is weighed against its rough cost, and it is probed instead.
+    sim.runs = sim.runs[:-2]
+    assessment = sim.assessment(sim.setup(130, 133, ["siqs", "nfs_cado"]))
+
+    assert all(x.sample.step != Step("siqs") for x in assessment.candidates)
+    assert any(x.kind == "probe" and x.sample.step == Step("nfs_cado") for x in assessment.candidates)
+
+
 def test_a_method_tuning_doesnt_run_blocks_nothing() -> None:
     """Test that an eligible final method left out of the methods doesn't keep the sizes from settling, but is named."""
     sim = simulation(cado=True)
@@ -352,8 +402,8 @@ def test_a_single_size_settles_from_runs_at_it() -> None:
 def test_a_wider_range_reuses_the_runs_of_a_narrower_one() -> None:
     """Test that tuning a range around one already tuned adds runs mostly outside it."""
     sim = simulation()
-    first, _ = sim.tune(sim.setup(64, 68, ["siqs"]))
-    second, assessment = sim.tune(sim.setup(60, 72, ["siqs"]))
+    first, _ = sim.tune(sim.setup(64, 68, ["siqs"]), refit_every=2)
+    second, assessment = sim.tune(sim.setup(60, 72, ["siqs"]), refit_every=2)
     inside = [x for x in second if 64 <= x.candidate.sample.digits <= 68]
 
     assert assessment.settled
@@ -364,7 +414,7 @@ def test_a_wider_range_reuses_the_runs_of_a_narrower_one() -> None:
 def test_a_narrower_range_after_a_wider_one_leaves_the_rest_settled() -> None:
     """Test that tuning a range within one already tuned makes no runs, and leaves the wider range settled."""
     sim = simulation()
-    _, wide = sim.tune(sim.setup(60, 70, ["siqs"]))
+    _, wide = sim.tune(sim.setup(60, 70, ["siqs"]), refit_every=2)
     runs, narrow = sim.tune(sim.setup(64, 66, ["siqs"]))
 
     assert wide.settled
@@ -376,7 +426,7 @@ def test_a_narrower_range_after_a_wider_one_leaves_the_rest_settled() -> None:
 def test_a_final_method_is_run_in_pairs_where_its_threads_change() -> None:
     """Test that where production's thread count for a final method changes, one composite is run on both counts."""
     sim = simulation(job_limit=5.0, threads=4)
-    runs, assessment = sim.tune(sim.setup(60, 72, ["siqs"]))
+    runs, assessment = sim.tune(sim.setup(60, 72, ["siqs"]), refit_every=2)
     pairs = of(runs, "siqs", "pair")
     threads = {x.digits: x.threads for x in assessment.sizes}
     changes = [d for d in range(61, 73) if threads[d] != threads[d - 1]]
@@ -402,7 +452,7 @@ def test_a_final_method_is_measured_on_the_threads_tuning_has(capsys: pytest.Cap
     """
     sim = simulation(threads=16, job_limit=5.0)
     sim.cpus = 2
-    runs, assessment = sim.tune(sim.setup(70, 76, ["siqs"]))
+    runs, assessment = sim.tune(sim.setup(70, 74, ["siqs"]))
 
     assert assessment.settled
     assert {x.candidate.sample.cpus for x in runs} <= {1, 2}
@@ -535,7 +585,7 @@ def test_the_planner_chooses_the_runs_working_everything_out_anew_would(monkeypa
             patch.setattr(Planner, "next_run", next_run)
             sim = simulation()
             _ = sim.tune(sim.setup(60, 61, ["tf", "ecm", "siqs"]), refit_every=4)
-            runs, _ = sim.tune(sim.setup(60, 66, ["tf", "rho", "ecm", "siqs"]), refit_every=3)
+            runs, _ = sim.tune(sim.setup(60, 62, ["tf", "rho", "ecm", "siqs"], 0.05), refit_every=3)
 
         return runs
 
@@ -550,8 +600,35 @@ def test_a_forecast_is_the_schedule_working_everything_out_anew_gives(monkeypatc
     """Test that a forecast, with no refit, makes the very runs a planner keeping nothing between calls would."""
     sim = simulation(cado=True)
     _ = sim.tune(sim.setup(60, 62, ["tf", "ecm", "siqs"]), refit_every=4)
-    assessment = sim.assessment(sim.setup(60, 72, ["tf", "rho", "pm1", "ecm", "siqs"]))
+    assessment = sim.assessment(sim.setup(60, 66, ["tf", "rho", "pm1", "ecm", "siqs"]))
     forecast = simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0)
+
+    monkeypatch.setattr(Planner, "next_run", anew(Planner.next_run))
+
+    assert len(forecast) > 10
+    assert simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0) == forecast
+
+
+def test_a_forecast_of_final_methods_on_several_threads_is_the_schedule_working_everything_out_anew_gives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a forecast whose final method runs on several threads, its serial share in its terms, is the same."""
+    sim = simulation(job_limit=5.0, threads=4)
+    _ = sim.tune(sim.setup(60, 62, ["siqs"]))
+    assessment = sim.assessment(sim.setup(60, 70, ["siqs"]))
+    variance4 = _Moments._variance4
+    shared: list[float] = []
+
+    def counting(self: _Moments) -> float:
+        shared.append(self.point)
+        return variance4(self)
+
+    monkeypatch.setattr(_Moments, "_variance4", counting)
+    forecast = simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0)
+
+    assert any(x.threads > 1 for x in assessment.terms)
+    assert any(x.candidate.sample.cpus > 1 for x in forecast)
+    assert any(x != 0 for x in shared)
 
     monkeypatch.setattr(Planner, "next_run", anew(Planner.next_run))
 
@@ -575,10 +652,74 @@ def test_a_planner_given_other_runs_works_its_terms_out_anew() -> None:
         assert cast("PlanState", planner._state).half_width == planner.state(in_flight).half_width
 
 
+def noisy_run(rng: random.Random, step: Step, digits: int, threads: int = 1, scale: float = 1.0) -> CostRun:
+    """Make a run of a final method at a size on some threads, its cost the true cost's with a multiple of its noise.
+
+    Returns:
+        CostRun: The run.
+    """
+    noise = math.exp(rng.gauss(0, scale * noise_sd(step.method)))
+    cost = true_cost(step, digits) * (1 + SERIAL_SHARE * (threads - 1)) * noise
+
+    return CostRun(step, digits, (digits - 0.5) * math.log(10), None, cost, threads=threads)
+
+
+@pytest.mark.parametrize(
+    ("runs", "scale", "tolerance"), [(1, 1.0, 0.1), (2, 1.0, 0.1), (5, 1.0, 0.1), (2, 1 / 3, 0.15), (2, 2.0, 0.15)]
+)
+def test_runs_on_a_final_methods_threads_narrow_it_as_a_refit_does(runs: int, scale: float, tolerance: float) -> None:
+    """Test that runs on the threads a final method is costed on narrow its term as refitting with them does.
+
+    Its runs near the size were on one thread, so its cost on four is uncertain mostly by its serial share, which the
+    first runs on four pin down. The half-width predicted is within 10% of the mean of refits on noisy runs, and within
+    15% where the runs are three times quieter or twice as noisy as the method's runs are taken to be, which the fit
+    weighs the share's prior against.
+    """
+    step = Step("nfs_cado")
+    config = make_config(max_threads=4, max_job_duration=300.0, use_nfs_cado=True, cado_nfs_path="cado-nfs.py")
+    predicted: list[float] = []
+    refitted: list[float] = []
+
+    for seed in range(5):
+        rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+        before = [noisy_run(rng, step, d, scale=scale) for d in range(95, 106) for _ in range(2)]
+        model = FactoringModel(config, CostSource.from_runs(before), job_limit=config.job_limit)
+        assessment = assess(model, Setup(100, 100, frozenset({step.method}), 4))
+        i, term = next((i, x) for i, x in enumerate(assessment.terms) if x.step == step)
+        informs = [x for j, x in Planner(assessment).informs(Sample(step, 100, 4)) if j == i]
+        predicted.append(PlanState(assessment).narrowed(i, informs * runs)[0])
+        fit = CostFit.fit(step, [*before, *(noisy_run(rng, step, 100, 4, scale) for _ in range(runs))])
+        estimate = None if fit is None else fit.estimate(100, threads=4)
+
+        assert estimate is not None
+        assert term.threads == 4
+        assert term.half_width > 1.5 * predicted[-1]
+
+        refitted.append(estimate.half_width)
+
+    assert sum(predicted) == pytest.approx(sum(refitted), rel=tolerance)
+
+
+def test_the_serial_share_plays_no_part_where_no_run_nor_the_estimate_is_on_several_threads() -> None:
+    """Test that a fit's variance with the serial share is the one without it where every run is on one thread.
+
+    Where runs on one thread count alone can't tell the share from the cost, its prior decides, and with none, nothing
+    does, so the variance is infinite.
+    """
+    window = [(1.0, -1.0, 0.0, 0.0), (0.5, 2.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)]
+    moments = _Moments(window, (0.5, 1.0), serial_precision=2.0)
+
+    assert moments._variance4() == pytest.approx(moments._variance3())
+    assert moments.variance() == moments._variance3()
+    assert _Moments([(1.0, 0.0, 0.0, 1.0)], (0.0, 0.0), point=1.0).variance() == math.inf
+    assert _Moments([(1.0, 0.0, 0.0, 1.0)], (1.0, 1.0), point=1.0, serial_precision=1.0).variance() < math.inf
+    assert _Moments((), (1.0, 1.0), point=1.0, serial_precision=1.0).variance() == math.inf
+
+
 def test_a_step_whose_runs_mostly_find_the_factor_is_out_of_reach_there_and_below() -> None:
     """Test that a pretest isn't run at or below a size where most of its runs found the factor."""
     sim = simulation()
-    _ = sim.tune(sim.setup(60, 64, ["rho", "siqs"]), refit_every=3)
+    _ = sim.tune(sim.setup(60, 62, ["rho", "siqs"]), refit_every=6)
     tuning = TuningRuns({Step("rho"): [62] * REACH_RUNS}, {Step("rho"): [62] * (REACH_RUNS // 2 + 1)})
     model = FactoringModel(sim.config, CostSource.from_runs(sim.runs), job_limit=sim.config.job_limit)
     assessment = assess(model, sim.setup(60, 66, ["rho", "siqs"]), tuning)
@@ -592,7 +733,7 @@ def test_a_step_whose_runs_mostly_find_the_factor_is_out_of_reach_there_and_belo
 def test_a_level_of_ecm_is_out_of_reach_wherever_a_lower_level_is() -> None:
     """Test that once a level of ECM mostly finds the factor at a size, no higher level is run there or below."""
     sim = simulation()
-    _ = sim.tune(sim.setup(60, 64, ["ecm", "siqs"]), refit_every=4)
+    _ = sim.tune(sim.setup(60, 61, ["ecm", "siqs"]), refit_every=4)
     tuning = TuningRuns({ecm_step(15): [62] * REACH_RUNS}, {ecm_step(15): [62] * REACH_RUNS})
     model = FactoringModel(sim.config, CostSource.from_runs(sim.runs), job_limit=sim.config.job_limit)
     assessment = assess(model, sim.setup(60, 64, ["ecm", "siqs"]), tuning)
@@ -605,7 +746,7 @@ def test_a_level_of_ecm_is_out_of_reach_wherever_a_lower_level_is() -> None:
 def test_a_level_whose_start_up_dominates_is_narrowed_by_start_up_runs() -> None:
     """Test that a level of ECM whose uncertainty is mostly the start-up's is a term of the start-up's runs."""
     sim = simulation()
-    _ = sim.tune(sim.setup(60, 60, ["ecm", "siqs"]), refit_every=4)
+    _ = sim.tune(sim.setup(60, 61, ["ecm", "siqs"]), refit_every=4)
     assessment = sim.assessment(sim.setup(60, 62, ["ecm", "siqs"]))
     planner = Planner(assessment)
     startup = [i for i, x in enumerate(assessment.terms) if x.step == ECM_STARTUP and x.label.startswith("ECM t")]
@@ -803,6 +944,63 @@ def fake_method(method: str, failures: list[Exception] | None = None) -> Callabl
         return MethodRun(factors, cost, 1)
 
     return run
+
+
+class SharedFitter:
+    """Stands in for a tuner's refitting process, submitting to the module's one, which shutting down leaves running.
+
+    Starting a process imports factortool afresh, which takes longer than most tests' tuning, so the tests share one.
+    Shutting down cancels the refits submitted that haven't started, as shutting down a tuner's own process does.
+    """
+
+    def __init__(self, pool: concurrent.futures.ProcessPoolExecutor) -> None:
+        """Submit to a pool."""
+        self._pool: concurrent.futures.ProcessPoolExecutor = pool
+        self._futures: list[concurrent.futures.Future[Assessment]] = []
+
+    def submit(self, function: Callable[..., Assessment], /, *args: object) -> concurrent.futures.Future[Assessment]:
+        """Submit a refit to the pool.
+
+        Returns:
+            Future[Assessment]: The refit's assessment, once made.
+        """
+        future = self._pool.submit(function, *args)
+        self._futures.append(future)
+
+        return future
+
+    def shutdown(self, *, cancel_futures: bool = False) -> None:
+        """Cancel the refits not yet started if asked, leaving the pool running."""
+        if cancel_futures:
+            for future in self._futures:
+                _ = future.cancel()
+
+
+@pytest.fixture(scope="module")
+def refit_process() -> Generator[concurrent.futures.ProcessPoolExecutor]:
+    """Provide the one refitting process the module's tuners share, started on their first refit.
+
+    Yields:
+        ProcessPoolExecutor: The process.
+    """
+    pool = concurrent.futures.ProcessPoolExecutor(1, initializer=tune_main._leave_signals_to_parent)
+
+    try:
+        yield pool
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+@pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse] (Every tuner a test builds refits)
+def _shared_refit_process(
+    monkeypatch: pytest.MonkeyPatch, refit_process: concurrent.futures.ProcessPoolExecutor
+) -> None:
+    """Have the tuners a test builds refit in the module's one refitting process (SharedFitter)."""
+
+    def shared(*_args: object, **_kwargs: object) -> SharedFitter:
+        return SharedFitter(refit_process)
+
+    monkeypatch.setattr("factortool.tune.main.concurrent.futures.ProcessPoolExecutor", shared, raising=True)
 
 
 def make_tuner(

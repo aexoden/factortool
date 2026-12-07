@@ -512,6 +512,9 @@ class CostEstimate:
     # How the step's runs scale with their threads at the size, for a method whose runs may have several.
     scaling: ThreadScaling | None = None
 
+    # How much the step's runs near the size vary, as the standard deviation in the log the fit found, if known.
+    noise: float | None = None
+
     @property
     def run_range(self) -> tuple[float, float] | None:
         """The interval a single run's cost lies in, in seconds of a CPU, if known."""
@@ -562,6 +565,7 @@ class CostEstimate:
             run_interval,
             min(self.runs, other.runs),
             self.scaling,
+            None if self.noise is None or other.noise is None else max(self.noise, other.noise),
         )
 
 
@@ -1008,6 +1012,7 @@ class CostFit:
             extrapolated=True,
             run_interval=run_interval,
             scaling=base.scaling,
+            noise=base.noise,
         )
 
     def slope_centre(self, digits: int, log_n: float | None = None) -> float:
@@ -1124,6 +1129,7 @@ class CostFit:
                     (log_median - run_error, log_median + run_error),
                     len(window.x),
                     solution.scaling,
+                    math.sqrt(solution.variance),
                 )
             )
 

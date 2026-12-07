@@ -285,7 +285,8 @@ class Explorer:
             if not term.known and (method, digits) in self._unknown:
                 continue
 
-            sample = Sample(Step(method), digits)
+            # It runs on the threads its job is given, which its term is costed on.
+            sample = Sample(Step(method), digits, term.threads)
 
             # A cost not known near the size may be far above its projection, so the most it plausibly costs is
             # charged, rather than what it may save.
@@ -559,11 +560,21 @@ class Explorer:
             tuple[list[int], list[str]]: The sizes, and the steps.
         """
         unsettled = [x for x in self.assessment.sizes if not x.settled]
-        labels: dict[str, None] = {}
+        precision = math.log1p(self.assessment.setup.precision)
+        labels: set[str] = set()
 
+        # As the report names them (tune.planner._summary): each term with no estimate near its size, and where the
+        # known terms' spread is beyond the precision, each whose part of it is over a tenth of the precision.
         for summary in unsettled:
-            for reason in summary.unsettled:
-                labels[reason.split(":", 1)[0].removesuffix(" (the next level)")] = None
+            terms = self._terms.get(summary.digits, [])
+            spread = math.sqrt(sum((x.weight * x.half_width) ** 2 for x in terms if x.known))
+
+            for term in terms:
+                if not term.known or (spread > precision and term.weight * term.half_width > precision / 10):
+                    labels.add(term.label.removesuffix(" (the next level)"))
+
+            if summary.final_method not in self.assessment.setup.methods:
+                labels.add(FINAL_METHOD_NAMES[summary.final_method])
 
         return [x.digits for x in unsettled], collapse_levels(sorted(labels, key=_label_order))
 
