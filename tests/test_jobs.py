@@ -14,10 +14,12 @@ if TYPE_CHECKING:
 
 import pytest
 
-from factortool.interrupt import Interrupted
-from factortool.jobs import CpuPool, RunLayout, Several, Successors, job_cpus, limit_threads, watch_run
+from loguru import logger
 
-from .helpers import TOOL_STOP_TIMEOUT
+from factortool.interrupt import Interrupted
+from factortool.jobs import CpuPool, Duration, RunLayout, Several, Successors, job_cpus, limit_threads, watch_run
+
+from .helpers import TOOL_STOP_TIMEOUT, fake_time
 
 
 def never_skip(_item: object) -> bool:
@@ -787,3 +789,459 @@ def test_queued_items_are_dropped_even_if_a_rule_raises() -> None:
         CpuPool(1).run([1, 2, 3], lambda _item: None, skip=skip, dropped=dropped.append)
 
     assert dropped == [3]
+
+
+class PastWaiting:
+    """A run where an item needing every CPU, "big", waits behind others, which may start past it.
+
+    Items are started in the order given, all on one CPU but big, the last of its chain, and any whose name starts with
+    "last", the last of theirs. Each job records whether it started before big, which, as big holds every CPU, it did
+    only if it started while big waited. The pool's clock stands still unless a test moves it.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, cpus: int = 3) -> None:
+        """Initialize the run, with the pool's clock at zero."""
+        self.cpus: int = cpus
+        self.now: float = 0.0
+        self.lock: threading.Lock = threading.Lock()
+        self.big_started: threading.Event = threading.Event()
+        self.before_big: dict[str, bool] = {}
+        self.held: dict[str, int] = {}
+        self.layouts: dict[str, tuple[int, int] | None] = {}
+        self.dropped: list[str] = []
+        self.asked: dict[str, threading.Event] = {}
+
+        # How far the clock moves on as each duration is asked, as asking takes time.
+        self.ask_takes: float = 0.0
+
+        # The item needing every CPU that the others are recorded as starting before or after.
+        self.waiting: str = "big"
+        monkeypatch.setattr("factortool.jobs.time", fake_time(monotonic=lambda: self.now), raising=True)
+
+    def asked_for(self, item: str) -> threading.Event:
+        """Give the event set once an item's duration is asked.
+
+        Returns:
+            threading.Event: The event.
+        """
+        with self.lock:
+            return self.asked.setdefault(item, threading.Event())
+
+    def run(
+        self,
+        items: list[str],
+        durations: dict[str, float | Duration | None] | None,
+        *,
+        order: list[str] | None = None,
+        follows: dict[str, str] | None = None,
+        skip: Callable[[str], bool] = never_skip,
+        needs: Callable[[str], int] | None = None,
+        hold: Callable[[str], None] | None = None,
+    ) -> None:
+        """Run the items, those whose name starts with "filler" as fillers.
+
+        Args:
+            items: The items.
+            durations: Each item's estimate, a number for one likely to take as long at most, or None for no duration
+                rule.
+            order: The order the items, and those their jobs return, start in, by default as given.
+            follows: The item each item's job returns, if any.
+            skip: Which items to skip.
+            needs: What each item needs, by default every CPU for big and one for the rest.
+            hold: Called in each job before it ends.
+        """
+        follows = follows or {}
+        ranks = order or [*items, *follows.values()]
+
+        def work(item: str) -> str | None:
+            with watch_run() as layout:
+                if item == self.waiting:
+                    self.big_started.set()
+
+                with self.lock:
+                    self.before_big[item] = not self.big_started.is_set() or item == self.waiting
+                    self.held[item] = job_cpus()
+
+                if hold is not None:
+                    hold(item)
+
+            with self.lock:
+                self.layouts[item] = described(layout)
+
+            return follows.get(item)
+
+        def duration(item: str) -> Duration | None:
+            self.asked_for(item).set()
+
+            if self.ask_takes:
+                self.now += self.ask_takes
+
+            estimate = None if durations is None else durations.get(item)
+
+            if estimate is None or isinstance(estimate, Duration):
+                return estimate
+
+            return Duration(estimate, estimate)
+
+        CpuPool(self.cpus).run(
+            items,
+            work,
+            skip=skip,
+            priority=lambda item: (ranks.index(item),),
+            last=lambda item: item == "big" or item.startswith("last"),
+            needs=needs or (lambda item: self.cpus if item == "big" else 1),
+            dropped=self.dropped.append,
+            filler=lambda item: item.startswith("filler"),
+            duration=None if durations is None else duration,
+        )
+
+    def started_past(self) -> set[str]:
+        """Give the items that started while big waited.
+
+        Returns:
+            set[str]: The items, but those running before it came up.
+        """
+        return {
+            item
+            for item, before in self.before_big.items()
+            if before and item not in {self.waiting, "running", "unknown"}
+        }
+
+
+def test_a_short_item_starts_past_a_waiting_one_which_still_starts_first_once_its_cpus_are_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that an item due to end before a waiting one could start runs meanwhile on a CPU it can't use.
+
+    Big comes up while the running item, due to end in 100s, holds a CPU it needs. The short item, of 10s, starts on one
+    of the CPUs free, holding just it, but not the item queued after it, which has no estimate, and starts only after
+    big, though big still lacks CPUs once the short item ends.
+    """
+    run = PastWaiting(monkeypatch)
+    run.run(["running", "big", "short", "after"], {"running": 100.0, "short": 10.0})
+
+    assert run.started_past() == {"short"}
+    assert run.before_big["after"] is False
+    assert run.held == {"running": 1, "big": 3, "short": 1, "after": 1}
+    layout = run.layouts["short"]
+    assert layout is not None
+    assert layout[0] == 1
+
+
+def test_nothing_starts_past_a_waiting_item_without_a_duration_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that without durations an item waiting for CPUs keeps everything queued after it waiting, as before."""
+    run = PastWaiting(monkeypatch)
+    run.run(["running", "big", "short"], None)
+
+    assert run.started_past() == set()
+    assert run.held == {"running": 1, "big": 3, "short": 1}
+
+
+def test_an_item_too_long_to_end_before_a_waiting_one_could_start_does_not_start_past_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that an item estimated to end after a waiting one could start waits behind it, unlike a later one that fits.
+
+    Ending exactly when the waiting item could start is soon enough.
+    """
+    run = PastWaiting(monkeypatch)
+    run.run(["running", "big", "long", "exact"], {"running": 100.0, "long": 101.0, "exact": 100.0})
+
+    assert run.started_past() == {"exact"}
+
+
+def test_nothing_starts_past_a_waiting_item_lacking_the_cpus_of_a_job_with_no_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a waiting item lacking a CPU held by a job with no estimate isn't taken ever to start, however short.
+
+    Big lacks two CPUs, one held by a job due to end within a second and the other by one with no estimate. Once one
+    has ended, the clock has moved on, so that nothing fits before the other could end either.
+    """
+    run = PastWaiting(monkeypatch)
+    asked = 0
+
+    def needs(item: str) -> int:
+        nonlocal asked
+
+        if item == "big":
+            asked += 1
+            run.now = 0.0 if asked == 1 else 0.8
+
+        return 3 if item == "big" else 1
+
+    run.run(["running", "unknown", "big", "short"], {"running": 1.0, "short": 0.5}, needs=needs)
+
+    assert run.started_past() == set()
+
+
+@pytest.mark.parametrize(("estimate", "started_past"), [(5.0, set[str]()), (50.0, {"short"})])
+def test_a_job_running_past_its_estimate_is_not_taken_to_end(
+    monkeypatch: pytest.MonkeyPatch, estimate: float, started_past: set[str]
+) -> None:
+    """Test that a job still running after it was due to end may run on indefinitely, so nothing starts on its account.
+
+    Big first lacks the CPUs of two jobs, one with no estimate. Once that one ends, 10s later, big lacks only the CPU
+    of the other, which by then is past an estimate of 5s, though not one of 50s, which leaves time for the short item.
+    """
+    run = PastWaiting(monkeypatch)
+    asked = 0
+    asked_again = threading.Event()
+
+    def needs(item: str) -> int:
+        nonlocal asked
+
+        if item != "big":
+            return 1
+
+        asked += 1
+
+        if asked == 2:
+            # Big is asked again as the job with no estimate has ended, and the clock moves on before it is decided.
+            run.now = 10.0
+            asked_again.set()
+
+        return 3
+
+    def hold(item: str) -> None:
+        # It is still running when big is asked again.
+        if item == "running":
+            _ = asked_again.wait(TOOL_STOP_TIMEOUT)
+
+    run.run(["running", "unknown", "big", "short"], {"running": estimate, "short": 10.0}, needs=needs, hold=hold)
+
+    assert run.started_past() == started_past
+
+
+def test_several_items_start_past_a_waiting_one_while_they_fit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that each queued item that fits in turn starts past a waiting one, until no CPUs are free, and is logged.
+
+    An item too long is passed over for those after it.
+    """
+    run = PastWaiting(monkeypatch, cpus=5)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="DEBUG")
+
+    try:
+        run.run(
+            ["running", "big", "first", "long", "second", "third", "fourth", "fifth"],
+            {"running": 100.0, "first": 10.0, "long": 150.0, "second": 20.0, "third": 30.0, "fourth": 40.0},
+        )
+    finally:
+        logger.remove(sink)
+
+    assert run.started_past() == {"first", "second", "third", "fourth"}
+    assert run.held["big"] == 5
+    assert any(message.startswith("Started 4 jobs past a job waiting for CPUs") for message in messages)
+
+
+@pytest.mark.parametrize(("estimate", "started_past"), [(10.0, {"short", "next"}), (None, {"short"})])
+def test_an_item_following_one_started_past_a_waiting_one_waits_behind_it_unless_it_fits_too(
+    monkeypatch: pytest.MonkeyPatch, estimate: float | None, started_past: set[str]
+) -> None:
+    """Test that the item returned by a job started past a waiting one is queued as any other.
+
+    It is ordered ahead of big, but starts before it only if it too is estimated to end before big could start. The
+    running item ends only once it has been considered.
+    """
+    run = PastWaiting(monkeypatch)
+
+    def hold(item: str) -> None:
+        if item == "running":
+            _ = run.asked_for("next").wait(TOOL_STOP_TIMEOUT)
+
+    run.run(
+        ["running", "big", "short"],
+        {"running": 100.0, "short": 10.0, "next": estimate},
+        order=["running", "next", "big", "short"],
+        follows={"short": "next"},
+        hold=hold,
+    )
+
+    assert run.started_past() == started_past
+
+
+def test_an_item_skip_rejects_does_not_start_past_a_waiting_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that an item that would fit past a waiting one is still skipped if skip rejects it, and dropped once."""
+    run = PastWaiting(monkeypatch)
+    run.run(
+        ["running", "big", "skipped", "short"],
+        {"running": 100.0, "skipped": 10.0, "short": 10.0},
+        skip=lambda item: item == "skipped",
+    )
+
+    assert run.started_past() == {"short"}
+    assert "skipped" not in run.before_big
+    assert run.dropped == ["skipped"]
+
+
+def test_fillers_start_past_a_waiting_item(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that items filling CPUs nothing else wants start past a waiting one if they fit, each on one CPU."""
+    run = PastWaiting(monkeypatch, cpus=4)
+    run.run(["running", "big", "filler 1", "filler 2"], {"running": 100.0, "filler 1": 60.0, "filler 2": 60.0})
+
+    assert run.started_past() == {"filler 1", "filler 2"}
+    assert run.held["filler 1"] == run.held["filler 2"] == 1
+
+
+def test_a_last_job_started_past_a_waiting_item_holds_just_what_it_needs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the last job of a chain started past a waiting item holds the CPUs it needs, not a share of the rest.
+
+    Started otherwise, it would take every CPU free.
+    """
+    run = PastWaiting(monkeypatch, cpus=6)
+    run.run(
+        ["running", "big", "last short", "short"],
+        {"running": 100.0, "last short": 10.0, "short": 10.0},
+        needs=lambda item: {"big": 6, "last short": 2}.get(item, 1),
+    )
+
+    assert run.started_past() == {"last short", "short"}
+    assert run.held["last short"] == 2
+
+
+def test_an_item_must_end_by_the_waiting_items_start_from_when_it_would_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the time asking durations takes counts against the items started past a waiting one.
+
+    Each ask takes 3s. The running item, asked as it starts, is due to end at 103s, when big could start. The first
+    item, asked at 6s, ends by then, but the second, asked at 9s, would end a second late, though its 95s are within
+    the 100s left when big came up; the third, asked at 12s, fits.
+    """
+    run = PastWaiting(monkeypatch)
+    run.ask_takes = 3.0
+    run.run(
+        ["running", "big", "first", "second", "third"],
+        {"running": 100.0, "first": 50.0, "second": 95.0, "third": 90.0},
+    )
+
+    assert run.started_past() == {"first", "third"}
+
+
+def test_the_waiting_item_is_taken_to_start_once_the_running_jobs_likely_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the running jobs are taken to end when they likely do, not as late as they might, and others at worst.
+
+    The running item likely takes 10s, though it may take 100s, so only an item sure to take at most 5s starts past
+    big, and not one of 50s.
+    """
+    run = PastWaiting(monkeypatch)
+    run.run(
+        ["running", "big", "medium", "short"],
+        {"running": Duration(10.0, 100.0), "medium": Duration(1.0, 50.0), "short": Duration(1.0, 5.0)},
+    )
+
+    assert run.started_past() == {"short"}
+
+
+def test_a_job_started_past_a_waiting_item_failing_drops_it_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a job started past a waiting item that raises ends the run, which drops the waiting item once."""
+    run = PastWaiting(monkeypatch)
+
+    def hold(item: str) -> None:
+        if item == "short":
+            message = "failed"
+            raise RuntimeError(message)
+
+    with pytest.raises(RuntimeError):
+        run.run(["running", "big", "short"], {"running": 100.0, "short": 10.0}, hold=hold)
+
+    assert run.started_past() == {"short"}
+    assert run.dropped == ["big"]
+
+
+def test_a_waiting_item_needing_more_once_jobs_started_past_it_waits_for_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a waiting item whose need grows after a job started past it waits for the CPUs it then needs."""
+    run = PastWaiting(monkeypatch, cpus=4)
+    asked = 0
+
+    def needs(item: str) -> int:
+        nonlocal asked
+
+        if item != "big":
+            return 1
+
+        asked += 1
+        return 3 if asked == 1 else 4
+
+    run.run(["running", "unknown", "big", "short"], {"running": 100.0, "unknown": 100.0, "short": 10.0}, needs=needs)
+
+    assert run.started_past() == {"short"}
+    assert run.held["big"] == 4
+    assert asked > 1
+
+
+def test_the_next_item_to_wait_once_one_is_skipped_has_items_start_past_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that once a waiting item is skipped, the next to need more CPUs than are free waits in its place.
+
+    Big is skipped once the short item started past it has run, and the second big item, coming up next, waits while
+    the running item holds a CPU, and an item needing two starts past it.
+    """
+    run = PastWaiting(monkeypatch)
+    run.waiting = "second big"
+    skipped = threading.Event()
+
+    def skip(item: str) -> bool:
+        if item == "big" and "short" in run.before_big:
+            skipped.set()
+            return True
+
+        return False
+
+    def hold(item: str) -> None:
+        if item == "running":
+            _ = skipped.wait(TOOL_STOP_TIMEOUT)
+
+    run.run(
+        ["running", "big", "short", "second big", "pair"],
+        {"running": 100.0, "short": 10.0, "pair": 10.0},
+        skip=skip,
+        needs=lambda item: {"big": 3, "second big": 3, "pair": 2}.get(item, 1),
+        hold=hold,
+    )
+
+    assert run.dropped == ["big"]
+    assert run.started_past() == {"short", "pair"}
+    assert run.held["second big"] == 3
+
+
+def test_a_chain_started_past_a_waiting_item_never_runs_past_its_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that each item of a chain starts past a waiting one, round after round, only while it ends by its start.
+
+    Each link takes 30s, and big could start at 100s, so the fourth, which would end at 120s, waits behind it.
+    """
+    run = PastWaiting(monkeypatch)
+    starts: dict[str, float] = {}
+
+    def hold(item: str) -> None:
+        if item == "running":
+            # It runs until the fourth link has been considered.
+            _ = run.asked_for("link 4").wait(TOOL_STOP_TIMEOUT)
+        elif item.startswith("link"):
+            starts[item] = run.now
+            run.now += 30.0
+
+    run.run(
+        ["running", "big", "link 1"],
+        {"running": 100.0, **{f"link {i}": 30.0 for i in range(1, 5)}},
+        follows={f"link {i}": f"link {i + 1}" for i in range(1, 4)},
+        hold=hold,
+    )
+
+    assert run.started_past() == {"link 1", "link 2", "link 3"}
+    assert all(starts[item] + 30.0 <= 100.0 for item in run.started_past())
+
+
+def test_an_item_that_no_longer_fits_once_skip_is_asked_is_left_queued(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the time skip takes counts too: an item that would no longer end in time waits behind, not dropped."""
+    run = PastWaiting(monkeypatch)
+
+    def skip(item: str) -> bool:
+        if item == "short" and not run.big_started.is_set():
+            run.now = 95.0
+
+        return False
+
+    run.run(["running", "big", "short"], {"running": 100.0, "short": 10.0}, skip=skip)
+
+    assert run.started_past() == set()
+    assert run.before_big["short"] is False
+    assert run.dropped == []

@@ -1307,3 +1307,46 @@ def test_with_no_costs_a_failed_method_falls_back_only_to_the_built_in_choice() 
     assert model.fallbacks(140, "nfs_cado") == []
     assert model.fallbacks(140, "nfs_yafu") == ["nfs_cado"]
     assert model.fallbacks(60, "siqs") == []
+
+
+def test_a_final_job_is_estimated_as_its_runs_on_the_cpus_it_needs(tmp_path: Path) -> None:
+    """Test that a number's final job is estimated as the model takes its runs on the threads it is given."""
+    config = make_config(work_path=tmp_path, max_threads=8)
+    model = FactoringModel(config, flat_costs({"siqs": 1000.0}), job_limit=300.0)
+    number = finished_number(config, model)
+    threads = model.job_threads([("siqs", 90)], 100.0)
+
+    assert threads > model.job_threads([("siqs", 90)])
+    assert number.final_duration(100.0) == model.job_duration([("siqs", 90)], threads)
+    assert number.final_duration(None, yafu=True) is None
+    assert number._sized == {}
+
+
+def test_a_step_is_estimated_to_last_the_stages_its_composites_choose(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a step's job is estimated as the runs of the stages up to it its composites choose next.
+
+    A composite choosing a later stage adds nothing, and one choosing a stage with no estimate leaves it unknown.
+    """
+    config = make_config(work_path=tmp_path)
+    model = FactoringModel(config, flat_costs({"rho": 2.0, "pm1": 3.0}))
+    # Each a multiple of 11, of 60 and 70 digits.
+    first, second = 10**59 + 1, 10**69 + 1
+    number = Number(first * second, config, model, None, [first, second])
+    assert number.composite_factors == [first, second]
+    stages = {first: 1, second: 2}
+
+    def decision(n: int, **_kwargs: object) -> Decision:
+        return Decision(stage=stages[n])
+
+    monkeypatch.setattr(number, "_decision", decision, raising=True)
+    rho, pm1 = model.stage_duration(STAGES[1], 60), model.stage_duration(STAGES[2], 70)
+    assert rho is not None
+    assert pm1 is not None
+
+    assert number.stage_duration(1) == pytest.approx(rho)
+    assert number.stage_duration(2) == pytest.approx((rho.likely + pm1.likely, rho.longest + pm1.longest))
+
+    stages[second] = FIRST_ECM_STAGE
+    assert number.stage_duration(FIRST_ECM_STAGE) is None

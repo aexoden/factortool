@@ -34,7 +34,7 @@ from factortool.constants import (
     RHO_ITERATIONS,
 )
 from factortool.ecm import gmp_ecm_default_b2
-from factortool.jobs import job_cpus, limit_threads
+from factortool.jobs import Duration, job_cpus, limit_threads
 from factortool.model import STAGES, Decision, ExploreKind
 from factortool.progress import CompositeProgress, EcmWork, level_curves_left
 from factortool.runs import logged_run
@@ -898,6 +898,65 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             self._sized = {n: method for n, method, _ in finishing}
 
         return self._model.job_threads([(method, digits) for _, method, digits in finishing], time_left)
+
+    def final_duration(self, time_left: float | None, *, yafu: bool = False) -> Duration | None:
+        """Estimate how long a job finishing the number's composites takes on the CPUs it needs.
+
+        It is FactoringModel.job_duration's, on the CPUs final_cpus would give, without keeping the methods sized. A
+        fallback the job runs after a method fails isn't counted.
+
+        Args:
+            time_left: The seconds left before the job would be abandoned, if it has a deadline.
+            yafu: Whether the number is factored in yafu mode.
+
+        Returns:
+            Duration | None: The duration, or None if a composite's method has nothing to tell it from.
+        """
+        runs = [(method, digits) for _, method, digits in self._finishing(yafu=yafu, time_left=time_left)]
+
+        return self._model.job_duration(runs, self._model.job_threads(runs, time_left))
+
+    def stage_duration(self, stage: int) -> Duration | None:
+        """Estimate how long a job running the stages up to one on the number (factor_stage) takes.
+
+        It is the sum of the durations (FactoringModel.stage_duration) of the stage each remaining composite is to run
+        next, of those to run one up to the given one. The stages the cofactors of a factor found then run in the same
+        job aren't counted.
+
+        Returns:
+            Duration | None: The duration on one CPU, or None if a stage to run has no estimate.
+        """
+        likely = longest = 0.0
+
+        for n in self.composite_factors:
+            decision = self._decision(n, only="stage")
+
+            if decision.stage is None or decision.stage > stage:
+                continue
+
+            if (duration := self._model.stage_duration(STAGES[decision.stage], len(str(n)))) is None:
+                return None
+
+            likely += duration.likely
+            longest += duration.longest
+
+        return Duration(likely, longest)
+
+    def chunk_duration(self, chunk: EcmChunk) -> Duration | None:
+        """Estimate how long a chunk's job takes (FactoringModel.ecm_chunks_duration).
+
+        The job of the level's first chunk goes on with each chunk still to start (claim_ecm_chunk), so it is taken to
+        run them all.
+
+        Returns:
+            Duration | None: The duration on one CPU, or None if the level has no estimate.
+        """
+        level, index = chunk
+
+        with self._lock:
+            parts = sorted({index} | (level.outstanding - level.started)) if index == 0 else [index]
+
+        return self._model.ecm_chunks_duration(level.level, len(str(level.n)), [level.curves[x] for x in parts])
 
     def cannot_finish(self, time_left: float, *, yafu: bool = False) -> bool:
         """Whether a composite's final method is sure to take longer than the time left (FactoringModel.cannot_finish).

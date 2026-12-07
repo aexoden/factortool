@@ -21,6 +21,7 @@ import pytest
 from loguru import logger
 
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
+from factortool.jobs import Duration
 from factortool.model import FIRST_ECM_STAGE
 from factortool.number import ChunkedLevel, EcmChunk, EcmRun, Number, refine_by_found
 from factortool.progress import CompositeProgress, EcmWork, schedule_work
@@ -427,3 +428,25 @@ def test_a_claimed_chunk_runs_once(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert ran == [0, 1, 2]
     assert not level.incomplete
+
+
+def test_a_levels_first_chunk_is_estimated_to_run_the_chunks_still_to_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the first chunk's job is estimated to run every chunk not yet started, as it goes on with them.
+
+    Every other chunk's job runs only its own.
+    """
+    number, level, _ = chunked_number(monkeypatch, COFACTOR, (40, 40, 31), nothing)
+    first, second, third = level.chunks
+    longest = Mock(return_value=Duration(1.0, 2.0))
+    monkeypatch.setattr(number._model, "ecm_chunks_duration", longest, raising=True)
+
+    assert number.chunk_duration(first) == Duration(1.0, 2.0)
+    longest.assert_called_with(LEVEL, len(str(COFACTOR)), [40, 40, 31])
+
+    number.run_ecm_chunk(first)
+    assert number.claim_ecm_chunk(level) == second
+    assert number.chunk_duration(first) == Duration(1.0, 2.0)
+    longest.assert_called_with(LEVEL, len(str(COFACTOR)), [40, 31])
+
+    assert number.chunk_duration(third) == Duration(1.0, 2.0)
+    longest.assert_called_with(LEVEL, len(str(COFACTOR)), [31])

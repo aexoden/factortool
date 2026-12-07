@@ -50,6 +50,7 @@ from factortool.costs import (
     load_cost_runs,
 )
 from factortool.efficiency import EcmEfficiency, fit_ecm_efficiency, load_ecm_trials
+from factortool.jobs import Duration
 from factortool.pretesting import (
     DEPTHS,
     FactorPosterior,
@@ -112,6 +113,10 @@ DEFAULT_NFS_DIGITS = 95
 
 # How many times its rough cost the first run of a step with no runs is taken to take at most, against a deadline.
 PROBE_SAFETY = 3.0
+
+# How many times its estimate a run is taken to take at most, where the interval a run lies in can't be trusted
+# (FactoringModel._run_spread), when judging whether a job ends before another could start (stage_duration).
+ESTIMATE_SAFETY = 2.0
 
 # The fewest runs near a size from which a final method may be judged sure to outlast an assignment, so that a number's
 # assignment is never given up on the strength of one or two runs (FactoringModel.cannot_finish).
@@ -615,6 +620,57 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return fit.estimate(_clamp(fits, (step,), digits), threads=threads)
 
+    def stage_duration(self, stage: Stage, digits: int) -> Duration | None:
+        """Estimate how long a run of a stage on a composite of a size takes, on one CPU.
+
+        It likely takes the low end of the interval a run lies in, from the stage's estimate (stage_estimate) and its
+        spread (_run_spread), and at the longest the high end, where that can be trusted, and otherwise the estimate
+        and ESTIMATE_SAFETY times it.
+
+        Returns:
+            Duration | None: The duration, or None if the stage has no estimate at the size.
+        """
+        if (estimate := self.stage_estimate(stage, digits)) is None:
+            return None
+
+        low, high = self._run_bounds(self._costs.fits.get(stage.step), digits)
+
+        return Duration(estimate.cost * low, estimate.cost * high)
+
+    def ecm_chunks_duration(self, level: int, digits: int, chunks: Sequence[int]) -> Duration | None:
+        """Estimate how long chunks of a level of ECM on a composite of a size take, one after another, on one CPU.
+
+        Each chunk's estimate is the start-up and its curves' cost (_ecm_curve_cost), taken to the ends of the interval
+        a run of the level lies in where that can be trusted, as stage_duration does.
+
+        Args:
+            level: The level.
+            digits: The composite's size.
+            chunks: The curves of each chunk.
+
+        Returns:
+            Duration | None: The duration, or None if the level has no estimate at the size.
+        """
+        if (cost := self._ecm_curve_cost(level, digits, self.planned_work(level, digits))) is None:
+            return None
+
+        startup, curve = cost
+        total = sum(startup + curves * curve for curves in chunks)
+        low, high = self._run_bounds(ecm_level_fit(self._costs.fits, ECM_CURVES[level][1]), digits)
+
+        return Duration(total * low, total * high)
+
+    def _run_bounds(self, fit: StepFit | None, digits: int) -> tuple[float, float]:
+        """Give how many times its estimate a run of a step at a size likely takes at least, and at most.
+
+        Returns:
+            tuple[float, float]: The ends of the run's interval as multiples of the estimate (_run_spread), or one and
+                ESTIMATE_SAFETY where it can't be trusted.
+        """
+        spread = None if fit is None else self._run_spread(fit, digits)
+
+        return (1.0, ESTIMATE_SAFETY) if spread is None else spread
+
     def has_costs(self, digits: int) -> bool:
         """Whether any step has a cost near a size.
 
@@ -696,20 +752,26 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         return _Sizing(estimate, self._run_spread(fit, size), fit, size)
 
     @staticmethod
-    def _longest(sized: _Sizing, threads: int) -> float:
+    def _longest(sized: _Sizing, threads: int, untrusted: float = 1.0) -> float:
         """Give the longest a run is likely to take on some threads, in seconds, for sizing a job against its deadline.
 
         It is the high end of its interval (_run_spread) on one thread spread over the threads as the method scales,
-        where that can be trusted, and otherwise the estimate itself. Where the serial share was measured near the
-        size, its uncertainty counts too: the fit's own interval at the threads is taken if it reaches higher. Where it
-        wasn't, that interval rests on the share's prior alone and soon covers every time, so it isn't.
+        where that can be trusted, and otherwise the estimate itself, times a factor if given. Where the serial share
+        was measured near the size, its uncertainty counts too: the fit's own interval at the threads is taken if it
+        reaches higher. Where it wasn't, that interval rests on the share's prior alone and soon covers every time, so
+        it isn't.
+
+        Args:
+            sized: The run's estimate.
+            threads: The threads.
+            untrusted: The factor the estimate is taken at where its interval can't be trusted.
 
         Returns:
             float: The time.
         """
         estimate, spread = sized.estimate, sized.spread
         scaling = estimate.scaling or ThreadScaling()
-        longest = estimate.cost * (1.0 if spread is None else spread[1]) * scaling.wall_factor(threads)
+        longest = estimate.cost * (untrusted if spread is None else spread[1]) * scaling.wall_factor(threads)
 
         if spread is not None and scaling.measured:
             at = sized.fit.estimate(sized.size, threads=threads)
@@ -800,15 +862,60 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return threads
 
-    def _longest_job(self, estimated: Sequence[_Sizing], rough: Sequence[float], threads: int) -> float:
+    def _longest_job(
+        self, estimated: Sequence[_Sizing], rough: Sequence[float], threads: int, untrusted: float = 1.0
+    ) -> float:
         """Give the longest a job's runs are likely to take, one after another, on some threads, in seconds.
+
+        Args:
+            estimated: The runs with estimates (_longest, with the factor for an estimate whose interval is untrusted).
+            rough: The rough costs of the runs with none, each taken to take at most PROBE_SAFETY times it.
+            threads: The threads.
+            untrusted: The factor an estimate whose interval can't be trusted is taken at.
 
         Returns:
             float: The time.
         """
         factor = ThreadScaling().wall_factor(threads)
 
-        return sum(self._longest(x, threads) for x in estimated) + sum(PROBE_SAFETY * x * factor for x in rough)
+        return sum(self._longest(x, threads, untrusted) for x in estimated) + sum(
+            PROBE_SAFETY * x * factor for x in rough
+        )
+
+    def job_duration(self, runs: Sequence[tuple[str, int]], threads: int) -> Duration | None:
+        """Estimate how long a job running final methods on composites, one after another, takes on some threads.
+
+        At the longest, it is as job_threads and may_outlast take it (_longest_job), but an estimate whose interval
+        can't be trusted is taken at ESTIMATE_SAFETY times itself, as stage_duration does. It likely takes each run's
+        estimate at the low end of its interval where that can be trusted, spread over the threads as the method scales,
+        and a run with only a rough cost that cost.
+
+        Args:
+            runs: Each run's method, "yafu" for YAFU's factor() in yafu mode, and its composite's size.
+            threads: The threads the job holds.
+
+        Returns:
+            Duration | None: The duration, or None if a run has neither an estimate nor a rough cost.
+        """
+        estimated: list[_Sizing] = []
+        rough: list[float] = []
+
+        for method, digits in runs:
+            if (sized := self._sizing_estimate(method, digits)) is not None:
+                estimated.append(sized)
+            elif (cost := self._rough_cost(method, digits)) is not None:
+                rough.append(cost)
+            else:
+                return None
+
+        likely = sum(
+            x.estimate.cost
+            * (1.0 if x.spread is None else x.spread[0])
+            * (x.estimate.scaling or ThreadScaling()).wall_factor(threads)
+            for x in estimated
+        ) + sum(x * ThreadScaling().wall_factor(threads) for x in rough)
+
+        return Duration(likely, self._longest_job(estimated, rough, threads, ESTIMATE_SAFETY))
 
     def cannot_finish(self, method: str, digits: int, time_left: float) -> bool:
         """Whether a final method's run on a composite of a size is sure to take longer than the time left on any CPUs.

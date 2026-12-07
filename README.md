@@ -316,13 +316,25 @@ mode, as `tune` doesn't measure it, and with none, a number above 95 digits gets
 every CPU too, so until its runs cover a size, such numbers are factored one at
 a time.
 
-A job needing more CPUs than are free waits for them, and no other job starts
-until it has, so the CPUs that free up meanwhile idle until there are enough: a
-job needing every CPU waits for every running job to end, and then holds them
-all for as long as the job limit. That costs throughput, but keeps a long job
-from waiting behind short ones for ever. A job holds any spare CPUs it would
-otherwise have had, too. The log notes each number finished, or in `yafu` mode
-factored, on more than one CPU.
+A job needing more CPUs than are free waits for them, and starts ahead of every
+other job as soon as they are, so that a long job never waits behind short ones
+for ever: a job needing every CPU waits for every running job to end, and then
+holds them all for as long as the job limit. Meanwhile, a job queued after it
+starts on the CPUs free if it is estimated to end before the waiting job could
+start: a chunk of ECM, a pretest, or another number's step or final method. The
+waiting job is taken to start once enough running jobs have likely ended to
+free the CPUs it needs, each taken to end as soon as its runs at the size
+likely do. A job is started past it only if even the longest its runs are
+likely to take, or twice its estimate where its runs don't show how they vary
+at the size, ends by then. This is by estimate: a job that runs longer, say as
+a factor it finds leaves a cofactor to work on, or its method fails and another
+is tried, delays the waiting job by as much. Where a running job it waits for
+has no estimate, or is already running past it, nothing starts meanwhile, and
+the CPUs that free up idle until there are enough, as they do when nothing
+queued is short enough. That costs throughput, so it pays to `tune` the sizes
+you factor. A job holds any spare
+CPUs it would otherwise have had, too. The log notes each number finished, or
+in `yafu` mode factored, on more than one CPU.
 
 A number whose final method is sure to take longer than the time left before its
 assignment expires, even on every CPU, isn't finished, and the log says so: the

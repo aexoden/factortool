@@ -117,7 +117,23 @@ counts it as ended unless claimed (`Number.drop_ecm_chunk`), so a level never
 waits for it. A final method or `yafu` mode's job also holds at least the CPUs
 the model says it needs (`Number.final_cpus`, the pool's `needs`), sized for the
 method each composite is to run, one explored included: an item needing more
-than are free waits for them, and nothing else starts meanwhile. A job's tools
+than are free waits for them, starting ahead of all else once they are, and
+meanwhile only items the pool's `duration` (`_pending_duration`, or in `yafu`
+mode `Number.final_duration`) estimates to end before it could start may start
+past it (backfill, `_RunState._backfill`), holding just what they need. The
+rule gives a `Duration`: `likely` (a run interval's low end where `_run_spread`
+trusts it, else the estimate) sets when a running job is due to end, asked as
+it starts, and `longest` (the high end, else `ESTIMATE_SAFETY` times the
+estimate) whether a candidate ends by the waiting item's start, from the clock
+when it would start (`FactoringModel.stage_duration`, `ecm_chunks_duration`,
+`job_duration` on the CPUs a final job needs; a level's first chunk counts the
+chunks still to start). The waiting item's start (`_waiting_start`, absolute)
+is when the running jobs due to end soonest free what it lacks, and never if it
+lacks one with no estimate or past its likely end. Backfill is by estimate:
+what a job runs beyond it (a split cofactor's stages in the same job, a
+fallback) isn't predicted, so the waiting item is delayed by however far a
+backfilled job overruns its longest estimate. Candidates are the queue sorted
+once per round, each considered once. A job's tools
 read their thread count from `job_cpus()`, which `limit_threads` caps for a
 method the job wasn't sized for (a fallback, or the method chosen where the
 exploration it was sized for could no longer be made, `Number._sized`), and

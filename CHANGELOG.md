@@ -154,7 +154,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   default ten minutes) on one thread is given the fewest CPUs on which it is
   estimated to take no longer, as is one that would otherwise outlast its
   assignment's expiry or `--hard-time-limit`. It waits for them to be free,
-  ahead of the jobs queued after it. One whose method has no runs anywhere gets
+  ahead of the jobs queued after it, but meanwhile the jobs queued after it
+  that are estimated to end before it could start run on the CPUs it can't
+  yet use, which delays it only where one of them runs longer than estimated.
+  One whose method has no runs anywhere gets
   every CPU above 95 digits. In `standard` mode, a final method needing several
   threads is costed on them, allowing for the efficiency threading loses, so
   that the method chosen, and the ECM before it, account for it. A job is sized

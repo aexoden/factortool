@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from unittest.mock import Mock
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from factortool.database import StateDatabase
@@ -28,7 +28,7 @@ from loguru import logger
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
-from factortool.jobs import job_cpus
+from factortool.jobs import Duration, job_cpus
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
 from factortool.number import ChunkedLevel, EcmRun, Number, Outcome
 from factortool.progress import CompositeProgress, EcmWork, schedule_work
@@ -47,6 +47,7 @@ from .helpers import (
     TOOL_STOP_TIMEOUT,
     ScriptedModel,
     ecm_to,
+    fake_time,
     flat_costs,
     heartbeat_stopped,
     installed_interrupts,
@@ -1602,3 +1603,84 @@ def test_failing_chunks_of_one_level_count_once_toward_the_tools_failures(monkey
     assert runs.parts(CHUNKED) == list(range(cpus))
     assert tool_failures._streaks == {"ECM": 1}
     assert sum(1 for x in messages if "unfactored" in x) == 1
+
+
+def test_chunks_of_ecm_fill_the_cpus_a_waiting_final_job_cannot_yet_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a number's chunks of ECM run on CPUs another's final job is waiting for, if they end before it starts.
+
+    On four CPUs, a number's final job needs them all, while a third number's rho, estimated to take 1000s, holds one.
+    The level of ECM the chunked number comes to, of four chunks of 10s, runs meanwhile, which rho waits for, and once
+    rho ends, the final job starts ahead of every other step, though the chunked number's final step is queued by then.
+    """
+    monkeypatch.setattr("factortool.jobs.time", fake_time(monotonic=lambda: 0.0), raising=True)
+    level_done = threading.Event()
+    lock = threading.Lock()
+    events: list[tuple[str, int]] = []
+    held: dict[int, int] = {}
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        run = finding_nothing(n, curves, part)
+
+        if len(runs.parts(CHUNKED)) == 4:
+            level_done.set()
+
+        return run
+
+    def factor_yafu(n: int, method: str, *_args: object) -> list[int]:
+        if method == "rho":
+            assert level_done.wait(TOOL_STOP_TIMEOUT)
+
+        with lock:
+            events.append((method, n))
+
+        return [n]
+
+    runs = chunked_ecm(monkeypatch, script)
+    factor_final = Number._factor_final
+
+    def recording_final(self: Number, n: int, method: str, *, explored: bool = False) -> None:
+        with lock:
+            events.append(("final", n))
+            held[n] = job_cpus()
+
+        factor_final(self, n, method, explored=explored)
+
+    monkeypatch.setattr(Number, "_factor_final", recording_final, raising=True)
+    monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
+
+    def chunks_duration(_level: int, _digits: int, chunks: Sequence[int]) -> Duration:
+        return Duration(10.0 * len(chunks), 10.0 * len(chunks))
+
+    chunked_model = ecm_to(CHUNKED_LEVEL)
+    monkeypatch.setattr(chunked_model, "stage_duration", Mock(return_value=Duration(5.0, 5.0)), raising=True)
+    monkeypatch.setattr(chunked_model, "ecm_chunks_duration", chunks_duration, raising=True)
+    chunked = chunked_number(monkeypatch, CHUNKED, 4, model=chunked_model)
+
+    slow_model = ecm_to(ECM_MIN_LEVEL - 1)
+    monkeypatch.setattr(slow_model, "stage_duration", Mock(return_value=Duration(1000.0, 1000.0)), raising=True)
+    slow_n, waiting_n = 10**30 + 3, 10**35 + 7
+    slow = Number(
+        slow_n, make_config(), slow_model, None, progress=[CompositeProgress(n=slow_n, completed=frozenset({"tf"}))]
+    )
+    waiting = Number(
+        waiting_n,
+        make_config(),
+        ecm_to(ECM_MIN_LEVEL - 1),
+        None,
+        progress=[CompositeProgress(n=waiting_n, completed=PRETESTED)],
+    )
+
+    def final_cpus(self: Number, _time_left: float | None, *, yafu: bool = False) -> int:
+        assert not yafu
+        return 4 if self is waiting else 1
+
+    monkeypatch.setattr(Number, "final_cpus", final_cpus, raising=True)
+
+    engine = FactorEngine(make_config(max_threads=4), InterruptState())
+
+    assert engine.run([chunked, slow, waiting]) == EngineStatus.SUCCESS
+    assert runs.parts(CHUNKED) == [0, 1, 2, 3]
+    assert events[0] == ("rho", slow_n)
+    assert events[1] == ("final", waiting_n)
+    assert sorted(events[2:]) == sorted([("final", CHUNKED), ("pm1", slow_n), ("final", slow_n)])
+    assert held[waiting_n] == 4

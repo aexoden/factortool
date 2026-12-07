@@ -32,8 +32,10 @@ from factortool.costs import (
 from factortool.model import (
     DEFAULT_NFS_DIGITS,
     ECM_CHUNK_SECONDS,
+    ESTIMATE_SAFETY,
     FIRST_ECM_STAGE,
     MIN_SKIP_RUNS,
+    PROBE_SAFETY,
     STAGES,
     CostSource,
     Decision,
@@ -1031,3 +1033,72 @@ def test_a_composite_at_a_level_of_ecm_run_in_part_expects_to_cost_less(
     assert cost is not None
     assert whole_cost is not None
     assert cost < whole_cost
+
+
+def test_a_stage_likely_takes_the_low_end_of_a_runs_interval_and_at_most_the_high_end() -> None:
+    """Test that a stage's duration is the ends of a run's interval where trusted, or its estimate and twice that.
+
+    Within the sizes run the interval is trusted, and just beyond them, where the estimate still reaches, it isn't.
+    """
+    model = FactoringModel(make_config(), flat_costs({"rho": 2.0}))
+    fit = model.fits[STAGES[1].step]
+
+    for digits, trusted in ((80, True), (123, False)):
+        estimate = model.stage_estimate(STAGES[1], digits)
+        spread = model._run_spread(fit, digits)
+        assert estimate is not None
+        assert (spread is not None) == trusted
+        low, high = (1.0, ESTIMATE_SAFETY) if spread is None else spread
+        assert model.stage_duration(STAGES[1], digits) == pytest.approx((estimate.cost * low, estimate.cost * high))
+
+    assert model.stage_duration(STAGES[1], 200) is None
+    assert FactoringModel(make_config()).stage_duration(STAGES[1], 80) is None
+
+
+def test_chunks_of_ecm_are_taken_to_last_their_start_ups_and_curves_within_a_runs_interval() -> None:
+    """Test that chunks of a level of ECM run one after another take each chunk's time, at the ends of its interval."""
+    model = ecm_level_model(1.0)
+    startup, curve = cast("tuple[float, float]", model._ecm_curve_cost(30, 60, model.planned_work(30, 60)))
+    fit = model.fits[Step("ecm", ECM_CURVES[30][1])]
+    spread = model._run_spread(fit, 60)
+    assert spread is not None
+
+    one, two = startup + 56 * curve, 2 * startup + 104 * curve
+    assert model.ecm_chunks_duration(30, 60, [56]) == pytest.approx((one * spread[0], one * spread[1]))
+    assert model.ecm_chunks_duration(30, 60, [56, 48]) == pytest.approx((two * spread[0], two * spread[1]))
+    assert model.ecm_chunks_duration(30, 90, [56]) is None
+
+
+def test_a_final_job_is_taken_to_last_its_runs_times_on_its_threads() -> None:
+    """Test that a final job's longest likely time is its runs', on its threads, as against a deadline.
+
+    But an estimate whose interval isn't trusted is taken at twice itself, and a run with nothing to tell it from leaves
+    the time unknown. It likely takes the low end of a trusted interval, and an untrusted estimate itself.
+    """
+    model = FactoringModel(make_config(max_threads=4), flat_costs({"siqs": 100.0}))
+    trusted = model._sizing_estimate("siqs", 80)
+    untrusted = model._sizing_estimate("siqs", 123)
+    assert trusted is not None
+    assert trusted.spread is not None
+    assert untrusted is not None
+    assert untrusted.spread is None
+    wall = (trusted.estimate.scaling or ThreadScaling()).wall_factor(2)
+
+    assert model.job_duration([("siqs", 80)], 2) == pytest.approx(
+        (trusted.estimate.cost * trusted.spread[0] * wall, model._longest(trusted, 2))
+    )
+    both = model.job_duration([("siqs", 80), ("siqs", 123)], 1)
+    assert both is not None
+    assert both.likely == pytest.approx(trusted.estimate.cost * trusted.spread[0] + untrusted.estimate.cost)
+    assert both.longest == pytest.approx(model._longest(trusted, 1) + ESTIMATE_SAFETY * model._longest(untrusted, 1))
+    assert model.job_duration([("siqs", 80), ("nfs_cado", 80)], 1) is None
+
+
+def test_a_final_job_running_a_method_explored_is_taken_to_last_a_multiple_of_its_rough_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a method with no runs that may be explored likely takes its rough cost, and PROBE_SAFETY times it."""
+    model = FactoringModel(make_config(max_threads=4), flat_costs({"siqs": 100.0}))
+    monkeypatch.setattr(model, "_rough_cost", Mock(return_value=50.0), raising=True)
+
+    assert model.job_duration([("nfs_cado", 80)], 1) == pytest.approx((50.0, PROBE_SAFETY * 50.0))

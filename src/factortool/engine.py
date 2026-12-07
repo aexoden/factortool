@@ -19,7 +19,7 @@ from loguru import logger
 
 from factortool.constants import ECM_CURVES
 from factortool.interrupt import Interrupted, InterruptState
-from factortool.jobs import CpuPool, Several, Successors, job_cpus
+from factortool.jobs import CpuPool, Duration, Several, Successors, job_cpus
 from factortool.model import STAGES
 from factortool.number import ChunkedLevel, EcmChunk, Number
 from factortool.tools import ToolDeadlineExceeded, abandon_tools, tool_deadline
@@ -66,6 +66,9 @@ class Step:
     # Run the step on a number, giving any level of ECM it is to run as chunks before going on (Number.factor_stage).
     factor: Callable[[Number], ChunkedLevel | None]
 
+    # The stage the step runs, and those before it a number's composites choose, or None for the final methods.
+    stage: int | None = None
+
 
 def _stage_description(stage: int) -> str:
     """Describe a stage for the log.
@@ -98,6 +101,7 @@ def _stage_step(stage: int) -> Step:
         _stage_description(stage),
         lambda number: number.needs(stage),
         lambda number: number.factor_stage(stage),
+        stage,
     )
 
 
@@ -345,7 +349,8 @@ class FactorEngine:
 
         Each number is a job, holding one CPU unless fewer numbers are left to start than CPUs are free, when it is
         given its share of them, or unless it needs more to finish within the job limit or before its deadline
-        (Number.final_cpus), when it waits for them. The numbers with the largest composites start first, leaving the
+        (Number.final_cpus), when it waits for them, while those estimated to end before it could start run on the
+        CPUs it can't yet use (Number.final_duration). The numbers with the largest composites start first, leaving the
         shortest jobs to fill the CPUs at the end. A number sure to outlast its assignment is skipped (_skip_final).
 
         Returns:
@@ -368,6 +373,7 @@ class FactorEngine:
             skip=partial(self._skip_final, yafu=True),
             priority=lambda number: (-max(number.composite_factors),),
             needs=lambda number: number.final_cpus(self._time_left(number), yafu=True),
+            duration=lambda number: number.final_duration(self._time_left(number), yafu=True),
         )
 
         # Check once more for an interrupt that may have occurred during the final factorizations.
@@ -387,8 +393,9 @@ class FactorEngine:
         place, and its job runs the chunks still to start in turn, while the others wait behind every step as fillers
         of the CPUs nothing else wants (_priority). A number's final method shares the spare CPUs with the numbers yet
         to reach theirs, as described in CpuPool.run, and its job holds at least the CPUs it needs to finish within the
-        job limit and before its deadline (Number.final_cpus), waiting for them if need be. A number sure to outlast
-        its assignment isn't finished (_skip_final).
+        job limit and before its deadline (Number.final_cpus), waiting for them if need be. Meanwhile, the steps and
+        chunks estimated to end before it could start run on the CPUs it can't yet use (_pending_duration). A number
+        sure to outlast its assignment isn't finished (_skip_final).
 
         Returns:
             EngineStatus: The ending status of the factorization run.
@@ -422,6 +429,7 @@ class FactorEngine:
             needs=self._pending_cpus,
             dropped=self._drop_pending,
             filler=self._is_filler,
+            duration=self._pending_duration,
         )
 
         return self._end_status(numbers)
@@ -486,6 +494,25 @@ class FactorEngine:
             int: The CPUs.
         """
         return pending.number.final_cpus(self._time_left(pending.number)) if pending.step == FINAL_STEP else 1
+
+    def _pending_duration(self, pending: PendingStep) -> Duration | None:
+        """Estimate how long a number's step holds its CPUs, so that it may start past a job waiting.
+
+        A chunk of a level of ECM is estimated as Number.chunk_duration does, a final step on the CPUs it needs as
+        Number.final_duration does, and any other step as Number.stage_duration does for its stage.
+
+        Returns:
+            Duration | None: The duration, or None if it isn't estimated.
+        """
+        number, step, chunk = pending
+
+        if chunk is not None:
+            return number.chunk_duration(chunk)
+
+        if (stage := STEPS[step].stage) is None:
+            return number.final_duration(self._time_left(number))
+
+        return number.stage_duration(stage)
 
     @staticmethod
     def _next_step(number: Number, first: int) -> PendingStep | None:
