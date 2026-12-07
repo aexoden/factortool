@@ -272,23 +272,24 @@ sandwich variance as in `costs.py`, with a final method's serial share, so a run
 on the term's threads pins down what the share leaves unknown there), the runs
 being made counted as made. A final method is run only where it may be the
 cheapest (`_Assessor.final_contenders`: within `SAMPLE_COST_LIMIT` of the
-cheapest, its projection's interval reaching the cheapest's), waiting for its
-CPUs as production's jobs do; no run starts whose predicted longest time passes
-`--time-limit`. A term with an estimate but no runs in its window combines a run
-with its estimate's own variance, so a run never widens it. A term no run may
-make informs (`Assessment.stuck`) counts for nothing in choosing (`PlanState`),
-as one given up on does, so its size's other terms are narrowed only to the
-precision, and no sample is chosen more often since the refit than its own terms
-need (`Planner.need`, up to `MAX_REPEATS`). `StallGuard` gives up on a term that
-`STALL_REFITS` refits in a row after runs aimed at it haven't narrowed. The runs
-are chosen in another process (`PlanSession`, which holds the planner and the
-stall guard, called through `plan_adopt`, `plan_next_run` and `plan_outcome`;
-the assessment passes through the tuner pickled), so the tuner does next to
-nothing but wait. Tune's own work never shares a CPU with a run it times: a
-refit holds a CPU like a run (`Tuner._held`), taking the next to come free
-before any run unless a run chosen waits for CPUs, and the chooser is asked only
-when a CPU is free for the run. A refit is due (`_refit_due`) once nothing runs
-or no run is chosen, or once the runs ended since the last began have held
+cheapest, and the interval of the ratio of its cost to the cheapest's, their
+half-widths combined in quadrature, reaching one, `_may_be_cheaper`), waiting
+for its CPUs as production's jobs do; no run starts whose predicted longest time
+passes `--time-limit`. A term with an estimate but no runs in its window
+combines a run with its estimate's own variance, so a run never widens it. A
+term no run may make informs (`Assessment.stuck`) counts for nothing in choosing
+(`PlanState`), as one given up on does, so its size's other terms are narrowed
+only to the precision, and no sample is chosen more often since the refit than
+its own terms need (`Planner.need`, up to `MAX_REPEATS`). `StallGuard` gives up
+on a term that `STALL_REFITS` refits in a row after runs aimed at it haven't
+narrowed. The runs are chosen in another process (`PlanSession`, which holds the
+planner and the stall guard, called through `plan_adopt`, `plan_next_run` and
+`plan_outcome`; the assessment passes through the tuner pickled), so the tuner
+does next to nothing but wait. Tune's own work never shares a CPU with a run it
+times: a refit holds a CPU like a run (`Tuner._held`), taking the next to come
+free before any run unless a run chosen waits for CPUs, and the chooser is asked
+only when a CPU is free for the run. A refit is due (`_refit_due`) once nothing
+runs or no run is chosen, or once the runs ended since the last began have held
 `REFIT_SPACING` times its CPU time or number `REFIT_RUNS_PER_CPU` a CPU (at
 least `REFIT_MIN_RUNS`), which bounds the runs chosen from a stale assessment;
 the debug log says why each refit starts and why free CPUs wait. Both processes

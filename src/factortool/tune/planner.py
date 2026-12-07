@@ -1042,17 +1042,19 @@ class _Assessor:
             serial=serial,
         )
 
-    def final_contenders(self, digits: int) -> dict[str, _Forecast]:
+    def final_contenders(self, digits: int, chosen: str | None = None) -> dict[str, _Forecast]:
         """Find the final methods that may be the cheapest at a size, with their costs on production's threads.
 
         A method with runs near the size is one if its estimate is within SAMPLE_COST_LIMIT times the cheapest such
-        estimate and its interval reaches that one's. A method projected from runs further away is one only on evidence
-        that it may be the cheapest, as its projection's interval is wide however far off it is: where its projection
-        is within SAMPLE_COST_LIMIT times the cheapest of the estimates near the size and the built-in policy's choice
-        there (default_final), its projection or, with no runs at all, its rough cost; so the policy's choice is one
-        unless a method measured near the size is far cheaper, and is run there, which is never where it is predicted
-        to cost more. A method with no runs at all has no cost to compare. Each is costed on the threads tuning runs it
-        on (job_threads), which its target is measured on, as how it scales on more can't be measured.
+        estimate and may be cheaper than that one (_may_be_cheaper). A method projected from runs further away is one
+        only on evidence that it may be the cheapest, as its projection's interval is wide however far off it is: where
+        its projection is within SAMPLE_COST_LIMIT times the cheapest of the estimates near the size and the built-in
+        policy's choice there (default_final), its projection or, with no runs at all, its rough cost, and may be
+        cheaper than the cheapest near the size; so the policy's choice is one unless a method measured near the size is
+        far cheaper, and is run there, which is never where it is predicted to cost more. A method with no runs at all
+        has no cost to compare. The method the model chooses is one wherever it has runs, as its cost is the plan's,
+        though the cheapest on tuning's threads may be another. Each is costed on the threads tuning runs it on
+        (job_threads), which its target is measured on, as how it scales on more can't be measured.
 
         Returns:
             dict[str, _Forecast]: The methods' predicted costs.
@@ -1072,8 +1074,8 @@ class _Assessor:
         cheapest = min(near.values(), key=lambda x: x.cost) if near else None
         policy = self._model.default_final(digits)
 
-        if (chosen := forecasts.get(policy)) is not None:
-            policy_cost = chosen.cost
+        if (policy_forecast := forecasts.get(policy)) is not None:
+            policy_cost = policy_forecast.cost
         else:
             threads = self.job_threads(policy, digits)
             policy_cost = self.rough_final(policy, digits) * ThreadScaling().overhead(threads)
@@ -1081,16 +1083,43 @@ class _Assessor:
         near_limit = math.inf if cheapest is None else SAMPLE_COST_LIMIT * cheapest.cost
         far_limit = min(near_limit, SAMPLE_COST_LIMIT * policy_cost)
 
-        def contends(forecast: _Forecast) -> bool:
-            limit = near_limit if forecast.estimate is not None else far_limit
-            return forecast.cost <= limit and (cheapest is None or forecast.low <= cheapest.high)
+        def contends(method: str, forecast: _Forecast) -> bool:
+            if method == chosen:
+                return True
 
-        contenders = {method: x for method, x in forecasts.items() if contends(x)}
+            limit = near_limit if forecast.estimate is not None else far_limit
+            return forecast.cost <= limit and (cheapest is None or _may_be_cheaper(forecast, cheapest))
+
+        contenders = {method: x for method, x in forecasts.items() if contends(method, x)}
 
         for method in contenders:
             self.contenders.setdefault(method, set()).add(digits)
 
         return contenders
+
+
+def _may_be_cheaper(forecast: _Forecast, cheapest: _Forecast) -> bool:
+    """Whether a method's mean cost may be below the cheapest's, by the interval of the ratio of their means.
+
+    The two estimates are from different runs, so the interval of the log of their ratio has a half-width of the root
+    sum of squares of theirs, of the method's below its cost and the cheapest's above. Their intervals merely
+    overlapping is a far looser test, as it counts both estimates being off by their whole half-widths at once, which is
+    far rarer than either, and would have a method measured where it is plainly dearer.
+
+    Returns:
+        bool: True if the interval of the ratio reaches one.
+    """
+
+    def log_width(low: float, high: float) -> float:
+        return math.log(high / low) if 0.0 < low <= high < math.inf else math.inf
+
+    if forecast.cost <= cheapest.cost:
+        return True
+
+    below = log_width(forecast.low, forecast.cost)
+    above = log_width(cheapest.cost, cheapest.high)
+
+    return math.log(forecast.cost / cheapest.cost) <= math.hypot(below, above)
 
 
 def _stage_label(stage: int) -> str:
@@ -1139,8 +1168,8 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
 
         reached *= 1 - planned.chance
 
-    contenders = assessor.final_contenders(digits)
     final = plan.final_method
+    contenders = assessor.final_contenders(digits, final)
     final_threads = assessor.job_threads(final, digits)
     final_forecast = contenders.get(final) or assessor.forecast(Step(final), digits, final_threads)
     planned_total = sum(share * forecast.cost for _, _, share, forecast in parts if forecast is not None)

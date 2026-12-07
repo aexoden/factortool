@@ -758,7 +758,8 @@ digits above them (or at the top of the range, if nearer), or failing that at
 the nearest size between where such a run is short, to measure how its cost
 grows; where its only runs are above the range, the report says its growth is
 assumed. After that, a final method is run only where it is expected to cost no
-more than twice the cheapest, and so through where it becomes the cheapest.
+more than twice the cheapest and the uncertainty in the two costs leaves it
+possibly cheaper, and so through where it becomes the cheapest.
 `factortool` explores a final method with no runs in production by the same
 rule. A final method runs on the threads `factortool` would give it at that size
 (the fewest on which it takes no longer than `max_job_duration` with the

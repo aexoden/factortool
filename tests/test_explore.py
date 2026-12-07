@@ -721,7 +721,7 @@ def test_only_the_first_measurement_over_the_budget_left_is_drawn_for() -> None:
 
     The level of ECM would win a draw of its own, but CADO-NFS, worth more, was drawn for first.
     """
-    model = cado_model(1.5)
+    model = cado_model(1.3, count=2)
     progress = finishing(model)
     explored = explorer(model, make_config(**CADO), budget=50.0, draw=0.5)
     cado, ecm = explored.options(DIGITS, "siqs", explored.next_level(DIGITS))

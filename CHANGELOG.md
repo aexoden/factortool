@@ -96,7 +96,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   cheapest is decided from its own runs; where no first run is short enough, it
   isn't run, and the report says how long one would take. A final method dearer
   than another is measured only where it is expected to cost no more than twice
-  as much, and so through where it becomes the cheapest; it runs on the threads
+  as much and the uncertainty in the two costs leaves it possibly cheaper, and
+  so through where it becomes the cheapest; it runs on the threads
   `factortool` would give it, and where that number of threads changes between
   sizes, one composite is run on both. Every run's time is predicted (a step's
   first run from a rough guess), a long run is logged with its estimate, and

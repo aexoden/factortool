@@ -36,6 +36,7 @@ from factortool.constants import ECM_CURVES
 from factortool.costs import (
     ECM_STARTUP,
     ECM_STARTUP_B1,
+    CostEstimate,
     CostFit,
     CostRun,
     Step,
@@ -86,6 +87,8 @@ from factortool.tune.planner import (
     TuningRuns,
     Unsettled,
     _Assessor,  # ruff: ignore[import-private-name] (Tested directly)
+    _Forecast,  # ruff: ignore[import-private-name] (Tested directly)
+    _may_be_cheaper,  # ruff: ignore[import-private-name] (Tested directly)
     _Moments,  # ruff: ignore[import-private-name] (Tested directly)
     _needed,  # ruff: ignore[import-private-name] (Tested directly)
     _stuck,  # ruff: ignore[import-private-name] (Tested directly)
@@ -424,6 +427,52 @@ def test_a_projected_challenger_contends_within_twice_the_cheapest() -> None:
 
     assert {92, 96} <= cado
     assert all(x.digits in cado for x in assessment.terms if x.label == "CADO-NFS")
+
+
+def test_a_dearer_method_contends_only_where_the_interval_of_the_ratio_reaches_the_cheapest() -> None:
+    """Test that a method may be the cheapest only where its cost's ratio to the cheapest's may be below one.
+
+    SIQS and YAFU NFS at 103 digits on one machine: their intervals overlap, but SIQS's estimate is 44% above YAFU
+    NFS's, beyond the interval of their ratio, so the data doesn't suggest it may be the cheapest. With wider intervals
+    it may be.
+    """
+    nfs = _Forecast(2230.0, 2230.0, None, 1868.0, 2661.0)
+    siqs = _Forecast(3214.0, 3214.0, None, 2558.0, 4038.0)
+
+    assert siqs.low <= nfs.high
+    assert not _may_be_cheaper(siqs, nfs)
+    assert _may_be_cheaper(nfs, siqs)
+    assert _may_be_cheaper(nfs, nfs)
+    assert _may_be_cheaper(dataclasses.replace(siqs, low=1980.0, high=5217.0), nfs)
+    assert _may_be_cheaper(dataclasses.replace(siqs, low=0.0), nfs)
+    assert _may_be_cheaper(siqs, dataclasses.replace(nfs, high=math.inf))
+
+
+def test_the_contenders_are_those_that_may_be_cheaper_and_the_method_chosen() -> None:
+    """Test that the final methods that contend at a size are those that may be cheaper than the cheapest, by the ratio.
+
+    With the costs of SIQS and YAFU NFS at 103 digits on one machine, SIQS, though its interval overlaps YAFU NFS's,
+    isn't one, unless the model chooses it, as tuning's cheapest on its threads may not be what production chooses.
+    """
+    sim = Simulation(make_config(max_threads=4, use_nfs_yafu=True))
+    rng = random.Random(1)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+    sim.runs = [noisy_run(rng, Step(method), 103) for method in ("siqs", "nfs_yafu") for _ in range(3)]
+    model = sim.model()
+    assessor = _Assessor(model, sim.setup(103, 103, ["siqs", "nfs_yafu"]), TuningRuns())
+    forecasts = {
+        "nfs_yafu": _Forecast(2230.0, 2230.0, None, 1868.0, 2661.0),
+        "siqs": _Forecast(3214.0, 3214.0, None, 2558.0, 4038.0),
+    }
+
+    assert set(model.eligible_final_methods(103)) >= set(forecasts)
+
+    for method, forecast in forecasts.items():
+        estimate = CostEstimate(math.log(forecast.cost), math.log(forecast.high / forecast.cost), 10.0)
+        key = (Step(method), 103, assessor.job_threads(method, 103), 1)
+        assessor._forecasts[key] = dataclasses.replace(forecast, estimate=estimate)
+
+    assert set(assessor.final_contenders(103)) == {"nfs_yafu"}
+    assert set(assessor.final_contenders(103, "siqs")) == {"nfs_yafu", "siqs"}
 
 
 def test_a_method_projected_from_far_off_contends_only_on_evidence() -> None:
