@@ -120,12 +120,12 @@ ECM_STARTUP_B1 = 50
 ECM_BATCH_CURVES = 8
 
 # A run spending less than this share of the CPU time its threads could have used was contended, by other work on its
-# CPUs or on their siblings, if it took at least this many seconds. Even runs of ECM of a few hundredths of a second,
-# mostly YAFU's start-up, spend almost all their time on a CPU when uncontended, while a fifth to a third of recorded
-# ones took up to three times their CPU time, which would inflate the short levels' costs. Only a run too short for
-# its CPU time to be measured can't be told. Runs found contended are left out of the costs, and tune warns of its own.
+# CPUs or on their siblings, if it took at least this many seconds. A shorter run's time off the CPU is mostly its
+# start-up and the tuner's own work (starting other runs, reading the tool's output), tens of milliseconds at most,
+# which is no sign of contention but would leave out most of the short steps' runs, so it is costed by its wall time
+# whatever its CPU time. Runs found contended are left out of the costs, and tune warns of its own.
 CONTENDED_SHARE = 0.8
-CONTENDED_MIN_TIME = 0.01
+CONTENDED_MIN_TIME = 1.0
 
 # A run on several threads leaves CPUs idle in its serial phases, so the CPU time it could have used is taken as that
 # of a run with this serial share by Amdahl's law, generously high, so that only a run starved well beyond that is
@@ -1157,7 +1157,8 @@ ECM_B1_EXPONENT_SD = 0.15
 # How much runs of ECM vary in cost, which a run's length decides: a share of its cost, ECM_NOISE_SHARE, and a time,
 # ECM_NOISE_SECONDS, of starting the process and timing it, most of a short run's variation. So a run's variance in the
 # log is ECM_NOISE_SHARE^2 + (ECM_NOISE_SECONDS / cost)^2 as a fit's prior (NOISE_PRIOR_RUNS), scaled by the runs.
-# Both are from repeated uncontended recorded runs, which vary by 4-6% under 0.05 seconds and up to 4% beyond a second.
+# Both are from repeated recorded runs, which vary by 4-6% (about 1.6 ms) under 0.05 seconds and up to 4% beyond a
+# second, leaving out runs slowed by the tuner's own work in the same process, which it no longer does there.
 # The start-up's own noise (_NOISE_SDS) is this at its cost of about 0.03 seconds.
 ECM_NOISE_SHARE = 0.03
 ECM_NOISE_SECONDS = 0.002

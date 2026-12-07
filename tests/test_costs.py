@@ -545,10 +545,10 @@ def test_runs_too_short_to_tell_are_kept_as_uncontended(database: StateDatabase)
     ]
 
 
-def test_a_short_contended_run_of_ecm_is_left_out(database: StateDatabase) -> None:
-    """Test that a run of ECM of a few hundredths of a second that waited for its CPU is left out, and a clean one kept.
+def test_a_short_run_of_ecm_is_kept_however_little_of_its_time_it_spent_on_a_cpu(database: StateDatabase) -> None:
+    """Test that a run of ECM of a few hundredths of a second is kept, whatever its CPU time, and a long one checked.
 
-    Such runs are mostly YAFU's start-up, and one that waited would inflate the cost of the short levels.
+    A short run's time off the CPU is mostly its start-up and the tuner's own work, no sign of contention.
     """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs=None)
     session = add_session(database, "CPU", "3.1.9", None)
@@ -556,10 +556,15 @@ def test_a_short_contended_run_of_ecm_is_left_out(database: StateDatabase) -> No
     add_run(database, session, "ecm", 0.03, b1=b1, curves=8, cpu_time=0.029, engines=AVX)
     add_run(database, session, "ecm", 0.09, b1=b1, curves=8, cpu_time=0.03, engines=AVX)
     add_run(database, session, "ecm", 0.025, b1=ECM_STARTUP_B1, curves=8, cpu_time=0.01, engines=AVX)
+    add_run(database, session, "ecm", 2.0, b1=b1, curves=8, cpu_time=1.0, engines=AVX)
 
-    assert CONTENDED_MIN_TIME < 0.025
+    assert CONTENDED_MIN_TIME > 0.09
     assert curves < 8
-    assert [(run.step, run.cost) for run in load_cost_runs(database, versions)] == [(Step("ecm", b1), 0.03)]
+    assert [(run.step, run.cost) for run in load_cost_runs(database, versions)] == [
+        (Step("ecm", b1), 0.03),
+        (Step("ecm", b1), 0.09),
+        (ECM_STARTUP, 0.025),
+    ]
 
 
 def test_the_latest_versions_are_those_of_the_last_session_on_the_cpu(database: StateDatabase) -> None:

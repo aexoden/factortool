@@ -788,9 +788,9 @@ else running as you can manage. On a CPU whose
 cores differ, such as one with performance and efficiency cores or with cache on
 only some, tune on the cores `factortool` uses. A warning that a run spent less
 than 80% of its time on a CPU means other work may be competing for the CPUs,
-and the run is left out of the costs. This holds for runs of a few hundredths of
-a second too, as most of ECM's are; of those, only the first of each step is
-warned about, and the rest are counted when tuning ends.
+and the run is left out of the costs. Only runs of at least a second are
+checked, as starting and ending the tool takes a few milliseconds off the CPU
+however little else is running, too much of a shorter run's time to tell.
 
 The runs are recorded in the state database as tuning runs, so running `tune`
 again carries on where it left off. They count only on the same CPU model with

@@ -97,11 +97,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   on rather than run for ever.
   `--plan` lists the runs it would make and their predicted time without making
   any. It ends with each size's plan, expected cost, and what keeps it from
-  being known closely enough. A run that spent too little of its time on its
-  CPUs, as other work competed for them, is warned about and left out of the
-  costs, however short; for runs under a second, only the first of each step is
-  warned about, and the rest are counted at the end. It can run alongside
-  `factortool` on other CPUs.
+  being known closely enough. A run of at least a second that spent too little
+  of its time on its CPUs, as other work competed for them, is warned about and
+  left out of the costs. Its own work, fitting the costs and choosing the runs,
+  never shares a CPU with the runs it times. It can run alongside `factortool`
+  on other CPUs.
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs
   measured and the chance, from theory, that the step finds a factor of each

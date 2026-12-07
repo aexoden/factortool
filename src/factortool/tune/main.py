@@ -6,17 +6,21 @@
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
 import dataclasses
+import itertools
 import math
+import multiprocessing
+import multiprocessing.process
 import operator
 import os
+import pickle  # ruff: ignore[suspicious-pickle-import] (Only tuning's own processes exchange the pickles)
 import random
 import signal
 import sys
 import threading
 import time
 
-from collections import Counter
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -24,7 +28,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     import contextlib
 
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
 
     from factortool.config import Config
@@ -60,11 +64,11 @@ from factortool.tune.planner import (
     TUNE_METHODS,
     Assessment,
     Candidate,
-    Planner,
+    PlanOutcome,
+    PlanSession,
     Sample,
     Setup,
     SizeSummary,
-    StallGuard,
     TuneMethod,
     assess,
     configured_methods,
@@ -76,12 +80,21 @@ from factortool.util import format_count, remove_stale_work_dirs, setup_logger
 # The smallest size tuned, below which every step takes next to no time.
 MIN_TUNE_DIGITS = 20
 
-# Contended runs at least this many seconds long are each warned about, and shorter ones, which may be many when
-# other work competes for the CPUs, only once for each method as the first is found, and counted at the end.
-CONTENDED_WARN_TIME = 1.0
-
 # A run expected to take at least this many seconds is logged with its estimate as it starts.
 LONG_RUN_TIME = 180.0
+
+# A refit is due once the runs ended since the last began have held this many times the CPU time it took, so that
+# refits take no more than about a fifth of the CPU time while runs are waiting to be made, or once REFIT_RUNS_PER_CPU
+# runs a CPU (at least REFIT_MIN_RUNS) have ended, so that however short the runs, few are chosen from an assessment
+# that may be out of date. A refit holds a CPU of its own while it works, like a run, so that it never shares one with
+# a run being timed, which would delay the run and inflate its cost.
+REFIT_SPACING = 4.0
+REFIT_RUNS_PER_CPU = 4
+REFIT_MIN_RUNS = 16
+
+# The seconds a call to the process choosing the runs may take before tuning gives up on it, generous, as a choice
+# takes well under a second and an assessment taken in a few.
+PLAN_TIMEOUT = 600.0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -227,30 +240,187 @@ def refit(path: Path, versions: Versions, production: Config, setup: Setup) -> A
     return assess(model, setup, load_tuning(database, versions))
 
 
+@dataclass(frozen=True)
+class Refit:
+    """An assessment a refit made, pickled, and the CPU time the refit took."""
+
+    assessment: bytes
+    cpu_time: float
+
+
+def refit_pickled(path: Path, versions: Versions, production: Config, setup: Setup) -> Refit:
+    """Refit and assess the costs (refit), giving the assessment pickled.
+
+    The tuner only passes it on to the process choosing the runs, so it needn't unpickle it, which would hold the
+    interpreter's lock, delaying the threads timing the runs.
+
+    Returns:
+        Refit: The pickled assessment, and the CPU time taken.
+
+    Raises:
+        DatabaseError: If the runs cannot be read.
+    """
+    start = time.process_time()
+    data = pickle.dumps(refit(path, versions, production, setup))
+
+    return Refit(data, time.process_time() - start)
+
+
 def close_refit_database(path: Path) -> None:
     """Close the database a refit in this process opened, if any."""
     if (database := _refit_databases.pop(path, None)) is not None:
         database.close()
 
 
+# The planning sessions of the tuners this process chooses runs for, by each tuner's token.
+_plan_sessions: dict[int, PlanSession] = {}
+
+
+def plan_adopt(token: int, assessment: bytes, finished: Sequence[Sample]) -> None:
+    """Have a tuner's planning session choose from a new assessment, pickled, the runs made since the last given."""
+    session = _plan_sessions.setdefault(token, PlanSession())
+    session.adopt(cast("Assessment", pickle.loads(assessment)), finished)  # ruff: ignore[suspicious-pickle-usage] (Pickled by tuning's refitting process)
+
+
+def plan_next_run(token: int, in_flight: Sequence[Sample], time_left: float | None) -> Candidate | None:
+    """Choose a tuner's next run, if any (Planner.next_run).
+
+    Returns:
+        Candidate | None: The run, or None if none is worth making.
+    """
+    return _plan_sessions.setdefault(token, PlanSession()).next_run(in_flight, time_left)
+
+
+def plan_outcome(token: int) -> PlanOutcome:
+    """Give where a tuner's planning ended (PlanSession.outcome).
+
+    Returns:
+        PlanOutcome: The outcome.
+    """
+    return _plan_sessions.setdefault(token, PlanSession()).outcome()
+
+
 def _leave_signals_to_parent() -> None:
-    """Ignore the signals a terminal sends its whole process group, which tuning itself handles."""
+    """Ignore the signals that end tuning, sent to its whole process group, which tuning itself handles.
+
+    Tuning ends the process when it has finished with it, and the process ends itself if tuning dies (_end_with_parent).
+    """
     _ = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _ = signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     if sys.platform != "win32":  # pragma: no branch (Windows has no SIGHUP)
         _ = signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
 
+# The prctl option that has the kernel send a process a signal once its parent dies.
+PR_SET_PDEATHSIG = 1
+
+
+def _end_with_parent() -> None:
+    """Have this process end once the process that started it does, however that ends, even by SIGKILL.
+
+    On Linux, the kernel kills it as its parent dies. Elsewhere, and in case that can't be arranged, a thread waits for
+    the parent to end and then ends the process.
+    """
+    if sys.platform == "linux":
+        try:
+            failed = cast("int", ctypes.CDLL(None, use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)) != 0
+            error = os.strerror(ctypes.get_errno()) if failed else None
+        except (OSError, AttributeError) as e:
+            error = str(e)
+
+        if error is not None:
+            logger.debug("Unable to have tuning's process {} end with its parent: {}", os.getpid(), error)
+
+    if (parent := multiprocessing.parent_process()) is not None:
+        threading.Thread(target=_exit_after, args=(parent,), daemon=True).start()
+
+
+def _exit_after(parent: multiprocessing.process.BaseProcess) -> None:
+    """Wait for a process to end, and then end this one at once."""
+    parent.join()
+    os._exit(1)
+
+
+# The niceness that gives a process the least of the CPUs on POSIX systems.
+LOWEST_NICENESS = 19
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    # The priority class of a process that runs only when the CPUs would otherwise be idle.
+    IDLE_PRIORITY_CLASS = 0x00000040
+
+    def _lower_process_priority() -> None:
+        """Give this process the idle priority class.
+
+        Raises:
+            WinError: If its priority class couldn't be set.
+        """
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.SetPriorityClass.restype = wintypes.BOOL
+
+        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), IDLE_PRIORITY_CLASS):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+else:
+
+    def _lower_process_priority() -> None:
+        """Make this process as nice as it can be, and on Linux, schedule it only when a CPU would otherwise be idle.
+
+        Raises:
+            OSError: If its niceness couldn't be set.
+        """
+        try:
+            if sys.platform == "linux":
+                os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+        except OSError as e:
+            logger.debug("Unable to give tuning's process {} the idle policy: {}", os.getpid(), e)
+
+        # The niceness is set, not added to (os.nice): a process that starts below zero would end up short of it.
+        os.setpriority(os.PRIO_PROCESS, 0, LOWEST_NICENESS)
+
+
+def lower_priority() -> None:
+    """Give this process the lowest priority there is, so that every other process, the tools included, comes first.
+
+    Where its priority can't be lowered, it is left as it is.
+    """
+    try:
+        _lower_process_priority()
+    except (OSError, AttributeError) as e:
+        logger.debug("Unable to lower the priority of tuning's process {}: {}", os.getpid(), e)
+
+
+def start_worker() -> None:
+    """Prepare a process refitting the costs or choosing the runs for tuning.
+
+    It leaves the signals that end tuning to tuning, ends with it, and takes the lowest priority, as a second line of
+    defence: tuning keeps a CPU free for it while it works (Tuner).
+    """
+    _leave_signals_to_parent()
+    _end_with_parent()
+    lower_priority()
+
+
 class RefitError(Exception):
-    """The costs couldn't be refitted in a process of their own."""
+    """The costs couldn't be refitted, or the runs chosen, in a process of their own."""
+
+
+# The tokens that tell each tuner's planning session apart in the process choosing the runs.
+_tokens = itertools.count()
 
 
 class Tuner:
     """Makes the runs the planner chooses, as many at once as the CPUs allow, until every size is settled.
 
-    The costs are refitted and assessed in a process of their own: a run's time is measured in the thread that waits
-    for its tool, and refitting in this process would hold the interpreter's lock, delaying the thread, and so add to
-    short runs' times.
+    The costs are refitted and assessed in a process of their own, and the runs chosen in another: a run's time is
+    measured in the thread that waits for its tool, and the work of either in this process would hold the interpreter's
+    lock, delaying the thread, and so add to short runs' times. They are separate so that choosing a run as a CPU comes
+    free needn't wait for a refit. Neither shares a CPU with a run: a refit holds a CPU of its own while it works, and a
+    run is chosen only on a CPU that is free, before it starts there. Both also take the lowest priority (start_worker).
     """
 
     def __init__(  # ruff: ignore[too-many-arguments] (What a tuning session works with)
@@ -294,30 +464,57 @@ class Tuner:
         # made are given to the planner in the order they started (_counted).
         self._started: int = 0
         self._started_at: dict[concurrent.futures.Future[None], int] = {}
+
+        # When each running run started, by the clock, so that its CPU time held is known as it ends (_refit_due).
+        self._began: dict[concurrent.futures.Future[None], float] = {}
         self._tool_error: ToolError | None = None
         self._interrupted: bool = False
         self._unversioned: bool = False
         self._timed_out: bool = False
         self._last_checked: int = 0
 
-        # The contended runs shorter than CONTENDED_WARN_TIME found so far, by method, which are warned about together.
-        self._short_contended: Counter[str] = Counter()
-
+        # The processes the costs are refitted in and the runs chosen in, started as first needed, and this tuner's
+        # token in the latter (plan_adopt).
         self._fitter: concurrent.futures.ProcessPoolExecutor | None = None
+        self._chooser: concurrent.futures.ProcessPoolExecutor | None = None
+        self._token: int = next(_tokens)
 
-        self.assessment: Assessment | None = None
+        # The refit running, if any, the CPU time the last took (REFIT_SPACING), and the runs ended since it began after
+        # which a refit is due however short they were (REFIT_RUNS_PER_CPU).
+        self._pending: concurrent.futures.Future[Refit] | None = None
+        self._refit_time: float = 0.0
+        self._refit_runs: int = max(REFIT_MIN_RUNS, REFIT_RUNS_PER_CPU * config.max_threads)
+
+        # Whether the planner, last asked, chose no run, and whether the run it chose waits for CPUs to come free, which
+        # a refit due then leaves to them.
+        self._exhausted: bool = False
+        self._waiting: bool = False
+
+        # The latest assessment as the refit pickled it, and unpickled, only once asked for (assessment).
+        self._assessment_data: bytes | None = None
+        self._assessment: Assessment | None = None
 
         # The runs that ended since the assessment's refit began, which count as being made until the next, each with
-        # its place among the runs started, and those of them the refit running began after.
-        self._unassessed: list[tuple[int, Sample]] = []
+        # its place among the runs started and the CPU time it held, and those of them the refit running began after.
+        self._unassessed: list[tuple[int, Sample, float]] = []
         self._submitted: int = 0
 
-        # The planner for the assessment, kept between calls of _start_runs so that it counts only the runs started
-        # since the last, until a refit gives another assessment.
-        self._planner: Planner | None = None
+        # Where planning ended, once tuning has: the terms given up on as runs didn't narrow them, and whether any run
+        # would still be chosen.
+        self.outcome: PlanOutcome | None = None
 
-        # The terms runs don't narrow, given up on.
-        self.guard: StallGuard = StallGuard()
+    @property
+    def assessment(self) -> Assessment | None:
+        """The latest assessment, if any has been made."""
+        if self._assessment is None and self._assessment_data is not None:
+            self._assessment = cast("Assessment", pickle.loads(self._assessment_data))  # ruff: ignore[suspicious-pickle-usage] (Pickled by tuning's refitting process)
+
+        return self._assessment
+
+    @property
+    def blocked(self) -> frozenset[tuple[int, str]]:
+        """The terms given up on as runs didn't narrow them (StallGuard), by size and label, once tuning has ended."""
+        return frozenset() if self.outcome is None else self.outcome.blocked
 
     def refresh(self) -> None:
         """Fit the costs again from every run made on this machine with these tools, and assess them, apart.
@@ -328,44 +525,108 @@ class Tuner:
         """
         self._take_refit(self._submit_refit())
 
-    def _submit_refit(self) -> concurrent.futures.Future[Assessment]:
+    def _submit_refit(self) -> concurrent.futures.Future[Refit]:
         """Start fitting and assessing the costs in a process of their own.
 
         Returns:
-            Future[Assessment]: The assessment, once made.
+            Future[Refit]: The assessment, pickled, once made.
 
         Raises:
             RefitError: If the process can't be started.
         """
         try:
             if self._fitter is None:
-                self._fitter = concurrent.futures.ProcessPoolExecutor(1, initializer=_leave_signals_to_parent)
+                self._fitter = concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker)
 
-            return self._fitter.submit(refit, self._database.path, self._versions, self._production, self.setup)
+            return self._fitter.submit(refit_pickled, self._database.path, self._versions, self._production, self.setup)
         except (BrokenProcessPool, OSError) as e:
             raise self._refit_error(e) from e
 
-    def _take_refit(self, future: concurrent.futures.Future[Assessment]) -> None:
-        """Take the assessment a refit made.
+    def _held(self) -> int:
+        """Give the CPUs held: those of the runs being made, and one for the refit running, if any.
+
+        Returns:
+            int: The CPUs.
+        """
+        return sum(x.sample.cpus for x in self._running.values()) + (self._pending is not None)
+
+    def _refit_due(self) -> bool:
+        """Whether a refit is due.
+
+        One is due once nothing is running or the planner chooses no run, as only a refit can give it more to run, or
+        once the runs ended since the last began have held REFIT_SPACING times the CPU time it took, or numbered
+        REFIT_RUNS_PER_CPU a CPU (at least REFIT_MIN_RUNS). None is due while one runs, or no run has ended.
+
+        Returns:
+            bool: True if one is due.
+        """
+        if self._pending is not None or not self._unassessed:
+            return False
+
+        if not self._running or self._exhausted or len(self._unassessed) >= self._refit_runs:
+            return True
+
+        return sum(x[2] for x in self._unassessed) >= REFIT_SPACING * self._refit_time
+
+    def _start_refit(self) -> None:
+        """Start a refit if one is due and a CPU is free for it, unless a run chosen waits for CPUs to come free.
+
+        Raises:
+            RefitError: If the process can't be started.
+        """
+        if self._refit_due() and not self._waiting and self._held() < self._config.max_threads:
+            self._pending, self._submitted = self._submit_refit(), len(self._unassessed)
+
+    def _take_refit(self, future: concurrent.futures.Future[Refit]) -> None:
+        """Take the assessment a refit made, and choose the runs from it.
 
         Its runs that ended since the last are compared by the stall guard.
 
         Raises:
             DatabaseError: If the runs cannot be read.
-            RefitError: If the process failed, or the refit failed in it in any other way.
+            RefitError: If the process failed, or the refit failed in it in any other way, or the runs can't be chosen.
         """
-        before = self.assessment
-
         try:
-            self.assessment = future.result()
+            result = future.result()
         except DatabaseError:
             raise
         except Exception as e:
             # Any failure of the refit ends tuning as one, rather than with a traceback.
             raise self._refit_error(e) from e
 
-        if before is not None:
-            self.guard.observe(before, self.assessment, [x for _, x in self._unassessed[: self._submitted]])
+        self._refit_time, self._exhausted = result.cpu_time, False
+        self._assessment_data, self._assessment = result.assessment, None
+        self._plan(plan_adopt, self._token, result.assessment, [x[1] for x in self._unassessed[: self._submitted]])
+
+    def _plan[T](self, function: Callable[..., T], /, *args: object) -> T:
+        """Call a function in the process choosing the runs, and wait for it.
+
+        Returns:
+            T: What it returns.
+
+        Raises:
+            RefitError: If the process can't be started or fails, or the function fails in it.
+        """
+        try:
+            if self._chooser is None:
+                self._chooser = concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker)
+
+            return self._chooser.submit(function, *args).result(timeout=PLAN_TIMEOUT)
+        except Exception as e:
+            # Choosing here instead would delay the threads timing the runs, and so skew the costs.
+            msg = f"The process choosing the runs failed: {str(e) or type(e).__name__}"
+            raise RefitError(msg) from e
+
+    def _choose(self, in_flight: Sequence[Sample], time_left: float | None) -> Candidate | None:
+        """Choose the next run, if any, the runs being made given in the order they started (Planner.next_run).
+
+        Returns:
+            Candidate | None: The run, or None if none is worth making.
+
+        Raises:
+            RefitError: If the process choosing the runs fails.
+        """
+        return self._plan(plan_next_run, self._token, list(in_flight), time_left)
 
     @staticmethod
     def _refit_error(error: Exception) -> RefitError:
@@ -378,10 +639,12 @@ class Tuner:
         return RefitError(f"The process refitting the costs failed: {str(error) or type(error).__name__}")
 
     def close(self) -> None:
-        """Stop the process the costs are refitted in, if any."""
-        if self._fitter is not None:
-            self._fitter.shutdown(cancel_futures=True)
-            self._fitter = None
+        """Stop the processes the costs are refitted and the runs chosen in, if any."""
+        for pool in (self._fitter, self._chooser):
+            if pool is not None:
+                pool.shutdown(cancel_futures=True)
+
+        self._fitter = self._chooser = None
 
     def _composite(self, digits: int) -> int:
         """Generate a composite of a size that no tuning run has been made on yet.
@@ -492,15 +755,18 @@ class Tuner:
         """
         try:
             self._make_runs()
+
+            if self._assessment_data is not None:
+                self.outcome = self._plan(plan_outcome, self._token)
+        except RefitError as e:
+            # A signal ending tuning reaches the whole process group, which may end the processes it works in first.
+            if not self._interrupts.interrupted:
+                raise
+
+            logger.debug("{}, as tuning was interrupted", e)
+            self._interrupted = True
         finally:
             self.close()
-
-        for method, count in sorted(self._short_contended.items()):
-            logger.warning(
-                "{} of {} spent too little of their time on a CPU and were left out of the costs",
-                format_count(count, "short run", "short runs"),
-                METHOD_NAMES.get(method, method),
-            )
 
         if self._tool_error is not None:
             raise self._tool_error
@@ -520,14 +786,14 @@ class Tuner:
         """Log whether every size was settled, and if not, why tuning stopped."""
         assessment = self.assessment
 
-        if assessment is None:  # pragma: no cover (run refits before it makes any run)
+        if assessment is None or self.outcome is None:  # pragma: no cover (run refits before it makes any run)
             return
 
         unsettled = [x.digits for x in assessment.sizes if not x.settled]
 
         if not unsettled:
             logger.info("The expected cost of every size is known closely enough")
-        elif self._timed_out or Planner(assessment, self.guard.blocked).next_run() is not None:
+        elif self._timed_out or self.outcome.more:
             logger.info("Stopped at the time limit, with {} not yet settled", format_count(len(unsettled), "size"))
         else:
             logger.warning(
@@ -535,10 +801,10 @@ class Tuner:
                 format_count(len(unsettled), "size"),
             )
 
-        if self.guard.blocked:
+        if self.blocked:
             logger.warning(
                 "{} couldn't be narrowed by the runs made for them, and were given up on",
-                format_count(len(self.guard.blocked), "cost", "costs"),
+                format_count(len(self.blocked), "cost", "costs"),
             )
 
         if assessment.unrun:
@@ -570,39 +836,36 @@ class Tuner:
     def _run_loop(self, executor: concurrent.futures.Executor) -> None:
         """Start runs as CPUs come free, and refit the costs as runs end, until no runs are needed or running.
 
-        A refit runs while the runs do, so that the CPUs needn't wait for it: until it ends, the runs that ended since
-        the last one began count as being made. Tuning ends only once a refit made after every run ended needs no more.
+        A refit runs while the runs do, holding a CPU of its own, so that the other CPUs needn't wait for it: until it
+        ends, the runs that ended since the last one began count as being made. A refit due takes the next CPU to come
+        free, before any run (_refit_due). Tuning ends only once a refit made after every run ended needs no more.
 
         Raises:
             DatabaseError: If the runs cannot be read.
             RefitError: If the costs can't be refitted.
         """
-        pending: concurrent.futures.Future[Assessment] | None = None
-
         while True:
             self._start_runs(executor)
+            self._start_refit()
 
-            if pending is None and self._unassessed:
-                pending, self._submitted = self._submit_refit(), len(self._unassessed)
-
-            if not self._running and pending is None:
+            if not self._running and self._pending is None:
                 break
 
             # The runs' futures and the refit's are waited on together, whatever their results.
             waiting = {cast("concurrent.futures.Future[object]", x) for x in self._running}
 
-            if pending is not None:
-                waiting.add(cast("concurrent.futures.Future[object]", pending))
+            if self._pending is not None:
+                waiting.add(cast("concurrent.futures.Future[object]", self._pending))
 
             done, _ = concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_COMPLETED)
             ended = False
 
             for future in done:
-                if pending is not None and future is pending:
+                if self._pending is not None and future is self._pending:
+                    pending, self._pending = self._pending, None
                     self._take_refit(pending)
                     self._unassessed = self._unassessed[self._submitted :]
                     self._submitted = 0
-                    pending = None
                 else:
                     self._finish_run(cast("concurrent.futures.Future[None]", future))
                     ended = True
@@ -614,12 +877,10 @@ class Tuner:
         """Check the runs that have finished, stopping new runs if their costs can't be used.
 
         A run of CADO-NFS whose revision couldn't be read can't be costed, as it can't be told apart from runs of other
-        revisions. A run that spent much of its time off the CPUs its threads could use is warned about, as other work
-        may be competing for the CPUs, which inflates costs, and its cost is left out (costs.contended). Trial
-        factoring, which takes milliseconds, isn't checked, nor is a run whose CPU time isn't known, as CADO-NFS's isn't
-        on POSIX systems other than Linux. A run shorter than CONTENDED_WARN_TIME is warned about only if it is the
-        first of its method, so that many short runs under load don't flood the log, and the rest are counted at the
-        end.
+        revisions. A run of at least CONTENDED_MIN_TIME that spent much of its time off the CPUs its threads could use
+        is warned about, as other work may be competing for the CPUs, which inflates costs, and its cost is left out
+        (costs.contended). Trial factoring, which takes milliseconds, isn't checked, nor is a run whose CPU time isn't
+        known, as CADO-NFS's isn't on POSIX systems other than Linux.
 
         Raises:
             DatabaseError: If the runs cannot be read, or a run could not be recorded.
@@ -636,9 +897,9 @@ class Tuner:
                 ).fetchone(),
             )
             contended = cast(
-                "list[tuple[int, str, int, float, float, float]]",
+                "list[tuple[int, str, int, float, float]]",
                 db.execute(
-                    "SELECT id, method, digits, cpu_time, wall_time * threads, wall_time FROM runs "
+                    "SELECT id, method, digits, cpu_time, wall_time * threads FROM runs "
                     "WHERE session_id = ? AND id > ? AND method != 'tf' AND wall_time >= ? "
                     "AND cpu_time < ? * wall_time * threads / (1 + ? * (threads - 1)) ORDER BY id",
                     (
@@ -650,34 +911,18 @@ class Tuner:
                     ),
                 ).fetchall(),
             )
-            (last,) = cast(
-                "tuple[int | None]",
-                db.execute("SELECT MAX(id) FROM runs WHERE session_id = ?", (self._runs.session_id,)).fetchone(),
-            )
+            # Any later run of the session is recorded after these, so has a larger id than any run now has.
+            (last,) = cast("tuple[int | None]", db.execute("SELECT MAX(id) FROM runs").fetchone())
 
         self._last_checked = last or self._last_checked
 
-        for _, method, digits, cpu_time, capacity, wall_time in contended:
-            if wall_time >= CONTENDED_WARN_TIME:
-                logger.warning(
-                    "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for the "
-                    "CPUs",
-                    METHOD_NAMES.get(method, method),
-                    digits,
-                    cpu_time / capacity,
-                )
-                continue
-
-            if not self._short_contended[method]:
-                logger.warning(
-                    "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for the "
-                    "CPUs; further short runs like it are counted at the end",
-                    METHOD_NAMES.get(method, method),
-                    digits,
-                    cpu_time / capacity,
-                )
-
-            self._short_contended[method] += 1
+        for _, method, digits, cpu_time, capacity in contended:
+            logger.warning(
+                "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for the CPUs",
+                METHOD_NAMES.get(method, method),
+                digits,
+                cpu_time / capacity,
+            )
 
         if unversioned and not self._unversioned:
             logger.error("CADO-NFS's revision couldn't be read, so its costs can't be fitted, and tuning can't go on")
@@ -686,24 +931,31 @@ class Tuner:
     def _start_runs(self, executor: concurrent.futures.Executor) -> None:
         """Start the runs the planner chooses while their CPUs are free, unless runs are to stop.
 
-        A run needing more CPUs than are free waits for them, nothing else starting meanwhile.
+        A refit due takes a free CPU first. A run needing more CPUs than are free waits for them, nothing else starting
+        meanwhile. With every CPU held, the planner isn't asked, as no run could start.
 
         Raises:
             DatabaseError: If the runs cannot be read.
+            RefitError: If the process refitting the costs or choosing the runs fails.
         """
-        if self.assessment is None:  # pragma: no cover (run refits before it starts any run)
+        if self._assessment_data is None:  # pragma: no cover (run refits before it starts any run)
             return
 
-        if self._planner is None or self._planner.assessment is not self.assessment:
-            self._planner = Planner(self.assessment, self.guard.blocked)
+        while True:
+            if self._stopping():
+                self._waiting = False
+                return
 
-        planner = self._planner
+            self._start_refit()
 
-        while not self._stopping():
-            choice = planner.next_run(self._counted(), self._time_left())
-            busy = sum(x.sample.cpus for x in self._running.values())
+            if (free := self._config.max_threads - self._held()) <= 0:
+                return
 
-            if choice is None or choice.sample.cpus > self._config.max_threads - busy:
+            choice = self._choose(self._counted(), self._time_left())
+            self._exhausted = choice is None
+            self._waiting = choice is not None and choice.sample.cpus > free
+
+            if choice is None or self._waiting:
                 return
 
             sample = choice.sample
@@ -719,6 +971,7 @@ class Tuner:
             future = executor.submit(self._run, sample, n)
             self._running[future] = choice
             self._started_at[future] = self._started
+            self._began[future] = time.monotonic()
             self._started += 1
 
     def _counted(self) -> list[Sample]:
@@ -731,13 +984,15 @@ class Tuner:
             list[Sample]: The runs.
         """
         running = [(self._started_at.get(future, -1), x.sample) for future, x in self._running.items()]
+        ended = [(started, sample) for started, sample, _ in self._unassessed]
 
-        return [sample for _, sample in sorted([*running, *self._unassessed], key=operator.itemgetter(0))]
+        return [sample for _, sample in sorted([*running, *ended], key=operator.itemgetter(0))]
 
     def _finish_run(self, future: concurrent.futures.Future[None]) -> None:
         """Note how a run ended, logging a failure, and keeping a tool's repeated failure or an interrupt for later."""
         sample = self._running.pop(future).sample
         started = self._started_at.pop(future, -1)
+        held = (time.monotonic() - self._began.pop(future, time.monotonic())) * sample.cpus
 
         try:
             future.result()
@@ -749,7 +1004,7 @@ class Tuner:
             self._interrupted = True
         else:
             logger.debug("Finished {}", sample)
-            self._unassessed.append((started, sample))
+            self._unassessed.append((started, sample, held))
 
 
 def format_duration(seconds: float) -> str:
@@ -1014,7 +1269,7 @@ def tune(
         status = ExitStatus.INTERNAL_ERROR
 
     runs.raise_if_failed()
-    report(tuner.assessment, tuner.guard.blocked)
+    report(tuner.assessment, tuner.blocked)
 
     return status
 

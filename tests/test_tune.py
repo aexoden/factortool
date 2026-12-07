@@ -7,9 +7,14 @@ from __future__ import annotations
 import concurrent.futures
 import itertools
 import math
+import os
+import pickle  # ruff: ignore[suspicious-pickle-import] (As tuning's processes exchange assessments)
 import random
 import signal
+import subprocess
+import sys
 import threading
+import time
 
 from collections import Counter
 from concurrent.futures.process import BrokenProcessPool
@@ -54,6 +59,8 @@ from factortool.tune.planner import (
     Assessment,
     Candidate,
     Planner,
+    PlanOutcome,
+    PlanSession,
     PlanState,
     Sample,
     Scheduled,
@@ -947,25 +954,26 @@ def fake_method(method: str, failures: list[Exception] | None = None) -> Callabl
 
 
 class SharedFitter:
-    """Stands in for a tuner's refitting process, submitting to the module's one, which shutting down leaves running.
+    """Stands in for a tuner's refitting or choosing process, submitting to the module's one, left running on shutdown.
 
-    Starting a process imports factortool afresh, which takes longer than most tests' tuning, so the tests share one.
-    Shutting down cancels the refits submitted that haven't started, as shutting down a tuner's own process does.
+    Starting a process imports factortool afresh, which takes longer than most tests' tuning, so the tests share one,
+    for refits and choices alike. Shutting down cancels the calls submitted that haven't started, as shutting down a
+    tuner's own process does.
     """
 
     def __init__(self, pool: concurrent.futures.ProcessPoolExecutor) -> None:
         """Submit to a pool."""
         self._pool: concurrent.futures.ProcessPoolExecutor = pool
-        self._futures: list[concurrent.futures.Future[Assessment]] = []
+        self._futures: list[concurrent.futures.Future[object]] = []
 
-    def submit(self, function: Callable[..., Assessment], /, *args: object) -> concurrent.futures.Future[Assessment]:
-        """Submit a refit to the pool.
+    def submit[T](self, function: Callable[..., T], /, *args: object) -> concurrent.futures.Future[T]:
+        """Submit a call to the pool.
 
         Returns:
-            Future[Assessment]: The refit's assessment, once made.
+            Future[T]: What it returns, once it has.
         """
         future = self._pool.submit(function, *args)
-        self._futures.append(future)
+        self._futures.append(cast("concurrent.futures.Future[object]", future))
 
         return future
 
@@ -978,12 +986,12 @@ class SharedFitter:
 
 @pytest.fixture(scope="module")
 def refit_process() -> Generator[concurrent.futures.ProcessPoolExecutor]:
-    """Provide the one refitting process the module's tuners share, started on their first refit.
+    """Provide the one process the module's tuners share for refits and choices, started on their first refit.
 
     Yields:
         ProcessPoolExecutor: The process.
     """
-    pool = concurrent.futures.ProcessPoolExecutor(1, initializer=tune_main._leave_signals_to_parent)
+    pool = concurrent.futures.ProcessPoolExecutor(1, initializer=tune_main.start_worker)
 
     try:
         yield pool
@@ -995,7 +1003,7 @@ def refit_process() -> Generator[concurrent.futures.ProcessPoolExecutor]:
 def _shared_refit_process(
     monkeypatch: pytest.MonkeyPatch, refit_process: concurrent.futures.ProcessPoolExecutor
 ) -> None:
-    """Have the tuners a test builds refit in the module's one refitting process (SharedFitter)."""
+    """Have the tuners a test builds refit and choose in the module's one process (SharedFitter)."""
 
     def shared(*_args: object, **_kwargs: object) -> SharedFitter:
         return SharedFitter(refit_process)
@@ -1065,26 +1073,46 @@ def test_tuning_counts_each_run_once_until_the_next_refit(
 ) -> None:
     """Test that tuning gives its planner the runs being made as they started, so it counts each only once.
 
-    Each assessment's planner works out its terms once, and every later call narrows them by the runs started since.
+    The process choosing the runs keeps each assessment's planner, which works out its terms once, and every later call
+    narrows them by the runs started since: the same calls made of a planner here rebuild its terms only once, and
+    choose the same runs.
     """
     fake_yafu_methods(monkeypatch)
     tuner = make_tuner(tmp_path, database, arguments())
+    choose = tuner._choose
+    calls: list[tuple[Assessment, list[Sample], float | None, Candidate | None]] = []
+
+    def recording(in_flight: Sequence[Sample], time_left: float | None) -> Candidate | None:
+        assert tuner.assessment is not None
+        choice = choose(in_flight, time_left)
+        calls.append((tuner.assessment, list(in_flight), time_left, choice))
+
+        return choice
+
+    monkeypatch.setattr(tuner, "_choose", recording)
+
+    assert tuner.run() == ExitStatus.SUCCESS
+    assert not tuner.blocked
+
     count = Planner._count
-    calls: Counter[Planner] = Counter()
     rebuilt: Counter[Planner] = Counter()
 
     def counting(self: Planner, in_flight: Sequence[Sample]) -> PlanState:
         kept = self._state
         state = count(self, in_flight)
-        calls[self] += 1
         rebuilt[self] += state is not kept
 
         return state
 
     monkeypatch.setattr(Planner, "_count", counting)
+    planners: dict[int, Planner] = {}
 
-    assert tuner.run() == ExitStatus.SUCCESS
-    assert sum(calls.values()) > 2 * len(calls)
+    for assessment, in_flight, time_left, choice in calls:
+        planner = planners.setdefault(id(assessment), Planner(assessment))
+
+        assert planner.next_run(in_flight, time_left) == choice
+
+    assert len(calls) > 2 * len(planners)
     assert set(rebuilt.values()) == {1}
 
 
@@ -1138,7 +1166,7 @@ def test_an_error_abandons_the_runs_still_running(
     take = tuner._take_refit
     refits = 0
 
-    def take_refit(future: concurrent.futures.Future[Assessment]) -> None:
+    def take_refit(future: concurrent.futures.Future[tune_main.Refit]) -> None:
         nonlocal refits
         refits += 1
 
@@ -1150,15 +1178,14 @@ def test_an_error_abandons_the_runs_still_running(
 
     monkeypatch.setattr(tuner, "_take_refit", take_refit, raising=True)
 
-    # Both CPUs must be busy, so that the second run is still running when the refit fails.
-    def next_run(_self: Planner, in_flight: Sequence[Sample], _time_left: float | None = None) -> Candidate | None:
+    def choose(in_flight: Sequence[Sample], _time_left: float | None = None) -> Candidate | None:
         if len(in_flight) >= tuner.setup.cpus:
             return None
 
         return Candidate(Sample(Step("tf"), 30 + len(in_flight)), "run", 0.01, 0.01)
 
     # Both CPUs must be busy, so that the second run is still running when the refit fails.
-    monkeypatch.setattr("factortool.tune.main.Planner.next_run", next_run, raising=True)
+    monkeypatch.setattr(tuner, "_choose", choose, raising=True)
 
     with pytest.raises(DatabaseError):
         _ = tuner.run()
@@ -1204,8 +1231,8 @@ def test_a_long_run_is_logged_with_its_expected_time(
     monkeypatch.setattr("factortool.tune.main.run_yafu_method", Mock(), raising=True)
     tuner = make_tuner(tmp_path, database, arguments(methods=("siqs",)))
     choice = Candidate(Sample(Step("siqs"), 30, 2), "run", 600.0, 700.0)
-    tuner.assessment = Assessment(tuner.setup, (), (), ())
-    monkeypatch.setattr("factortool.tune.main.Planner.next_run", Mock(side_effect=[choice, None]), raising=True)
+    tuner._assessment_data = pickle.dumps(Assessment(tuner.setup, (), (), ()))
+    monkeypatch.setattr(tuner, "_choose", Mock(side_effect=[choice, None]), raising=True)
 
     with concurrent.futures.ThreadPoolExecutor(1) as executor:
         tuner._start_runs(executor)
@@ -1218,16 +1245,25 @@ def test_a_run_needing_more_cpus_than_are_free_waits_for_them(
 ) -> None:
     """Test that a run needing more CPUs than are free isn't started, and nothing else is in its place."""
     tuner = make_tuner(tmp_path, database, arguments(methods=("siqs",)))
-    tuner.assessment = Assessment(tuner.setup, (), (), ())
+    tuner._assessment_data = pickle.dumps(Assessment(tuner.setup, (), (), ()))
     tuner._running[concurrent.futures.Future()] = Candidate(Sample(Step("tf"), 30), "run", 1.0, 1.0)
     choice = Candidate(Sample(Step("siqs"), 30, 2), "run", 60.0, 70.0)
-    next_run = Mock(return_value=choice)
-    monkeypatch.setattr("factortool.tune.main.Planner.next_run", next_run, raising=True)
+    choose = Mock(return_value=choice)
+    monkeypatch.setattr(tuner, "_choose", choose, raising=True)
+
     with concurrent.futures.ThreadPoolExecutor(1) as executor:
         tuner._start_runs(executor)
 
     assert len(tuner._running) == 1
-    next_run.assert_called_once()
+    choose.assert_called_once()
+
+    # With every CPU busy, the planner isn't asked at all, as no run could start.
+    tuner._running[concurrent.futures.Future()] = Candidate(Sample(Step("tf"), 30), "run", 1.0, 1.0)
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        tuner._start_runs(executor)
+
+    choose.assert_called_once()
 
 
 def test_runs_without_their_cpu_time_are_costed(
@@ -1267,10 +1303,10 @@ def test_a_run_that_cannot_be_recorded_ends_tuning(
 def test_a_contended_run_is_warned_about(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
 ) -> None:
-    """Test that a single-threaded run that spent much of its time off the CPU is warned about.
+    """Test that a run of at least a second that spent much of its time off the CPU is warned about, each such run.
 
-    Those whose CPU time isn't known aren't, but contended runs of CADO-NFS are. A short run is warned about only as the
-    first of its method, and the rest are counted once tuning ends.
+    Those whose CPU time isn't known aren't, but contended runs of CADO-NFS are. A shorter run isn't, however little of
+    its time it spent on a CPU, as it can't show contention (CONTENDED_MIN_TIME).
     """
     warning = Mock()
     monkeypatch.setattr("factortool.tune.main.logger.warning", warning, raising=True)
@@ -1284,7 +1320,7 @@ def test_a_contended_run_is_warned_about(
         entry.finish([10**29 + 1], 0.0625, 0.015625)
 
     with logged_run(tuner._runs, "ecm", 10**29 + 1, 1) as entry:
-        entry.finish([10**29 + 1], 0.05, 0.049)
+        entry.finish([10**29 + 1], 2.0, 0.5)
 
     with logged_run(tuner._runs, "nfs_cado", 10**29 + 1, 1) as entry:
         entry.finish([3, 10**29 + 1], 10.0, 2.0)
@@ -1295,11 +1331,11 @@ def test_a_contended_run_is_warned_about(
     tuner._check_runs()
     tuner._check_runs()
 
-    with logged_run(tuner._runs, "ecm", 10**29 + 1, 1) as entry:
-        entry.finish([10**29 + 1], 0.04, 0.01)
+    with logged_run(tuner._runs, "rho", 10**29 + 1, 1) as entry:
+        entry.finish([10**29 + 1], 0.5, 0.01)
 
     with logged_run(tuner._runs, "ecm", 10**29 + 1, 1) as entry:
-        entry.finish([10**29 + 1], 0.04, 0.01)
+        entry.finish([10**29 + 1], 1.0, 0.25)
 
     tuner._check_runs()
 
@@ -1307,12 +1343,13 @@ def test_a_contended_run_is_warned_about(
         ("SIQS", 30, 0.5),
         ("ECM", 30, 0.25),
         ("CADO-NFS", 30, 0.2),
+        ("ECM", 30, 0.25),
     ]
 
     warning.reset_mock()
     _ = tuner.run()
 
-    assert warning.call_args_list[0].args[1:] == ("3 short runs", "ECM")
+    warning.assert_not_called()
 
 
 def test_tuning_needs_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase) -> None:
@@ -1479,7 +1516,7 @@ def test_a_refit_that_fails_in_its_process_ends_tuning(
 ) -> None:
     """Test that a refit whose process dies, or that fails in it, is reported as the refit failing."""
     tuner = make_tuner(tmp_path, database, arguments())
-    future: concurrent.futures.Future[Assessment] = concurrent.futures.Future()
+    future: concurrent.futures.Future[tune_main.Refit] = concurrent.futures.Future()
     future.set_exception(error)
 
     with pytest.raises(tune_main.RefitError, match="gone"):
@@ -1521,8 +1558,8 @@ def test_sizes_no_run_would_settle_are_warned_about(
     monkeypatch.setattr("factortool.tune.main.logger.warning", warning, raising=True)
     tuner = make_tuner(tmp_path, database, arguments())
     summary = SizeSummary(30, (), 0, "siqs", 1, 1, 1.0, 0.5, ("SIQS: ±50%, 100% of the cost",))
-    tuner.assessment = Assessment(tuner.setup, (), (), (summary,), ("nfs_cado",))
-    tuner.guard.blocked.add((30, "SIQS"))
+    tuner._assessment = Assessment(tuner.setup, (), (), (summary,), ("nfs_cado",))
+    tuner.outcome = PlanOutcome(frozenset({(30, "SIQS")}), more=False)
     tuner._log_outcome()
     messages = [cast("str", call.args[0]) for call in warning.call_args_list]
 
@@ -1542,4 +1579,234 @@ def test_the_refitting_process_leaves_terminal_signals_to_tuning(monkeypatch: py
     monkeypatch.setattr("factortool.tune.main.signal.signal", ignore, raising=True)
     tune_main._leave_signals_to_parent()
 
-    assert signal.SIGINT in ignored
+    assert {signal.SIGINT, signal.SIGTERM} <= set(ignored)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no niceness")
+def test_tunings_processes_take_the_lowest_priority_and_tuning_keeps_its_own(
+    refit_process: concurrent.futures.ProcessPoolExecutor,
+) -> None:
+    """Test that the processes refitting the costs and choosing the runs are as nice as can be, and tuning isn't."""
+    niceness = os.getpriority(os.PRIO_PROCESS, 0)
+
+    assert refit_process.submit(os.getpriority, os.PRIO_PROCESS, 0).result() == tune_main.LOWEST_NICENESS
+    assert os.getpriority(os.PRIO_PROCESS, 0) == niceness
+
+
+def test_a_priority_that_cant_be_lowered_is_left_as_it_is(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a process whose priority can't be lowered carries on as it is."""
+    lower = Mock(side_effect=PermissionError("not permitted"))
+    monkeypatch.setattr("factortool.tune.main._lower_process_priority", lower, raising=True)
+    tune_main.lower_priority()
+
+    lower.assert_called_once()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no niceness")
+def test_a_process_is_made_as_nice_as_it_can_be(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that lowering a process's priority on POSIX systems sets the lowest niceness, whatever it started with."""
+    setpriority = Mock()
+    monkeypatch.setattr("factortool.tune.main.os.setpriority", setpriority, raising=True)
+    tune_main.lower_priority()
+
+    setpriority.assert_called_once_with(os.PRIO_PROCESS, 0, tune_main.LOWEST_NICENESS)
+
+
+def test_the_choosing_process_chooses_the_runs_a_planner_here_would(
+    refit_process: concurrent.futures.ProcessPoolExecutor,
+) -> None:
+    """Test that the runs chosen in the process choosing them, as tuning has it, are those a planner here chooses.
+
+    The process keeps each tuner's planning apart, and its stall guard compares each assessment with the last.
+    """
+    sim = simulation()
+    first = sim.assessment(sim.setup(60, 64, ["ecm", "siqs"]))
+    planner = Planner(first)
+    token = next(tune_main._tokens)
+    other = next(tune_main._tokens)
+    refit_process.submit(tune_main.plan_adopt, token, pickle.dumps(first), []).result()
+    in_flight: list[Sample] = []
+
+    for _ in range(6):
+        choice = refit_process.submit(tune_main.plan_next_run, token, list(in_flight), None).result()
+
+        assert choice == planner.next_run(in_flight)
+        assert refit_process.submit(tune_main.plan_next_run, other, [], None).result() is None
+
+        if choice is None:
+            break
+
+        in_flight.append(choice.sample)
+
+    session = PlanSession()
+    session.adopt(first)
+    session.adopt(first, in_flight)
+    refit_process.submit(tune_main.plan_adopt, token, pickle.dumps(first), in_flight).result()
+
+    assert refit_process.submit(tune_main.plan_outcome, token).result() == session.outcome()
+    assert refit_process.submit(tune_main.plan_next_run, token, [], 1.0).result() == session.next_run([], 1.0)
+
+
+def running(tuner: Tuner, *cpus: int) -> None:
+    """Have a tuner be making runs holding the given CPUs."""
+    for count in cpus:
+        tuner._running[concurrent.futures.Future()] = Candidate(Sample(Step("siqs"), 30, count), "run", 1.0, 1.0)
+
+
+def test_a_refit_is_due_once_the_runs_since_the_last_have_cost_enough_or_are_many(
+    tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a refit is due once nothing runs or no run is chosen, or the runs since the last cost or number enough.
+
+    None is due while one runs.
+    """
+    tuner = make_tuner(tmp_path, database, arguments())
+    tuner._refit_time = 1.0
+    sample = Sample(Step("tf"), 30)
+
+    assert not tuner._refit_due()
+
+    tuner._unassessed = [(0, sample, 0.5)]
+
+    assert tuner._refit_due()
+
+    running(tuner, 1)
+
+    assert not tuner._refit_due()
+
+    tuner._exhausted = True
+
+    assert tuner._refit_due()
+
+    tuner._exhausted = False
+    tuner._unassessed = [(0, sample, tune_main.REFIT_SPACING / 2)] * 2
+
+    assert tuner._refit_due()
+
+    tuner._unassessed = [(0, sample, 0.001)] * (tune_main.REFIT_MIN_RUNS - 1)
+
+    assert not tuner._refit_due()
+
+    tuner._unassessed.append((0, sample, 0.001))
+
+    assert tuner._refit_due()
+
+    tuner._pending = concurrent.futures.Future()
+
+    assert not tuner._refit_due()
+
+
+def test_a_refit_holds_a_cpu_that_no_run_is_chosen_for(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a refit due takes the next free CPU before any run, and while it works no run is chosen for that CPU.
+
+    A refit doesn't take a CPU that a run chosen waits for.
+    """
+    tuner = make_tuner(tmp_path, database, arguments())
+    tuner._assessment_data = pickle.dumps(Assessment(tuner.setup, (), (), ()))
+    submitted: list[concurrent.futures.Future[tune_main.Refit]] = []
+
+    def submit() -> concurrent.futures.Future[tune_main.Refit]:
+        submitted.append(concurrent.futures.Future())
+        return submitted[-1]
+
+    monkeypatch.setattr(tuner, "_submit_refit", submit, raising=True)
+    choose = Mock(return_value=Candidate(Sample(Step("siqs"), 30, 2), "run", 1.0, 1.0))
+    monkeypatch.setattr(tuner, "_choose", choose, raising=True)
+    running(tuner, 1)
+    tuner._unassessed = [(0, Sample(Step("tf"), 30), 0.001)] * tune_main.REFIT_MIN_RUNS
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        tuner._start_runs(executor)
+
+    # The refit took the free CPU of the two, so the planner isn't asked.
+    assert len(submitted) == 1
+    assert tuner._held() == tuner._config.max_threads
+    choose.assert_not_called()
+
+    # Once the refit and the run have ended, the run chosen needing both CPUs waits for none.
+    tuner._pending = None
+    tuner._running.clear()
+    tuner._unassessed = []
+    running(tuner, 1)
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        tuner._start_runs(executor)
+
+    assert tuner._waiting
+
+    # A refit falling due then leaves the free CPU to the run waiting for it.
+    tuner._unassessed = [(0, Sample(Step("tf"), 30), 0.001)] * tune_main.REFIT_MIN_RUNS
+    tuner._start_refit()
+
+    assert len(submitted) == 1
+
+
+def test_tuning_ends_as_interrupted_if_its_processes_end_with_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a process of tuning's failing once tuning is interrupted ends tuning as interrupted, not as failed."""
+    interrupts = InterruptState()
+    tuner = make_tuner(tmp_path, database, arguments(), interrupts)
+
+    def broken() -> None:
+        interrupts._level = FINISH_BATCH
+        msg = "The process refitting the costs failed: gone"
+        raise tune_main.RefitError(msg)
+
+    monkeypatch.setattr(tuner, "_make_runs", broken, raising=True)
+
+    assert tuner.run() == ExitStatus.INTERRUPTED
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The test kills its stand-in for tuning with SIGKILL")
+def test_tunings_processes_end_when_it_is_killed(tmp_path: Path) -> None:
+    """Test that the processes tuning works in end once it is killed, and leave nothing running."""
+    script = tmp_path / "killed.py"
+    _ = script.write_text(
+        "import concurrent.futures, os, signal\n"
+        "from factortool.tune.main import start_worker\n"
+        "if __name__ == '__main__':\n"
+        "    pool = concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker)\n"
+        "    print(pool.submit(os.getpid).result(), flush=True)\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False, timeout=60)
+    worker = int(result.stdout.split()[0])
+    deadline = time.monotonic() + 10
+
+    while time.monotonic() < deadline and alive(worker):
+        time.sleep(0.05)
+
+    assert not alive(worker)
+
+
+def alive(pid: int) -> bool:
+    """Whether a process is still running.
+
+    Returns:
+        bool: True if it is.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+
+    return True
+
+
+def test_tuning_stops_if_the_choosing_process_fails(tmp_path: Path, database: StateDatabase) -> None:
+    """Test that a failed process choosing the runs ends tuning, rather than choosing here, which would skew timings."""
+    tuner = make_tuner(tmp_path, database, arguments())
+    shutdown = Mock()
+    pool = Mock(spec=["submit", "shutdown"])
+    pool.submit = Mock(side_effect=BrokenProcessPool("gone"))
+    pool.shutdown = shutdown
+    tuner._chooser = cast("concurrent.futures.ProcessPoolExecutor", pool)
+
+    with pytest.raises(tune_main.RefitError, match="choosing the runs failed: gone"):
+        _ = tuner._choose([], None)
+
+    tuner.close()
+    shutdown.assert_called_once()

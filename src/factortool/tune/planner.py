@@ -1893,7 +1893,9 @@ class StallGuard:
     A run is aimed at the terms it weighs at least STALL_AIM in, near its size (and for ECM, its level). Once
     STALL_REFITS refits in a row after such runs have left a term no narrower than the narrowest it has been, by
     STALL_NARROWING, more runs aren't taken to settle it, and it is given up on: no run is chosen for it, and the
-    report says so.
+    report says so. A refit counts here if any run aimed at the term ended since the one before; tuning refits once
+    the planner has nothing to run, or after a bounded number of runs or CPU time (Tuner._refit_due), so each such
+    refit may follow one run or several.
     """
 
     def __init__(self) -> None:
@@ -1930,6 +1932,51 @@ class StallGuard:
 
             if self._stalls[key] >= STALL_REFITS:
                 self.blocked.add(key)
+
+
+@dataclass(frozen=True)
+class PlanOutcome:
+    """Where planning ended: the terms given up on (StallGuard), by size and label, and whether a run would follow."""
+
+    blocked: frozenset[tuple[int, str]]
+    more: bool
+
+
+class PlanSession:
+    """Chooses tuning's runs from each assessment in turn, the stall guard comparing each with the one before."""
+
+    def __init__(self, guard: StallGuard | None = None) -> None:
+        """Start with no assessment, and the given stall guard or a new one."""
+        self.guard: StallGuard = guard or StallGuard()
+        self.assessment: Assessment | None = None
+        self._planner: Planner | None = None
+
+    def adopt(self, assessment: Assessment, finished: Iterable[Sample] = ()) -> None:
+        """Choose from a new assessment, once the stall guard has compared it with the last, given the runs between."""
+        if self.assessment is not None:
+            self.guard.observe(self.assessment, assessment, finished)
+
+        self.assessment = assessment
+        self._planner = Planner(assessment, self.guard.blocked)
+
+    def next_run(self, in_flight: Sequence[Sample] = (), time_left: float | None = None) -> Candidate | None:
+        """Choose the next run to make, if any, as Planner.next_run, the planner kept until the next assessment.
+
+        Returns:
+            Candidate | None: The run, or None if none is worth making or there is no assessment yet.
+        """
+        return None if self._planner is None else self._planner.next_run(in_flight, time_left)
+
+    def outcome(self) -> PlanOutcome:
+        """Give the terms given up on, and whether a run would still be chosen with none being made.
+
+        Returns:
+            PlanOutcome: The outcome.
+        """
+        assessment = self.assessment
+        more = assessment is not None and Planner(assessment, self.guard.blocked).next_run() is not None
+
+        return PlanOutcome(frozenset(self.guard.blocked), more)
 
 
 @dataclass(frozen=True)
@@ -1970,13 +2017,13 @@ def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what
         duration: How long a run takes, in seconds.
         finished: What is learnt from a run as it ends, if anything.
         max_runs: The most runs to make.
-        guard: The stall guard, by default a new one.
+        guard: The stall guard, by default a new one, no run being chosen for the terms it has given up on.
 
     Returns:
         list[Scheduled]: The runs made, in the order they started.
     """
-    guard = guard or StallGuard()
-    planner = Planner(assessment)
+    session = PlanSession(guard)
+    session.adopt(assessment)
     clock = 0.0
     running: list[Scheduled] = []
     made: list[Scheduled] = []
@@ -1989,7 +2036,8 @@ def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what
     while len(made) < max_runs:
         free = cpus - sum(x.candidate.sample.cpus for x in running)
         time_left = None if time_limit is None else time_limit - clock
-        choice = planner.next_run(counted, time_left)
+        # With every CPU busy no run can start, so the planner isn't asked, as tuning doesn't ask it.
+        choice = session.next_run(counted, time_left) if free > 0 else None
 
         if choice is not None and choice.sample.cpus <= free:
             run = Scheduled(choice, clock, duration(choice))
@@ -2008,8 +2056,7 @@ def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what
         done.append(ended.candidate.sample)
 
         if finished is not None and (refitted := finished(ended)) is not None:
-            guard.observe(planner.assessment, refitted, done)
-            planner = Planner(refitted, guard.blocked)
+            session.adopt(refitted, done)
             done.clear()
             ongoing = {id(x) for x in running}
             counted = [x.candidate.sample for x in made if id(x) in ongoing]
