@@ -192,7 +192,10 @@ the CPU (`costs.latest_versions`).
 generated balanced semiprimes through the `run_*` functions of `number.py`,
 which record a run, as jobs of a `CpuPool`, recording them in the database as
 tuning runs (`RunLog(tuning=True)`). A level of ECM runs in batches of up to
-`ECM_BATCH_CURVES` curves (`ecm_batch`), and YAFU's start-up is its own step
+`ECM_BATCH_CURVES` or `ECM_LARGE_BATCH_CURVES` curves (`ecm_batches`), a large
+one where its B1 has fewer near the size than small
+(`_Assessor.ecm_sample`), so that the fit tells a run's fixed cost from its
+curves', and YAFU's start-up is its own step
 (`ECM_STARTUP`, runs at `ECM_STARTUP_B1`); each level's estimate comes from the
 one ECM model (`EcmLevelFit`, below), and a level whose start-up error would
 narrow more from a start-up run than a batch's (`EcmEstimate.startup_dominates`)

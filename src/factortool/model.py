@@ -39,6 +39,7 @@ from factortool.chances import MAX_FACTOR_DIGITS, FloatArray, ecm_chance, miss_c
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     ECM_BATCH_CURVES,
+    ECM_LARGE_BATCH_CURVES,
     ECM_STARTUP,
     ECM_STARTUP_B1,
     NEAR_DIGITS,
@@ -182,13 +183,15 @@ def stops_on_factor(step: Step) -> bool:
     return step.method in STOPS_ON_FACTOR or step == ECM_STARTUP
 
 
-def ecm_batch(level: int) -> int:
-    """Give the curves a tuning run of a level of ECM asks for: the level's, up to ECM_BATCH_CURVES.
+def ecm_batches(level: int) -> tuple[int, int]:
+    """Give the curves a tuning run of a level of ECM asks for: the level's, up to each batch's.
 
     Returns:
-        int: The curves.
+        tuple[int, int]: The curves of a small batch (ECM_BATCH_CURVES) and of a large one (ECM_LARGE_BATCH_CURVES).
     """
-    return min(ECM_CURVES[level][0], ECM_BATCH_CURVES)
+    curves = ECM_CURVES[level][0]
+
+    return min(curves, ECM_BATCH_CURVES), min(curves, ECM_LARGE_BATCH_CURVES)
 
 
 def ecm_max_level(digits: int) -> int:
@@ -776,8 +779,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
     def _found_chance(self, step: Step, digits: int) -> float:
         """Give theory's chance that a tuning run of a step finds a factor of a balanced semiprime of a size.
 
-        A level of ECM runs a batch of its curves (ecm_batch), with the bounds and engines planned there, and the
-        start-up one curve of ECM_STARTUP_B1. Its two factors have about half the size's digits each.
+        A level of ECM runs a small or a large batch of its curves (ecm_batches), as many of each, with the bounds and
+        engines planned there, and the start-up one curve of ECM_STARTUP_B1. Its two factors have about half the size's
+        digits each.
 
         Returns:
             float: The chance, zero for a step that doesn't stop once it finds a factor.
@@ -787,7 +791,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         if step == ECM_STARTUP:
             chance = ecm_chance(ECM_STARTUP_B1, None, 1)
         elif step.method == "ecm" and step.b1 in levels:
-            return self.ecm_found_chance(levels[step.b1], digits, ecm_batch(levels[step.b1]))
+            level = levels[step.b1]
+
+            return sum(self.ecm_found_chance(level, digits, curves) for curves in ecm_batches(level)) / 2
         elif step.method in {"rho", "pm1"}:
             chance = pretest_chance(cast("PretestMethod", step.method))
         else:

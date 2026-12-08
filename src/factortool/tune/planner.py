@@ -59,7 +59,7 @@ from factortool.model import (
     FactoringModel,
     FreshPlan,
     default_ecm_level,
-    ecm_batch,
+    ecm_batches,
     ecm_max_level,
 )
 from factortool.scaling import (
@@ -229,7 +229,8 @@ def _t(dof: float) -> float:
 class Sample:
     """A run for tuning to make: a step at a size on some threads, and for ECM, the level whose curves it runs.
 
-    A check runs a level's curves as factortool would run them at the size (check_curves), rather than a batch.
+    A run of a level runs a small or a large batch of its curves (ecm_batches), and a check its curves as factortool
+    would run them at the size (check_curves).
     """
 
     step: Step
@@ -237,6 +238,7 @@ class Sample:
     threads: int = 1
     level: int | None = None
     check_curves: int | None = None
+    large: bool = False
 
     @property
     def curves(self) -> int:
@@ -244,7 +246,7 @@ class Sample:
         if self.check_curves is not None:
             return self.check_curves
 
-        return 1 if self.level is None else ecm_batch(self.level)
+        return 1 if self.level is None else ecm_batches(self.level)[self.large]
 
     @override
     def __str__(self) -> str:
@@ -632,6 +634,30 @@ class _Assessor:
             bool: True if it has.
         """
         return self.ecm is not None if step.method == "ecm" else step in self._fits
+
+    def ecm_sample(self, level: int, digits: int) -> Sample:
+        """Give the next run of a level of ECM at a size: a large batch where its B1 has fewer near the size than small.
+
+        Runs of the two counts tell a run's fixed cost from its curves' (ECM_LARGE_BATCH_CURVES), so each window of
+        ECM's fit has as many of each as can be. Runs of more curves than a small batch, factortool's included, count as
+        large, and the first run is small.
+
+        Returns:
+            Sample: The run.
+        """
+        b1 = ECM_CURVES[level][1]
+        large = small = 0
+
+        if self.ecm is not None:
+            for runs in self.ecm.runs.values():
+                for run in runs:
+                    if run.step.b1 == b1 and abs(run.digits - digits) <= NEAR_DIGITS:
+                        if run.units > ECM_BATCH_CURVES:
+                            large += 1
+                        else:
+                            small += 1
+
+        return Sample(ecm_step(level), digits, level=level, large=large < small)
 
     def job_threads(self, method: str, digits: int) -> int:
         """Give the threads production runs a final method on at a size, capped at tuning's CPUs.
@@ -1499,16 +1525,16 @@ def check_curves(model: FactoringModel, level: int, digits: int) -> int | None:
     """Give the curves a check of a level of ECM at a size asks for, if factortool's run there is larger than a batch.
 
     factortool runs a fresh composite's level whole, or where the model divides it into chunks, as those
-    (FactoringModel.ecm_chunks), the first of which a check runs. It is larger than tuning's batch (ecm_batch) if it
-    runs more curves, as YAFU rounds both for the engine planned there (ecm_at_once).
+    (FactoringModel.ecm_chunks), the first of which a check runs. It is larger than tuning's small batch (ecm_batches)
+    if it runs more curves, as YAFU rounds both for the engine planned there (ecm_at_once).
 
     Returns:
-        int | None: The curves, as factortool asks for them, or None if its run is no larger than a batch.
+        int | None: The curves, as factortool asks for them, or None if its run is no larger than a small batch.
     """
     curves = model.ecm_chunks(level, digits, ECM_CURVES[level][0])[0]
     at_once = ecm_at_once(model.planned_work(level, digits).stage1_engine)
 
-    return curves if ecm_run_curves(curves, at_once) > ecm_run_curves(ecm_batch(level), at_once) else None
+    return curves if ecm_run_curves(curves, at_once) > ecm_run_curves(ecm_batches(level)[0], at_once) else None
 
 
 def _checks(assessor: _Assessor) -> list[Candidate]:
@@ -1563,7 +1589,7 @@ def _runs(assessor: _Assessor, terms: Sequence[Term]) -> list[Candidate]:
     """Give the runs that may narrow a term: of each step a term is narrowed by, at each size it may be run at.
 
     A final method is run only where it may be the cheapest, on the threads production gives it there, as tuning's CPUs
-    allow, and a level of ECM runs a batch of its curves (ecm_batch).
+    allow, and a level of ECM runs a small or a large batch of its curves (_Assessor.ecm_sample).
 
     Returns:
         list[Candidate]: The runs.
@@ -1593,7 +1619,7 @@ def _runs(assessor: _Assessor, terms: Sequence[Term]) -> list[Candidate]:
                 if level > ecm_max_level(digits):
                     continue
 
-                sample = Sample(step, digits, level=level)
+                sample = assessor.ecm_sample(level, digits)
             else:
                 sample = Sample(step, digits)
 

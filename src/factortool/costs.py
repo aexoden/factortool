@@ -115,9 +115,13 @@ STOPS_ON_FACTOR = frozenset({"rho", "pm1", "ecm"})
 # nothing. Each asks for one curve, and runs as many as YAFU runs at once.
 ECM_STARTUP_B1 = 50
 
-# The most curves a tuning run of ECM asks for, fewer than most levels run, so that a run seldom finds the composite's
-# factor and stops early, which leaves it out of the costs. AVX-ECM runs no fewer.
+# The curves a tuning run of ECM asks for, a small batch or a large one, each up to its level's: fewer than most levels
+# run, so that a run seldom finds the composite's factor and stops early, which leaves it out of the costs. AVX-ECM runs
+# no fewer than the small. A run's cost is its fixed part and its curves', which runs of one count can't tell apart, so
+# that what they predict of a level's far more curves may be off by a fifth or more; runs of two counts can, and a run
+# of four times the curves tells them apart well for four times the cost.
 ECM_BATCH_CURVES = 8
+ECM_LARGE_BATCH_CURVES = 32
 
 # A run spending less than this share of the CPU time its threads could have used was contended, by other work on its
 # CPUs or on their siblings, if it took at least this many seconds. A shorter run's time off the CPU is mostly its

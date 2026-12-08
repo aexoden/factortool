@@ -80,27 +80,28 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   a precision given with `--precision`, each step's uncertainty counting by its
   share of that cost, so that the final method and the ECM levels near where ECM
   stops are measured closely and the cheap steps only a run or two near each
-  size. ECM runs in batches of a few curves, with YAFU's start-up measured
-  apart, so that few runs find the factor, and each run informs the levels near
-  its B1 too. A run of rho, P-1 or ECM is valued by its chance of not finding
-  the factor and stopping early, from theory and then from how often its runs
-  near the size did, and a step whose runs mostly find the factor at a size
-  isn't measured there or below, where `factortool`, by the same rule, costs it
-  as at the smallest size its runs went in full, so that tuning a range downward
-  needs no runs of it there. Each run is the one that brings the sizes closest
-  to that per second of CPU time, so the smallest sizes are measured first, and
-  a range already tuned needs no runs when tuned again; no run is repeated more
-  often between refits than its own size needs. A final method's first run is
-  made at the smallest size where it is short, and a method with runs at one
-  size is run once more about five digits above, so that whether it may be the
-  cheapest is decided from its own runs; where no first run is short enough, it
-  isn't run, and the report says how long one would take. A final method dearer
-  than another is measured only where it is expected to cost no more than twice
-  as much and the uncertainty in the two costs leaves it possibly cheaper, and
-  so through where it becomes the cheapest; it runs on the threads
-  `factortool` would give it. Every run's time is predicted (a step's first run
-  from a rough guess), a long run is logged with its estimate, and
-  none is started that is expected to end after `--time-limit`. A cost runs
+  size. ECM runs in batches of 8 and of 32 curves, as many of each near each
+  B1 and size, so that few runs find the factor and the fixed cost of a run is
+  told from its curves', and each run informs the levels near its B1 too, with
+  YAFU's start-up measured apart. A run of rho, P-1 or ECM is valued by its
+  chance of not finding the factor and stopping early, from theory and then from
+  how often its runs near the size did, and a step whose runs mostly find the
+  factor at a size isn't measured there or below, where `factortool`, by the
+  same rule, costs it as at the smallest size its runs went in full, so that
+  tuning a range downward needs no runs of it there. Each run is the one that
+  brings the sizes closest to that per second of CPU time, so the smallest sizes
+  are measured first, and a range already tuned needs no runs when tuned again;
+  no run is repeated more often between refits than its own size needs. A final
+  method's first run is made at the smallest size where it is short, and a
+  method with runs at one size is run once more about five digits above, so that
+  whether it may be the cheapest is decided from its own runs; where no first
+  run is short enough, it isn't run, and the report says how long one would
+  take. A final method dearer than another is measured only where it is expected
+  to cost no more than twice as much and the uncertainty in the two costs leaves
+  it possibly cheaper, and so through where it becomes the cheapest; it runs on
+  the threads `factortool` would give it. Every run's time is predicted (a
+  step's first run from a rough guess), a long run is logged with its estimate,
+  and none is started that is expected to end after `--time-limit`. A cost runs
   don't narrow is given up on rather than run for ever. A size is settled only
   once `factortool` chooses each of its steps from measured costs, and a step
   with no runs near that couldn't move its expected cost by a tenth of the

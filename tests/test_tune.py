@@ -37,8 +37,10 @@ from factortool.constants import ECM_CURVES
 from factortool.costs import (
     ECM_B1_WINDOW,
     ECM_BATCH_CURVES,
+    ECM_LARGE_BATCH_CURVES,
     ECM_STARTUP,
     ECM_STARTUP_B1,
+    NEAR_DIGITS,
     CostEstimate,
     CostFit,
     CostRun,
@@ -59,7 +61,7 @@ from factortool.model import (
     STAGES,
     CostSource,
     FactoringModel,
-    ecm_batch,
+    ecm_batches,
 )
 from factortool.number import MethodRun
 from factortool.progress import EcmWork
@@ -1174,10 +1176,37 @@ def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_n
 
 
 def test_a_level_of_ecm_runs_a_batch_of_its_curves() -> None:
-    """Test that a run of a level of ECM asks for its curves, up to a batch, and the start-up for one curve."""
+    """Test that a run of a level of ECM asks for its curves, up to a small or large batch, and the start-up for one."""
     assert Sample(ecm_step(15), 60, level=15).curves == ECM_CURVES[15][0]
-    assert Sample(ecm_step(30), 60, level=30).curves == ecm_batch(30) < ECM_CURVES[30][0]
+    assert Sample(ecm_step(30), 60, level=30).curves == ecm_batches(30)[0] == ECM_BATCH_CURVES
+    assert Sample(ecm_step(30), 60, level=30, large=True).curves == ecm_batches(30)[1] == ECM_LARGE_BATCH_CURVES
+    assert ECM_CURVES[30][0] > ECM_LARGE_BATCH_CURVES
     assert Sample(ECM_STARTUP, 60).curves == 1
+
+
+def test_a_level_of_ecm_balances_its_small_and_large_batches_near_a_size() -> None:
+    """Test that a level's next run is a large batch only where its B1 has fewer of them near the size than small.
+
+    Runs of more curves than a small batch count as large, and runs farther than NEAR_DIGITS, or of another B1, not at
+    all.
+    """
+    curves, b1 = ECM_CURVES[30]
+    base = [x for x in realistic_runs() if x.step.b1 != b1]
+    config = make_config(max_threads=8)
+
+    def large(*runs: tuple[int, int]) -> bool:
+        made = [
+            CostRun(Step("ecm", b1), digits, log_n(digits), None, 1.0, units, engines=AVX) for digits, units in runs
+        ]
+        model = FactoringModel(config, CostSource.from_runs([*base, *made]), job_limit=config.job_limit)
+
+        return _Assessor(model, realistic_setup(80, 80)).ecm_sample(30, 80).large
+
+    assert not large()
+    assert large((80, ECM_BATCH_CURVES))
+    assert not large((80, ECM_BATCH_CURVES), (82, ECM_LARGE_BATCH_CURVES))
+    assert not large((80, ECM_BATCH_CURVES), (76, curves))
+    assert large((80, ECM_BATCH_CURVES), (80 + NEAR_DIGITS + 1, ECM_LARGE_BATCH_CURVES))
 
 
 def test_samples_describe_their_runs() -> None:
@@ -1277,7 +1306,7 @@ def test_a_check_runs_a_whole_level_or_its_first_chunk_where_larger_than_a_batch
     assert model.ecm_chunks(20, 80, ECM_CURVES[20][0]) == (ECM_CURVES[20][0],)
     assert (chunks := model.ecm_chunks(30, 80, ECM_CURVES[30][0]))[0] < ECM_CURVES[30][0]
     assert check_curves(model, 30, 80) == chunks[0]
-    assert model.ecm_chunks(35, 80, ECM_CURVES[35][0])[0] == ecm_batch(35)
+    assert model.ecm_chunks(35, 80, ECM_CURVES[35][0])[0] == ecm_batches(35)[0]
     assert check_curves(model, 35, 80) is None
 
 
@@ -2311,7 +2340,7 @@ def test_each_method_is_run_with_its_cpus(
     assert ecm_calls == [
         (1, ECM_STARTUP_B1, False),
         (ECM_CURVES[15][0], ECM_CURVES[15][1], False),
-        (ecm_batch(30), ECM_CURVES[30][1], False),
+        (ecm_batches(30)[0], ECM_CURVES[30][1], False),
         (40, ECM_CURVES[30][1], True),
     ]
 
