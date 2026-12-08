@@ -46,7 +46,7 @@ from factortool.backends.mersenne_ca import MersenneCA
 from factortool.database import DatabaseError
 from factortool.engine import EngineStatus, FactorEngine
 from factortool.http import HttpClient, PermanentHttpError, build_user_agent
-from factortool.interrupt import ABORT, Interrupted, InterruptState
+from factortool.interrupt import ABORT, POLL_INTERVAL, Interrupted, InterruptState
 from factortool.model import FactoringModel
 from factortool.number import EcmRun, Number, Outcome
 from factortool.progress import CompositeProgress, schedule_work
@@ -441,6 +441,18 @@ def test_base_close_flushes_submissions(config: Config, sleep: Mock) -> None:
     assert backend.submitted == [15, 21]
     assert backend.get_successful_submission_count() == len(factored)
     sleep.assert_not_called()
+
+
+def test_base_close_wakes_an_idle_submission_worker(config: Config) -> None:
+    """Test that closing a backend with nothing queued doesn't wait out the idle worker's poll."""
+    backend = make_fake_backend(config)
+    # Long enough for the worker to be waiting on the empty queue, and short of its poll.
+    time.sleep(POLL_INTERVAL / 5)
+    start = time.monotonic()
+    backend.close()
+
+    assert time.monotonic() - start < POLL_INTERVAL / 2
+    assert not backend._submit_thread.is_alive()
 
 
 def test_base_submit_ignores_numbers_without_factors(config: Config) -> None:

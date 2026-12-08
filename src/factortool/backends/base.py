@@ -260,7 +260,8 @@ class BaseBackend(ABC):
         self._interrupts: InterruptState = interrupts if interrupts is not None else InterruptState()
         self._runs: RunLog | None = runs
         self._submissions: SubmissionStore = SubmissionStore(database, config.backend)
-        self._submit_queue: queue.Queue[QueuedSubmission] = queue.Queue()
+        # None wakes the worker as the backend closes.
+        self._submit_queue: queue.Queue[QueuedSubmission | None] = queue.Queue()
 
         self._assignments: AssignmentStore | None = (
             AssignmentStore(database, config.backend) if self.assigns_work else None
@@ -674,6 +675,7 @@ class BaseBackend(ABC):
         if self._submitting:
             self._closing_since = time.monotonic()
             self._closing.set()
+            self._submit_queue.put_nowait(None)
             self._await_worker()
 
         try:
@@ -875,12 +877,15 @@ class BaseBackend(ABC):
         return True
 
     def _collect(self, held: list[QueuedSubmission], timeout: float) -> None:
-        """Move everything queued into held, first waiting up to timeout for something to be queued."""
+        """Move everything queued into held, first waiting up to timeout for something to be queued or for closing."""
         with contextlib.suppress(queue.Empty):
-            held.append(self._submit_queue.get(timeout=timeout) if timeout > 0 else self._submit_queue.get_nowait())
+            queued = self._submit_queue.get(timeout=timeout) if timeout > 0 else self._submit_queue.get_nowait()
 
             while True:
-                held.append(self._submit_queue.get_nowait())
+                if queued is not None:
+                    held.append(queued)
+
+                queued = self._submit_queue.get_nowait()
 
     def _batch_ready(self, held: Sequence[QueuedSubmission]) -> bool:
         """Determine whether to send a batch now rather than wait for more submissions.
