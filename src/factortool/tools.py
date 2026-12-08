@@ -26,7 +26,15 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
-from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES, RHO_GCDS, SERIAL_RHO_POLYNOMIALS
+from factortool.chances import GMP_ECM_PM1, Pm1Method
+from factortool.constants import (
+    MAX_CONSECUTIVE_TOOL_FAILURES,
+    PM1_B1,
+    PM1_B2,
+    PP1_EFFECTIVE_B2,
+    RHO_GCDS,
+    SERIAL_RHO_POLYNOMIALS,
+)
 from factortool.interrupt import Interrupted
 from factortool.util import CADO_NFS_WORK_DIR_PREFIX, YAFU_WORK_DIR_PREFIX, format_number, get_work_dir
 
@@ -823,8 +831,25 @@ def parse_yafu_version(output: str) -> str | None:
 YAFU_VECTOR_RHO_PATTERN = re.compile(r"^rho: x\^2 \+ \{[0-9,]+\} \((?P<lanes>[0-9]+) lanes\)", re.MULTILINE)
 YAFU_SERIAL_RHO_PATTERN = re.compile(r"^rho: x\^2 \+ [0-9]+, starting", re.MULTILINE)
 
-# A small composite for rho to start on, to report its polynomials, whose factors it finds at once.
-_RHO_PROBE = 1_000_000_007 * 1_000_000_009
+# YAFU's report of starting P-1, and of running its vectorized P±1 instead of GMP-ECM's P-1: its bases, and the stage 2
+# it continues them with, GMP-ECM's on some of them or its own FFT stage 2 on all, whose bound it reports.
+YAFU_PM1_PATTERN = re.compile(r"^pm1: starting B1 = ", re.MULTILINE)
+YAFU_VECTOR_PM1_PATTERN = re.compile(
+    r"^pm1: using vec P\+/-1 with (?P<bases>[0-9]+) bases, "
+    r"(?:GMP-ECM stage 2 on (?P<lanes>[0-9]+) lanes|(?P<fft>FFT stage 2 on all lanes))",
+    re.MULTILINE,
+)
+YAFU_FFT_PM1_B2_PATTERN = re.compile(r"^pm1: FFT stage 2: B2 = (?P<b2>[0-9]+)", re.MULTILINE)
+
+# YAFU's report of falling back from its FFT stage 2 to GMP-ECM's, which it runs on as many of the bases as it would
+# without the FFT stage 2, by default YAFU_STAGE2_BASES, as it doesn't report how many.
+YAFU_FFT_PM1_FALLBACK_PATTERN = re.compile(r"^pm1: FFT stage 2 unavailable for these parameters", re.MULTILINE)
+YAFU_STAGE2_BASES = 2
+
+# A composite of two primes p for rho, then P-1, to start on, to report how they run. Rho can't find p at this size,
+# nor P-1, as p - 1 and p + 1 each have two prime factors above P-1's B1 or one above 10^15, so P-1 runs stage 2 in
+# full, and reports its bound if it is its own. YAFU runs GMP-ECM's P-1 below 2^64 whatever its build, so it is above.
+_PRETEST_PROBE = 10_000_000_000_000_000_087 * 100_000_000_000_000_000_129
 
 
 def parse_yafu_rho_polynomials(output: str) -> int | None:
@@ -839,46 +864,82 @@ def parse_yafu_rho_polynomials(output: str) -> int | None:
     return SERIAL_RHO_POLYNOMIALS if YAFU_SERIAL_RHO_PATTERN.search(output) else None
 
 
+def parse_yafu_pm1(output: str) -> Pm1Method | None:
+    """Read how YAFU runs P-1 from its report of starting it, run with factortool's bounds.
+
+    GMP-ECM's stage 2, which the vectorized P±1 runs on some of its bases, goes to PP1_EFFECTIVE_B2 with those bounds.
+    YAFU's own FFT stage 2 runs to a bound it chooses for each input, which is taken as the one it reports here, unless
+    it falls back to GMP-ECM's.
+
+    Returns:
+        Pm1Method | None: How it runs, or None if YAFU didn't report starting P-1, or the bound of its FFT stage 2.
+    """
+    if (vector := YAFU_VECTOR_PM1_PATTERN.search(output)) is None:
+        return GMP_ECM_PM1 if YAFU_PM1_PATTERN.search(output) else None
+
+    bases = int(vector["bases"])
+
+    if vector["fft"] is None:
+        return Pm1Method(bases, int(vector["lanes"]), PP1_EFFECTIVE_B2)
+
+    if YAFU_FFT_PM1_FALLBACK_PATTERN.search(output):
+        return Pm1Method(bases, YAFU_STAGE2_BASES, PP1_EFFECTIVE_B2)
+
+    if (fft := YAFU_FFT_PM1_B2_PATTERN.search(output)) is None:
+        return None
+
+    return Pm1Method(bases, bases, int(fft["b2"]))
+
+
 class YafuBuild(NamedTuple):
-    """What a build of YAFU reports of itself: its version, and how many polynomials its rho runs."""
+    """What a build of YAFU reports of itself: its version, how many polynomials its rho runs, and how it runs P-1."""
 
     version: str | None = None
     rho_polynomials: int | None = None
+    pm1: Pm1Method | None = None
 
 
 def probe_yafu(yafu: YafuPaths) -> YafuBuild:
-    """Ask YAFU for its version, which it reports only when verbose, and run rho, to see how many polynomials it runs.
+    """Ask YAFU for its version, which it reports only when verbose, and run rho and P-1, to see how it runs them.
 
-    The version tells runs apart, and builds of one version may run different numbers of rho's polynomials. A failure
-    is logged rather than raised, and doesn't count towards YAFU's failures, as what it reports is only recorded.
+    The version tells runs apart, and builds of one version, or yafu.ini, may run rho with different numbers of
+    polynomials, and P-1 as GMP-ECM's or YAFU's vectorized P±1. A failure is logged rather than raised, and doesn't
+    count towards YAFU's failures, as what it reports is only recorded.
 
     Returns:
-        YafuBuild: The version, as parse_yafu_version gives it, and the polynomials, each None if YAFU didn't report
-            it.
+        YafuBuild: The version, as parse_yafu_version gives it, the polynomials, and how P-1 runs, each None if YAFU
+            didn't report it.
     """
-    expression = f"rho({_RHO_PROBE})"
+    # P-1 runs on what rho leaves, all of it.
+    expression = f"pm1(rho({_PRETEST_PROBE}))"
+    options = ["-v", "-rhomax", str(RHO_GCDS), "-B1pm1", str(PM1_B1), "-B2pm1", str(PM1_B2)]
 
     try:
         with get_work_dir(yafu.work, yafu.ini, YAFU_WORK_DIR_PREFIX) as work_dir:
             # As in run_yafu, the expression is given both ways. YAFU only prints its banner with -v.
             result = run_tool(
-                [str(yafu.binary), expression, "-v", "-rhomax", str(RHO_GCDS)],
+                [str(yafu.binary), expression, *options],
                 work_dir,
                 1,
                 stdin=f"{expression}\n",
-                description="YAFU's version",
+                description="YAFU's build",
             )
     except (OSError, subprocess.CalledProcessError) as e:
-        logger.warning("Unable to ask YAFU for its version: {}", _describe_tool_failure(e))
+        logger.warning("Unable to ask YAFU for its version and how it runs rho and P-1: {}", _describe_tool_failure(e))
         return YafuBuild()
 
     if (version := parse_yafu_version(result.stdout)) is None:
         logger.warning("YAFU didn't report its version, which it doesn't if yafu.ini silences it")
 
     if (polynomials := parse_yafu_rho_polynomials(result.stdout)) is None:
-        logger.warning("YAFU didn't report the polynomials its rho runs, so it is taken to run its serial rho's")
+        logger.warning(
+            "YAFU didn't report the polynomials its rho runs, so it is taken to run what it last reported, or three"
+        )
 
-    return YafuBuild(version, polynomials)
+    if (pm1 := parse_yafu_pm1(result.stdout)) is None:
+        logger.warning("YAFU didn't report how it runs P-1, so it is taken to run it as it last reported, or GMP-ECM's")
+
+    return YafuBuild(version, polynomials, pm1)
 
 
 # The revision CADO-NFS's programs report at the start of their output, such as "# (381dd22fd+) .../las ...".

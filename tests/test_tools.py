@@ -17,7 +17,8 @@ from unittest.mock import Mock
 import pytest
 
 from factortool import tools
-from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.chances import GMP_ECM_PM1, Pm1Method
+from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES, PP1_EFFECTIVE_B2
 from factortool.interrupt import Interrupted
 from factortool.tools import (
     CadoNfsError,
@@ -29,6 +30,7 @@ from factortool.tools import (
     YafuError,
     parse_yafu_ecm_found,
     parse_yafu_factors,
+    parse_yafu_pm1,
     parse_yafu_rho_polynomials,
     parse_yafu_version,
     probe_yafu,
@@ -590,25 +592,59 @@ def test_rhos_polynomials_are_read_from_its_start(output: str, expected: int | N
     assert parse_yafu_rho_polynomials(output) == expected
 
 
-def test_yafu_is_asked_for_its_version_verbosely_while_running_rho(
+PM1_START = "pm1: starting B1 = 100K, B2 = 10M on C40\n"
+VECTOR_PM1 = PM1_START + "pm1: using vec P+/-1 with 8 bases, GMP-ECM stage 2 on 2 lanes\n"
+FFT_PM1 = (
+    PM1_START
+    + "pm1: using vec P+/-1 with 8 bases, FFT stage 2 on all lanes (GMP-ECM-sized B2)\n"
+    + "pm1: vec P+/-1 stage 1 took 0.0066 seconds.\n"
+    + "pm1: FFT stage 2: B2 = 11926529, D = 4620, dF = 512 (480 baby roots), 5 blocks, 7 NTT primes\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (VECTOR_PM1, Pm1Method(8, 2, PP1_EFFECTIVE_B2)),
+        (PM1_START + "pm1: using vec P+/-1 with 8 bases, GMP-ECM stage 2 on 0 lanes\n", Pm1Method(8, 0, 19_460_920)),
+        (FFT_PM1, Pm1Method(8, 8, 11_926_529)),
+        (FFT_PM1.split("pm1: vec")[0], None),
+        (
+            FFT_PM1.split("pm1: FFT")[0] + "pm1: FFT stage 2 unavailable for these parameters, using GMP-ECM stage 2\n",
+            Pm1Method(8, 2, PP1_EFFECTIVE_B2),
+        ),
+        (PM1_START + "pm1: Process took 0.0106 seconds.\n", GMP_ECM_PM1),
+        ("", None),
+    ],
+    ids=["vector", "no-stage-2", "fft", "fft-without-stage-2", "fft-unavailable", "gmp-ecm", "silent"],
+)
+def test_how_p_1_runs_is_read_from_its_start(output: str, expected: Pm1Method | None) -> None:
+    """Test that P-1 is the vectorized P±1 YAFU reports, with its own stage 2 to the bound it reports, or GMP-ECM's."""
+    assert parse_yafu_pm1(output) == expected
+
+
+def test_yafu_is_asked_for_its_version_verbosely_while_running_rho_and_p_1(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that YAFU is run with -v, as it reports its version only when verbose, on rho, to report its polynomials."""
-    run_tool = Mock(return_value=CompletedTool([], 0, YAFU_BANNER + VECTOR_RHO, ""))
+    """Test that YAFU is run with -v, as it reports its version only when verbose, on rho and P-1, to see how they run.
+
+    P-1 runs with factortool's bounds, as the bound of YAFU's own stage 2 depends on them.
+    """
+    run_tool = Mock(return_value=CompletedTool([], 0, YAFU_BANNER + VECTOR_RHO + VECTOR_PM1, ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
     build = probe_yafu(make_config(work_path=tmp_path).yafu_paths)
+    command = cast("list[str]", run_tool.call_args.args[0])
+    probe = 10_000_000_000_000_000_087 * 100_000_000_000_000_000_129
 
-    assert build == YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8)
-    assert "-v" in run_tool.call_args.args[0]
-    assert run_tool.call_args.args[0][-2:] == ["-rhomax", "1000"]
-    assert run_tool.call_args.kwargs["stdin"] == f"rho({1_000_000_007 * 1_000_000_009})\n"
+    assert build == YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8, Pm1Method(8, 2, PP1_EFFECTIVE_B2))
+    assert "-v" in command
+    assert command[-6:] == ["-rhomax", "1000", "-B1pm1", "100000", "-B2pm1", "10000000"]
+    assert run_tool.call_args.kwargs["stdin"] == f"pm1(rho({probe}))\n"
 
 
-def test_a_yafu_that_reports_no_rho_leaves_its_polynomials_unknown(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Test that a YAFU that reports its version but not starting rho leaves only rho's polynomials unknown."""
+def test_a_yafu_that_reports_no_rho_or_p_1_leaves_them_unknown(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a YAFU that reports its version but not starting rho or P-1 leaves only how they run unknown."""
     monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, YAFU_BANNER, "")))
 
     assert probe_yafu(make_config(work_path=tmp_path).yafu_paths) == YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)")

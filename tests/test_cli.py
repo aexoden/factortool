@@ -26,6 +26,7 @@ from loguru import logger
 from factortool.__about__ import __version__
 from factortool.backends.base import FetchCriteria
 from factortool.batch import BatchController, BatchKey, BatchMeasurement, load_measurements, save_measurements
+from factortool.chances import Pm1Method
 from factortool.cli.main import (
     COMMAND,
     Cleanup,
@@ -1459,15 +1460,18 @@ def test_the_session_records_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=FakeBackend(assigns_work=False)))
     monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
-    build = YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8)
+    build = YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8, Pm1Method(8, 2, 19_460_920))
     monkeypatch.setattr("factortool.cli.main.probe_yafu", Mock(return_value=build))
 
     main()
 
     with state_database(make_config(state_path=tmp_path / "state")).transaction() as db:
-        versions = db.execute("SELECT yafu_version, rho_polynomials, cado_nfs_version FROM sessions").fetchall()
+        versions = db.execute(
+            "SELECT yafu_version, rho_polynomials, pm1_vector_bases, pm1_stage2_bases, pm1_b2, cado_nfs_version "
+            "FROM sessions"
+        ).fetchall()
 
-    assert versions == [("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8, None)]
+    assert versions == [("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8, 8, 2, 19_460_920, None)]
 
 
 def test_a_session_that_cannot_be_recorded_ends_the_run_as_a_configuration_error(

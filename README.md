@@ -104,8 +104,10 @@ says what to use instead. Relative paths are taken from the directory
 - `yafu_ini_path`: The `yafu.ini` to use. Default: the one beside the YAFU
   executable.
 - `factoring_mode`: `standard` (default) or `yafu`. In `yafu` mode, make sure
-  YAFU's NFS works. In `standard` mode, rho and P-1 run with fixed parameters,
-  whatever `yafu.ini` sets.
+  YAFU's NFS works. In `standard` mode, rho and P-1 run with fixed bounds,
+  whatever `yafu.ini` sets, but its options for YAFU's vectorized rho and P±1
+  (`novecrho`, `novecppm1`, `vecppm1_stg2`, `vecppm1_fft`, `prefer_gmpecm`)
+  apply.
 - `use_nfs_yafu`: Whether YAFU's NFS may be a final method, for composites of
   85 digits and up. `nfs()` must work in YAFU, including its GGNFS sievers
   (`ggnfs_dir`), and `yafu.ini` mustn't silence YAFU (`silent`, or a negative

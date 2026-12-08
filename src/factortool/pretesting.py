@@ -31,8 +31,9 @@ from factortool.chances import (
     ecm_curve_chance,
     pretest_chance,
     size_bins,
+    stored_pretests,
 )
-from factortool.constants import FINAL_METHOD_NAMES, SERIAL_RHO_POLYNOMIALS
+from factortool.constants import FINAL_METHOD_NAMES
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.efficiency import ecm_batch
 
@@ -463,7 +464,7 @@ def fit_depth_weights(outcomes: Sequence[Outcome]) -> FloatArray:
 
 # A production run as load_outcomes reads it: its composite, method, outcome, ECM's B1, B2, curves and engines, its
 # threads, whether its composite was fresh, the smallest factor it found, if it split it, the t-level its backend
-# reported for its composite, if any, and the polynomials its session's rho ran, if known.
+# reported for its composite, if any, and the polynomials its session's rho ran and how its P-1 ran, if known.
 type _OutcomeRow = tuple[
     str,
     str,
@@ -477,6 +478,9 @@ type _OutcomeRow = tuple[
     int | None,
     str | None,
     float | None,
+    int | None,
+    int | None,
+    int | None,
     int | None,
 ]
 
@@ -498,7 +502,7 @@ class _History:
         Returns:
             bool: Whether the run was a pretest or ECM, and so added.
         """
-        _, method, outcome, b1, b2, curves, stage1, stage2, threads, *_, polynomials = row
+        _, method, outcome, b1, b2, curves, stage1, stage2, threads, *_ = row
 
         if method == "ecm" and b1 is not None and curves:
             ecm_efficiency = efficiency.of((stage1, stage2))
@@ -509,7 +513,7 @@ class _History:
 
             self.misses.append(1 - ecm_chance(b1, b2, batch, ecm_efficiency))
         elif method in {"tf", "rho", "pm1"}:
-            self.misses.append(1 - pretest_chance(cast("PretestMethod", method), polynomials or SERIAL_RHO_POLYNOMIALS))
+            self.misses.append(1 - pretest_chance(cast("PretestMethod", method), stored_pretests(*row[12:])))
         else:
             return False
 
@@ -565,14 +569,16 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
         rows = cast(
             "list[_OutcomeRow]",
             db.execute(
-                "WITH production AS (SELECT runs.*, sessions.rho_polynomials FROM runs "
+                "WITH production AS (SELECT runs.*, sessions.rho_polynomials, sessions.pm1_vector_bases, "
+                "sessions.pm1_stage2_bases, sessions.pm1_b2 FROM runs "
                 "JOIN sessions ON sessions.id = runs.session_id "
                 "WHERE runs.tuning = 0 AND sessions.backend = ? AND sessions.factoring_mode = 'standard'), "
                 "recent AS (SELECT n FROM production WHERE fresh = 1 "
                 "GROUP BY n ORDER BY MIN(id) DESC LIMIT ?) "
                 "SELECT production.n, method, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, "
                 "ecm_stage2_engine, threads, fresh, (SELECT factor FROM run_factors WHERE run_id = production.id "
-                "ORDER BY length(factor), factor LIMIT 1), reported_pretests.t_level, rho_polynomials FROM production "
+                "ORDER BY length(factor), factor LIMIT 1), reported_pretests.t_level, rho_polynomials, "
+                "pm1_vector_bases, pm1_stage2_bases, pm1_b2 FROM production "
                 "LEFT JOIN reported_pretests ON reported_pretests.backend = ? AND reported_pretests.n = production.n "
                 "WHERE outcome IN ('split', 'no_factor') AND production.n IN (SELECT n FROM recent) "
                 "ORDER BY production.id",

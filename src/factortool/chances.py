@@ -9,10 +9,11 @@ taking the order P-1 or a curve works in to be as likely smooth as a number a fi
 
 from __future__ import annotations
 
+import itertools
 import math
 
 from functools import cache
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -34,8 +35,60 @@ FloatArray = npt.NDArray[np.float64]
 # it divisible by small primes. GMP-ECM's value, which an engine's efficiency (`efficiency` below) adjusts.
 ECM_EXTRA_SMOOTHNESS = 3.134
 
-# p - 1 is even, and as likely smooth as a number this much smaller in the log. GMP-ECM's value.
+# p - 1 is even, and as likely smooth as a number this much smaller in the log. GMP-ECM's value. p + 1 is too, as each
+# prime power divides it as often as it does p - 1.
 PM1_EXTRA_SMOOTHNESS = 1.2269688
+
+
+class Pm1Method(NamedTuple):
+    """How YAFU's pm1() runs: GMP-ECM's P-1, or YAFU's vectorized P±1.
+
+    The vectorized P±1, in builds with AVX-512 since December 2026, runs P+1 from several random bases at once, each of
+    which works, for a given prime p, in a group of order p - 1 or p + 1 with chance 1/2, and continues some of them in
+    stage 2. YAFU runs GMP-ECM's P-1 instead on inputs below 2^64, which the chances don't tell apart, as rho finds
+    nearly every factor of those.
+    """
+
+    # The bases of the vectorized P±1, or 0 where YAFU runs GMP-ECM's P-1.
+    vector_bases: int = 0
+
+    # Those of the bases continued in stage 2.
+    stage2_bases: int = 0
+
+    # The bound stage 2 runs to.
+    b2: int = PM1_EFFECTIVE_B2
+
+
+# GMP-ECM's P-1, which YAFU runs where it has no vectorized P±1.
+GMP_ECM_PM1 = Pm1Method()
+
+
+class YafuPretests(NamedTuple):
+    """How a build of YAFU runs the pretests: the polynomials its rho runs, and its P-1."""
+
+    rho_polynomials: int = SERIAL_RHO_POLYNOMIALS
+    pm1: Pm1Method = GMP_ECM_PM1
+
+
+# Serial rho and GMP-ECM's P-1, as YAFU ran them before its vectorized rho and P±1.
+SERIAL_PRETESTS = YafuPretests()
+
+
+def stored_pretests(
+    rho_polynomials: int | None, pm1_vector_bases: int | None, pm1_stage2_bases: int | None, pm1_b2: int | None
+) -> YafuPretests:
+    """Give the pretests a session recorded its YAFU running, taking serial rho and GMP-ECM's P-1 where it didn't.
+
+    Returns:
+        YafuPretests: The pretests.
+    """
+    if pm1_vector_bases is None or pm1_stage2_bases is None or pm1_b2 is None:
+        pm1 = GMP_ECM_PM1
+    else:
+        pm1 = Pm1Method(pm1_vector_bases, pm1_stage2_bases, pm1_b2)
+
+    return YafuPretests(rho_polynomials or SERIAL_RHO_POLYNOMIALS, pm1)
+
 
 # The iterations of rho between its gcds, once its rounds are that long. YAFU's fixed value.
 _RHO_GCD_ITERATIONS = 256
@@ -296,16 +349,50 @@ def _rho_polynomial_chances() -> FloatArray:
     return chance
 
 
+def _pm1_chance(log_p: FloatArray, pm1: Pm1Method) -> FloatArray:
+    """Give the chance that YAFU's P-1, as it runs it, finds a prime factor of each size.
+
+    GMP-ECM's P-1 finds p if p - 1 is smooth (smooth_chance). The vectorized P±1 finds it if p - 1 is B1-smooth and a
+    base works in the group of order p - 1, or smooth but for one prime up to B2 and a base continued in stage 2 does,
+    or either for p + 1, taken as independent of p - 1. Which of the bases work in which group is summed over.
+
+    Returns:
+        FloatArray: The chances.
+    """
+    order = log_p - PM1_EXTRA_SMOOTHNESS
+
+    if pm1.vector_bases == 0:
+        return smooth_chance(order, PM1_B1, pm1.b2)
+
+    stage1 = smooth_chance(order, PM1_B1, PM1_B1)
+    stage2 = smooth_chance(order, PM1_B1, pm1.b2)
+    chance = np.zeros_like(log_p)
+    continued = pm1.stage2_bases
+    rest = pm1.vector_bases - continued
+    none = np.zeros_like(log_p)
+
+    # How many of the bases continued in stage 2, and of the rest, work in the group of order p - 1, the others p + 1.
+    for minus_continued, minus_rest in itertools.product(range(continued + 1), range(rest + 1)):
+        weight = math.comb(continued, minus_continued) * math.comb(rest, minus_rest) / (1 << pm1.vector_bases)
+        plus_continued, plus_rest = continued - minus_continued, rest - minus_rest
+        minus = stage2 if minus_continued else stage1 if minus_rest else none
+        plus = stage2 if plus_continued else stage1 if plus_rest else none
+        chance += weight * (minus + plus - minus * plus)
+
+    return chance
+
+
 @cache
-def pretest_chance(method: PretestMethod, rho_polynomials: int = SERIAL_RHO_POLYNOMIALS) -> FloatArray:
+def pretest_chance(method: PretestMethod, pretests: YafuPretests = SERIAL_PRETESTS) -> FloatArray:
     """Give the chance that a pretest, with the parameters factortool runs it with, finds a prime factor of each size.
 
     Trial factoring finds every prime below its bound. Rho finds a prime once its sequence modulo the prime has fallen
-    into a cycle it detects (_rho_polynomial_chance), with any of its polynomials, taken as independent.
+    into a cycle it detects (_rho_polynomial_chance), with any of its polynomials, taken as independent. P-1 finds it
+    as _pm1_chance gives.
 
     Args:
         method: The pretest.
-        rho_polynomials: The polynomials YAFU's rho runs, for rho.
+        pretests: How YAFU runs rho and P-1.
 
     Returns:
         FloatArray: The chances, by size bin.
@@ -315,21 +402,21 @@ def pretest_chance(method: PretestMethod, rho_polynomials: int = SERIAL_RHO_POLY
     if method == "tf":
         chance = (log_p < math.log(SMALL_PRIME_LIMIT)).astype(np.float64)
     elif method == "rho":
-        chance = 1 - (1 - _rho_polynomial_chances()) ** rho_polynomials
+        chance = 1 - (1 - _rho_polynomial_chances()) ** pretests.rho_polynomials
     else:
-        chance = smooth_chance(log_p - PM1_EXTRA_SMOOTHNESS, PM1_B1, PM1_EFFECTIVE_B2)
+        chance = _pm1_chance(log_p, pretests.pm1)
 
     chance.flags.writeable = False
 
     return chance
 
 
-def miss_chance(pretests: Iterable[PretestMethod], rho_polynomials: int = SERIAL_RHO_POLYNOMIALS) -> FloatArray:
+def miss_chance(pretests: Iterable[PretestMethod], build: YafuPretests = SERIAL_PRETESTS) -> FloatArray:
     """Give the chance that the given pretests miss a prime factor of each size bin.
 
     Args:
         pretests: The pretests.
-        rho_polynomials: The polynomials YAFU's rho runs, for rho.
+        build: How YAFU runs rho and P-1.
 
     Returns:
         FloatArray: The chances, by size bin.
@@ -337,6 +424,6 @@ def miss_chance(pretests: Iterable[PretestMethod], rho_polynomials: int = SERIAL
     miss = np.ones(MAX_FACTOR_DIGITS, dtype=np.float64)
 
     for method in pretests:
-        miss *= 1 - pretest_chance(method, rho_polynomials)
+        miss *= 1 - pretest_chance(method, build)
 
     return miss

@@ -26,8 +26,9 @@ from factortool.arguments import CONTEXT_SETTINGS, ConfigArguments, config_optio
 from factortool.backends.base import Backend, FetchCriteria
 from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
+from factortool.chances import SERIAL_PRETESTS
 from factortool.config import BackendName, FactoringMode, load_config
-from factortool.constants import DEFAULT_TARGET_DURATION, SERIAL_RHO_POLYNOMIALS
+from factortool.constants import DEFAULT_TARGET_DURATION
 from factortool.costs import Versions, session_versions
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
@@ -36,7 +37,7 @@ from factortool.explore import explorer_for, load_troubled, notice
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import DirectoryInUseError, lock_directories
-from factortool.model import FactoringModel, latest_rho_polynomials
+from factortool.model import FactoringModel, latest_pretests
 from factortool.number import Number, Outcome
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import ToolError, probe_yafu, tool_failures
@@ -710,6 +711,7 @@ def record_session(args: Arguments, config: Config, database: StateDatabase) -> 
         sequential=args.fetch_sequentially,
         yafu_version=yafu.version,
         rho_polynomials=yafu.rho_polynomials,
+        pm1=yafu.pm1,
     )
 
     try:
@@ -730,11 +732,11 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
     Returns:
         FactoringModel: The model.
     """
-    polynomials = SERIAL_RHO_POLYNOMIALS
+    pretests = SERIAL_PRETESTS
 
     try:
         versions = session_versions(database, session_id)
-        polynomials = latest_rho_polynomials(database, versions)
+        pretests = latest_pretests(database, versions)
 
         return FactoringModel.load(
             config, database, versions, job_limit=config.job_limit, chances=config.factoring_mode == "standard"
@@ -747,7 +749,7 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
         logger.error(
             "Unable to fit the costs of the runs in {}, so the built-in policy decides: {}", config.state_path, e
         )
-        return FactoringModel(config, job_limit=config.job_limit, rho_polynomials=polynomials)
+        return FactoringModel(config, job_limit=config.job_limit, pretests=pretests)
 
 
 def open_state(config: Config) -> StateDatabase:

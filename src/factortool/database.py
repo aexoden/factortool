@@ -214,6 +214,14 @@ SCHEMA: tuple[str, ...] = (
     -- in. Earlier sessions didn't ask.
     ALTER TABLE sessions ADD COLUMN rho_polynomials INTEGER CHECK (rho_polynomials > 0);
     """,
+    """
+    -- How the session's YAFU runs P-1, as it reported it, which builds of one version may differ in: the bases of its
+    -- vectorized P±1, or 0 for GMP-ECM's P-1, those continued in stage 2, and the bound stage 2 runs to. Earlier
+    -- sessions didn't ask.
+    ALTER TABLE sessions ADD COLUMN pm1_vector_bases INTEGER CHECK (pm1_vector_bases >= 0);
+    ALTER TABLE sessions ADD COLUMN pm1_stage2_bases INTEGER CHECK (pm1_stage2_bases BETWEEN 0 AND pm1_vector_bases);
+    ALTER TABLE sessions ADD COLUMN pm1_b2 INTEGER CHECK (pm1_b2 > 0);
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)

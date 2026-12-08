@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Literal, cast
 if TYPE_CHECKING:
     from collections.abc import Collection, Generator
 
+    from factortool.chances import Pm1Method
     from factortool.database import StateDatabase
     from factortool.progress import EcmWork
 
@@ -114,6 +115,7 @@ class SessionInfo:
     sequential: bool | None = None
     yafu_version: str | None = None
     rho_polynomials: int | None = None
+    pm1: Pm1Method | None = None
 
 
 def start_session(database: StateDatabase, info: SessionInfo) -> int:
@@ -134,8 +136,8 @@ def start_session(database: StateDatabase, info: SessionInfo) -> int:
             "int",
             db.execute(
                 "INSERT INTO sessions (started_at, backend, factoring_mode, min_digits, max_digits, skip_count, "
-                "sequential, cpu_model, cpu_set, yafu_version, rho_polynomials) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "sequential, cpu_model, cpu_set, yafu_version, rho_polynomials, pm1_vector_bases, pm1_stage2_bases, "
+                "pm1_b2) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     time.time(),
                     info.backend,
@@ -148,6 +150,7 @@ def start_session(database: StateDatabase, info: SessionInfo) -> int:
                     cpus,
                     info.yafu_version,
                     info.rho_polynomials,
+                    *(info.pm1 or (None, None, None)),
                 ),
             ).lastrowid,
         )

@@ -71,9 +71,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   The pretests record the parameters they're given, YAFU's NFS the large prime
   bounds it chose, and CADO-NFS its parameter file. Each invocation records its
   backend, fetch options, the CPU it ran on, and the versions of YAFU (with the
-  GMP-ECM and GMP it was built with, and how many polynomials its rho runs, 8
-  in builds with its vectorized rho) and CADO-NFS, the latter as the revision
-  its programs report once it has run.
+  GMP-ECM and GMP it was built with, how many polynomials its rho runs, 8 in
+  builds with its vectorized rho, and whether its P-1 is GMP-ECM's or its
+  vectorized P±1, and how far that runs stage 2) and CADO-NFS, the latter as
+  the revision its programs report once it has run.
 - A `tune` utility, which measures how long each step of `standard` mode takes
   over a range of sizes (or a single size) on generated balanced semiprimes,
   from 20 digits to `--max-digits` unless `--min-digits` starts it higher, and
@@ -323,7 +324,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   no longer changes them. Rho's limit and P-1's B1 are YAFU's defaults, but
   P-1's B2 was GMP-ECM's default of 39,772,318, which YAFU doesn't report, and
   is now 14,897,226 once GMP-ECM has rounded it up, so P-1 is a little quicker
-  and finds a little less.
+  and finds a little less. YAFU builds with AVX-512 run a vectorized P±1
+  instead, P+1 on 8 bases, each working as P-1 or P+1 for a given factor, two
+  of them continued to 19,460,920 in GMP-ECM's P+1 stage 2, which finds a
+  third to two thirds more factors of 12 to 20 digits, and `standard` mode
+  counts on that where YAFU runs it.
 - Every logged number shows its digit count.
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.

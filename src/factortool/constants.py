@@ -36,8 +36,9 @@ PM1_B1 = 100_000
 PM1_B2 = 10_000_000
 
 # The B2 P-1 actually runs to with those bounds, as GMP-ECM 7 rounds B2 up to the end of its stage 2's last block,
-# whatever the number.
+# whatever the number, and that of GMP-ECM's P+1 stage 2, which YAFU's vectorized P±1 continues its bases with.
 PM1_EFFECTIVE_B2 = 14_897_226
+PP1_EFFECTIVE_B2 = 19_460_920
 
 # The curves YAFU's AVX-ECM runs at once on each thread, rounding up a count that isn't a multiple.
 AVX_ECM_CURVES_PER_THREAD = 8

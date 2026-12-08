@@ -1209,6 +1209,7 @@ def tune(
         max_digits=args.max_digits,
         yafu_version=yafu,
         rho_polynomials=build.rho_polynomials,
+        pm1=build.pm1,
     )
     runs = RunLog(database, start_session(database, info), tuning=True)
     tuner = Tuner(

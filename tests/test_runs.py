@@ -350,7 +350,7 @@ def test_the_pretests_record_the_parameters_they_are_given(
     assert stored_parameters(database) == [
         ("tf", '{"bound": 1000000}', None),
         ("rho", '{"gcds": 1000}', None),
-        ("pm1", '{"b1": 100000, "b2": 14897226}', None),
+        ("pm1", '{"b1": 100000, "b2": 10000000}', None),
     ]
     assert rho_command[-2:] == ["-rhomax", "1000"]
     assert pm1_command[-4:] == ["-B1pm1", "100000", "-B2pm1", "10000000"]

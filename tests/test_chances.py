@@ -14,6 +14,9 @@ import pytest
 from factortool import chances
 from factortool.chances import (
     MAX_FACTOR_DIGITS,
+    PM1_EXTRA_SMOOTHNESS,
+    Pm1Method,
+    YafuPretests,
     dickman_rho,
     ecm_chance,
     ecm_curve_chance,
@@ -22,7 +25,7 @@ from factortool.chances import (
     size_bins,
     smooth_chance,
 )
-from factortool.constants import RHO_GCDS
+from factortool.constants import PM1_B1, PM1_EFFECTIVE_B2, PP1_EFFECTIVE_B2, RHO_GCDS
 from factortool.ecm import gmp_ecm_default_b2
 
 
@@ -88,12 +91,53 @@ def test_vectorized_rho_finds_more_with_more_polynomials() -> None:
     # As measured of YAFU's vectorized rho: 12 and 13-digit factors two thirds and a fifth of the time, which the
     # chance at the middle of the size overstates.
     serial = pretest_chance("rho")
-    vector = pretest_chance("rho", 8)
+    vector = pretest_chance("rho", YafuPretests(rho_polynomials=8))
 
     assert np.all(vector >= serial)
     assert 0.6 < vector[11] < 0.9
     assert 0.1 < vector[12] < 0.25
-    assert miss_chance(["rho"], 8) == pytest.approx(1 - vector)
+    assert miss_chance(["rho"], YafuPretests(rho_polynomials=8)) == pytest.approx(1 - vector)
+
+
+VECTOR_PM1 = YafuPretests(pm1=Pm1Method(8, 2, PP1_EFFECTIVE_B2))
+
+
+def test_vectorized_p_1_finds_more_than_gmp_ecms() -> None:
+    """YAFU's vectorized P±1 finds more than GMP-ECM's P-1, as each base works modulo p - 1 or p + 1."""
+    # As measured of YAFU's vectorized P±1 and GMP-ECM's P-1 on primes at the middle of each size (3,000 of each).
+    measured = {10: (0.894, 0.743), 12: (0.727, 0.532), 14: (0.510, 0.332), 16: (0.300, 0.187), 18: (0.158, 0.098)}
+    vector = pretest_chance("pm1", VECTOR_PM1)
+    serial = pretest_chance("pm1")
+
+    assert np.all(vector >= serial)
+
+    for digits, (vector_found, serial_found) in measured.items():
+        assert vector[digits - 1] == pytest.approx(vector_found, rel=0.1)
+        assert serial[digits - 1] == pytest.approx(serial_found, rel=0.1)
+
+    assert miss_chance(["pm1"], VECTOR_PM1) == pytest.approx(1 - vector)
+
+
+def test_vectorized_p_1s_bases_work_modulo_p_1_or_p_1_alike() -> None:
+    """A base of the vectorized P±1 works modulo p - 1 or p + 1, each as likely smooth, so on its own it is P-1."""
+    order = size_bins()[0] - PM1_EXTRA_SMOOTHNESS
+    stage1 = smooth_chance(order, PM1_B1, PM1_B1)
+    stage2 = smooth_chance(order, PM1_B1, PP1_EFFECTIVE_B2)
+
+    assert pretest_chance("pm1", YafuPretests(pm1=Pm1Method(1, 1, PP1_EFFECTIVE_B2))) == pytest.approx(stage2)
+    assert pretest_chance("pm1", YafuPretests(pm1=Pm1Method(1, 0, PP1_EFFECTIVE_B2))) == pytest.approx(stage1)
+    assert pretest_chance("pm1") == pytest.approx(smooth_chance(order, PM1_B1, PM1_EFFECTIVE_B2))
+
+    # Two bases in stage 2 work modulo both p - 1 and p + 1 half the time, and modulo one of them otherwise, when the
+    # other bases do the other in stage 1, unless all of them work modulo the same one.
+    both = 1 - (1 - stage2) ** 2
+    one = 1 - (1 - stage2) * (1 - stage1 * (1 - 2**-6))
+
+    assert pretest_chance("pm1", VECTOR_PM1) == pytest.approx((both + one) / 2)
+
+    # Every base in stage 2 works modulo both unless all of them work modulo the same one.
+    fft = YafuPretests(pm1=Pm1Method(8, 8, PP1_EFFECTIVE_B2))
+    assert pretest_chance("pm1", fft) == pytest.approx(both * (1 - 2**-7) + stage2 * 2**-7)
 
 
 def _yafu_rho_finds(tail: int, cycle: int, gcds: int) -> bool:

@@ -33,6 +33,7 @@ from pathlib import Path
 
 import pytest
 
+from factortool.chances import GMP_ECM_PM1
 from factortool.constants import ECM_CURVES
 from factortool.costs import (
     CONTENDED_MIN_TIME,
@@ -2279,7 +2280,9 @@ def test_a_tuning_session_is_recorded_run_and_reported(
 
     The checks are reported as tuning ends, against the estimate of the other runs of ECM recorded.
     """
-    monkeypatch.setattr("factortool.tune.main.probe_yafu", Mock(return_value=YafuBuild("1", 8)), raising=True)
+    monkeypatch.setattr(
+        "factortool.tune.main.probe_yafu", Mock(return_value=YafuBuild("1", 8, GMP_ECM_PM1)), raising=True
+    )
     fake_yafu_methods(monkeypatch)
     print_checks = Mock(wraps=tune_report.print_checks)
     monkeypatch.setattr("factortool.tune.main.print_checks", print_checks, raising=True)
@@ -2310,7 +2313,9 @@ def test_a_tuning_session_is_recorded_run_and_reported(
     assert results[0].estimate is not None
 
     with database.transaction() as db:
-        assert db.execute("SELECT yafu_version, rho_polynomials FROM sessions").fetchall() == [("1", None), ("1", 8)]
+        sessions = db.execute("SELECT yafu_version, rho_polynomials, pm1_vector_bases FROM sessions").fetchall()
+
+    assert sessions == [("1", None, None), ("1", 8, 0)]
 
 
 def test_checks_that_cant_be_judged_leave_the_report_printed(

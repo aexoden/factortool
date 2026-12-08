@@ -30,7 +30,6 @@ from factortool.constants import (
     NFS_YAFU_MIN_DIGITS,
     PM1_B1,
     PM1_B2,
-    PM1_EFFECTIVE_B2,
     RHO_GCDS,
 )
 from factortool.ecm import gmp_ecm_default_b2
@@ -292,11 +291,12 @@ def yafu_options(method: str, threads: int) -> list[str]:
     return options
 
 
-# The parameters of each pretest, recorded with its runs.
+# The parameters of each pretest, recorded with its runs: those it is given. The B2 P-1 actually runs to depends on how
+# the session's YAFU runs it, which the session records.
 PRETEST_PARAMETERS: dict[str, dict[str, int]] = {
     "tf": {"bound": SMALL_PRIME_LIMIT},
     "rho": {"gcds": RHO_GCDS},
-    "pm1": {"b1": PM1_B1, "b2": PM1_EFFECTIVE_B2},
+    "pm1": {"b1": PM1_B1, "b2": PM1_B2},
 }
 
 # YAFU's report of the large prime bounds of its NFS, which change in steps with the size of the number, and so are
