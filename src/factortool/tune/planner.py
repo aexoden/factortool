@@ -449,8 +449,12 @@ class Candidate:
     wall: float | None
     longest: float | None
 
-    # The chance the run is usable, as it doesn't find the factor and stop early (_Assessor.usable).
+    # The chance the run is usable, as it doesn't find the factor and stop early (FactoringModel.usable).
     usable: float = 1.0
+
+    # For a final method's probe, its predicted cost on one thread, in seconds of a CPU, from which its time on any
+    # threads follows.
+    rough: float | None = None
 
     @property
     def cost(self) -> float | None:
@@ -730,7 +734,7 @@ class _Assessor:
         threads = min(self.setup.cpus, self.model.sizing.threads(cost, ThreadScaling()))
         wall = cost * ThreadScaling().wall_factor(threads)
 
-        return Candidate(Sample(Step(method), digits, threads), "probe", wall, PROBE_SAFETY * wall)
+        return Candidate(Sample(Step(method), digits, threads), "probe", wall, PROBE_SAFETY * wall, rough=cost)
 
     def _short(self, method: str, probe: Candidate) -> bool:
         """Whether a probe of a final method is short enough to make.

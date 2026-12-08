@@ -208,9 +208,8 @@ class Explorer:
         for term in assessment.terms:
             self._terms.setdefault(term.digits, []).append(term)
 
-        # The first run of each final method with no runs at all, by size, and its rough single-threaded cost.
-        self._probes: dict[int, list[Candidate]] = {}
-        self._rough: dict[tuple[str, int], float] = {}
+        # The first run of each final method with no runs at all, by size, each with its rough single-threaded cost.
+        self._probes: dict[int, list[tuple[Candidate, float]]] = {}
 
         # A method with runs at one size, which tuning runs once more to measure its growth, is explored as any other.
         for candidate in assessment.candidates:
@@ -219,12 +218,10 @@ class Explorer:
             if (
                 candidate.kind == "probe"
                 and sample.step.method in FINAL_METHOD_NAMES
-                and candidate.wall is not None
+                and candidate.rough is not None
                 and sample.step not in model.fits
             ):
-                self._probes.setdefault(sample.digits, []).append(candidate)
-                rough = candidate.wall / ThreadScaling().wall_factor(sample.threads)
-                self._rough[sample.step.method, sample.digits] = rough
+                self._probes.setdefault(sample.digits, []).append((candidate, candidate.rough))
 
     def next_level(self, digits: int) -> int | None:
         """Give the level of ECM explored at a size: the next beyond those a fresh composite's plan runs, if any.
@@ -245,7 +242,7 @@ class Explorer:
         Returns:
             float | None: The cost, in seconds of a CPU, or None if it isn't to be probed there.
         """
-        return self._rough.get((method, digits))
+        return next((rough for x, rough in self._probes.get(digits, []) if x.sample.step.method == method), None)
 
     def options(self, digits: int, chosen: str, level: int | None) -> list[Exploration]:
         """Give what may be explored at a size, most valuable first, ignoring the budget and deadlines.
@@ -281,11 +278,11 @@ class Explorer:
         )
         eligible = [x for x in self._model.eligible_final_methods(digits) if x != chosen and x not in self._failed]
 
-        for candidate in self._probes.get(digits, []):
+        for candidate, rough in self._probes.get(digits, []):
             method = candidate.sample.step.method
 
             if method in eligible and method not in self._probed:
-                yield self._probe(candidate, digits)
+                yield self._probe(candidate, rough, digits)
 
         for method, term in finals.items():
             if method not in eligible or term.cost is None or term.cost > SAMPLE_COST_LIMIT * chosen_cost:
@@ -312,14 +309,18 @@ class Explorer:
         ):
             yield exploration
 
-    def _probe(self, candidate: Candidate, digits: int) -> Exploration:
+    def _probe(self, candidate: Candidate, rough: float, digits: int) -> Exploration:
         """Give the probe of a final method with no runs at all, on the CPUs its job will have, at its plausible top.
+
+        Args:
+            candidate: Tuning's probe of the method.
+            rough: Its rough single-threaded cost (Candidate.rough).
+            digits: The size.
 
         Returns:
             Exploration: The exploration.
         """
         method = candidate.sample.step.method
-        rough = self._rough[method, digits]
         threads = self._model.job_threads([(method, digits)])
         scaling = ThreadScaling()
         cost = rough * scaling.wall_factor(threads) * threads
