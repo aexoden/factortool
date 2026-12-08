@@ -43,7 +43,7 @@ from factortool.number import (
     run_tf,
 )
 from factortool.pretesting import theoretical_weights
-from factortool.progress import CompositeProgress, EcmWork, schedule_work
+from factortool.progress import CompositeProgress, EcmWork
 from factortool.scaling import JobSizing
 from factortool.tools import (
     CadoNfsError,
@@ -67,6 +67,7 @@ from .helpers import (
     make_config,
     make_model,
     make_number,
+    schedule_work,
 )
 
 # The depth weights of theory alone, which a split leaves unchanged, as it says nothing of pretesting no one did.

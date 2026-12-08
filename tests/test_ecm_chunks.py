@@ -24,10 +24,10 @@ from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.jobs import Duration
 from factortool.model import FIRST_ECM_STAGE
 from factortool.number import ChunkedLevel, EcmChunk, EcmRun, Number, refine_by_found
-from factortool.progress import CompositeProgress, EcmWork, schedule_work
+from factortool.progress import CompositeProgress, EcmWork
 from factortool.tools import ToolFailure
 
-from .helpers import TOOL_STOP_TIMEOUT, ecm_to, make_config
+from .helpers import TOOL_STOP_TIMEOUT, ecm_to, make_config, schedule_work
 
 PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
 

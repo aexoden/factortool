@@ -20,13 +20,22 @@ if TYPE_CHECKING:
     from factortool.progress import CompositeProgress
 
 from factortool.config import Config
-from factortool.constants import ECM_CURVES
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import CostRun, Step
 from factortool.database import StateDatabase
 from factortool.interrupt import InterruptState
 from factortool.model import FIRST_ECM_STAGE, STAGES, CostSource, Decision, FactoringModel, stage_position
 from factortool.number import EcmRun, Number
 from factortool.progress import EcmWork
+
+
+def schedule_work(level: int) -> tuple[EcmWork, ...]:
+    """Give the work the ECM schedule runs up to and including a level, with B2 and the engines unknown.
+
+    Returns:
+        tuple[EcmWork, ...]: The work of each level in turn.
+    """
+    return tuple(EcmWork(b1=ECM_CURVES[x][1], curves=ECM_CURVES[x][0]) for x in range(ECM_MIN_LEVEL, level + 1))
 
 
 def flat(text: str) -> str:

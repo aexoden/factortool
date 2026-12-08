@@ -229,12 +229,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   by default), and `stats_path` and `batch_state_path` are rejected. The batch
   sizes, unsent results, rate limits, assignments and tool failure counts are
   kept in a SQLite database, `factortool.db`, which is updated in transactions
-  so that a run killed at any point leaves it intact. State files written by
-  development versions since 0.1.0 are moved into the database on the first
-  run, an assignment's ECM levels becoming the curves the current schedule runs
-  for them. Remove the old settings, and delete 0.1.0's `batch_state.json`: it
-  measured a single rate, which doesn't carry over, so the batch size is
-  measured afresh.
+  so that a run killed at any point leaves it intact. Remove the old settings,
+  and delete 0.1.0's `batch_state.json`: it measured a single rate, which
+  doesn't carry over, so the batch size is measured afresh.
 - **Breaking:** The statistics in `stats.json` are no longer read or written,
   as the steps are chosen from the costs `tune` measures instead. Run `tune`
   up to the sizes you factor; until then, the costs come from production runs as

@@ -72,10 +72,10 @@ tells a wrapping shell loop whether it is safe to run again.
 **Run flow** (`cli/main.py`): parse args (click, with the shared options and
 `parse_command` in `arguments.py`) → `load_config` with CLI overrides → validate
 args and tools → `lock_instance` (filelock on state and work dirs) →
-`run_session` (`open_state` opens the database, imports old state files and
-loads the tool failure streaks; `record_session` starts the session the runs
-belong to, and `load_model` builds the `FactoringModel` from the runs recorded)
-→ `run_batch`. A batch: `BatchController` picks a size (adapted toward
+`run_session` (`open_state` opens the database and loads the tool failure
+streaks; `record_session` starts the session the runs belong to, and
+`load_model` builds the `FactoringModel` from the runs recorded) →
+`run_batch`. A batch: `BatchController` picks a size (adapted toward
 `--target-duration`, persisted per backend/mode/threads/digit range/skip
 count/fetch order; with no measurement yet, `seed_batch_size` sizes the first
 batch in `standard` mode from `planner.unsplit_cost` at `--min-digits`, or
@@ -507,9 +507,7 @@ session (`runs.py`: `logged_run` records a run however it ends). A result is
 recorded as soon as it's ready and removed only once the backend accepts or
 rejects it, so nothing is lost if a run dies. The stores keep what they hold in
 memory too, so that after a failed write the next write, or closing the store,
-writes it all. `legacy.py` imports and then deletes
-the state files of earlier versions; their paths are the remaining `Config`
-properties.
+writes it all.
 
 **Interrupts** (`interrupt.py`): `InterruptState` escalates with each signal.
 Level 1 stops fetching, level 2 stops starting factorizations, level 3 abandons

@@ -61,13 +61,6 @@ class FinalMethods(NamedTuple):
 
 ASCII_RANGE = range(0x20, 0x7F)
 
-# Settings that each named a state file, before the introduction of a unified state directory.
-REMOVED_STATE_SETTINGS = {
-    "assignment_state_path": "assignment_state.json",
-    "batch_state_path": "batch_state.json",
-    "pending_submissions_path": "pending_submissions.jsonl",
-}
-
 # Settings for logging in to FactorDB's web site, before the switch to its JSON-RPC API.
 REMOVED_FACTORDB_SETTINGS = frozenset(
     {"factordb_password", "factordb_response_path", "factordb_session_path", "factordb_username"}
@@ -75,6 +68,11 @@ REMOVED_FACTORDB_SETTINGS = frozenset(
 
 # Settings that were removed on their own, with what to do instead.
 REMOVED_SETTINGS = {
+    # It named the batch state file, before state was kept in the state database.
+    "batch_state_path": (
+        "State is kept in the state database in the state_path directory, and batch sizes are measured afresh. Remove "
+        "the setting; the batch state file can be deleted."
+    ),
     # It named the statistics file, which is no longer kept.
     "stats_path": (
         "Statistics are no longer kept, as the steps are chosen from the costs of the runs recorded in the state "
@@ -95,7 +93,6 @@ REMOVED_SETTINGS = {
 # Settings that were renamed, with their new names.
 RENAMED_SETTINGS = {
     "factordb_cooldown_period": "factordb_request_interval",
-    "mersenne_ca_cooldown_period": "mersenne_ca_request_interval",
 }
 
 # The backends that can be selected.
@@ -187,7 +184,6 @@ class Config(BaseModel):
             ValueError: If any removed or renamed settings are present in the configuration.
         """
         settings = _setting_names(data)
-        removed = sorted(settings & REMOVED_STATE_SETTINGS.keys())
         removed_factordb = sorted(settings & REMOVED_FACTORDB_SETTINGS)
         renamed = sorted(settings & RENAMED_SETTINGS.keys())
         messages: list[str] = []
@@ -197,13 +193,6 @@ class Config(BaseModel):
             for setting, advice in REMOVED_SETTINGS.items()
             if setting in settings
         )
-
-        if removed:
-            messages.append(
-                f"no longer supported: {', '.join(removed)}. State files now have fixed names in the state_path "
-                f"directory ({', '.join(REMOVED_STATE_SETTINGS[key] for key in removed)}). Move the existing "
-                "files there and remove the old settings."
-            )
 
         if removed_factordb:
             messages.append(
@@ -308,11 +297,6 @@ class Config(BaseModel):
         return self.max_job_duration or DEFAULT_TARGET_DURATION
 
     @property
-    def assignment_state_path(self) -> Path:
-        """Path to the assignment state file earlier versions kept, which is imported into the state database."""
-        return self.state_path / "assignment_state.json"
-
-    @property
     def database_path(self) -> Path:
         """Path to the state database within the state directory."""
         return self.state_path / "factortool.db"
@@ -331,21 +315,6 @@ class Config(BaseModel):
     def thread_benchmark_path(self) -> Path:
         """Path to the thread benchmark's measurements, kept within the state directory but apart from real work."""
         return self.state_path / "benchmark" / "threads.json"
-
-    @property
-    def batch_state_path(self) -> Path:
-        """Path to the batch state file earlier versions kept, which is imported into the state database."""
-        return self.state_path / "batch_state.json"
-
-    @property
-    def pending_submissions_path(self) -> Path:
-        """Path to the pending submissions journal earlier versions kept, which is imported into the state database."""
-        return self.state_path / "pending_submissions.jsonl"
-
-    @property
-    def tool_state_path(self) -> Path:
-        """Path to the tool state file earlier versions kept, which is imported into the state database."""
-        return self.state_path / "tool_state.json"
 
     @property
     def yafu_paths(self) -> YafuPaths:

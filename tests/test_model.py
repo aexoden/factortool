@@ -48,10 +48,10 @@ from factortool.model import (
     stage_position,
 )
 from factortool.pretesting import DEPTHS, FactorPosterior, t_level_miss, theoretical_weights
-from factortool.progress import CompositeProgress, EcmWork, schedule_work
+from factortool.progress import CompositeProgress, EcmWork
 from factortool.scaling import JobSizing, ThreadScaling
 
-from .helpers import flat_costs, make_config, scaled_costs
+from .helpers import flat_costs, make_config, scaled_costs, schedule_work
 
 PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
 

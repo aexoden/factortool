@@ -19,7 +19,9 @@ import pytest
 from factortool import assignments
 from factortool.assignments import Assignment, AssignmentStore, read_assignments
 from factortool.database import DatabaseError
-from factortool.progress import CompositeProgress, EcmWork, schedule_work
+from factortool.progress import CompositeProgress, EcmWork
+
+from .helpers import schedule_work
 
 # How long mersenne.ca reserves an assignment.
 LIFETIME = 3600.0

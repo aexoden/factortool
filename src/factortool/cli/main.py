@@ -35,7 +35,6 @@ from factortool.exit_status import ExitStatus
 from factortool.explore import explorer_for, load_troubled, notice
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
-from factortool.legacy import import_legacy_state
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel
 from factortool.number import Number, Outcome
@@ -750,7 +749,7 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
 
 
 def open_state(config: Config) -> StateDatabase:
-    """Open the state database, importing any state files a previous version left, and load the tool state.
+    """Open the state database and load the tool state.
 
     Returns:
         StateDatabase: The open database.
@@ -762,7 +761,6 @@ def open_state(config: Config) -> StateDatabase:
         sys.exit(ExitStatus.INVALID_INPUT)
 
     try:
-        import_legacy_state(database, config)
         tool_failures.load(database)
     except OSError as e:
         logger.error("Unable to read the state in {}: {}", config.state_path, e)

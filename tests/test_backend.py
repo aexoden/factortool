@@ -50,14 +50,14 @@ from factortool.http import HttpClient, PermanentHttpError, build_user_agent
 from factortool.interrupt import ABORT, POLL_INTERVAL, Interrupted, InterruptState
 from factortool.model import FactoringModel
 from factortool.number import EcmRun, Number, Outcome
-from factortool.progress import CompositeProgress, schedule_work
+from factortool.progress import CompositeProgress
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.submissions import Submission, SubmissionStore
 
 if TYPE_CHECKING:
     from factortool.config import BackendName, Config
 
-from .helpers import FinishingModel, ecm_run, ecm_to, fake_time, make_config, state_database
+from .helpers import FinishingModel, ecm_run, ecm_to, fake_time, make_config, schedule_work, state_database
 
 
 class FakeBackend(BaseBackend):

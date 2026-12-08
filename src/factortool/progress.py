@@ -47,15 +47,6 @@ def ecm_level_reached(work: tuple[EcmWork, ...]) -> int:
     return reached
 
 
-def schedule_work(level: int) -> tuple[EcmWork, ...]:
-    """The work the ECM schedule runs up to and including a level, with B2 and the engines unknown.
-
-    Returns:
-        tuple[EcmWork, ...]: The work of each level in turn.
-    """
-    return tuple(EcmWork(b1=ECM_CURVES[x][1], curves=ECM_CURVES[x][0]) for x in range(ECM_MIN_LEVEL, level + 1))
-
-
 def level_curves_left(progress: CompositeProgress, level: int) -> int:
     """Give the curves of a level of ECM left to run on a composite, as a run interrupted may have run some.
 

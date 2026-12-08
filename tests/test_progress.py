@@ -7,7 +7,9 @@ from __future__ import annotations
 import pytest
 
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
-from factortool.progress import CompositeProgress, EcmWork, ecm_level_reached, schedule_work
+from factortool.progress import CompositeProgress, EcmWork, ecm_level_reached
+
+from .helpers import schedule_work
 
 
 def test_no_work_reaches_no_level() -> None:

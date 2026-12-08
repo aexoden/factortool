@@ -1398,41 +1398,26 @@ def test_an_unusable_state_database_ends_the_run_as_a_configuration_error(
     close.assert_not_called()
 
 
-def test_state_files_from_an_earlier_version_are_moved_into_the_database(
+def test_state_that_cannot_be_read_ends_the_run_as_a_configuration_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Test that a run imports the state files an earlier version left, and removes them."""
-    (tmp_path / "state").mkdir()
-    tool_state = tmp_path / "state" / "tool_state.json"
-    _ = tool_state.write_text(json.dumps({"streaks": {"ECM": 2}}), encoding="utf-8")
-
-    status, _ = run_main(
-        monkeypatch, tmp_path, Mock(return_value=EngineStatus.SUCCESS), arguments=["--batch-size", "1"]
-    )
-
-    assert status == ExitStatus.SUCCESS
-    assert not tool_state.exists()
-    database = StateDatabase(tmp_path / "state" / "factortool.db")
-
-    try:
-        with database.transaction() as db:
-            assert db.execute("SELECT method, streak FROM tool_failure_streaks").fetchall() == [("ECM", 2)]
-    finally:
-        database.close()
-
-
-def test_state_that_cannot_be_imported_ends_the_run_as_a_configuration_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Test that an old state file that can't be imported stops the run before any work is fetched."""
-    (tmp_path / "state").mkdir()
-    monkeypatch.setattr("factortool.cli.main.import_legacy_state", Mock(side_effect=PermissionError("denied")))
+    """Test that tool state that can't be read stops the run before any work is fetched, closing the database."""
+    monkeypatch.setattr("factortool.cli.main.tool_failures.load", Mock(side_effect=DatabaseError("disk I/O error")))
     run = Mock(return_value=EngineStatus.SUCCESS)
+    closed: list[StateDatabase] = []
+    close = StateDatabase.close
+
+    def recording_close(database: StateDatabase) -> None:
+        closed.append(database)
+        close(database)
+
+    monkeypatch.setattr(StateDatabase, "close", recording_close)
 
     status, _ = run_main(monkeypatch, tmp_path, run, arguments=["--batch-size", "1"])
 
     assert status == ExitStatus.INVALID_INPUT
     run.assert_not_called()
+    assert len(closed) == 1
 
 
 def test_batch_state_that_cannot_be_read_ends_the_batch_as_a_configuration_error(

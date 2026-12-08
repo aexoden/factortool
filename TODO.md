@@ -20,9 +20,9 @@ dropped as findings change the priorities.
   - Note: A composite's ECM progress is the work as it ran, and the level it has
     reached is for now found by matching that work against the current schedule
     (`ecm_level_reached` in `progress.py`). Compute the t-level the work amounts
-    to instead, which `-work` needs too, taking work recorded without B2 (all
-    imported progress, and runs whose output YAFU silenced) at GMP-ECM's default
-    B2.
+    to instead, which `-work` needs too, taking work recorded without B2 (runs
+    whose output YAFU silenced, and progress imported into development databases
+    by earlier versions) at GMP-ECM's default B2.
   - Note: YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up the
     count it is asked for (16 curves on 4 threads ran 32, on a C80), so at the
     lowest levels, where `ECM_CURVES` asks for a single curve, factortool runs

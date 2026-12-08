@@ -31,7 +31,7 @@ from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, 
 from factortool.jobs import Duration, job_cpus
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
 from factortool.number import ChunkedLevel, EcmRun, Number, Outcome
-from factortool.progress import CompositeProgress, EcmWork, schedule_work
+from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import (
     CompletedTool,
@@ -55,6 +55,7 @@ from .helpers import (
     make_model,
     make_number,
     make_tool_with_helper,
+    schedule_work,
     wait_for_heartbeat,
 )
 
