@@ -19,7 +19,7 @@ uv run ruff format --check
 uv run ruff check
 uv run mypy .
 uv run basedpyright
-uv run pytest --cov=src/factortool --cov-report=term-missing
+uv run pytest -n auto --cov=src/factortool --cov-report=term-missing
 uv run pytest tests/test_engine.py -k <name>  # one file, or tests matching a name
 prek run --all-files                       # every pre-commit hook, incl. reuse, markdownlint, norms
 ```

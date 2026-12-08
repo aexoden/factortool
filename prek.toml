@@ -174,7 +174,7 @@ priority = "check"
 id = "pytest"
 name = "pytest"
 description = "Run Python tests using pytest"
-entry = "uv run pytest --cov=src/factortool --cov-report=term-missing"
+entry = "uv run pytest -n auto --cov=src/factortool --cov-report=term-missing"
 language = "system"
 pass_filenames = false
 priority = "check"

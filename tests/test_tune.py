@@ -2578,10 +2578,18 @@ def test_a_priority_that_cant_be_lowered_is_left_as_it_is(monkeypatch: pytest.Mo
 def test_a_process_is_made_as_nice_as_it_can_be(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that lowering a process's priority on POSIX systems sets the lowest niceness, whatever it started with."""
     setpriority = Mock()
+    # Mocked too, as giving the test's own process the idle policy would starve it for the tests it has left.
+    setscheduler = Mock()
     monkeypatch.setattr("factortool.tune.main.os.setpriority", setpriority, raising=True)
+    monkeypatch.setattr("factortool.tune.main.os.sched_setscheduler", setscheduler, raising=sys.platform == "linux")
     tune_main.lower_priority()
 
     setpriority.assert_called_once_with(os.PRIO_PROCESS, 0, tune_main.LOWEST_NICENESS)
+
+    if sys.platform == "linux":
+        setscheduler.assert_called_once_with(0, os.SCHED_IDLE, os.sched_param(0))
+    else:
+        setscheduler.assert_not_called()
 
 
 def test_the_choosing_process_chooses_the_runs_a_planner_here_would(

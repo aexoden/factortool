@@ -245,7 +245,7 @@ jobs:
         run: uv sync --locked
 
       - name: Run Python tests
-        run: uv run pytest --cov=src/factortool --cov-report=term-missing
+        run: uv run pytest -n auto --cov=src/factortool --cov-report=term-missing
 
   ruff-check:
     name: Lint Python code with Ruff
