@@ -1144,7 +1144,7 @@ def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_n
     term = Term(60, step, "ECM t5", 0.1, 0.2, 5.0, known=True, cost=0.1, window=((1.0, 0, 0.0, 0.0),) * 5)
     terms = [term]
     plan = dataclasses.replace(model.fresh_plan(60), lacking=(step,))
-    reasons = _needed(assessor, setup, plan, 60, terms)
+    reasons = _needed(assessor, plan, 60, terms)
 
     assert terms == [term]
     assert [x.kind for x in reasons] == ["unmeasurable"]
@@ -1270,7 +1270,7 @@ def test_a_check_is_due_once_its_level_has_an_estimate_and_until_one_is_made() -
     def due(planned: dict[int, int], model: FactoringModel = model) -> list[Sample]:
         assessor = _Assessor(model, setup)
         assessor.planned_levels = planned
-        return [x.sample for x in _checks(assessor, model, setup)]
+        return [x.sample for x in _checks(assessor)]
 
     assert due({30: 100}) == []
     assert due({30: 100, 28: 80}) == []
@@ -1349,7 +1349,7 @@ def test_a_check_likely_to_find_the_factor_is_not_made() -> None:
     def due(planned: dict[int, int]) -> list[Candidate]:
         assessor = _Assessor(model, setup)
         assessor.planned_levels = planned
-        return _checks(assessor, model, setup)
+        return _checks(assessor)
 
     assert 2 * model.ecm_found_chance(25, 50, ECM_CURVES[25][0]) > 1
     assert due({25: 50}) == []

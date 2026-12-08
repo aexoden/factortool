@@ -537,7 +537,7 @@ class Assessment:
     notes: tuple[PlanNote, ...] = ()
 
     # The chance a run of a step that stops once it finds a factor is usable at a size, where it is below one, for the
-    # runs it may make (_Assessor.usable), and the terms no run it may make narrows, by index.
+    # runs it may make (FactoringModel.usable), and the terms no run it may make narrows, by index.
     usable: Mapping[tuple[Step, int], float] = field(default_factory=dict[tuple[Step, int], float])
     stuck: frozenset[int] = frozenset()
 
@@ -579,10 +579,12 @@ class _Assessor:
 
     def __init__(self, model: FactoringModel, setup: Setup) -> None:
         """Gather what the assessment is built from."""
-        self._model: FactoringModel = model
-        self._setup: Setup = setup
+        self.model: FactoringModel = model
+        self.setup: Setup = setup
         self._fits: Mapping[Step, StepFit] = model.fits
-        self._ecm: EcmFit | None = next((fit.ecm for fit in model.fits.values() if isinstance(fit, EcmLevelFit)), None)
+
+        # The fit of ECM's curves, if it has runs.
+        self.ecm: EcmFit | None = next((fit.ecm for fit in model.fits.values() if isinstance(fit, EcmLevelFit)), None)
         self._forecasts: dict[tuple[Step, int, int, int], _Forecast | None] = {}
         self._threads: dict[tuple[str, int], int] = {}
 
@@ -598,37 +600,13 @@ class _Assessor:
         self.too_long: dict[str, tuple[int, float, int]] = {}
         self.notes: list[PlanNote] = []
 
-    def usable(self, step: Step, digits: int) -> float:
-        """Give the chance that a run of a step at a size is usable, as it doesn't find the factor (model.usable).
-
-        Returns:
-            float: The chance.
-        """
-        return self._model.usable(step, digits)
-
-    def reach(self, step: Step) -> int:
-        """Give the largest size at which a step is out of reach, or 0 if none (FactoringModel.reach).
-
-        Returns:
-            int: The size.
-        """
-        return self._model.reach(step)
-
     def has_fit(self, step: Step) -> bool:
         """Whether a step has runs to estimate it from: for a level of ECM, whether ECM has any.
 
         Returns:
             bool: True if it has.
         """
-        return self._ecm is not None if step.method == "ecm" else step in self._fits
-
-    def ecm_checks(self) -> list[CostRun]:
-        """Give the checks of ECM's estimates made in full (CostRun.ecm_check), uncontended, at the sizes tuned.
-
-        Returns:
-            list[CostRun]: The runs.
-        """
-        return made_checks(self._ecm, self._setup)
+        return self.ecm is not None if step.method == "ecm" else step in self._fits
 
     def job_threads(self, method: str, digits: int) -> int:
         """Give the threads production runs a final method on at a size, capped at tuning's CPUs.
@@ -639,17 +617,9 @@ class _Assessor:
         key = (method, digits)
 
         if key not in self._threads:
-            self._threads[key] = min(self._setup.cpus, self._model.job_threads([(method, digits)]))
+            self._threads[key] = min(self.setup.cpus, self.model.job_threads([(method, digits)]))
 
         return self._threads[key]
-
-    def production_threads(self, method: str, digits: int) -> int:
-        """Give the threads production runs a final method on at a size.
-
-        Returns:
-            int: The threads.
-        """
-        return self._model.job_threads([(method, digits)])
 
     def rough_final(self, method: str, digits: int) -> float:
         """Give a final method's rough cost on one thread at a size, for one with no runs.
@@ -679,10 +649,10 @@ class _Assessor:
         those its cost would have it run on, as tuning's CPUs allow. Where no run is short enough, a note says so, with
         the time it would take.
         """
-        setup = self._setup
+        setup = self.setup
 
         for method in FINAL_METHODS:
-            eligible = [d for d in setup.sizes if method in self._model.eligible_final_methods(d)]
+            eligible = [d for d in setup.sizes if method in self.model.eligible_final_methods(d)]
 
             if method not in setup.methods or not eligible:
                 continue
@@ -700,7 +670,7 @@ class _Assessor:
                 lowest = digits
 
                 # Below the range, it may be eligible at smaller sizes, where its first run would be shorter.
-                while lowest > 1 and method in self._model.eligible_final_methods(lowest - 1):
+                while lowest > 1 and method in self.model.eligible_final_methods(lowest - 1):
                     lowest -= 1
 
                 self.too_long[method] = (digits, wall, lowest)
@@ -751,7 +721,7 @@ class _Assessor:
         Returns:
             Candidate: The probe.
         """
-        threads = min(self._setup.cpus, self._model.sizing.threads(cost, ThreadScaling()))
+        threads = min(self.setup.cpus, self.model.sizing.threads(cost, ThreadScaling()))
         wall = cost * ThreadScaling().wall_factor(threads)
 
         return Candidate(Sample(Step(method), digits, threads), "probe", wall, PROBE_SAFETY * wall)
@@ -768,14 +738,14 @@ class _Assessor:
             bool: True if it is.
         """
         digits = probe.sample.digits
-        limit = self._model.sizing.job_limit or DEFAULT_TARGET_DURATION
+        limit = self.model.sizing.job_limit or DEFAULT_TARGET_DURATION
 
         if probe.longest is not None and probe.longest <= limit:
             return True
 
         others = [
             forecast.cost
-            for other in self._model.eligible_final_methods(digits)
+            for other in self.model.eligible_final_methods(digits)
             if other != method
             and (forecast := self.forecast(Step(other), digits, self.job_threads(other, digits))) is not None
             and forecast.estimate is not None
@@ -831,7 +801,7 @@ class _Assessor:
         Returns:
             _Forecast | None: The prediction, or None where ECM has no runs at all.
         """
-        if (ecm := self._ecm) is None:
+        if (ecm := self.ecm) is None:
             return None
 
         if (estimate := ecm.estimate(b1, curves, digits)) is not None:
@@ -873,11 +843,11 @@ class _Assessor:
         Returns:
             list[_Run]: The runs.
         """
-        if step.method == "ecm" and self._ecm is not None and step.b1 is not None:
-            if (engines := self._ecm.engines_near(step.b1, digits)) is None:
+        if step.method == "ecm" and self.ecm is not None and step.b1 is not None:
+            if (engines := self.ecm.engines_near(step.b1, digits)) is None:
                 return []
 
-            runs = self._ecm.pairs[engines]
+            runs = self.ecm.pairs[engines]
             index, weights = runs.near(math.log(step.b1), digits, NEAR_DIGITS)
             sizes = cast("list[int]", index.tolist())
 
@@ -940,7 +910,7 @@ class _Assessor:
 
         for planned in plan.stages:
             stage = STAGES[planned.stage]
-            curves = 1 if stage.level is None else self._model.planned_work(stage.level, digits).curves
+            curves = 1 if stage.level is None else self.model.planned_work(stage.level, digits).curves
             forecast = self.forecast(stage.step, digits, curves=curves)
             cost += rough_cost(stage.step, digits, curves) if forecast is None else forecast.cost
             near = near and forecast is not None and forecast.estimate is not None
@@ -1031,7 +1001,7 @@ class _Assessor:
         """
         forecasts: dict[str, _Forecast] = {}
 
-        for method in self._model.eligible_final_methods(digits):
+        for method in self.model.eligible_final_methods(digits):
             threads = self.job_threads(method, digits)
 
             if (forecast := self.forecast(Step(method), digits, threads)) is not None:
@@ -1042,7 +1012,7 @@ class _Assessor:
 
         near = {method: x for method, x in forecasts.items() if x.estimate is not None}
         cheapest = min(near.values(), key=lambda x: x.cost) if near else None
-        policy = self._model.default_final(digits)
+        policy = self.model.default_final(digits)
 
         if (policy_forecast := forecasts.get(policy)) is not None:
             policy_cost = policy_forecast.cost
@@ -1155,7 +1125,7 @@ def _stage_label(stage: int) -> str:
 
 
 def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the term of each)
-    assessor: _Assessor, model: FactoringModel, setup: Setup, digits: int
+    assessor: _Assessor, digits: int
 ) -> tuple[list[Term], SizeSummary]:
     """Give the terms of a size's uncertainty, and what is planned there.
 
@@ -1171,6 +1141,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     Returns:
         tuple[list[Term], SizeSummary]: The terms, and the summary.
     """
+    model, setup = assessor.model, assessor.setup
     plan: FreshPlan = model.fresh_plan(digits)
     methods = setup.methods
     reached = 1.0
@@ -1203,7 +1174,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     terms: list[Term] = []
 
     for step, label, share, forecast in parts:
-        if step.method not in methods or digits <= assessor.reach(step):
+        if step.method not in methods or digits <= model.reach(step):
             continue
 
         weight = 0.0 if forecast is None else share * forecast.cost / total
@@ -1215,7 +1186,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     if (
         "ecm" in methods
         and ECM_MIN_LEVEL <= next_level <= ecm_max_level(digits)
-        and digits > assessor.reach(step := ecm_step(next_level))
+        and digits > model.reach(step := ecm_step(next_level))
     ):
         forecast = assessor.forecast(step, digits, curves=model.planned_work(next_level, digits).curves)
         weight = 0.0 if forecast is None else reached * forecast.cost / total
@@ -1223,17 +1194,17 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
         terms.append(assessor.term(digits, key, f"{step_name(step)} (the next level)", weight, forecast, "next"))
 
     final_weight = 0.0 if final_forecast is None else reached * final_forecast.cost / total
-    terms.extend(_final_terms(assessor, model, setup, digits, final, contenders, (reached / total, final_weight)))
+    terms.extend(_final_terms(assessor, digits, final, contenders, (reached / total, final_weight)))
 
     # The final method chosen, which tuning doesn't run, leaves the size unknown, and if the model lacks its cost, has
     # the built-in policy decide there.
     effect: UnsettledEffect = "policy" if Step(final) in plan.lacking else "precision"
     reasons = [Unsettled("excluded", METHOD_NAMES[final], effect=effect)] if final not in methods else []
-    reasons.extend(x for x in _needed(assessor, setup, plan, digits, terms) if x not in reasons)
+    reasons.extend(x for x in _needed(assessor, plan, digits, terms) if x not in reasons)
 
     pretests = tuple(METHOD_NAMES[STAGES[x.stage].method] for x in plan.stages if x.stage < FIRST_ECM_STAGE)
     level = last_ecm if last_ecm >= ECM_MIN_LEVEL else 0
-    production = assessor.production_threads(final, digits)
+    production = model.job_threads([(final, digits)])
     outline = SizeSummary(
         digits, pretests, level, final, final_threads, production, plan.cost, 0.0, tuple(reasons), unsplit
     )
@@ -1241,7 +1212,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     return terms, _summary(setup, terms, outline)
 
 
-def _needed(assessor: _Assessor, setup: Setup, plan: FreshPlan, digits: int, terms: list[Term]) -> list[Unsettled]:
+def _needed(assessor: _Assessor, plan: FreshPlan, digits: int, terms: list[Term]) -> list[Unsettled]:
     """Mark the terms of the steps whose lack of a cost has the model defer to the built-in policy at a size as needed.
 
     Such a term keeps the size from settling until the step has a cost there, as the model's own decisions are what
@@ -1255,6 +1226,7 @@ def _needed(assessor: _Assessor, setup: Setup, plan: FreshPlan, digits: int, ter
     Returns:
         list[Unsettled]: Why the size can't settle, beyond its terms.
     """
+    setup = assessor.setup
     reasons: list[Unsettled] = []
     excluded: list[str] = []
 
@@ -1282,7 +1254,7 @@ def _needed(assessor: _Assessor, setup: Setup, plan: FreshPlan, digits: int, ter
                 )
         elif step.method not in setup.methods:
             excluded.append(name)
-        elif not final and digits <= assessor.reach(step):
+        elif not final and digits <= assessor.model.reach(step):
             reasons.append(Unsettled("always_split", name, effect="policy"))
         elif not (final and step.method in assessor.too_long):
             role: Literal["plan", "final"] = "final" if final else "plan"
@@ -1295,10 +1267,8 @@ def _needed(assessor: _Assessor, setup: Setup, plan: FreshPlan, digits: int, ter
     return [*(Unsettled("excluded", x, effect="policy") for x in collapse_levels(excluded)), *reasons]
 
 
-def _final_terms(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The size, its plan's final method and its contenders' shares)
+def _final_terms(
     assessor: _Assessor,
-    model: FactoringModel,
-    setup: Setup,
     digits: int,
     final: str,
     contenders: Mapping[str, _Forecast],
@@ -1313,6 +1283,7 @@ def _final_terms(  # ruff: ignore[too-many-arguments, too-many-positional-argume
     Returns:
         list[Term]: The terms.
     """
+    model, setup = assessor.model, assessor.setup
     scale, final_weight = shares
     terms: list[Term] = []
 
@@ -1417,7 +1388,7 @@ def collapse_levels(labels: Iterable[str]) -> list[str]:
     return joined
 
 
-def _probes(assessor: _Assessor, setup: Setup) -> list[Candidate]:
+def _probes(assessor: _Assessor) -> list[Candidate]:
     """Give the first run of each step tuning runs that has no runs at all, where it is cheapest.
 
     A pretest, YAFU's start-up and ECM are probed at the smallest size within reach, ECM at the level the built-in
@@ -1427,11 +1398,12 @@ def _probes(assessor: _Assessor, setup: Setup) -> list[Candidate]:
     Returns:
         list[Candidate]: The probes, in the order factortool runs the steps.
     """
+    setup = assessor.setup
     probes: list[Sample] = []
     methods = setup.methods
 
     def first(step: Step) -> int | None:
-        return next((d for d in setup.sizes if d > assessor.reach(step)), None)
+        return next((d for d in setup.sizes if d > assessor.model.reach(step)), None)
 
     steps = [Step(x) for x in PRETESTS if x in methods]
 
@@ -1452,7 +1424,7 @@ def _probes(assessor: _Assessor, setup: Setup) -> list[Candidate]:
 
     return [
         *(
-            Candidate(sample, "probe", wall, PROBE_SAFETY * wall, assessor.usable(sample.step, sample.digits))
+            Candidate(sample, "probe", wall, PROBE_SAFETY * wall, assessor.model.usable(sample.step, sample.digits))
             for sample, wall in rough
         ),
         *assessor.final_probes.values(),
@@ -1475,7 +1447,7 @@ def check_curves(model: FactoringModel, level: int, digits: int) -> int | None:
     return curves if ecm_run_curves(curves, at_once) > ecm_run_curves(ecm_batch(level), at_once) else None
 
 
-def _checks(assessor: _Assessor, model: FactoringModel, setup: Setup) -> list[Candidate]:
+def _checks(assessor: _Assessor) -> list[Candidate]:
     """Give the checks of ECM's estimates due: a run of a level as factortool makes it, to compare with its estimate.
 
     A level's estimate is from tuning's batches of a few curves near its B1 (ECM_B1_WINDOW), so one check a window
@@ -1491,10 +1463,12 @@ def _checks(assessor: _Assessor, model: FactoringModel, setup: Setup) -> list[Ca
     Returns:
         list[Candidate]: The checks due, the highest level first.
     """
+    model, setup = assessor.model, assessor.setup
+
     if "ecm" not in setup.methods:
         return []
 
-    chosen = [math.log(run.step.b1 or 1) for run in assessor.ecm_checks()]
+    chosen = [math.log(run.step.b1 or 1) for run in made_checks(assessor.ecm, setup)]
     checks: list[Candidate] = []
 
     for level, digits in sorted(assessor.planned_levels.items(), reverse=True):
@@ -1520,7 +1494,7 @@ def _checks(assessor: _Assessor, model: FactoringModel, setup: Setup) -> list[Ca
     return checks
 
 
-def _runs(assessor: _Assessor, setup: Setup, terms: Sequence[Term], model: FactoringModel) -> list[Candidate]:
+def _runs(assessor: _Assessor, terms: Sequence[Term]) -> list[Candidate]:
     """Give the runs that may narrow a term: of each step a term is narrowed by, at each size it may be run at.
 
     A final method is run only where it may be the cheapest, on the threads production gives it there, as tuning's CPUs
@@ -1529,6 +1503,7 @@ def _runs(assessor: _Assessor, setup: Setup, terms: Sequence[Term], model: Facto
     Returns:
         list[Candidate]: The runs.
     """
+    model, setup = assessor.model, assessor.setup
     candidates: list[Candidate] = []
 
     for step in dict.fromkeys(term.step for term in terms):
@@ -1537,7 +1512,7 @@ def _runs(assessor: _Assessor, setup: Setup, terms: Sequence[Term], model: Facto
         if method in FINAL_METHODS:
             sizes = sorted(assessor.contenders.get(method, set()))
         else:
-            sizes = [d for d in setup.sizes if d > assessor.reach(step)]
+            sizes = [d for d in setup.sizes if d > model.reach(step)]
 
         for digits in sizes:
             sample: Sample
@@ -1559,7 +1534,7 @@ def _runs(assessor: _Assessor, setup: Setup, terms: Sequence[Term], model: Facto
 
             if (forecast := assessor.forecast(step, digits, sample.threads, sample.curves)) is not None:
                 threads = sample.threads
-                usable = assessor.usable(step, digits)
+                usable = model.usable(step, digits)
                 candidates.append(Candidate(sample, "run", forecast.cost / threads, forecast.longest / threads, usable))
 
     return candidates
@@ -1602,15 +1577,15 @@ def assess(model: FactoringModel, setup: Setup) -> Assessment:
     sizes: list[SizeSummary] = []
 
     for digits in setup.sizes:
-        size_terms, summary = _size_terms(assessor, model, setup, digits)
+        size_terms, summary = _size_terms(assessor, digits)
         terms.extend(size_terms)
         sizes.append(summary)
 
     candidates = [
-        *_probes(assessor, setup),
-        *_runs(assessor, setup, terms, model),
+        *_probes(assessor),
+        *_runs(assessor, terms),
         # Production assesses only its batch's sizes (Setup.only), and never makes a check.
-        *(_checks(assessor, model, setup) if setup.only is None else []),
+        *(_checks(assessor) if setup.only is None else []),
     ]
     unrun = sorted(
         {
