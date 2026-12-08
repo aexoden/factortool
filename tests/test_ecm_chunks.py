@@ -473,3 +473,51 @@ def test_a_levels_first_chunk_is_estimated_to_run_the_chunks_still_to_start(monk
 
     assert number.chunk_duration(third) == Duration(1.0, 2.0)
     longest.assert_called_with(LEVEL, len(str(COFACTOR)), [31])
+
+
+# Primes, so large that trial division wouldn't find them.
+BIG_P, BIG_Q, BIG_R, BIG_S = 1000003, 1000033, 1000037, 1000039
+
+
+def two_chunks_applied(number: Number, n: int, first: EcmRun, second: EcmRun) -> ChunkedLevel:
+    """Apply the outcomes of two chunks of a level run at once on a composite of a number, the first ending first.
+
+    Returns:
+        ChunkedLevel: The level.
+    """
+    level = ChunkedLevel(n, LEVEL, (9, 28))
+    level.started = {0, 1}
+
+    with number._lock:
+        number._apply_ecm_chunk(level, first)
+        number._apply_ecm_chunk(level, second)
+
+    return level
+
+
+def test_a_composite_another_chunks_prime_divides_takes_none_of_its_curves() -> None:
+    """Test that a composite outside a level, split by a prime one of its chunks found, gets none of its curves."""
+    a, b = BIG_P * BIG_Q, BIG_P * BIG_R * BIG_S
+    number = Number(a * b, make_config(), ecm_to(LEVEL), None)
+    number.composite_factors = [a, b]
+    number._progress = {x: CompositeProgress(n=x, completed=PRETESTED, ecm_work=BEFORE) for x in (a, b)}
+
+    level = two_chunks_applied(number, a, EcmRun([BIG_P, BIG_Q], work(9), (BIG_P,)), EcmRun([a], work(28)))
+
+    assert number.composite_factors == [BIG_R * BIG_S]
+    assert BIG_R * BIG_S not in level.lineage
+    assert ecm_of(number, BIG_R * BIG_S) == BEFORE
+
+
+def test_the_root_of_a_power_a_chunk_leaves_takes_the_curves_of_the_chunks_running() -> None:
+    """Test that a composite split without a method from one a chunk left takes the misses of the chunks running."""
+    root = BIG_R * BIG_S
+    n = BIG_P * root * root
+    number = Number(n, make_config(), ecm_to(LEVEL), None)
+    number._progress = {n: CompositeProgress(n=n, completed=PRETESTED, ecm_work=BEFORE)}
+
+    level = two_chunks_applied(number, n, EcmRun([BIG_P, root * root], work(9), (BIG_P,)), EcmRun([n], work(28)))
+
+    assert number.composite_factors == [root, root]
+    assert root in level.lineage
+    assert ecm_of(number, root) == (*BEFORE, work(9), work(28))

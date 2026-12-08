@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 import os
 import shutil
@@ -126,6 +127,26 @@ def is_prime(n: int) -> bool:
         bool: True if n is a probable prime, False otherwise.
     """
     return gmpy2.is_prime(n)
+
+
+def perfect_root(n: int) -> tuple[int, int]:
+    """Find the smallest integer root of a number, of which it is a power.
+
+    Returns:
+        tuple[int, int]: The root and its exponent, or the number itself and 1 if it isn't a perfect power.
+    """
+    root, exponent = n, 1
+
+    while gmpy2.is_power(root):
+        # A perfect power has an exact root of some exponent, so the search ends.
+        for k in itertools.count(2):
+            candidate, exact = gmpy2.iroot(root, k)
+
+            if exact:
+                root, exponent = int(candidate), exponent * k
+                break
+
+    return root, exponent
 
 
 def log_factor_result(methods: Iterable[str], n: int, factors: list[int]) -> None:

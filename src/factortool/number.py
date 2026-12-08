@@ -48,7 +48,15 @@ from factortool.tools import (
     time_left,
     tool_failures,
 )
-from factortool.util import SMALL_PRIME_LIMIT, format_count, format_number, is_prime, log_factor_result, small_primes
+from factortool.util import (
+    SMALL_PRIME_LIMIT,
+    format_count,
+    format_number,
+    is_prime,
+    log_factor_result,
+    perfect_root,
+    small_primes,
+)
 
 if TYPE_CHECKING:
     from factortool.config import Config, YafuPaths
@@ -641,6 +649,29 @@ def refine_by_found(n: int, found: Sequence[int]) -> tuple[list[int], tuple[int,
     return [*pieces, *([rest] if rest > 1 else [])], tuple(pieces)
 
 
+def resolve_composite(n: int, primes: Iterable[int]) -> list[int]:
+    """Split a composite as far as it can be without running a method on it.
+
+    It is divided by each of the given primes as often as they divide it, and what is left, if a perfect power, is split
+    into copies of its root. These are the factors that YAFU's SIQS can leave of a number with repeated prime factors.
+
+    Returns:
+        list[int]: Factors of the composite whose product is it, the composite alone if it can't be split.
+    """
+    pieces: list[int] = []
+
+    for p in sorted(set(primes)):
+        while n % p == 0:
+            n //= p
+            pieces.append(p)
+
+    if n > 1:
+        root, exponent = perfect_root(n)
+        pieces.extend([root] * exponent)
+
+    return pieces
+
+
 class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kind of step, and a level's chunks)
     """Representation of a number to be factored."""
 
@@ -1040,6 +1071,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         cofactor_only: bool = False,
         found: tuple[int, ...] | None = None,
         run: SplitRun | None = None,
+        lineage: set[int] | None = None,
     ) -> list[int]:
         """Replace a composite factor with the factors a method found for it.
 
@@ -1048,10 +1080,23 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         run instead, as the run found its prime factors rather than missing them. The factors found are those given,
         or where they aren't known, every factor but the largest, which is taken as the cofactor. Given the run, the
         composite factors' depth weights are reweighted by the smallest factor it found (FactoringModel.split_weights).
-        Any change to an unfinished number is checkpointed at once.
+        The remaining composites are then split as far as they can be without running a method (_resolve). Any change
+        to an unfinished number is checkpointed at once.
+
+        Args:
+            n: The composite.
+            method: The method's name.
+            factors: The factors the method found, the composite alone if it found none.
+            progress: The composite's progress once the method has run.
+            cofactor_only: Whether the run's work goes to the cofactor only.
+            found: The factors the run found apart from the cofactor, if known.
+            run: The run, to reweight the composite factors' depths by, if they are to be.
+            lineage: The composites a level of ECM's work goes to (ChunkedLevel.lineage), if the run is one of its
+                chunks, which those split without a method from its members join.
 
         Returns:
-            list[int]: The factors that are themselves composite.
+            list[int]: The factors found that are themselves composite, as the method left them, before any is split
+                without a method.
         """
         split = len(factors) > 1
         before = self._progress_of(n)
@@ -1100,6 +1145,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 remaining.append(factor)
                 composites.append(factor)
 
+        changed = self._resolve(primes, remaining, lineage) or changed
         self.prime_factors = primes
         self.composite_factors = remaining
 
@@ -1107,6 +1153,70 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             self._backend.checkpoint(self)
 
         return composites
+
+    def _resolve(self, primes: list[int], remaining: list[int], lineage: set[int] | None = None) -> bool:
+        """Split the remaining composites, in place, as far as they can be without running a method (resolve_composite).
+
+        A composite is split by the primes found, and each factor of it that is itself composite inherits its progress,
+        depth weights included, as finding a factor already known says nothing new of its depth, and joins the lineage
+        if the composite was in it. A prime found this way may split another composite in turn.
+
+        Returns:
+            bool: Whether any composite was split.
+        """
+        split = False
+
+        while True:
+            known = set(primes)
+            found = next(((m, pieces) for m in remaining if len(pieces := resolve_composite(m, known)) > 1), None)
+
+            if found is None:
+                return split
+
+            m, pieces = found
+            split = True
+            progress = self._progress_of(m)
+            remaining.remove(m)
+
+            if m not in remaining:
+                _ = self._progress.pop(m, None)
+
+            parent = "" if m == self.n else f" of {format_number(self.n)}"
+            logger.info(
+                "Split the composite factor {}{} by its repeated prime factors into {}",
+                format_number(m),
+                parent,
+                " * ".join(format_number(x) for x in pieces),
+            )
+
+            for piece in pieces:
+                if is_prime(piece):
+                    primes.append(piece)
+                    continue
+
+                inherited = progress.for_factor(piece)
+                existing = self._progress.get(piece)
+                self._progress[piece] = inherited if existing is None else existing.merged(inherited)
+                remaining.append(piece)
+
+                if lineage is not None and m in lineage:
+                    lineage.add(piece)
+
+                if self._runs is not None:
+                    self._runs.note_inherited(piece)
+
+    def _resolve_remaining(self) -> None:
+        """Split the remaining composites as far as they can be without running a method, as one resumed may need."""
+        with self._lock:
+            primes, remaining = list(self.prime_factors), list(self.composite_factors)
+
+            if not self._resolve(primes, remaining):
+                return
+
+            self.prime_factors, self.composite_factors = primes, remaining
+
+            if not self.factored and self._backend is not None:
+                self._backend.checkpoint(self)
 
     def _finish(self) -> None:
         """Log and submit the factorization if complete."""
@@ -1217,7 +1327,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         progress once it has run, that reweights the depths of a split's factors.
 
         Returns:
-            list[int]: The factors found that are themselves composite, none if the tool failed.
+            list[int]: The factors found that are themselves composite, as the method left them (_replace_composite),
+                none if the tool failed.
         """
         self.started = True
 
@@ -1298,8 +1409,14 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         are a level's run here (level_curves_left).
 
         Returns:
+        A composite is first split as far as it can be without running a method (resolve_composite), as one resumed may
+        need.
+
+        Returns:
             ChunkedLevel | None: The level to run as chunks, or None once no composite needs a stage up to this one.
         """
+        self._resolve_remaining()
+
         while self.active:
             for n in list(self.composite_factors):
                 decision = self._decision(n, only="stage")
@@ -1459,10 +1576,17 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             if len(pieces) > 1:
                 log_factor_result(["ECM"], composite, list(pieces))
                 after = self._progress_of(composite).after_ecm(work)
-                level.lineage.update(
-                    self._replace_composite(
-                        composite, "ECM", pieces, after, cofactor_only=True, found=found_pieces, run=work
-                    )
+                # The composite factors found join the lineage first, so that those split from them do too.
+                level.lineage.update(x for x in pieces if not is_prime(x))
+                _ = self._replace_composite(
+                    composite,
+                    "ECM",
+                    pieces,
+                    after,
+                    cofactor_only=True,
+                    found=found_pieces,
+                    run=work,
+                    lineage=level.lineage,
                 )
             elif math.gcd(composite, math.prod(found_factors) if len(factors) > 1 else 1) == 1:
                 self._progress[composite] = self._progress_of(composite).after_ecm(work)
@@ -1524,7 +1648,10 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         of ECM the backend reported is passed on as work YAFU need not repeat. A composite factor YAFU leaves, which
         factor() isn't expected to, is warned about and factored in turn. Each run splits its composite or sets the
         number aside, so the runs come to an end, but as a guard, they stop once one leaves the factors as they were.
+        A composite is first split as far as it can be without running YAFU (resolve_composite).
         """
+        self._resolve_remaining()
+
         while self.active:
             n = self.composite_factors[0]
             before = sorted(self.composite_factors)
@@ -1550,8 +1677,10 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         That includes a composite a final method leaves, if the model chooses to finish it too, or another copy of one
         it finished. Each run splits its composite or sets the number aside, so the runs come to an end, but as a guard,
         a composite whose run left the factors as they were isn't run again. Where the model explores another final
-        method's cost, that runs instead.
+        method's cost, that runs instead. A composite is first split as far as it can be without running a method
+        (resolve_composite), which a final method may fail to do.
         """
+        self._resolve_remaining()
         unchanged: set[int] = set()
 
         while self.active:

@@ -40,6 +40,7 @@ from factortool.number import (
     factor_tf,
     factor_yafu,
     factor_yafu_direct,
+    resolve_composite,
     run_tf,
 )
 from factortool.pretesting import theoretical_weights
@@ -55,6 +56,7 @@ from factortool.tools import (
     run_tool,
     tool_deadline,
 )
+from factortool.util import format_number
 
 from .helpers import (
     FinishingModel,
@@ -701,6 +703,88 @@ def test_every_copy_of_a_repeated_composite_is_finished(monkeypatch: pytest.Monk
     assert sorted(number.prime_factors) == [3, 7, 7, 11, 11, 13, 13]
 
 
+P, Q, R = 1000003, 1000033, 1000037
+
+
+@pytest.mark.parametrize(
+    ("n", "primes", "expected"),
+    [
+        (Q * R, [P], [Q * R]),
+        (P * P * Q, [P], [P, P, Q]),
+        (P**2 * Q**3, [], [P**2 * Q**3]),
+        (P**2, [], [P, P]),
+        ((Q * R) ** 2, [], [Q * R, Q * R]),
+        (P * (Q * R) ** 2, [P], [P, Q * R, Q * R]),
+    ],
+)
+def test_resolve_composite(n: int, primes: list[int], expected: list[int]) -> None:
+    """Test that a composite is divided by the known primes, and the rest, if a perfect power, split into its root."""
+    assert resolve_composite(n, primes) == expected
+
+
+def test_a_final_method_leaving_a_prime_power_needs_no_further_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a square of a prime a final method leaves, as YAFU's SIQS can, is split without running it again."""
+    number = Number(P * P * Q, make_config(), FinishingModel({"siqs": 1.0}), None)
+    calls: list[int] = []
+
+    def run_final(_self: Number, n: int, _method: str, **_kwargs: object) -> list[int]:
+        calls.append(n)
+        return [Q, P * P]
+
+    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+
+    number.factor_final()
+
+    assert calls == [P * P * Q]
+    assert number.factored
+    assert sorted(number.prime_factors) == [P, P, Q]
+
+
+def test_a_prime_found_divides_the_other_composites(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a prime found once divides the other composites it divides, so that a repeated one is found free."""
+    number = Number(P * P * Q * R, make_config(), FinishingModel({"siqs": 1.0}), None)
+    calls: list[int] = []
+
+    def run_final(_self: Number, n: int, _method: str, **_kwargs: object) -> list[int]:
+        calls.append(n)
+        return {P * P * Q * R: [P * Q, P * R], P * Q: [P, Q]}[n]
+
+    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+
+    number.factor_final()
+
+    assert calls == [P * P * Q * R, P * Q]
+    assert number.factored
+    assert sorted(number.prime_factors) == [P, P, Q, R]
+
+
+def test_a_number_of_only_repeated_primes_is_split_before_any_method_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a perfect power, which YAFU's SIQS reports no factor of, is split without running a final method."""
+    number = Number(P**3, make_config(), FinishingModel({"siqs": 1.0}), None)
+    run_final = Mock(side_effect=AssertionError("no final method should run"))
+    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+
+    number.factor_final()
+
+    assert number.factored
+    assert number.prime_factors == [P, P, P]
+
+
+def test_the_root_of_a_composite_power_inherits_its_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite root split from its power keeps the power's progress, in place of the power's own."""
+    number = make_number(P * (Q * R) ** 2)
+    progress = CompositeProgress(n=(Q * R) ** 2, completed=frozenset({"tf", "rho"}), ecm_work=schedule_work(3))
+    number.prime_factors, number.composite_factors = [P], [(Q * R) ** 2]
+    number._progress = {(Q * R) ** 2: progress}
+    monkeypatch.setattr("factortool.number.Number._run_final", Mock(side_effect=ToolFailure("failed")), raising=True)
+    number._model = FinishingModel({"siqs": 1.0})
+
+    number.factor_final()
+
+    assert number.composite_factors == [Q * R, Q * R]
+    assert number.progress == (progress.for_factor(Q * R),)
+
+
 def final_warnings(number: Number, results: dict[int, list[int]], monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Finish a number with final methods returning the given factors, capturing the warnings logged.
 
@@ -994,6 +1078,28 @@ def test_yafu_mode_sets_aside_a_number_yafu_fails_on_a_leftover(monkeypatch: pyt
     assert number.prime_factors == [3]
     assert number.composite_factors == [35]
     assert warnings == ["YAFU left the composite factor 35 <2> of 105 <3>", "YAFU failed. Leaving 105 <3> unfactored"]
+
+
+def test_yafu_mode_divides_a_leftover_by_a_prime_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite YAFU leaves that a prime it found divides is split without running YAFU again."""
+    number = make_number(P * P * Q)
+
+    warnings = yafu_mode_warnings(number, {P * P * Q: [P, P * Q]}, monkeypatch)
+
+    assert number.factored
+    assert sorted(number.prime_factors) == [P, P, Q]
+    assert warnings == [f"YAFU left the composite factor {format_number(P * Q)} of {format_number(P * P * Q)}"]
+
+
+def test_yafu_mode_splits_a_perfect_power_before_running_yafu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a number that is a perfect power is split in yafu mode before YAFU runs at all."""
+    number = make_number(P**2 * Q**2)
+
+    warnings = yafu_mode_warnings(number, {P * Q: [P, Q]}, monkeypatch)
+
+    assert number.factored
+    assert sorted(number.prime_factors) == [P, P, Q, Q]
+    assert warnings == []
 
 
 def test_yafu_mode_ignores_but_keeps_the_saved_progress(monkeypatch: pytest.MonkeyPatch) -> None:

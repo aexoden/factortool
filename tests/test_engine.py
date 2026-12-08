@@ -882,13 +882,13 @@ def test_composites_too_small_for_nfs_are_finished_with_siqs(monkeypatch: pytest
 def test_ecm_skips_levels_a_number_has_already_done(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that the engine keeps going through levels a pending number's composites have already reached."""
     config = make_config()
-    early = Number(100, config, make_model(), None)
+    early = Number(105, config, make_model(), None)
     ahead = Number(1001, config, make_model(), None)
     ahead._progress = {1001: CompositeProgress(n=1001, completed=PRETESTED, ecm_work=schedule_work(3))}
     steps = stub_steps(monkeypatch, ecm_level=lambda digits: {3: 2, 4: 4}[digits])
 
     assert FactorEngine(config, InterruptState()).run([early, ahead]) == EngineStatus.SUCCESS
-    assert [x for x in steps if x[0] == "ecm"] == [("ecm", 100), ("ecm", 1001)]
+    assert [x for x in steps if x[0] == "ecm"] == [("ecm", 105), ("ecm", 1001)]
     assert [x._progress_of(x.n).ecm_level for x in (early, ahead)] == [2, 4]
 
 

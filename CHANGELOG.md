@@ -337,6 +337,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - In `yafu` mode, a composite factor that YAFU's `factor()` leaves, which it
   isn't meant to, is factored further in the same batch, rather than silently
   left for a later one.
+- A composite that is a perfect power, or that a prime already found divides
+  again, is split without running a method. YAFU's SIQS can't split a power of
+  a prime: it may leave one, or report no factor of a perfect power, which set
+  the number aside.
 - ECM amounts are chosen better: each remaining composite of a number does the
   ECM its own size calls for, rather than all of them doing the amount the
   largest calls for, cofactors below the CADO-NFS minimum no longer run ECM

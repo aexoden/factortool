@@ -34,6 +34,7 @@ from factortool.util import (
     format_number,
     get_work_dir,
     is_prime,
+    perfect_root,
     pluralize,
     remove_stale_work_dirs,
     rewrite_yafu_ini,
@@ -125,6 +126,22 @@ def test_small_primes_are_the_primes_below_one_million() -> None:
 def test_is_prime(n: int, *, expected: bool) -> None:
     """Test that primes are recognized, including strong pseudoprimes to small bases, which are not."""
     assert is_prime(n) is expected
+
+
+@pytest.mark.parametrize(
+    ("n", "expected"),
+    [
+        (15, (15, 1)),
+        (4, (2, 2)),
+        (2**10, (2, 10)),
+        (36, (6, 2)),
+        (1000003**6, (1000003, 6)),
+        ((3 * 1000003) ** 4, (3 * 1000003, 4)),
+    ],
+)
+def test_perfect_root(n: int, expected: tuple[int, int]) -> None:
+    """Test that a perfect power gives its smallest root, whatever its exponent, and anything else gives itself."""
+    assert perfect_root(n) == expected
 
 
 def test_work_dir_is_isolated_and_removed(tmp_path: Path) -> None:
