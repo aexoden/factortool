@@ -68,6 +68,7 @@ from factortool.tune.planner import (
     Sample,
     Setup,
     assess,
+    blocking_terms,
     collapse_levels,
     configured_methods,
     ecm_step,
@@ -568,22 +569,13 @@ class Explorer:
             tuple[list[int], list[str]]: The sizes, and the steps.
         """
         unsettled = [x for x in self.assessment.sizes if not x.settled]
-        precision = self.assessment.setup.log_precision
         labels: set[str] = set()
 
-        # As the report names them (tune.planner._summary, SizeSummary.reasons): each term with no estimate near its
-        # size that matters, where the counted terms' spread is beyond the precision each whose part of it is over a
-        # tenth of the precision, and the steps of the size's other reasons.
+        # As the report names them (tune.planner._summary, SizeSummary.reasons): the terms that keep the size from
+        # settling (blocking_terms), and the steps of the size's other reasons.
         for summary in unsettled:
-            terms = self._terms.get(summary.digits, [])
-            counted = [x for x in terms if x.known or not x.matters(precision)]
-            spread = math.sqrt(sum((x.weight * x.half_width) ** 2 for x in counted))
-
-            for term in terms:
-                if (not term.known and term.matters(precision)) or (
-                    term in counted and spread > precision and term.weight * term.half_width > precision / 10
-                ):
-                    labels.add(term.label.removesuffix(" (the next level)"))
+            unknown, wide, _ = blocking_terms(self._terms.get(summary.digits, []), self.assessment.setup.log_precision)
+            labels.update(term.label.removesuffix(" (the next level)") for term in (*unknown, *wide))
 
             labels.update(
                 x.step.removesuffix(" (the next level)")

@@ -76,6 +76,7 @@ from factortool.tune.planner import (
     DEFAULT_PRECISION,
     MAX_HALF_WIDTH,
     MIN_TUNE_DIGITS,
+    NEGLIGIBLE_SHARE,
     STALL_REFITS,
     Assessment,
     Candidate,
@@ -1036,6 +1037,28 @@ def test_a_term_no_run_narrows_counts_for_nothing_in_choosing_runs_but_keeps_its
         assert (Planner(Assessment(setup, terms, candidates, (blocked,), stuck=stuck)).next_run() is not None) == chosen
         assert Unsettled("unmeasurable", "SIQS") in blocked.reasons
         assert "SIQS can't be measured" in {short_reasons(x)[0] for x in blocked.reasons}
+
+
+def test_a_known_term_no_run_narrows_is_no_reason_where_it_keeps_its_size_within_the_precision() -> None:
+    """Test that a known term no run narrows isn't named as unmeasurable at a size it doesn't keep from settling.
+
+    The size is unsettled by SIQS, which has no estimate, while trial factoring's part, though over NEGLIGIBLE_SHARE of
+    the precision, leaves the spread within it.
+    """
+    setup = Setup(60, 60, frozenset({"tf", "siqs"}), 4)
+    window = ((1.0, 0, 0.0, 0.0),) * 5
+    tf = Term(60, Step("tf"), "TF", 0.5, 0.05, 5.0, known=True, cost=0.01, window=window)
+    siqs = Term(60, Step("siqs"), "SIQS", 0.5, MAX_HALF_WIDTH, 1.0, known=False, role="final")
+    terms = (tf, siqs)
+    outline = SizeSummary(60, ("TF",), 0, "siqs", 1, 1, 1.0, 0.0, ())
+    stuck = _stuck(terms, ())
+    (blocked,) = _unmeasurable(setup, terms, [_summary(setup, terms, outline)], stuck)
+
+    assert stuck == {0, 1}
+    assert NEGLIGIBLE_SHARE * setup.log_precision < tf.weight * tf.half_width < setup.log_precision
+    assert not blocked.settled
+    assert [x.step for x in blocked.reasons if x.kind == "unmeasurable"] == ["SIQS"]
+    assert all(x.step != "TF" for x in blocked.reasons)
 
 
 def test_a_sample_is_chosen_no_more_often_than_its_terms_need_before_a_refit() -> None:

@@ -104,7 +104,8 @@ DEFAULT_PRECISION = 0.1
 MIN_TUNE_DIGITS = 20
 
 # A term with no estimate whose share of the cost, times MAX_HALF_WIDTH, is within this share of the precision can't
-# keep its size from settling: it is counted at MAX_HALF_WIDTH, as if known that roughly.
+# keep its size from settling: it is counted at MAX_HALF_WIDTH, as if known that roughly. Where the terms counted are
+# known less closely than the precision, those whose parts are within this share of it aren't named as why.
 NEGLIGIBLE_SHARE = 0.1
 
 # The half-width, in the log, taken for a step with no estimate at a size: a cost known only to within ten times more or
@@ -1318,11 +1319,9 @@ def _summary(setup: Setup, terms: Sequence[Term], planned: SizeSummary) -> SizeS
     Returns:
         SizeSummary: The summary.
     """
-    precision = setup.log_precision
     named = {x.step for x in planned.reasons}
-    unknown = [term for term in terms if not term.known and term.matters(precision) and term.label not in named]
-    counted = [term for term in terms if term.known or not term.matters(precision)]
-    spread = math.sqrt(sum((term.weight * term.half_width) ** 2 for term in counted))
+    unknown, wide, spread = blocking_terms(terms, setup.log_precision)
+    unknown = [term for term in unknown if term.label not in named]
     reasons = list(planned.reasons)
     effects: dict[UnsettledEffect, None] = {_term_effect(term, planned.final_method): None for term in unknown}
 
@@ -1330,19 +1329,40 @@ def _summary(setup: Setup, terms: Sequence[Term], planned: SizeSummary) -> SizeS
         labels = [term.label for term in unknown if _term_effect(term, planned.final_method) == effect]
         reasons.extend(Unsettled("no_runs", label, effect=effect) for label in collapse_levels(labels))
 
-    if spread > precision:
-        # The terms that, largest first, take the spread above the precision.
-        for term in sorted(counted, key=lambda x: -x.weight * x.half_width):
-            if term.weight * term.half_width <= precision / 10:
-                break
-
-            reasons.append(Unsettled("too_wide", term.label, term.half_width))
+    reasons.extend(Unsettled("too_wide", term.label, term.half_width) for term in wide)
 
     return dataclasses.replace(
         planned,
         uncertainty=math.inf if unknown or planned.reasons else math.expm1(spread),
         reasons=tuple(reasons),
     )
+
+
+def blocking_terms(terms: Iterable[Term], precision: float) -> tuple[list[Term], list[Term], float]:
+    """Give which of a size's terms keep it from settling, the precision given in the log.
+
+    A term with no estimate does if it matters (Term.matters). The others are counted, one with no estimate at
+    MAX_HALF_WIDTH, as if known that roughly, and where the root sum of squares of their parts (weight times
+    half-width), the spread, is beyond the precision, each whose part is over NEGLIGIBLE_SHARE of the precision does.
+
+    Returns:
+        tuple[list[Term], list[Term], float]: The terms with no estimate that matter, the counted terms that take the
+            spread beyond the precision, the largest part first, and the spread.
+    """
+    terms = list(terms)
+    unknown = [x for x in terms if not x.known and x.matters(precision)]
+    counted = [x for x in terms if x.known or not x.matters(precision)]
+    spread = math.sqrt(sum((x.weight * x.half_width) ** 2 for x in counted))
+    wide = (
+        sorted(
+            (x for x in counted if x.weight * x.half_width > NEGLIGIBLE_SHARE * precision),
+            key=lambda x: -x.weight * x.half_width,
+        )
+        if spread > precision
+        else []
+    )
+
+    return unknown, wide, spread
 
 
 def _term_effect(term: Term, final: str) -> UnsettledEffect:
@@ -1650,9 +1670,8 @@ def unsettled_reasons(
 def _given_up(assessment: Assessment, blocked: Collection[tuple[int, str]]) -> defaultdict[int, list[Unsettled]]:
     """Give why each size isn't settled for the terms given up on (StallGuard), by size and label.
 
-    A term given up on keeps its size from settling where the size isn't settled, and the term has no estimate and
-    matters (Term.matters), or the size's spread is beyond the precision and the term's part of it over a tenth of the
-    precision, as _summary names them.
+    A term given up on keeps its size from settling where the size isn't settled and the term is among those that do
+    (blocking_terms), as _summary names them: one with no estimate is unmeasurable, and one with an estimate too noisy.
 
     Returns:
         defaultdict[int, list[Unsettled]]: The reasons, by size.
@@ -1669,16 +1688,15 @@ def _given_up(assessment: Assessment, blocked: Collection[tuple[int, str]]) -> d
         if digits not in finals or not any((digits, x.label) in blocked for x in terms):
             continue
 
-        counted = [x for x in terms if x.known or not x.matters(precision)]
-        wide = math.sqrt(sum((x.weight * x.half_width) ** 2 for x in counted)) > precision
+        unknown, wide, _ = blocking_terms(terms, precision)
 
         for term in terms:
             if (term.digits, term.label) not in blocked:
                 continue
 
-            if term.known and wide and term.weight * term.half_width > precision / 10:
+            if term.known and term in wide:
                 given_up[digits].append(Unsettled("too_noisy", term.label, term.half_width, spread=term.noise))
-            elif not term.known and term.matters(precision):
+            elif term in unknown:
                 effect = _term_effect(term, finals[digits])
                 given_up[digits].append(Unsettled("unmeasurable", term.label, detail="given_up", effect=effect))
 
@@ -1726,22 +1744,25 @@ def _stuck(terms: Sequence[Term], candidates: Iterable[Candidate]) -> frozenset[
 def _unmeasurable(
     setup: Setup, terms: Sequence[Term], sizes: Iterable[SizeSummary], stuck: Collection[int]
 ) -> list[SizeSummary]:
-    """Say, of each size, which of the terms that keep it from settling no run tuning may make narrows.
+    """Say, of each size, which of the terms that keep it from settling (blocking_terms) no run tuning may make narrows.
 
     Returns:
         list[SizeSummary]: The summaries.
     """
-    precision = setup.log_precision
     by_size: defaultdict[int, list[Term]] = defaultdict(list)
 
-    for term in (terms[i] for i in stuck):
-        if (not term.known and term.matters(precision)) or term.weight * term.half_width > precision / 10:
-            by_size[term.digits].append(term)
+    for term in terms:
+        by_size[term.digits].append(term)
 
+    stuck_terms = {terms[i] for i in stuck}
     summaries: list[SizeSummary] = []
 
     for summary in sizes:
-        if summary.settled or not (blocking := by_size.get(summary.digits)):
+        unknown, wide, _ = (
+            ([], [], 0.0) if summary.settled else blocking_terms(by_size[summary.digits], setup.log_precision)
+        )
+
+        if not (blocking := [x for x in (*unknown, *wide) if x in stuck_terms]):
             summaries.append(summary)
             continue
 
