@@ -84,7 +84,7 @@ if TYPE_CHECKING:
     from factortool.database import StateDatabase
     from factortool.model import FactoringModel
     from factortool.progress import CompositeProgress
-    from factortool.tune.planner import Assessment, Candidate, PlanState, SizeSummary, Term, TuningRuns
+    from factortool.tune.planner import Assessment, Candidate, PlanState, SizeSummary, Term
 
 # The least reduction of the target an exploration must bring to be made, below which it is rounding.
 MIN_GAIN = 1e-12
@@ -651,11 +651,10 @@ def load_troubled(database: StateDatabase, versions: Versions) -> dict[str, list
     return troubled
 
 
-def explorer_for(  # ruff: ignore[too-many-arguments] (The batch, and what decides what it explores)
+def explorer_for(
     model: FactoringModel,
     config: Config,
     sizes: Collection[int],
-    tuning: TuningRuns,
     *,
     troubled: Mapping[str, Collection[int]] | None = None,
     seed: int | None = None,
@@ -670,7 +669,6 @@ def explorer_for(  # ruff: ignore[too-many-arguments] (The batch, and what decid
         model: The model, built from the costs fitted so far.
         config: The configuration.
         sizes: The size of each of the batch's composites, with repeats.
-        tuning: What tuning's own runs show beyond their costs.
         troubled: The sizes of each final method's recent production runs that failed or were contended.
         seed: What the explorer's one draw is seeded by, the session's id, or None for a draw that never makes a
             measurement beyond the budget left.
@@ -690,7 +688,7 @@ def explorer_for(  # ruff: ignore[too-many-arguments] (The batch, and what decid
         DEFAULT_PRECISION,
         frozenset(sizes),
     )
-    assessment = assess(model, setup, tuning)
+    assessment = assess(model, setup)
     summaries = {x.digits: x for x in assessment.sizes}
     budget = config.explore_share * sum(summaries[d].unsplit for d in sizes)
     # ruff: ignore[suspicious-non-cryptographic-random-usage] (A repeatable draw, not a secret)

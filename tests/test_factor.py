@@ -55,7 +55,6 @@ from factortool.tools import (
     run_tool,
     tool_deadline,
 )
-from factortool.tune.planner import TuningRuns
 
 from .helpers import (
     FinishingModel,
@@ -1064,7 +1063,7 @@ def exploring(config: Config, model: FactoringModel) -> FactoringModel:
     Returns:
         FactoringModel: The model.
     """
-    _ = explorer_for(model, config, [90] * 10, TuningRuns())
+    _ = explorer_for(model, config, [90] * 10)
 
     return model
 

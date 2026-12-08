@@ -32,7 +32,7 @@ from factortool.number import EcmRun, Number
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.scaling import ThreadScaling
 from factortool.tools import ToolFailure
-from factortool.tune.planner import MIN_TUNE_DIGITS, Setup, TuningRuns, assess, configured_methods, unsplit_cost
+from factortool.tune.planner import MIN_TUNE_DIGITS, Setup, assess, configured_methods, unsplit_cost
 
 from .helpers import ecm_run, make_config, state_database
 from .test_model import log_n, realistic_runs, siqs_cost
@@ -147,7 +147,7 @@ def explorer(
         Explorer: The explorer.
     """
     setup = Setup(DIGITS, DIGITS, frozenset(configured_methods(config)), config.max_threads, precision)
-    result = Explorer(model, assess(model, setup, TuningRuns()), budget, draw=draw, troubled=troubled)
+    result = Explorer(model, assess(model, setup), budget, draw=draw, troubled=troubled)
     model.explore_with(result)
 
     return result
@@ -303,7 +303,7 @@ def test_a_method_with_no_runs_is_probed_only_where_its_first_run_is_short(job_l
     """
     config = make_config(**CADO)
     model = cached_model(job_limit=job_limit, settings=CADO)
-    explored = explorer_for(model, config, [70], TuningRuns())
+    explored = explorer_for(model, config, [70])
 
     assert explored is not None
     assert (explored.rough_cost("nfs_cado", 70) is not None) == probed
@@ -328,8 +328,8 @@ def test_no_share_explores_nothing_and_decides_as_without_exploring() -> None:
     """Test that explore_share zero explores nothing, and an explorer changes no decision but a final one's."""
     model = cado_model(1.3)
 
-    assert explorer_for(model, make_config(explore_share=0.0, **CADO), [DIGITS], TuningRuns()) is None
-    assert explorer_for(model, make_config(factoring_mode="yafu", **CADO), [DIGITS], TuningRuns()) is None
+    assert explorer_for(model, make_config(explore_share=0.0, **CADO), [DIGITS]) is None
+    assert explorer_for(model, make_config(factoring_mode="yafu", **CADO), [DIGITS]) is None
 
     progress = CompositeProgress(n=composite(DIGITS))
     plain: list[Decision] = []
@@ -345,7 +345,7 @@ def test_no_share_explores_nothing_and_decides_as_without_exploring() -> None:
 
     assert model.decide(progress, claim=True) == Decision(final_method="siqs")
 
-    _ = explorer_for(model, make_config(**CADO), [DIGITS] * 20, TuningRuns())
+    _ = explorer_for(model, make_config(**CADO), [DIGITS] * 20)
     progress = CompositeProgress(n=composite(DIGITS))
 
     for expected in plain:
@@ -367,7 +367,7 @@ def test_the_budget_is_a_share_of_the_cost_of_the_batch_were_its_steps_to_find_n
     factoring mostly splits, so a batch of twenty can afford a contender whose surplus is within a twentieth of it.
     """
     model = cado_model(1.3)
-    explored = explorer_for(model, make_config(explore_share=0.1, **CADO), [DIGITS, DIGITS, 89], TuningRuns())
+    explored = explorer_for(model, make_config(explore_share=0.1, **CADO), [DIGITS, DIGITS, 89])
 
     assert explored is not None
     sizes = {x.digits: x for x in explored.assessment.sizes}
@@ -377,7 +377,7 @@ def test_the_budget_is_a_share_of_the_cost_of_the_batch_were_its_steps_to_find_n
     assert sizes[90].cost is not None
     assert sizes[90].cost < sizes[90].unsplit / 2
 
-    explored = explorer_for(model, make_config(**CADO), [DIGITS] * 20, TuningRuns())
+    explored = explorer_for(model, make_config(**CADO), [DIGITS] * 20)
 
     assert explored is not None
     surplus = explored.options(DIGITS, "siqs", None)[0].surplus
@@ -390,7 +390,7 @@ def test_the_cost_of_a_number_is_that_the_budget_is_a_share_of() -> None:
     model = cado_model(1.3)
     config = make_config(**CADO)
     setup = Setup(DIGITS, DIGITS, frozenset(configured_methods(config)), config.max_threads)
-    summary = assess(model, setup, TuningRuns()).sizes[0]
+    summary = assess(model, setup).sizes[0]
 
     assert unsplit_cost(model, DIGITS, config.max_threads) == pytest.approx(summary.unsplit)
 
@@ -399,7 +399,7 @@ def test_the_cost_of_a_number_is_that_the_budget_is_a_share_of() -> None:
 def test_a_number_has_no_cost_where_its_steps_have_no_estimate_near_its_size(digits: int) -> None:
     """Test that no cost is given far from the runs (within 2 NEAR_DIGITS of DIGITS), where the summary projects one."""
     model = cado_model(1.3)
-    summary = assess(model, Setup(digits, digits, frozenset(), 1), TuningRuns()).sizes[0]
+    summary = assess(model, Setup(digits, digits, frozenset(), 1)).sizes[0]
 
     assert summary.unsplit > 0
     assert unsplit_cost(model, digits, 1) is None
@@ -413,7 +413,7 @@ def test_a_number_has_no_cost_without_runs() -> None:
 def test_the_notice_names_what_is_lacking_and_the_tune_command() -> None:
     """Test that the notice names the unsettled sizes, what they lack, and the tune command to measure them."""
     model = cado_model(1.3)
-    explored = explorer_for(model, make_config(**CADO), [DIGITS, 88], TuningRuns())
+    explored = explorer_for(model, make_config(**CADO), [DIGITS, 88])
 
     assert explored is not None
     text = notice(explored)
@@ -423,7 +423,7 @@ def test_the_notice_names_what_is_lacking_and_the_tune_command() -> None:
     assert "`tune --min-digits 88 --max-digits 90`" in text
 
     settled = cado_model(1.3, cado_sizes=range(80, 101), count=4, spread=0.05)
-    explored = explorer_for(settled, make_config(**CADO), [DIGITS], TuningRuns())
+    explored = explorer_for(settled, make_config(**CADO), [DIGITS])
 
     assert explored is not None
     assert notice(explored) is None
@@ -440,7 +440,7 @@ def test_the_notice_names_what_is_lacking_and_the_tune_command() -> None:
 )
 def test_the_notice_names_only_a_tune_command_tune_accepts(sizes: list[int], command: str | None) -> None:
     """Test that the notice's tune command starts where tune does by default, and names no sizes tune can't measure."""
-    explored = explorer_for(cado_model(1.3), make_config(**CADO), sizes, TuningRuns())
+    explored = explorer_for(cado_model(1.3), make_config(**CADO), sizes)
 
     assert explored is not None
     text = notice(explored)
@@ -461,7 +461,7 @@ def test_the_notice_names_each_step_lacking_once_in_the_order_they_run() -> None
     here to explore, isn't lacking.
     """
     config = make_config(use_nfs_yafu=True, **CADO)
-    explored = explorer_for(FactoringModel(config), config, list(range(40, 111)), TuningRuns())
+    explored = explorer_for(FactoringModel(config), config, list(range(40, 111)))
 
     assert explored is not None
 
@@ -475,7 +475,7 @@ def test_the_notice_names_each_step_lacking_once_in_the_order_they_run() -> None
 def test_the_notice_names_a_final_method_chosen_but_not_tuned() -> None:
     """Test that a final method chosen at a size but not among the methods measured is named as lacking."""
     model = cado_model(1.3)
-    assessment = assess(model, Setup(DIGITS, DIGITS, frozenset({"nfs_cado"}), 1), TuningRuns())
+    assessment = assess(model, Setup(DIGITS, DIGITS, frozenset({"nfs_cado"}), 1))
 
     assert all(x.label != "SIQS" for x in assessment.terms)
     assert "SIQS" in Explorer(model, assessment, 0.0).lacking()[1]
@@ -762,11 +762,8 @@ def test_only_the_first_measurement_over_the_budget_left_is_drawn_for() -> None:
 def test_the_draw_is_seeded_by_the_session() -> None:
     """Test that a batch's draw is the same for the same session, and differs between sessions."""
     model = cado_model(1.3)
-    draws = [
-        cast("Explorer", explorer_for(model, make_config(**CADO), [DIGITS], TuningRuns(), seed=seed)).draw
-        for seed in (1, 1, 2)
-    ]
-    unseeded = explorer_for(model, make_config(**CADO), [DIGITS], TuningRuns())
+    draws = [cast("Explorer", explorer_for(model, make_config(**CADO), [DIGITS], seed=seed)).draw for seed in (1, 1, 2)]
+    unseeded = explorer_for(model, make_config(**CADO), [DIGITS])
 
     assert draws[0] == draws[1] != draws[2]
     assert all(0 <= x < 1 for x in draws)

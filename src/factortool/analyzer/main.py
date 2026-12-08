@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 
     from factortool.explore import Exploration, Explorer
     from factortool.model import Estimate, Report
-    from factortool.tune.planner import TuningRuns
 
 import click
 
@@ -39,7 +38,6 @@ from factortool.explore import explorer_for
 from factortool.model import STAGES, FactoringModel
 from factortool.pretesting import DEPTHS
 from factortool.runs import cpu_model
-from factortool.tune.planner import load_tuning
 from factortool.util import LogLevel, format_count, setup_logger
 
 # Like grep finding no match, there being no data to analyze is reported apart from an error.
@@ -327,12 +325,11 @@ def _print_model(  # ruff: ignore[too-many-arguments] (The report and how it was
     print(f"Efficiency of ECM's curves over theory, fitted to tuning runs: {model.efficiency.pooled:0.3f}")
 
 
-def _load_model(config: Config, backend: str) -> tuple[FactoringModel, TuningRuns] | None:
+def _load_model(config: Config, backend: str) -> FactoringModel | None:
     """Build the model from the state database for a backend's composites, reading the database without changing it.
 
     Returns:
-        tuple[FactoringModel, TuningRuns] | None: The model, and what tuning's runs show beyond their costs, or None if
-            there is no state database.
+        FactoringModel | None: The model, or None if there is no state database.
     """
     if not config.database_path.exists():
         return None
@@ -345,9 +342,7 @@ def _load_model(config: Config, backend: str) -> tuple[FactoringModel, TuningRun
 
     try:
         versions = latest_versions(database, cpu_model())
-        model = FactoringModel.load(config, database, versions, backend, job_limit=config.job_limit)
-
-        return model, load_tuning(database, versions)
+        return FactoringModel.load(config, database, versions, backend, job_limit=config.job_limit)
     except OSError as e:
         logger.error("Unable to read the runs in {}: {}", config.state_path, e)
         sys.exit(ExitStatus.INVALID_INPUT)
@@ -372,14 +367,13 @@ def main() -> None:
 
     setup_logger(config.log_level)
 
-    loaded = _load_model(config, backend)
+    model = _load_model(config, backend)
 
-    if loaded is None or not loaded[0].has_costs(args.digits):
+    if model is None or not model.has_costs(args.digits):
         logger.error("No tuning or production runs near {} digits.", args.digits)
         sys.exit(NO_DATA_EXIT_STATUS)
 
-    model, tuning = loaded
-    explorer = explorer_for(model, config, [args.digits], tuning)
+    explorer = explorer_for(model, config, [args.digits])
     exploration = None if explorer is None else explorer.explain(args.digits)
 
     t_level = None if args.pretest_ratio is None else args.pretest_ratio * args.digits

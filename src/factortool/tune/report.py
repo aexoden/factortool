@@ -1015,7 +1015,7 @@ def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None, 
         for line in format_table(rows):
             print(line)
 
-        cpu_time = sum(x.wall * x.candidate.sample.cpus for x in runs)
+        cpu_time = sum(x.wall * x.candidate.sample.threads for x in runs)
         end = max(x.end for x in runs)
         print(
             f"{format_count(len(runs), 'run')}, about {format_duration(end)} on {format_count(cpus, 'CPU')} "

@@ -250,31 +250,29 @@ first run is short, and one with runs at one size once more `NEAR_DIGITS` above,
 `_Assessor.plan_final_probes`: `PROBE_SAFETY` times its time, from `ROUGH_COSTS`
 or its projection, within the job limit, or its cost within `SAMPLE_COST_LIMIT`
 times another's estimate there, so `ROUGH_COSTS` only bounds a first run's time;
-`Assessment.notes` says what isn't probed and how long it would take), then a
-pair due (a final method on both thread counts where its count changes between
-sizes, on one composite), then the run that most reduces the sizes' excess per
-CPU-second predicted (at least `RUN_OVERHEAD`), estimating its effect on each
-term by a local intercept-and-slopes fit of the term's window (`_Moments`,
-sandwich variance as in `costs.py`, with a final method's serial share, so a run
-on the term's threads pins down what the share leaves unknown there), the runs
-being made counted as made. A final method is run only where it may be the
-cheapest (`_Assessor.final_contenders`: within `SAMPLE_COST_LIMIT` of the
-cheapest, and the interval of the ratio of its cost to the cheapest's, their
-half-widths combined in quadrature, reaching one, `_may_be_cheaper`), waiting
-for its CPUs as production's jobs do; no run starts whose predicted longest time
-passes `--time-limit`. Once no such run is worth making, nor any by the
-assessment itself with none in flight (`Planner._runs_left`, but in a forecast),
-it takes a check of ECM (`_checks`, kind `"check"`): a run of a level as
-production makes it (`check_curves`: the whole level or its first chunk,
-`Sample.check_curves`), where that is more curves than a batch as YAFU rounds
-them and no more likely than not to find the factor
-(`FactoringModel.ecm_found_chance`, which is also its chance of being usable),
-once the level has an estimate at the largest size whose fresh plan runs it, one
-a window of `ECM_B1_WINDOW` from the highest planned down, a check made in full
-holding its window (`CostRun.ecm_check`, from the runs' `ecm_check` column,
-which `run_ecm(check=True)` sets). Production's assessments (`Setup.only`) have
-none. A check is pooled like any run, but no term needs it or counts on it
-(`_stuck`, `StallGuard.observe`), and tune logs it
+`Assessment.notes` says what isn't probed and how long it would take), then the
+run that most reduces the sizes' excess per CPU-second predicted (at least
+`RUN_OVERHEAD`), estimating its effect on each term by a local
+intercept-and-slopes fit of the term's window (`_Moments`, sandwich variance as
+in `costs.py`, with a final method's serial share, so a run on the term's
+threads pins down what the share leaves unknown there), the runs being made
+counted as made. A final method is run only where it may be the cheapest
+(`_Assessor.final_contenders`: within `SAMPLE_COST_LIMIT` of the cheapest, and
+the interval of the ratio of its cost to the cheapest's, their half-widths
+combined in quadrature, reaching one, `_may_be_cheaper`), waiting for its CPUs
+as production's jobs do; no run starts whose predicted longest time passes
+`--time-limit`. Once no such run is worth making, nor any by the assessment
+itself with none in flight (`Planner._runs_left`, but in a forecast), it takes a
+check of ECM (`_checks`, kind `"check"`): a run of a level as production makes
+it (`check_curves`: the whole level or its first chunk, `Sample.check_curves`),
+where that is more curves than a batch as YAFU rounds them and no more likely
+than not to find the factor (`FactoringModel.ecm_found_chance`, which is also
+its chance of being usable), once the level has an estimate at the largest size
+whose fresh plan runs it, one a window of `ECM_B1_WINDOW` from the highest
+planned down, a check made in full holding its window (`CostRun.ecm_check`, from
+the runs' `ecm_check` column, which `run_ecm(check=True)` sets). Production's
+assessments (`Setup.only`) have none. A check is pooled like any run, but no
+term needs it or counts on it (`_stuck`, `StallGuard.observe`), and tune logs it
 beside its estimate (`log_check`); `refit` adds `check_results` to the
 assessment, each check beside the estimate of an `EcmFit` of every run but the
 checks, which the report tabulates (`fit_check_columns` leaving out columns to
@@ -429,13 +427,13 @@ sizes jobs from the fit of `yafu`, and chooses nothing (`load(chances=False)`).
 
 **Exploration** (`explore.py`): `explorer_for` assesses the batch's sizes with
 the planner (`assess`, `Setup.only` limiting it to the sizes fetched, at
-`DEFAULT_PRECISION`, with `load_tuning`'s reach), and budgets `explore_share` of
-each composite's `SizeSummary.unsplit` (its size's planned stages and final
-method on the job-limit threads, all assumed to find nothing). `Explorer.options`
-ranks, per size, chosen method and ECM level, what real work can measure: a
-final method's probe (`Candidate` kind `"probe"`, sized by its rough cost on the
-CPUs `job_threads` gives it through `Explorer.rough_cost`, value infinite, once),
-a contender's `Term` (`role="final"`, within `SAMPLE_COST_LIMIT` of the chosen
+`DEFAULT_PRECISION`), and budgets `explore_share` of each composite's
+`SizeSummary.unsplit` (its size's planned stages and final method on the
+job-limit threads, all assumed to find nothing). `Explorer.options` ranks, per
+size, chosen method and ECM level, what real work can measure: a final method's
+probe (`Candidate` kind `"probe"`, sized by its rough cost on the CPUs
+`job_threads` gives it through `Explorer.rough_cost`, value infinite, once), a
+contender's `Term` (`role="final"`, within `SAMPLE_COST_LIMIT` of the chosen
 one's `Term.cost`), and the next level beyond the fresh plan's (`next_level`,
 only on a composite whose `stage_position` is that level), each valued as
 `Planner.next_run` values a run (`PlanState.gain` of `Planner.informs` over its

@@ -668,13 +668,11 @@ possibly cheaper, and so through where it becomes the cheapest.
 `factortool` explores a final method with no runs in production by the same
 rule. A final method runs on the threads `factortool` would give it at that size
 (the fewest on which it takes no longer than `max_job_duration` with the
-configuration's `max_threads`), up to the CPUs tuning has, and where that number
-of threads changes from one size to the next, one composite is run on both, to
-measure how the method scales there. Everything else runs on one CPU, each run
-on a CPU of its own. Where `factortool` would give a final method more threads
-than tuning has, its cost is measured on tuning's, and how it scales beyond them
-is assumed, which the report and `--plan` say; tune on as many CPUs as
-`factortool` uses to measure it.
+configuration's `max_threads`), up to the CPUs tuning has. Everything else runs
+on one CPU, each run on a CPU of its own. Where `factortool` would give a final
+method more threads than tuning has, its cost is measured on tuning's, and how
+it scales beyond them is assumed, which the report and `--plan` say; tune on as
+many CPUs as `factortool` uses to measure it.
 
 Every run's time is predicted before it starts, from the runs already made, and
 one expected to take more than a few minutes is logged with its estimate as it

@@ -98,9 +98,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   than another is measured only where it is expected to cost no more than twice
   as much and the uncertainty in the two costs leaves it possibly cheaper, and
   so through where it becomes the cheapest; it runs on the threads
-  `factortool` would give it, and where that number of threads changes between
-  sizes, one composite is run on both. Every run's time is predicted (a step's
-  first run from a rough guess), a long run is logged with its estimate, and
+  `factortool` would give it. Every run's time is predicted (a step's first run
+  from a rough guess), a long run is logged with its estimate, and
   none is started that is expected to end after `--time-limit`. A cost runs
   don't narrow is given up on rather than run for ever. A size is settled only
   once `factortool` chooses each of its steps from measured costs, and a step

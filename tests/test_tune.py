@@ -76,7 +76,6 @@ from factortool.tune.planner import (
     DEFAULT_PRECISION,
     MAX_HALF_WIDTH,
     MIN_TUNE_DIGITS,
-    PAIR_DIGITS,
     STALL_REFITS,
     Assessment,
     Candidate,
@@ -92,7 +91,6 @@ from factortool.tune.planner import (
     StallGuard,
     Term,
     TuneMethod,
-    TuningRuns,
     Unsettled,
     _Assessor,  # ruff: ignore[import-private-name] (Tested directly)
     _checks,  # ruff: ignore[import-private-name] (Tested directly)
@@ -108,7 +106,6 @@ from factortool.tune.planner import (
     check_results,
     collapse_levels,
     ecm_step,
-    load_tuning,
     simulate,
 )
 from factortool.tune.report import (
@@ -177,10 +174,9 @@ class Simulation:
         self.config: Config = config
         self.cpus: int = cpus
         self.runs: list[CostRun] = []
-        self.pairs: dict[str, list[tuple[int, int, int]]] = {}
         self.found: Callable[[Step, int], float] | None = found
         self._random: random.Random = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
-        self._walls: dict[int, list[list[float]]] = {}
+        self._walls: dict[int, list[float]] = {}
         self.guard: StallGuard = StallGuard()
 
     def assessment(self, setup: Setup) -> Assessment:
@@ -192,15 +188,10 @@ class Simulation:
         Returns:
             Assessment: The assessment.
         """
-        key = (
-            self.config.model_dump_json(),
-            setup,
-            tuple(self.runs),
-            tuple((method, tuple(pairs)) for method, pairs in self.pairs.items()),
-        )
+        key = (self.config.model_dump_json(), setup, tuple(self.runs))
 
         if (assessment := ASSESSMENTS.get(key)) is None:
-            assessment = ASSESSMENTS[key] = assess(self.model(), setup, TuningRuns(self.pairs))
+            assessment = ASSESSMENTS[key] = assess(self.model(), setup)
 
         return assessment
 
@@ -221,22 +212,18 @@ class Simulation:
         return Setup(min_digits, max_digits, frozenset(methods), self.cpus, precision)
 
     def _duration(self, candidate: Candidate) -> float:
-        """Draw how long each run of a candidate takes, keeping the times for when it ends.
+        """Draw how long a run of a candidate takes, keeping the time for when it ends.
 
         Returns:
-            float: The seconds the job takes.
+            float: The seconds the run takes.
         """
         sample = candidate.sample
-        walls: list[float] = []
+        threads = sample.threads
+        noise = math.exp(self._random.gauss(0, NOISE.get(sample.step.method, 0.08)))
+        cost = true_cost(sample.step, sample.digits, sample.curves) * noise * (1 + SERIAL_SHARE * (threads - 1))
+        self._walls.setdefault(id(candidate), []).append(cost / threads)
 
-        for threads in ([sample.pair] if sample.pair else []) + [sample.threads]:
-            noise = math.exp(self._random.gauss(0, NOISE.get(sample.step.method, 0.08)))
-            cost = true_cost(sample.step, sample.digits, sample.curves) * noise * (1 + SERIAL_SHARE * (threads - 1))
-            walls.append(cost / threads)
-
-        self._walls.setdefault(id(candidate), []).append(walls)
-
-        return sum(walls)
+        return cost / threads
 
     def _finished(self, setup: Setup, run: Scheduled, *, refit: bool) -> Assessment | None:
         """Record a run that ended, and if asked, refit.
@@ -246,32 +233,25 @@ class Simulation:
         """
         sample = run.candidate.sample
         log_n = (sample.digits - 0.5) * math.log(10)
-        threads = ([sample.pair] if sample.pair else []) + [sample.threads]
         units = sample.curves if sample.step.method.startswith("ecm") else 1
+        wall = self._walls[id(run.candidate)].pop(0)
 
-        for count, wall in zip(threads, self._walls[id(run.candidate)].pop(0), strict=True):
-            # A run that finds the factor stops early, so its cost is only part of the step's.
-            stopped = self.found is not None and self._random.random() < self.found(sample.step, sample.digits)
-            check = sample.check_curves is not None
-            self.runs.append(
-                CostRun(
-                    sample.step,
-                    sample.digits,
-                    log_n,
-                    None,
-                    wall * count,
-                    units,
-                    stopped,
-                    count,
-                    tuning=True,
-                    ecm_check=check,
-                )
+        # A run that finds the factor stops early, so its cost is only part of the step's.
+        stopped = self.found is not None and self._random.random() < self.found(sample.step, sample.digits)
+        self.runs.append(
+            CostRun(
+                sample.step,
+                sample.digits,
+                log_n,
+                None,
+                wall * sample.threads,
+                units,
+                stopped,
+                sample.threads,
+                tuning=True,
+                ecm_check=sample.check_curves is not None,
             )
-
-        if sample.pair is not None:
-            self.pairs.setdefault(sample.step.method, []).append(
-                (sample.digits, min(sample.pair, sample.threads), max(sample.pair, sample.threads))
-            )
+        )
 
         return self.assessment(setup) if refit else None
 
@@ -489,7 +469,7 @@ def test_the_contenders_are_those_that_may_be_cheaper_and_the_method_chosen() ->
     rng = random.Random(1)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
     sim.runs = [noisy_run(rng, Step(method), 103) for method in ("siqs", "nfs_yafu") for _ in range(3)]
     model = sim.model()
-    assessor = _Assessor(model, sim.setup(103, 103, ["siqs", "nfs_yafu"]), TuningRuns())
+    assessor = _Assessor(model, sim.setup(103, 103, ["siqs", "nfs_yafu"]))
     forecasts = {
         "nfs_yafu": _Forecast(2230.0, 2230.0, None, 1868.0, 2661.0),
         "siqs": _Forecast(3214.0, 3214.0, None, 2558.0, 4038.0),
@@ -585,25 +565,14 @@ def test_a_narrower_range_after_a_wider_one_leaves_the_rest_settled() -> None:
     assert settled(sim.assessment(sim.setup(60, 70, ["siqs"])))
 
 
-def test_a_final_method_is_run_in_pairs_where_its_threads_change() -> None:
-    """Test that where production's thread count for a final method changes, one composite is run on both counts."""
+def test_a_final_method_runs_on_the_threads_production_gives_it_at_each_size() -> None:
+    """Test that a final method is measured on the threads production would give it, which change across the range."""
     sim = simulation(job_limit=7.0, threads=4)
     runs, assessment = sim.tune(sim.setup(60, 72, ["siqs"]), refit_every=2)
-    pairs = of(runs, "siqs", "pair")
     threads = {x.digits: x.threads for x in assessment.sizes}
-    changes = [d for d in range(61, 73) if threads[d] != threads[d - 1]]
 
     assert settled(assessment)
-    assert changes
-    assert pairs
-
-    for digits in changes:
-        assert any(
-            abs(x.candidate.sample.digits - digits) <= PAIR_DIGITS
-            and {x.candidate.sample.pair, x.candidate.sample.threads} == {threads[digits - 1], threads[digits]}
-            for x in pairs
-        )
-
+    assert len(set(threads.values())) > 1
     assert {x.candidate.sample.threads for x in of(runs, "siqs", "run")} == set(threads.values())
 
 
@@ -618,7 +587,7 @@ def test_a_final_method_is_measured_on_the_threads_tuning_has(capsys: pytest.Cap
     runs, assessment = sim.tune(sim.setup(70, 74, ["siqs"]))
 
     assert settled(assessment)
-    assert {x.candidate.sample.cpus for x in runs} <= {1, 2}
+    assert {x.candidate.sample.threads for x in runs} <= {1, 2}
     assert any(x.production_threads > x.threads == 2 for x in assessment.sizes)
 
     report(assessment)
@@ -788,7 +757,7 @@ def test_a_forecast_of_final_methods_on_several_threads_is_the_schedule_working_
     forecast = simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0)
 
     assert any(x.threads > 1 for x in assessment.terms)
-    assert any(x.candidate.sample.cpus > 1 for x in forecast)
+    assert any(x.candidate.sample.threads > 1 for x in forecast)
     assert any(x != 0 for x in shared)
 
     monkeypatch.setattr(Planner, "next_run", anew(Planner.next_run))
@@ -1128,7 +1097,7 @@ def test_a_size_whose_cofactors_have_no_final_cost_says_so_and_draws_no_runs_for
     model = FactoringModel(config, CostSource.from_runs(runs), job_limit=config.job_limit)
     fresh = model.fresh_plan(90)
     setup = Setup(88, 96, frozenset({"tf", "rho", "pm1", "ecm", "siqs", "nfs_cado"}), 8)
-    assessment = assess(model, setup, TuningRuns())
+    assessment = assess(model, setup)
     planner = Planner(assessment)
     started: list[Sample] = []
 
@@ -1171,7 +1140,7 @@ def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_n
     _ = sim.tune(sim.setup(60, 61, ["tf", "ecm", "siqs"]), refit_every=4)
     model = sim.model()
     setup = sim.setup(60, 61, ["tf", "ecm", "siqs"])
-    assessor = _Assessor(model, setup, TuningRuns())
+    assessor = _Assessor(model, setup)
     step = ecm_step(5)
     term = Term(60, step, "ECM t5", 0.1, 0.2, 5.0, known=True, cost=0.1, window=((1.0, 0, 0.0, 0.0),) * 5)
     terms = [term]
@@ -1193,7 +1162,6 @@ def test_a_level_of_ecm_runs_a_batch_of_its_curves() -> None:
 def test_samples_describe_their_runs() -> None:
     """Test that a run is described with its level of ECM, and its threads where there are several."""
     assert str(Sample(Step("siqs"), 90, 4)) == "SIQS at 90 digits on 4 threads"
-    assert str(Sample(Step("siqs"), 90, 3, pair=2)) == "SIQS at 90 digits on 2 and then 3 threads"
     assert str(Sample(ecm_step(25), 70, level=25)) == f"ECM t25 (8 curves of B1 = {ECM_CURVES[25][1]}) at 70 digits"
     assert (
         str(Sample(ecm_step(25), 70, level=25, check_curves=43))
@@ -1301,7 +1269,7 @@ def test_a_check_is_due_once_its_level_has_an_estimate_and_until_one_is_made() -
     setup = realistic_setup(70, 100)
 
     def due(planned: dict[int, int], model: FactoringModel = model) -> list[Sample]:
-        assessor = _Assessor(model, setup, TuningRuns())
+        assessor = _Assessor(model, setup)
         assessor.planned_levels = planned
         return [x.sample for x in _checks(assessor, model, setup)]
 
@@ -1380,7 +1348,7 @@ def test_a_check_likely_to_find_the_factor_is_not_made() -> None:
     setup = realistic_setup(50, 100)
 
     def due(planned: dict[int, int]) -> list[Candidate]:
-        assessor = _Assessor(model, setup, TuningRuns())
+        assessor = _Assessor(model, setup)
         assessor.planned_levels = planned
         return _checks(assessor, model, setup)
 
@@ -2317,7 +2285,7 @@ def test_composites_carry_on_from_those_already_run(tmp_path: Path, database: St
 def test_each_method_is_run_with_its_cpus(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
 ) -> None:
-    """Test that each method is run through its own run function, on its threads, a pair on both of its counts.
+    """Test that each method is run through its own run function, on its threads.
 
     A check of ECM asks for its curves, rather than a batch's.
     """
@@ -2352,7 +2320,7 @@ def test_each_method_is_run_with_its_cpus(
             Sample(ecm_step(30), 30, level=30),
             Sample(ecm_step(30), 30, level=30, check_curves=40),
             Sample(Step("nfs_cado"), 60, 2),
-            Sample(Step("siqs"), 30, 3, pair=2),
+            Sample(Step("siqs"), 30, 3),
         )
     ):
         _ = tuner._run(sample, i)
@@ -2364,7 +2332,6 @@ def test_each_method_is_run_with_its_cpus(
         ("ecm", 3, 1),
         ("ecm", 4, 1),
         ("nfs_cado", 5, 2),
-        ("yafu_method", 6, 2),
         ("yafu_method", 6, 3),
     ]
     assert ecm_calls == [
@@ -2375,10 +2342,8 @@ def test_each_method_is_run_with_its_cpus(
     ]
 
 
-def test_tuning_runs_record_where_steps_found_the_factor_and_were_paired(
-    tmp_path: Path, database: StateDatabase
-) -> None:
-    """Test that a run that found a factor counts as made, and two of a final method on one composite as a pair."""
+def test_tuning_runs_record_where_steps_found_the_factor(tmp_path: Path, database: StateDatabase) -> None:
+    """Test that a run that found a factor counts as made, and as having split the composite."""
     tuner = make_tuner(tmp_path, database, arguments())
     n = 10**29 + 1
 
@@ -2388,16 +2353,10 @@ def test_tuning_runs_record_where_steps_found_the_factor_and_were_paired(
     with logged_run(tuner._runs, "rho", n, 1) as entry:
         entry.finish([n], 0.5, 0.5)
 
-    for threads in (1, 2):
-        with logged_run(tuner._runs, "siqs", n, threads) as entry:
-            entry.finish([3, n // 3], 1.0, float(threads))
-
-    result = load_tuning(database, tuner._versions)
     costs = CostSource.from_runs([x for x in load_cost_runs(database, tuner._versions) if x.tuning])
 
     assert costs.made == {Step("rho"): {30: 2}}
     assert costs.split == {Step("rho"): {30: 1}}
-    assert result.pairs == {"siqs": [(30, 1, 2)]}
 
 
 def test_tuning_stops_if_the_refitting_process_cant_be_used(tmp_path: Path, database: StateDatabase) -> None:

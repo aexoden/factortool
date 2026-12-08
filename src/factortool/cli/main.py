@@ -40,7 +40,7 @@ from factortool.model import FactoringModel
 from factortool.number import Number, Outcome
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import ToolError, tool_failures, yafu_version
-from factortool.tune.planner import load_tuning, unsplit_cost
+from factortool.tune.planner import unsplit_cost
 from factortool.util import format_count, format_number, remove_stale_work_dirs, setup_logger
 
 if TYPE_CHECKING:
@@ -681,7 +681,6 @@ def start_exploring(session: Session, numbers: Collection[Number]) -> None:
             session.model,
             config,
             sizes,
-            load_tuning(session.database, versions),
             troubled=load_troubled(session.database, versions),
             seed=session.session_id,
         )

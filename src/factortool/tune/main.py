@@ -49,7 +49,7 @@ from factortool.costs import (
 from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
-from factortool.jobs import CpuPool, limit_threads
+from factortool.jobs import CpuPool
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel
 from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
@@ -71,7 +71,6 @@ from factortool.tune.planner import (
     assess,
     check_results,
     configured_methods,
-    load_tuning,
     unsettled_reasons,
 )
 from factortool.tune.report import print_forecast, report
@@ -241,9 +240,7 @@ def refit(path: Path, versions: Versions, production: Config, setup: Setup) -> A
     versions = dataclasses.replace(versions, cado_nfs=latest_cado_nfs_version(database))
     model = FactoringModel.load(production, database, versions, job_limit=production.job_limit)
 
-    return dataclasses.replace(
-        assess(model, setup, load_tuning(database, versions)), checks=check_results(model, setup)
-    )
+    return dataclasses.replace(assess(model, setup), checks=check_results(model, setup))
 
 
 @dataclass(frozen=True)
@@ -558,7 +555,7 @@ class Tuner:
         Returns:
             int: The CPUs.
         """
-        return sum(x.sample.cpus for x in self._running.values()) + (self._pending is not None)
+        return sum(x.sample.threads for x in self._running.values()) + (self._pending is not None)
 
     def _refit_due(self) -> str | None:
         """Give why a refit is due, if one is.
@@ -693,23 +690,16 @@ class Tuner:
     def _run(self, sample: Sample, n: int) -> MethodRun:
         """Make a run as a job of its own holding its CPUs, recording it as a tuning run.
 
-        A pair's runs are made one after the other, on the same composite, the job holding the CPUs of the larger.
-
         Returns:
-            MethodRun: How the run ended, of a pair the second.
+            MethodRun: How the run ended.
 
         Raises:
             ToolFailure: If the tool fails.
             ToolError: If the tool has now failed too many times in a row.
             Interrupted: If the tool was abandoned.
         """
-        with self._pool.job(sample.cpus):
-            if sample.pair is not None:
-                with limit_threads(sample.pair):
-                    _ = self._run_method(sample, n)
-
-            with limit_threads(sample.threads):
-                return self._run_method(sample, n)
+        with self._pool.job(sample.threads):
+            return self._run_method(sample, n)
 
     def _run_method(self, sample: Sample, n: int) -> MethodRun:
         """Run a sample's method on a composite with the current job's threads, recording it as a tuning run.
@@ -1023,7 +1013,7 @@ class Tuner:
             in_flight = self._counted()
             choice = self._choose(in_flight, self._time_left())
             self._exhausted = choice is None
-            self._waiting = choice is not None and choice.sample.cpus > free
+            self._waiting = choice is not None and choice.sample.threads > free
 
             if choice is None:
                 self._log_idle(free, len(in_flight))
@@ -1088,7 +1078,7 @@ class Tuner:
         choice = self._running.pop(future)
         sample = choice.sample
         started = self._started_at.pop(future, -1)
-        held = (time.monotonic() - self._began.pop(future, time.monotonic())) * sample.cpus
+        held = (time.monotonic() - self._began.pop(future, time.monotonic())) * sample.threads
 
         try:
             run = future.result()

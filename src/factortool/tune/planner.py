@@ -14,17 +14,15 @@ share (assess).
 The next run is the one that most reduces how far the sizes are from that target per second of a CPU it is predicted to
 hold, the runs already being made counted as if done, a run of a step that stops once it finds a factor as the share
 of a run it is likely to be usable (Planner.next_run). Before that, a step with no runs at all is probed once, where it
-is cheapest, a final method where its first run is short and again a few digits above (_probes), and a final method is
-run on the two thread counts production would give it either side of where that count changes, on the same composite,
-to measure how it scales there. Once no run is worth making, a level of ECM that production runs as more curves than
-tuning's batches is run once as production would, a level a window of B1, to check what the batches predict of it
-(_checks); a check is reported, not counted toward the target.
+is cheapest, a final method where its first run is short and again a few digits above (_probes). Once no run is worth
+making, a level of ECM that production runs as more curves than tuning's batches is run once as production would, a
+level a window of B1, to check what the batches predict of it (_checks); a check is reported, not counted toward the
+target.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import math
 
 from collections import Counter, defaultdict
@@ -76,8 +74,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from factortool.config import Config
-    from factortool.costs import CostRun, StepFit, Versions
-    from factortool.database import StateDatabase
+    from factortool.costs import CostRun, StepFit
 
 TuneMethod = Literal["tf", "rho", "pm1", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
 
@@ -112,10 +109,6 @@ NEGLIGIBLE_SHARE = 0.1
 # The half-width, in the log, taken for a step with no estimate at a size: a cost known only to within ten times more or
 # less, which no estimate from runs near the size is as wide as.
 MAX_HALF_WIDTH = math.log(10)
-
-# How far, in digits, a pair of runs of a final method on two thread counts counts for a change of thread count between
-# neighbouring sizes, so that a change that moves by a digit as the estimates do isn't paired again.
-PAIR_DIGITS = 2
 
 # The most runs a forecast lists, beyond which it stops.
 MAX_FORECAST_RUNS = 10_000
@@ -234,21 +227,14 @@ def _t(dof: float) -> float:
 class Sample:
     """A run for tuning to make: a step at a size on some threads, and for ECM, the level whose curves it runs.
 
-    A pair is two runs on the same composite, the first on the pair's threads, the second on the sample's. A check runs
-    a level's curves as factortool would run them at the size (check_curves), rather than a batch.
+    A check runs a level's curves as factortool would run them at the size (check_curves), rather than a batch.
     """
 
     step: Step
     digits: int
     threads: int = 1
     level: int | None = None
-    pair: int | None = None
     check_curves: int | None = None
-
-    @property
-    def cpus(self) -> int:
-        """The CPUs its job holds: the most threads any of its runs has."""
-        return max(self.threads, self.pair or 0)
 
     @property
     def curves(self) -> int:
@@ -272,9 +258,6 @@ class Sample:
             check = " check" if self.check_curves is not None else ""
             name = f"{name} t{self.level}{check} ({format_count(self.curves, 'curve')} of B1 = {b1})"
 
-        if self.pair is not None:
-            return f"{name} at {self.digits} digits on {self.pair} and then {format_count(self.threads, 'thread')}"
-
         threads = f" on {format_count(self.threads, 'thread')}" if self.threads > 1 else ""
 
         return f"{name} at {self.digits} digits{threads}"
@@ -297,20 +280,6 @@ class Setup:
     def sizes(self) -> tuple[int, ...]:
         """The sizes tuned."""
         return tuple(d for d in range(self.min_digits, self.max_digits + 1) if self.only is None or d in self.only)
-
-
-@dataclass(frozen=True)
-class TuningRuns:
-    """What tuning's own runs show beyond their costs: where final methods were paired.
-
-    Where steps found the factor, which shows where they are out of reach, is in the model's costs
-    (CostSource.made, CostSource.split), as production's model needs it too.
-    """
-
-    # For each final method, its pairs: the size, and the fewer and more threads its two runs had.
-    pairs: Mapping[str, Sequence[tuple[int, int, int]]] = field(
-        default_factory=dict[str, "Sequence[tuple[int, int, int]]"]
-    )
 
 
 type UnsettledKind = Literal[
@@ -465,12 +434,11 @@ class Candidate:
 
     The time expected is the estimate's, and the longest the high end of a single run's interval where the estimate is
     from runs near the size, or else the estimate itself, projected there. A probe is the first run of a step with no
-    runs, a pair runs a final method on two thread counts, and a check runs a level of ECM as factortool would, to
-    compare its cost with the estimate (_checks).
+    runs, and a check runs a level of ECM as factortool would, to compare its cost with the estimate (_checks).
     """
 
     sample: Sample
-    kind: Literal["probe", "pair", "run", "check"]
+    kind: Literal["probe", "run", "check"]
     wall: float | None
     longest: float | None
 
@@ -484,7 +452,7 @@ class Candidate:
     @property
     def cost(self) -> float | None:
         """The seconds of a CPU its job is predicted to hold its CPUs for."""
-        return None if self.wall is None else self.wall * self.sample.cpus
+        return None if self.wall is None else self.wall * self.sample.threads
 
 
 @dataclass(frozen=True)
@@ -613,52 +581,10 @@ def configured_methods(config: Config) -> tuple[TuneMethod, ...]:
     return tuple(method for method in TUNE_METHODS if enabled.get(method, True))
 
 
-def load_tuning(database: StateDatabase, versions: Versions) -> TuningRuns:
-    """Read what tuning's runs on the given CPU with the given tools show beyond their costs (TuningRuns).
-
-    A pair is two runs of a final method on the same composite on different thread counts.
-
-    Returns:
-        TuningRuns: What they show.
-
-    Raises:
-        DatabaseError: If the runs cannot be read.
-    """
-    with database.transaction() as db:
-        rows = cast(
-            "list[tuple[str, str, int, int, str | None, str | None]]",
-            db.execute(
-                "SELECT runs.method, runs.n, runs.digits, runs.threads, sessions.yafu_version, "
-                "sessions.cado_nfs_version FROM runs JOIN sessions ON sessions.id = runs.session_id "
-                "WHERE runs.tuning = 1 AND runs.outcome IN ('split', 'no_factor') AND sessions.cpu_model IS ? "
-                "AND runs.method IN ('siqs', 'nfs_yafu', 'nfs_cado') ORDER BY runs.id",
-                (versions.cpu_model,),
-            ).fetchall(),
-        )
-
-    threads: defaultdict[tuple[str, str], set[int]] = defaultdict(set)
-    sizes: dict[tuple[str, str], int] = {}
-
-    for method, n, digits, count, yafu, cado_nfs in rows:
-        version, expected = (cado_nfs, versions.cado_nfs) if method == "nfs_cado" else (yafu, versions.yafu)
-
-        if version is not None and version == expected:
-            threads[method, n].add(count)
-            sizes[method, n] = digits
-
-    pairs: defaultdict[str, list[tuple[int, int, int]]] = defaultdict(list)
-
-    for (method, n), counts in threads.items():
-        ordered = sorted(counts)
-        pairs[method].extend((sizes[method, n], a, b) for a, b in itertools.combinations(ordered, 2))
-
-    return TuningRuns(dict(pairs))
-
-
 class _Assessor:
     """Builds an assessment from a model's fits and plans."""
 
-    def __init__(self, model: FactoringModel, setup: Setup, tuning: TuningRuns) -> None:
+    def __init__(self, model: FactoringModel, setup: Setup) -> None:
         """Gather what the assessment is built from."""
         self._model: FactoringModel = model
         self._setup: Setup = setup
@@ -678,8 +604,6 @@ class _Assessor:
         self.final_probes: dict[str, Candidate] = {}
         self.too_long: dict[str, tuple[int, float, int]] = {}
         self.notes: list[PlanNote] = []
-
-        self._pairs: Mapping[str, Sequence[tuple[int, int, int]]] = tuning.pairs
 
     def usable(self, step: Step, digits: int) -> float:
         """Give the chance that a run of a step at a size is usable, as it doesn't find the factor (model.usable).
@@ -1541,56 +1465,6 @@ def _probes(assessor: _Assessor, setup: Setup) -> list[Candidate]:
     ]
 
 
-def _pairs(assessor: _Assessor, setup: Setup, tuning: TuningRuns) -> list[Candidate]:
-    """Give the pairs of runs due where the threads production gives a final method change between neighbouring sizes.
-
-    A pair is due at the larger size, on the same composite on both sizes' thread counts, wherever the method may be
-    the cheapest at both, once it has runs near the larger, and unless a pair of the same thread counts was made within
-    PAIR_DIGITS of it.
-
-    Returns:
-        list[Candidate]: The pairs.
-    """
-    pairs: list[Candidate] = []
-
-    for method in FINAL_METHODS:
-        sizes = assessor.contenders.get(method, set())
-        step = Step(method)
-
-        if method not in setup.methods:
-            continue
-
-        for digits in sorted(sizes):
-            if digits - 1 not in sizes or digits - 1 not in setup.sizes:
-                continue
-
-            low, high = assessor.job_threads(method, digits - 1), assessor.job_threads(method, digits)
-            first, second = assessor.forecast(step, digits, low), assessor.forecast(step, digits, high)
-            made = tuning.pairs.get(method, ())
-
-            if (
-                low == high
-                or first is None
-                or second is None
-                or second.estimate is None
-                or any(
-                    abs(d - digits) <= PAIR_DIGITS and (a, b) == (min(low, high), max(low, high)) for d, a, b in made
-                )
-            ):
-                continue
-
-            pairs.append(
-                Candidate(
-                    Sample(step, digits, high, pair=low),
-                    "pair",
-                    first.cost / low + second.cost / high,
-                    first.longest / low + second.longest / high,
-                )
-            )
-
-    return pairs
-
-
 def check_curves(model: FactoringModel, level: int, digits: int) -> int | None:
     """Give the curves a check of a level of ECM at a size asks for, if factortool's run there is larger than a batch.
 
@@ -1711,26 +1585,24 @@ def unsplit_cost(model: FactoringModel, digits: int, cpus: int) -> float | None:
     Returns:
         float | None: The cost, in seconds of a CPU, or None where any part of it has no estimate near the size.
     """
-    assessor = _Assessor(model, Setup(digits, digits, frozenset(), cpus), TuningRuns())
+    assessor = _Assessor(model, Setup(digits, digits, frozenset(), cpus))
     cost, near = assessor.unsplit(model.fresh_plan(digits), digits)
 
     return cost if near else None
 
 
-def assess(model: FactoringModel, setup: Setup, tuning: TuningRuns | None = None) -> Assessment:
+def assess(model: FactoringModel, setup: Setup) -> Assessment:
     """Assess how far each size tuned is from tuning's target, and the runs that may bring it closer.
 
     Args:
         model: The model, built from the costs fitted so far, with the configuration production runs with, which
             decides the threads a final method's run has.
         setup: What tuning measures.
-        tuning: What tuning's own runs show beyond their costs.
 
     Returns:
         Assessment: The assessment.
     """
-    tuning = tuning or TuningRuns()
-    assessor = _Assessor(model, setup, tuning)
+    assessor = _Assessor(model, setup)
     assessor.plan_final_probes()
     terms: list[Term] = []
     sizes: list[SizeSummary] = []
@@ -1742,7 +1614,6 @@ def assess(model: FactoringModel, setup: Setup, tuning: TuningRuns | None = None
 
     candidates = [
         *_probes(assessor, setup),
-        *_pairs(assessor, setup, tuning),
         *_runs(assessor, setup, terms, model),
         # Production assesses only its batch's sizes (Setup.only), and never makes a check.
         *(_checks(assessor, model, setup) if setup.only is None else []),
@@ -2293,8 +2164,7 @@ class Planner:
     def informs(self, sample: Sample) -> list[tuple[int, _Run]]:
         """Give the terms a run narrows, each with the run as its fit would take it (_Run).
 
-        A run of ECM narrows the levels near its B1 (ECM_B1_WINDOW), and a pair counts as two runs, one on each of its
-        thread counts.
+        A run of ECM narrows the levels near its B1 (ECM_B1_WINDOW).
 
         Returns:
             list[tuple[int, _Run]]: Each term's index and the run.
@@ -2308,22 +2178,21 @@ class Planner:
         by_size = self._by_step.get(Step("ecm") if ecm else step, {})
         informed: list[tuple[int, _Run]] = []
 
-        for threads in (sample.threads,) if sample.pair is None else (sample.pair, sample.threads):
-            for digits in range(sample.digits - NEAR_DIGITS, sample.digits + NEAR_DIGITS + 1):
-                if (weight := _size_weight(sample.digits, digits)) <= 0:
-                    continue
+        for digits in range(sample.digits - NEAR_DIGITS, sample.digits + NEAR_DIGITS + 1):
+            if (weight := _size_weight(sample.digits, digits)) <= 0:
+                continue
 
-                for i in by_size.get(digits, ()):
-                    term = terms[i]
-                    b1 = term.step.b1
-                    term_weight, z = weight, 0.0
+            for i in by_size.get(digits, ()):
+                term = terms[i]
+                b1 = term.step.b1
+                term_weight, z = weight, 0.0
 
-                    if ecm and step.b1 is not None and b1 is not None:
-                        z = math.log(step.b1 / b1)
-                        term_weight *= _tricube(z, ECM_B1_WINDOW)
+                if ecm and step.b1 is not None and b1 is not None:
+                    z = math.log(step.b1 / b1)
+                    term_weight *= _tricube(z, ECM_B1_WINDOW)
 
-                    if term_weight > 0:
-                        informed.append((i, (term_weight, sample.digits - digits, z, term.run_slope(threads))))
+                if term_weight > 0:
+                    informed.append((i, (term_weight, sample.digits - digits, z, term.run_slope(sample.threads))))
 
         self._informs[sample] = informed
 
@@ -2469,10 +2338,10 @@ class Planner:
     def next_run(self, in_flight: Sequence[Sample] = (), time_left: float | None = None) -> Candidate | None:
         """Choose the next run to make, if any.
 
-        A probe comes first, unless its step is already being run, then the cheapest pair due that isn't being made,
-        and then the run that most reduces how far the sizes are from the target per second of a CPU it is predicted to
-        hold, at least RUN_OVERHEAD, the runs being made counted as made, each as the share of a run it is likely to be
-        usable (usable), but none of a sample made as many times as its own terms need (need) since the assessment.
+        A probe comes first, unless its step is already being run, and then the run that most reduces how far the sizes
+        are from the target per second of a CPU it is predicted to hold, at least RUN_OVERHEAD, the runs being made
+        counted as made, each as the share of a run it is likely to be usable (usable), but none of a sample made as
+        many times as its own terms need (need) since the assessment.
         Once no such run is worth making, and the assessment itself, with no run in flight, has none either, the
         cheapest check of ECM's estimates due (_checks) that isn't being made comes last, so that it tests what the
         batches predict once the terms need no more of them, and doesn't stand in for them. No run is started that is
@@ -2505,11 +2374,6 @@ class Planner:
                 and fits(candidate)
             ):
                 return candidate
-
-        pairs = [x for x in candidates if x.kind == "pair" and x.sample not in in_flight and fits(x)]
-
-        if pairs:
-            return min(pairs, key=lambda x: (x.cost or 0.0, x.sample.digits))
 
         made = Counter(in_flight)
 
@@ -2715,12 +2579,12 @@ def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what
     counted: list[Sample] = []
 
     while len(made) < max_runs:
-        free = cpus - sum(x.candidate.sample.cpus for x in running)
+        free = cpus - sum(x.candidate.sample.threads for x in running)
         time_left = None if time_limit is None else time_limit - clock
         # With every CPU busy no run can start, so the planner isn't asked, as tuning doesn't ask it.
         choice = session.next_run(counted, time_left) if free > 0 else None
 
-        if choice is not None and choice.sample.cpus <= free:
+        if choice is not None and choice.sample.threads <= free:
             run = Scheduled(choice, clock, duration(choice))
             running.append(run)
             made.append(run)
