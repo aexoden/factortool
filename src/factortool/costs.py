@@ -701,7 +701,7 @@ class _Window:
 
     # The parameter sets, ordered, and each run's, as an index into them.
     sets: tuple[str | None, ...]
-    set_index: tuple[int, ...]
+    set_index: npt.NDArray[np.int64]
 
     # The sizes with runs, each with a set it used, in order of size, then set.
     observed: tuple[SetRange, ...]
@@ -717,9 +717,13 @@ class _Window:
         Returns:
             FloatArray: The terms, a row for each run.
         """
-        distances = cast("list[float]", self.x.tolist())
+        offsets = (
+            np.empty((len(self.x), 0), dtype=np.float64)
+            if len(self.sets) == 1
+            else np.where(np.equal(self.set_index[:, None], np.arange(len(self.sets))), 1.0, 0.0)
+        )
 
-        return np.array([self.point(self.sets[i], x) for i, x in zip(self.set_index, distances, strict=True)])
+        return np.column_stack([np.ones_like(self.x), offsets, self.x])
 
     def point(self, parameter_set: str | None, x: float = 0.0) -> FloatArray:
         """Give the terms of the fit for a run in a set at some distance from the size.
@@ -730,6 +734,43 @@ class _Window:
         offsets = [] if len(self.sets) == 1 else [float(parameter_set == s) for s in self.sets]
 
         return np.array([1.0, *offsets, x], dtype=np.float64)
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class _CostColumns:
+    """A step's runs, in order, as columns a window slices (CostFit._window)."""
+
+    digits: npt.NDArray[np.int64]
+    log_n: FloatArray
+    log_cost: FloatArray
+    threads: FloatArray
+
+    # Each run's CPU use (CostRun.cpu_use), or NaN where it doesn't show it.
+    cpu_use: FloatArray
+
+    # The runs' parameter sets, ordered (_set_key), and each run's, as an index into them.
+    sets: tuple[str | None, ...]
+    set_index: npt.NDArray[np.int64]
+
+    @classmethod
+    def of(cls, runs: Sequence[CostRun]) -> _CostColumns:
+        """Gather the columns of runs, already in order.
+
+        Returns:
+            _CostColumns: The columns.
+        """
+        sets = tuple(sorted({run.parameter_set for run in runs}, key=_set_key))
+        index = {s: i for i, s in enumerate(sets)}
+
+        return cls(
+            digits=np.array([run.digits for run in runs], dtype=np.int64),
+            log_n=np.array([run.log_n for run in runs], dtype=np.float64),
+            log_cost=np.array([math.log(run.cost) for run in runs], dtype=np.float64),
+            threads=np.array([run.threads for run in runs], dtype=np.float64),
+            cpu_use=np.array([math.nan if run.cpu_use is None else run.cpu_use for run in runs], dtype=np.float64),
+            sets=sets,
+            set_index=np.array([index[run.parameter_set] for run in runs], dtype=np.int64),
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1001,6 +1042,10 @@ class CostFit:
     sizes: tuple[int, ...]
 
     _digits: tuple[int, ...] = field(repr=False)
+
+    # The runs' columns, as a window takes them: their sizes, logs of the number and of the cost, threads, CPU use
+    # (CostRun.cpu_use, NaN where it doesn't show it), and parameter sets, as an index into sets, ordered (_set_key).
+    _columns: _CostColumns = field(repr=False)
     _estimates: dict[tuple[int, float, int], CostEstimate | None] = field(
         default_factory=dict[tuple[int, float, int], "CostEstimate | None"], repr=False
     )
@@ -1025,6 +1070,7 @@ class CostFit:
             runs=tuple(ordered),
             sizes=tuple(sorted({run.digits for run in ordered})),
             _digits=tuple(run.digits for run in ordered),
+            _columns=_CostColumns.of(ordered),
         )
 
     def reaches(self, digits: int) -> bool:
@@ -1171,23 +1217,25 @@ class CostFit:
         if first == last:
             return None
 
-        runs = self.runs[first:last]
-        sets = tuple(sorted({run.parameter_set for run in runs}, key=_set_key))
-        observed = sorted(
-            {SetRange(run.parameter_set, run.digits) for run in runs},
-            key=lambda x: (x.digits, _set_key(x.parameter_set)),
-        )
-        u = np.array([abs(run.digits - digits) / (distance + 1) for run in runs], dtype=np.float64)
+        columns = self._columns
+        sizes = columns.digits[first:last]
+        all_sets = columns.set_index[first:last]
+
+        # The columns' sets are ordered as _set_key orders them, so the window's are in the same order.
+        present, set_index = np.unique(all_sets, return_inverse=True)
+        sets = tuple(columns.sets[i] for i in _indices(present))
+        keys = cast("list[int]", np.unique(sizes * len(sets) + set_index).tolist())
+        observed = tuple(SetRange(sets[key % len(sets)], key // len(sets)) for key in keys)
 
         return _Window(
-            x=np.array([(run.log_n - log_n) / math.log(10) for run in runs], dtype=np.float64),
-            y=np.array([math.log(run.cost) for run in runs], dtype=np.float64),
-            weights=_tricube(u),
-            threads=np.array([run.threads for run in runs], dtype=np.float64),
-            cpu_use=np.array([math.nan if run.cpu_use is None else run.cpu_use for run in runs], dtype=np.float64),
+            x=(columns.log_n[first:last] - log_n) / math.log(10),
+            y=columns.log_cost[first:last],
+            weights=_tricube(np.abs(sizes - digits) / (distance + 1)),
+            threads=columns.threads[first:last],
+            cpu_use=columns.cpu_use[first:last],
             sets=sets,
-            set_index=tuple(sets.index(run.parameter_set) for run in runs),
-            observed=tuple(observed),
+            set_index=set_index.astype(np.int64),
+            observed=observed,
         )
 
     def _estimate_with(self, window: _Window, digits: int, threads: int, prior: tuple[float, float]) -> CostEstimate:
@@ -1370,6 +1418,7 @@ class _EcmRuns:
     """A pair of engines' runs of ECM, in order of size, and otherwise in the order they came in."""
 
     digits: tuple[int, ...]
+    sizes: npt.NDArray[np.int64]
     log_n: FloatArray
     log_b1: FloatArray
     curves: FloatArray
@@ -1384,6 +1433,7 @@ class _EcmRuns:
         """
         return cls(
             digits=tuple(run.digits for run in runs),
+            sizes=np.array([run.digits for run in runs], dtype=np.int64),
             log_n=np.array([run.log_n for run in runs], dtype=np.float64),
             log_b1=np.array([math.log(run.step.b1 or 1) for run in runs], dtype=np.float64),
             curves=np.array([run.units for run in runs], dtype=np.float64),
@@ -1402,7 +1452,7 @@ class _EcmRuns:
         last = bisect.bisect_right(self.digits, digits + distance)
         b1_u = np.abs(self.log_b1[first:last] - log_b1) / ECM_B1_WINDOW
         index = np.flatnonzero(b1_u < 1) + first
-        size_u = np.array([abs(self.digits[i] - digits) for i in _indices(index)], dtype=np.float64) / (distance + 1)
+        size_u = np.abs(self.sizes[index] - digits).astype(np.float64) / (distance + 1)
 
         return index, _tricube(size_u) * _tricube(b1_u[index - first])
 
