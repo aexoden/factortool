@@ -62,11 +62,14 @@ from factortool.model import (
     ecm_max_level,
 )
 from factortool.scaling import (
+    CPU_SERIAL_SD,
+    CPU_SHARE_METHODS,
     DEFAULT_SERIAL_FRACTION,
     SCALED_METHODS,
     SERIAL_PRIOR_SD,
     ThreadScaling,
     log_overhead_slope,
+    share_observation_precision,
 )
 from factortool.util import format_count
 
@@ -145,10 +148,11 @@ STALL_NARROWING = 0.01
 # level or two.
 STALL_AIM = 0.5
 
-# A run as a term's fit takes it: its weight, its distance from the term in digits and in the log of B1, and how fast
-# the log of its cost grows with the serial share at its threads (scaling.log_overhead_slope), zero for a step that
-# doesn't scale with threads.
-type _Run = tuple[float, float, float, float]
+# A run as a term's fit takes it: its weight, its distance from the term in digits and in the log of B1, how fast the
+# log of its cost grows with the serial share at its threads (scaling.log_overhead_slope), zero for a step that doesn't
+# scale with threads, and the precision, in units of the term's noise, with which its CPU time observes the share
+# (CostRun.serial), zero where it doesn't.
+type _Run = tuple[float, float, float, float, float]
 
 # The least reduction of the target a run must bring to be made, below which it is rounding.
 _MIN_GAIN = 1e-12
@@ -400,6 +404,9 @@ class Term:
     threads: int = 1
     serial: float | None = None
 
+    # How far the share each run's CPU time implies strays, as its fit found (ThreadScaling.observation_sd).
+    observation_sd: float = CPU_SERIAL_SD
+
     # Whether the model defers to the built-in policy at the size for lack of the step's cost, so that, with no
     # estimate, it keeps the size from settling however small its share (FreshPlan.lacking).
     needed: bool = False
@@ -433,6 +440,20 @@ class Term:
             float: The rate, zero for a step that doesn't scale with threads.
         """
         return 0.0 if self.serial is None else log_overhead_slope(self.serial, threads)
+
+    def run_observes(self, threads: int) -> float:
+        """Give the precision with which a run's CPU time on some threads observes the term's serial share (_Run).
+
+        Runs shorter than CONTENDED_MIN_TIME don't, as costs.py takes them, which this doesn't foresee: where a final
+        method's runs are that short, its job is on one thread, and the share plays no part in its term.
+
+        Returns:
+            float: The precision in units of the term's noise, zero where the run's CPU time doesn't show the share.
+        """
+        if self.serial is None or self.step.method not in CPU_SHARE_METHODS or threads <= 1:
+            return 0.0
+
+        return share_observation_precision(self.noise, self.observation_sd)
 
 
 @dataclass(frozen=True)
@@ -878,13 +899,23 @@ class _Assessor:
 
         return _Forecast(cost, cost, None)
 
-    def window(self, step: Step, digits: int, serial: float | None = None) -> list[_Run]:
+    def window(
+        self,
+        step: Step,
+        digits: int,
+        noise: float,
+        serial: float | None = None,
+        observation_sd: float = CPU_SERIAL_SD,
+    ) -> list[_Run]:
         """Give the runs a step's estimate at a size is from, each as its fit takes them (_Run).
 
         Args:
             step: The step.
             digits: The size.
+            noise: The noise of the runs near the size, in the log, which a run's observation of the serial share is
+                measured in.
             serial: The serial share the fit has at the size, for a step that scales with threads.
+            observation_sd: How far the share each run's CPU time implies strays (ThreadScaling.observation_sd).
 
         Returns:
             list[_Run]: The runs.
@@ -900,13 +931,28 @@ class _Assessor:
             log_b1s = cast("list[float]", runs.log_b1.tolist())
 
             return [
-                (weight, runs.digits[i] - digits, log_b1s[i] - math.log(step.b1), 0.0)
+                (weight, runs.digits[i] - digits, log_b1s[i] - math.log(step.b1), 0.0, 0.0)
                 for i, weight in zip(sizes, cast("list[float]", weights.tolist()), strict=True)
             ]
 
         if isinstance(fit := self._fits.get(step), CostFit):
+
+            def observes(run: CostRun) -> bool:
+                return (
+                    serial is not None
+                    and step.method in CPU_SHARE_METHODS
+                    and run.threads > 1
+                    and run.cpu_use is not None
+                )
+
             return [
-                (weight, run.digits - digits, 0.0, 0.0 if serial is None else log_overhead_slope(serial, run.threads))
+                (
+                    weight,
+                    run.digits - digits,
+                    0.0,
+                    0.0 if serial is None else log_overhead_slope(serial, run.threads),
+                    share_observation_precision(noise, observation_sd) if observes(run) else 0.0,
+                )
                 for run in fit.runs
                 if (weight := _size_weight(run.digits, digits)) > 0
             ]
@@ -989,10 +1035,12 @@ class _Assessor:
         precision, noise = self.slope_prior(step, digits, None if estimate is None else estimate.noise)
         cost = None if forecast is None else forecast.cost
         serial: float | None = None
+        observation_sd = CPU_SERIAL_SD
 
         if step.method in SCALED_METHODS:
             scaling = None if estimate is None else estimate.scaling
             serial = DEFAULT_SERIAL_FRACTION if scaling is None else scaling.serial
+            observation_sd = CPU_SERIAL_SD if scaling is None else scaling.observation_sd
 
         if estimate is None:
             return Term(
@@ -1009,6 +1057,7 @@ class _Assessor:
                 noise=noise,
                 threads=threads,
                 serial=serial,
+                observation_sd=observation_sd,
             )
 
         return Term(
@@ -1021,11 +1070,12 @@ class _Assessor:
             known=True,
             cost=cost,
             role=role,
-            window=tuple(self.window(step, digits, serial)),
+            window=tuple(self.window(step, digits, noise, serial, observation_sd)),
             slope_precision=precision,
             noise=noise,
             threads=threads,
             serial=serial,
+            observation_sd=observation_sd,
         )
 
     def final_contenders(self, digits: int, chosen: str | None = None) -> dict[str, _Forecast]:
@@ -1840,10 +1890,12 @@ class _Moments:
     variance is that of the fit's, the runs' weights not being precisions: A^-1 B A^-1 at the point estimated, A summing
     w v v' over the runs, B w^2 v v', for v = (1, x, z, g) of a run x digits and z in the log of B1 away, on threads
     whose overhead grows as g with the serial share (_Run), each plus the priors of the slopes and of the share, in
-    units of the runs' noise. The point is (1, 0, 0, g) for the term's own threads. So it shows how a run would narrow
-    an estimate: runs at the size and B1 narrow it most, and runs on one side, as at the end of a range, least; and
-    runs on the term's threads narrow most what the share leaves unknown of its cost there where its runs near the size
-    were on others, as the first runs there pin the share down.
+    units of the runs' noise. A run whose CPU time observes the share with precision h adds w h to A's and w^2 h to
+    B's entry for the share, as a run of its own would whose cost only the share decides. The point is (1, 0, 0, g)
+    for the term's own threads. So it shows how a run would narrow an estimate: runs at the size and B1 narrow it most,
+    and runs on one side, as at the end of a range, least; and runs on the term's threads narrow most what the share
+    leaves unknown of its cost there where its runs near the size were on others, as the first runs there pin the
+    share down, the more so where their CPU time shows it.
     """
 
     def __init__(
@@ -1875,8 +1927,8 @@ class _Moments:
 
     def add(self, run: _Run, count: float = 1.0) -> None:
         """Add a run, or a share of one, as a run made with that chance of being usable counts in expectation."""
-        weight, x, z, g = run
-        terms = (1.0, x, z, g, x * x, x * z, x * g, z * z, z * g, g * g)
+        weight, x, z, g, h = run
+        terms = (1.0, x, z, g, x * x, x * z, x * g, z * z, z * g, g * g + h)
 
         for i, term in enumerate(terms):
             self.a[i] += count * weight * term
@@ -2242,7 +2294,18 @@ class Planner:
                     term_weight *= _tricube(z, ECM_B1_WINDOW)
 
                 if term_weight > 0:
-                    informed.append((i, (term_weight, sample.digits - digits, z, term.run_slope(sample.threads))))
+                    informed.append(
+                        (
+                            i,
+                            (
+                                term_weight,
+                                sample.digits - digits,
+                                z,
+                                term.run_slope(sample.threads),
+                                term.run_observes(sample.threads),
+                            ),
+                        )
+                    )
 
         self._informs[sample] = informed
 
@@ -2504,7 +2567,7 @@ class StallGuard:
 
         # A check is made for its own sake, not aimed at a term (_checks), so it doesn't count toward giving one up.
         for sample in (x for x in finished if x.check_curves is None):
-            for i, (weight, _, _, _) in planner.informs(sample):
+            for i, (weight, *_) in planner.informs(sample):
                 if weight >= STALL_AIM:
                     term = before.terms[i]
                     aimed[term.digits, term.label] = term

@@ -48,7 +48,13 @@ from factortool.costs import (
     sets_at,
     usable_runs,
 )
-from factortool.scaling import DEFAULT_SERIAL_FRACTION, ThreadScaling
+from factortool.scaling import (
+    CPU_SERIAL_SD,
+    DEFAULT_SERIAL_FRACTION,
+    DEFAULT_SERVER_SHARE,
+    ThreadScaling,
+    cpu_serial_share,
+)
 
 SIQS = Step("siqs")
 CADO = Step("nfs_cado")
@@ -359,6 +365,101 @@ def test_an_estimate_on_the_threads_every_run_had_doesnt_depend_on_the_serial_sh
     assert relative_width(single) > relative_width(four)
 
 
+def test_a_serial_share_is_fitted_from_the_cpu_time_of_runs_on_the_same_threads() -> None:
+    """Test that runs all on four threads whose CPU time shows the share fit it, and so the cost on other threads.
+
+    Their wall times can't tell the share from the cost, so without their CPU time it stays at the default.
+    """
+    rng = random.Random(5)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+    serial = 0.01
+    runs = [
+        CostRun(
+            SIQS,
+            d,
+            log_n(d),
+            None,
+            siqs_cost(d) * (1 + serial * 3) * math.exp(rng.gauss(0, 0.05)),
+            threads=4,
+            cpu_use=1 / (1 + min(max(rng.gauss(serial, 0.005), 0.0), 1.0) * 3),
+        )
+        for d in range(80, 91)
+        for _ in range(2)
+    ]
+    fit = fitted(SIQS, runs)
+    blind = fitted(SIQS, [dataclasses.replace(run, cpu_use=None) for run in runs])
+    sixteen = estimate_at(fit, 85, threads=16)
+
+    assert sixteen.scaling is not None
+    assert sixteen.scaling.measured
+    assert sixteen.scaling.serial == pytest.approx(serial, abs=0.01)
+    assert sixteen.cost == pytest.approx(siqs_cost(85) * ThreadScaling(serial).overhead(16), rel=0.1)
+    assert estimate_at(blind, 85, threads=16).scaling == ThreadScaling(DEFAULT_SERIAL_FRACTION)
+    assert estimate_at(blind, 85, threads=16).cost > 1.5 * sixteen.cost
+    assert relative_width(sixteen) < relative_width(estimate_at(blind, 85, threads=16)) / 2
+
+
+def test_the_cpu_time_of_a_method_that_doesnt_scale_is_ignored() -> None:
+    """Test that the CPU use of a step that always runs on one thread plays no part in its fit, whatever it shows."""
+    rho = Step("rho")
+    runs = [CostRun(rho, 60, log_n(60), None, 0.1 * (1 + i / 10)) for i in range(4)]
+    fit = fitted(rho, runs)
+    observed = fitted(rho, [dataclasses.replace(run, threads=2, cpu_use=0.5) for run in runs])
+
+    assert estimate_at(observed, 60) == estimate_at(fit, 60)
+
+
+def test_cado_nfs_s_server_is_taken_off_the_cpu_time_of_its_runs_on_several_threads() -> None:
+    """Test that the CPU time CADO-NFS's runs on one thread use beyond their wall time is taken off those on four.
+
+    Its server's work beside its clients would otherwise make the share seem smaller than it is. With no runs on one
+    thread, DEFAULT_SERVER_SHARE is taken off.
+    """
+    cado, serial, server = Step("nfs_cado"), 0.05, 0.1
+    four = 1 / (1 + serial * 3) + server / 4
+    runs = [
+        CostRun(cado, d, log_n(d), None, 100.0 * (1 + serial * (t - 1)), threads=t, cpu_use=four if t > 1 else 1.1)
+        for d in range(95, 106)
+        for t in (1, 4)
+        for _ in range(10)
+    ]
+    fit = fitted(cado, runs)
+    alone = fitted(cado, [run for run in runs if run.threads > 1])
+    scaling, assumed = estimate_at(fit, 100, threads=4).scaling, estimate_at(alone, 100, threads=4).scaling
+
+    assert scaling is not None
+    assert assumed is not None
+    assert scaling.serial == pytest.approx(serial, abs=0.005)
+    assert assumed.serial == pytest.approx(cpu_serial_share(four, 4, DEFAULT_SERVER_SHARE), abs=0.005)
+    assert assumed.serial < scaling.serial
+
+
+def test_scattered_shares_count_for_less() -> None:
+    """Test that the spread of the shares runs' CPU time implies is fitted, so that scattered ones narrow less."""
+    rng = random.Random(7)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+
+    def runs(spread: float) -> list[CostRun]:
+        return [
+            CostRun(
+                SIQS,
+                d,
+                log_n(d),
+                None,
+                siqs_cost(d) * 1.03 * math.exp(rng.gauss(0, 0.05)),
+                threads=4,
+                cpu_use=1 / (1 + min(max(rng.gauss(0.2, spread), 0.0), 1.0) * 3),
+            )
+            for d in range(80, 91)
+            for _ in range(10)
+        ]
+
+    tight, scattered = estimate_at(fitted(SIQS, runs(0.005)), 85, 16), estimate_at(fitted(SIQS, runs(0.15)), 85, 16)
+
+    assert tight.scaling is not None
+    assert scattered.scaling is not None
+    assert tight.scaling.observation_sd < CPU_SERIAL_SD < scattered.scaling.observation_sd
+    assert relative_width(scattered) > 2 * relative_width(tight)
+
+
 def test_only_runs_of_one_method_scale_with_threads() -> None:
     """Test that a step that always runs on one thread has no serial share."""
     fit = fitted(Step("rho"), [CostRun(Step("rho"), 60, log_n(60), None, 0.1)])
@@ -554,6 +655,27 @@ def test_a_run_on_several_threads_is_contended_only_beyond_its_serial_phases(dat
     add_run(database, session, "siqs", 20.0, threads=8, cpu_time=20.0 * 0.8, tuning=False)
 
     assert [run.cost for run in load_cost_runs(database, versions)] == [80.0]
+
+
+def test_a_runs_cpu_use_is_kept_where_it_shows_how_the_method_scales(database: StateDatabase) -> None:
+    """Test that a run of a final method long enough to tell keeps its CPU time over its wall time times its threads.
+
+    A run whose CPU time isn't known keeps none, nor one too short to tell its serial phases from its start-up, nor a
+    run of a step that always runs on one thread.
+    """
+    versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs="abc")
+    session = add_session(database, "CPU", "3.1.9", "abc")
+    add_run(database, session, "siqs", 10.0, threads=4, cpu_time=38.0)
+    add_run(database, session, "nfs_yafu", 10.0, threads=2, cpu_time=18.0)
+    add_run(database, session, "yafu", 10.0, threads=4, cpu_time=40.0)
+    add_run(database, session, "nfs_cado", 10.0, threads=1, cpu_time=10.4)
+    add_run(database, session, "siqs", 10.0, threads=4)
+    add_run(database, session, "siqs", CONTENDED_MIN_TIME / 2, threads=4, cpu_time=CONTENDED_MIN_TIME)
+    add_run(database, session, "rho", 10.0, cpu_time=9.0)
+
+    uses = [run.cpu_use for run in load_cost_runs(database, versions)]
+
+    assert uses == [pytest.approx(0.95), pytest.approx(0.9), 1.0, pytest.approx(1.04), None, None, None]
 
 
 def test_runs_too_short_to_tell_are_kept_as_uncontended(database: StateDatabase) -> None:

@@ -138,7 +138,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   runs within a few digits of it, `tune`'s and `factortool`'s own alike, each
   costing its wall time times its threads, and those that other work slowed down
   left out. How a final method scales with threads is fitted from runs on
-  different numbers of threads near a size. A level of ECM costs a fixed part,
+  different numbers of threads near a size, and from the CPU time of each run on
+  several threads, whose threads idle for the share of it that stays on one,
+  less the CPU time CADO-NFS's server takes beside its clients, as its runs on
+  one thread show it. A level of ECM costs a fixed part,
   YAFU's start-up and what else a run pays once, and its curves, each estimated
   from the runs of ECM near both its B1 and the size, whatever number of curves
   they ran, so `tune`'s batches and `factortool`'s whole levels count alike,

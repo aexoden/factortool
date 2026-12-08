@@ -23,10 +23,15 @@ from scipy import stats as scipy_stats
 
 from factortool.constants import AVX_ECM_CURVES_PER_THREAD, ECM_CURVES
 from factortool.scaling import (
+    CPU_SERIAL_SD,
+    CPU_SHARE_METHODS,
     DEFAULT_SERIAL_FRACTION,
+    DEFAULT_SERVER_SHARE,
     SCALED_METHODS,
     SERIAL_PRIOR_SD,
+    SERVER_METHODS,
     ThreadScaling,
+    cpu_serial_share,
     log_overhead,
     log_overhead_slope,
 )
@@ -236,6 +241,12 @@ class CostRun:
     # curves (tune.planner, Planner.next_run), as recorded with it.
     ecm_check: bool = False
 
+    # The run's CPU time over its wall time times its threads, for a method whose CPU time shows its serial share
+    # (CPU_SHARE_METHODS), where known and the run lasted at least CONTENDED_MIN_TIME, as a shorter run's time off the
+    # CPU is its start-up and the tuner's own work rather than its serial phases. On several threads, it implies the
+    # share (cpu_serial_share), and on one, how much work the method does beside its threads (SERVER_METHODS).
+    cpu_use: float | None = None
+
 
 @dataclass(frozen=True)
 class Versions:
@@ -402,7 +413,16 @@ def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
 
     if method != "ecm":
         return CostRun(
-            Step(method), row.digits, log_n, row.parameter_set, cost, 1, stopped, row.threads, tuning=bool(row.tuning)
+            Step(method),
+            row.digits,
+            log_n,
+            row.parameter_set,
+            cost,
+            1,
+            stopped,
+            row.threads,
+            tuning=bool(row.tuning),
+            cpu_use=_cpu_use(row),
         )
 
     b1, curves = row.b1, row.curves or 0
@@ -426,6 +446,23 @@ def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
         bool(row.tuning),
         bool(row.ecm_check),
     )
+
+
+def _cpu_use(row: _RunRow) -> float | None:
+    """Give a run's CPU time over its wall time times its threads, where it shows its scaling (CostRun.cpu_use).
+
+    Returns:
+        float | None: The use, or None if the run's CPU time doesn't show it.
+    """
+    if (
+        row.method not in CPU_SHARE_METHODS
+        or row.cpu_time is None
+        or row.cpu_time <= 0
+        or row.wall_time < CONTENDED_MIN_TIME
+    ):
+        return None
+
+    return row.cpu_time / (row.wall_time * row.threads)
 
 
 def _same_versions(row: _RunRow, versions: Versions) -> bool:
@@ -659,6 +696,9 @@ class _Window:
     weights: FloatArray
     threads: FloatArray
 
+    # Each run's CPU time over its wall time times its threads (CostRun.cpu_use), or NaN where it doesn't show it.
+    cpu_use: FloatArray
+
     # The parameter sets, ordered, and each run's, as an index into them.
     sets: tuple[str | None, ...]
     set_index: tuple[int, ...]
@@ -715,9 +755,11 @@ class _WindowFit:
     (SET_OFFSET_SD), and the residual variance a prior of NOISE_PRIOR_RUNS runs of the method's noise, the two
     re-estimated from each other in turn. A method whose runs may have several threads adds ln(1 + s (t - 1)) for a run
     on t threads, with its serial share s between 0 and 1 and a Gaussian prior about DEFAULT_SERIAL_FRACTION of
-    deviation SERIAL_PRIOR_SD. The share is fitted only where the window's runs had different threads, and otherwise
-    left at the default, which then cancels out of an estimate on the threads they had. The covariance allows for the
-    runs' weights not being precisions.
+    deviation SERIAL_PRIOR_SD. Each run on several threads whose CPU time shows the share (CostRun.cpu_use) observes
+    it too (_shares), weighted as the run is, their deviation fitted from their spread with a prior of NOISE_PRIOR_RUNS
+    runs of CPU_SERIAL_SD. The share is fitted only where the window's runs had different threads or some observes it,
+    and otherwise left at the default, which then cancels out of an estimate on the threads they had. The covariance
+    allows for the runs' weights not being precisions.
     """
 
     def __init__(self, window: _Window, method: str, prior: tuple[float, float]) -> None:
@@ -733,6 +775,12 @@ class _WindowFit:
         self._noise: float = noise_sd(method)
         self._scaled: bool = method in SCALED_METHODS
         self._varies: bool = self._scaled and len(set(cast("list[float]", window.threads.tolist()))) > 1
+        shares = _shares(window, method) if self._scaled else np.full_like(window.weights, math.nan)
+        observed = np.isfinite(shares)
+        self._shares: FloatArray = np.where(observed, shares, 0.0)
+        self._share_weights: FloatArray = np.where(observed, window.weights, 0.0)
+        self._share_variance: float = CPU_SERIAL_SD**2
+        self._fitted: bool = self._varies or bool(observed.any())
 
     def solution(self) -> _Solution:
         """Fit the window.
@@ -749,19 +797,28 @@ class _WindowFit:
                 serial, variance
             )
 
+            if self._share_weights.any():
+                self._share_variance = (
+                    NOISE_PRIOR_RUNS * CPU_SERIAL_SD**2 + float(self._share_weights @ (self._shares - serial) ** 2)
+                ) / (NOISE_PRIOR_RUNS + float(self._share_weights.sum()))
+
         serial = self._serial(variance)
         coefficients = self._residuals(serial, variance)[0]
         terms, precision = self._terms(serial)
         weights = self._window.weights
         inverse = np.linalg.inv(terms.T @ (weights[:, None] * terms) / variance + np.diag(precision))
-        middle = terms.T @ ((weights**2)[:, None] * terms) / variance + np.diag(precision)
+        middle = terms.T @ ((weights**2)[:, None] * terms) / variance + np.diag(self._precisions(squared=True))
 
         return _Solution(
             coefficients=np.append(coefficients, serial) if self._scaled else coefficients,
             covariance=inverse @ middle @ inverse,
             variance=variance,
             dof=self._dof(serial, variance),
-            scaling=ThreadScaling(serial, measured=self._varies) if self._scaled else None,
+            scaling=(
+                ThreadScaling(serial, measured=self._fitted, observation_sd=math.sqrt(self._share_variance))
+                if self._scaled
+                else None
+            ),
         )
 
     def _offsets(self, serial: float) -> FloatArray:
@@ -800,15 +857,16 @@ class _WindowFit:
             float(self._window.weights @ residuals**2)
             + penalty
             + variance * _SERIAL_PRIOR_PRECISION * (serial - DEFAULT_SERIAL_FRACTION) ** 2
+            + variance * float(self._share_weights @ (serial - self._shares) ** 2) / self._share_variance
         )
 
     def _serial(self, variance: float) -> float:
-        """Fit the serial share, or give the default where the runs had the same threads.
+        """Fit the serial share, or give the default where the runs had the same threads and none observes it.
 
         Returns:
             float: The share.
         """
-        if not self._varies:
+        if not self._fitted:
             return DEFAULT_SERIAL_FRACTION
 
         result = optimize.minimize_scalar(
@@ -829,7 +887,24 @@ class _WindowFit:
         extra = self._window.threads - 1
         column = extra / (1 + serial * extra)
 
-        return np.column_stack([self._design, column]), np.append(self._precision, _SERIAL_PRIOR_PRECISION)
+        return np.column_stack([self._design, column]), self._precisions()
+
+    def _precisions(self, *, squared: bool = False) -> FloatArray:
+        """Give the precision of each term's prior, with for a scaled method the serial share's and its observations'.
+
+        Args:
+            squared: Whether to weigh the observations by their weights squared, as the covariance's middle term does
+                the runs, rather than by their weights.
+
+        Returns:
+            FloatArray: The precisions.
+        """
+        if not self._scaled:
+            return self._precision
+
+        weights = self._share_weights**2 if squared else self._share_weights
+
+        return np.append(self._precision, _SERIAL_PRIOR_PRECISION + float(weights.sum()) / self._share_variance)
 
     def _dof(self, serial: float, variance: float) -> float:
         """Give the effective degrees of freedom: the prior's runs and the runs' weights, less the effective parameters.
@@ -842,6 +917,54 @@ class _WindowFit:
         parameters = float(cast("float", np.trace(np.linalg.solve(data + np.diag(precision), data))))
 
         return max(NOISE_PRIOR_RUNS + float(self._window.weights.sum()) - parameters, 1.0)
+
+
+def server_share(cpu_use: Iterable[tuple[float, float]]) -> float:
+    """Give the share of a CPU a method's work beside its threads takes, from its runs on one thread (SERVER_METHODS).
+
+    It is their CPU use beyond one, weighted, drawn toward DEFAULT_SERVER_SHARE as NOISE_PRIOR_RUNS runs of it.
+
+    Args:
+        cpu_use: The runs on one thread whose CPU use is known, each as its weight and its CPU use.
+
+    Returns:
+        float: The share, at least zero.
+    """
+    total, weights = NOISE_PRIOR_RUNS * DEFAULT_SERVER_SHARE, float(NOISE_PRIOR_RUNS)
+
+    for weight, use in cpu_use:
+        total += weight * (use - 1)
+        weights += weight
+
+    return max(total / weights, 0.0)
+
+
+def _shares(window: _Window, method: str) -> FloatArray:
+    """Give the serial share each run in a window on several threads implies by its CPU time (cpu_serial_share).
+
+    For a method that works beside its threads, that work is taken off as its runs on one thread in the window show it
+    (server_share).
+
+    Returns:
+        FloatArray: The shares, NaN for a run on one thread or whose CPU time doesn't show it.
+    """
+    use = cast("list[float]", window.cpu_use.tolist())
+    threads = cast("list[float]", window.threads.tolist())
+    server = 0.0
+
+    if method in SERVER_METHODS:
+        weights = cast("list[float]", window.weights.tolist())
+        server = server_share(
+            (w, u) for w, u, t in zip(weights, use, threads, strict=True) if t == 1 and math.isfinite(u)
+        )
+
+    return np.array(
+        [
+            cpu_serial_share(u, int(t), server) if t > 1 and math.isfinite(u) else math.nan
+            for u, t in zip(use, threads, strict=True)
+        ],
+        dtype=np.float64,
+    )
 
 
 def _fit_window(window: _Window, method: str, prior: tuple[float, float]) -> _Solution:
@@ -1061,6 +1184,7 @@ class CostFit:
             y=np.array([math.log(run.cost) for run in runs], dtype=np.float64),
             weights=_tricube(u),
             threads=np.array([run.threads for run in runs], dtype=np.float64),
+            cpu_use=np.array([math.nan if run.cpu_use is None else run.cpu_use for run in runs], dtype=np.float64),
             sets=sets,
             set_index=tuple(sets.index(run.parameter_set) for run in runs),
             observed=tuple(observed),

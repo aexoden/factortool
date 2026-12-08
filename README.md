@@ -317,7 +317,9 @@ methods end before it, one after another.
 A job's time comes from its method's cost at the size, as described under
 [Choosing the Steps](#choosing-the-steps), and how the method scales with
 threads there: a share of its time stays on one thread, assumed to be 10% until
-runs on different numbers of threads near the size show it. A run on several
+runs near the size show it, by how their times differ on different numbers of
+threads, or by the CPU time of each run on several threads, whose threads idle
+in that share. A run on several
 threads costs more CPU time than one on one, so where a final method needs them,
 it is costed on them, and the method chosen, and the ECM before it, allow for
 that. A method that has never run is given every CPU above 95 digits, where the
@@ -470,8 +472,8 @@ When the batch's sizes aren't settled, the log says so once, with what they lack
 and the `tune` command that would measure it, at sizes of 20 digits and up
 (`--plan` shows how long it would take). `tune` is still needed for what real
 work can't measure, such as ECM's fixed cost, the efficiency of ECM's curves and
-how a final method scales with threads, for sizes ahead of those you factor, and
-to measure them quickly.
+how a final method scales with threads where no run on several threads has
+shown it, for sizes ahead of those you factor, and to measure them quickly.
 
 ## Backends
 

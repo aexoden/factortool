@@ -12,13 +12,31 @@ from dataclasses import dataclass
 # factor() in yafu mode. Other steps always run on one thread.
 SCALED_METHODS = frozenset({"siqs", "nfs_yafu", "nfs_cado", "yafu"})
 
-# The share of a single-threaded run's time taken to stay serial on more threads where no runs on several threads
-# show it, cautiously high, as a too-low share would underestimate how long a run on many threads takes.
+# The share of a single-threaded run's time taken to stay serial on more threads where no runs show it, by their
+# threads or their CPU time, cautiously high, as a too-low share would underestimate how long a run on many threads
+# takes.
 DEFAULT_SERIAL_FRACTION = 0.1
 
-# How far a method's serial share near a size is taken to stray from the default before runs on different threads show
-# it, as a standard deviation of the share itself, whatever the runs' noise.
+# How far a method's serial share near a size is taken to stray from the default before runs show it, as a standard
+# deviation of the share itself, whatever the runs' noise.
 SERIAL_PRIOR_SD = 0.1
+
+# The methods whose runs' CPU time shows their serial share, as their threads stay off the CPU while they wait.
+CPU_SHARE_METHODS = frozenset({"siqs", "nfs_yafu", "nfs_cado", "yafu"})
+
+# The methods that do some work beside their threads throughout a run, as CADO-NFS's server does beside its clients,
+# which its runs on one thread show as CPU time beyond their wall time, and which would otherwise make a run on several
+# threads seem to have less of a serial share than it has. Where no such runs show it, it is taken as this share of a
+# CPU, as CADO-NFS's on one thread have used 2-5% beyond their wall time.
+SERVER_METHODS = frozenset({"nfs_cado"})
+DEFAULT_SERVER_SHARE = 0.04
+
+# How far the serial share a run's CPU time implies (cpu_serial_share) is taken to stray from the share at its size,
+# as a standard deviation of the share itself, until the runs' own spread shows otherwise. YAFU NFS's runs on two to
+# four threads near a size imply shares within about 0.03 of each other. Each such run counts as an observation of the
+# share, beside how the runs' wall times differ with their threads, which a share the CPU time can't see (the threads'
+# extra work, or any time they spin while they wait) still shows.
+CPU_SERIAL_SD = 0.03
 
 
 @dataclass(frozen=True)
@@ -31,8 +49,13 @@ class ThreadScaling:
 
     serial: float = DEFAULT_SERIAL_FRACTION
 
-    # Whether the share was fitted from runs on different numbers of threads, rather than assumed.
+    # Whether the share was fitted, from runs on different numbers of threads or from their CPU time, rather than
+    # assumed.
     measured: bool = False
+
+    # How far the share each run's CPU time implies strays from the share, as fitted from their spread
+    # (CPU_SERIAL_SD).
+    observation_sd: float = CPU_SERIAL_SD
 
     def wall_factor(self, threads: int) -> float:
         """Give the share of a single-threaded run's time that a run on some threads takes.
@@ -49,6 +72,42 @@ class ThreadScaling:
             float: The multiple.
         """
         return threads * self.wall_factor(threads)
+
+
+def cpu_serial_share(cpu_use: float, threads: int, server: float = 0.0) -> float:
+    """Give the serial share a run's CPU time implies, by Amdahl's law, its threads busy outside its serial phases.
+
+    A run on t threads with serial share s takes s + (1 - s) / t of a single-threaded run's time, using that run's CPU
+    time throughout, so its CPU time over its wall time times t, its CPU use u, is 1 / (1 + s (t - 1)). Work beside
+    its threads of a share c of a CPU throughout adds c / t to it, which is taken off.
+
+    Args:
+        cpu_use: The run's CPU time over its wall time times its threads, more than zero.
+        threads: Its threads, more than one.
+        server: The share of a CPU its work beside its threads takes (SERVER_METHODS).
+
+    Returns:
+        float: The share, between 0 and 1.
+    """
+    use = cpu_use - server / threads
+
+    if use <= 0:
+        return 1.0
+
+    return min(max((1 / use - 1) / (threads - 1), 0.0), 1.0)
+
+
+def share_observation_precision(noise: float, observation_sd: float) -> float:
+    """Give the precision of a run's observation of the serial share, in units of the runs' noise.
+
+    Args:
+        noise: The runs' noise, as a standard deviation in the log of their cost.
+        observation_sd: How far the share a run's CPU time implies strays (ThreadScaling.observation_sd).
+
+    Returns:
+        float: The precision.
+    """
+    return (noise / observation_sd) ** 2
 
 
 def log_overhead(serial: float, threads: float) -> float:

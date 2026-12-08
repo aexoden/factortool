@@ -256,8 +256,9 @@ run that most reduces the sizes' excess per CPU-second predicted (at least
 `RUN_OVERHEAD`), estimating its effect on each term by a local
 intercept-and-slopes fit of the term's window (`_Moments`, sandwich variance as
 in `costs.py`, with a final method's serial share, so a run on the term's
-threads pins down what the share leaves unknown there), the runs being made
-counted as made. A final method is run only where it may be the cheapest
+threads pins down what the share leaves unknown there, its CPU time observing
+the share as in the fit, `Term.run_observes`), the runs being made counted as
+made. A final method is run only where it may be the cheapest
 (`_Assessor.final_contenders`: within `SAMPLE_COST_LIMIT` of the cheapest, and
 the interval of the ratio of its cost to the cheapest's, their half-widths
 combined in quadrature, reaching one, `_may_be_cheaper`), waiting for its CPUs
@@ -328,11 +329,19 @@ with the centre's own deviation), and a prior on the noise worth
 `NEAR_DIGITS` of it, beyond `NEAR_DIGITS` only through the slope prior (a tested
 property), and one size's runs give estimates within reach. The final methods'
 fits add ln(1 + s (t − 1)) for a run on t threads, the serial share s
-(`ThreadScaling`) fitted only where the window's runs had different threads,
-with a fixed prior N(`DEFAULT_SERIAL_FRACTION`, `SERIAL_PRIOR_SD`²); `estimate`
-takes the threads (one by default). The mean is the log-median plus half the
-variance, with 95% intervals of the mean and of one run, and a size with no runs
-within reach has no estimate. Estimates are cached on the fit.
+(`ThreadScaling`) fitted only where the window's runs had different threads or
+any observes it, with a fixed prior N(`DEFAULT_SERIAL_FRACTION`,
+`SERIAL_PRIOR_SD`²). A final method's run of at least `CONTENDED_MIN_TIME` keeps
+its CPU use (`CostRun.cpu_use`, CPU time over wall time × threads); on several
+threads it observes the share it implies (`cpu_serial_share`), weighted as the
+run, the observations' deviation fitted from their spread with a prior of
+`NOISE_PRIOR_RUNS` runs of `CPU_SERIAL_SD` (`ThreadScaling.observation_sd`).
+CADO-NFS's server works beside its clients (`SERVER_METHODS`), so the share of
+a CPU its runs on one thread in the window use beyond their wall time
+(`server_share`, drawn toward `DEFAULT_SERVER_SHARE`) is taken off first.
+`estimate` takes the threads (one by default). The mean is the log-median plus
+half the variance, with 95% intervals of the mean and of one run, and a size
+with no runs within reach has no estimate. Estimates are cached on the fit.
 
 ECM's curves are one model (`EcmFit`), not a fit per B1: a run costs S + curves
 × exp(a + α ln(B1/B1₀) + β (d − d₀)), every run of ECM of any curve count

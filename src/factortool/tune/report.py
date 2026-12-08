@@ -184,8 +184,8 @@ def threads_note(assessment: Assessment, *, table: bool = True) -> str | None:
 
     return (
         f"At {format_sizes(more)}, factortool would run the final method on more threads{brackets} than tuning's "
-        f"{format_count(assessment.setup.cpus, 'CPU')}: its cost is measured on tuning's, and how it scales beyond "
-        "them is assumed, not measured."
+        f"{format_count(assessment.setup.cpus, 'CPU')}: its cost is measured on tuning's, and beyond them it is "
+        "taken to scale as it does on them, which isn't measured."
     )
 
 

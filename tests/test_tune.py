@@ -35,6 +35,7 @@ import pytest
 
 from factortool.constants import ECM_CURVES
 from factortool.costs import (
+    CONTENDED_MIN_TIME,
     ECM_B1_WINDOW,
     ECM_BATCH_CURVES,
     ECM_LARGE_BATCH_CURVES,
@@ -64,6 +65,7 @@ from factortool.model import (
 from factortool.number import MethodRun
 from factortool.progress import EcmWork
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
+from factortool.scaling import CPU_SERIAL_SD, CPU_SHARE_METHODS, DEFAULT_SERVER_SHARE, SERVER_METHODS
 from factortool.tools import ToolFailure, YafuError
 from factortool.tune import main as tune_main
 from factortool.tune import report as tune_report
@@ -133,6 +135,21 @@ SERIAL_SHARE = 0.05
 
 # How much runs of each method vary, as a standard deviation in the log.
 NOISE: dict[str, float] = {"siqs": 0.12, "nfs_cado": 0.12, "ecm": 0.03}
+
+
+def simulated_cpu_use(rng: random.Random, step: Step, threads: int) -> float:
+    """Give a run's CPU time over its wall time times its threads, its serial share SERIAL_SHARE as it shows it.
+
+    The share it implies strays by CPU_SERIAL_SD, and a method that works beside its threads uses DEFAULT_SERVER_SHARE
+    of a CPU more.
+
+    Returns:
+        float: The CPU use.
+    """
+    server = DEFAULT_SERVER_SHARE if step.method in SERVER_METHODS else 0.0
+    serial = min(max(rng.gauss(SERIAL_SHARE, CPU_SERIAL_SD), 0.0), 1.0) if threads > 1 else 0.0
+
+    return 1 / (1 + serial * (threads - 1)) + server / threads
 
 
 def true_cost(step: Step, digits: int, curves: int = 1) -> float:
@@ -240,6 +257,11 @@ class Simulation:
 
         # A run that finds the factor stops early, so its cost is only part of the step's.
         stopped = self.found is not None and self._random.random() < self.found(sample.step, sample.digits)
+        cpu_use = None
+
+        if sample.step.method in CPU_SHARE_METHODS and wall >= CONTENDED_MIN_TIME:
+            cpu_use = simulated_cpu_use(self._random, sample.step, sample.threads)
+
         self.runs.append(
             CostRun(
                 sample.step,
@@ -252,6 +274,7 @@ class Simulation:
                 sample.threads,
                 tuning=True,
                 ecm_check=sample.check_curves is not None,
+                cpu_use=cpu_use,
             )
         )
 
@@ -615,7 +638,7 @@ def test_a_final_method_runs_on_the_threads_production_gives_it_at_each_size() -
 def test_a_final_method_is_measured_on_the_threads_tuning_has(capsys: pytest.CaptureFixture[str]) -> None:
     """Test that a final method production gives more threads than tuning has settles, measured on tuning's.
 
-    The report says how it scales beyond them is assumed.
+    The report says that how it scales beyond them is taken from how it scales on them.
     """
     sim = simulation(threads=16, job_limit=5.0)
     sim.cpus = 2
@@ -628,7 +651,7 @@ def test_a_final_method_is_measured_on_the_threads_tuning_has(capsys: pytest.Cap
 
     report(assessment)
 
-    assert "how it scales beyond them is assumed" in flat(capsys.readouterr().out)
+    assert "taken to scale as it does on them, which isn't measured" in flat(capsys.readouterr().out)
 
 
 def test_terms_runs_dont_narrow_are_given_up_on() -> None:
@@ -836,9 +859,9 @@ def test_runs_on_a_final_methods_threads_narrow_it_as_a_refit_does(runs: int, sc
     """Test that runs on the threads a final method is costed on narrow its term as refitting with them does.
 
     Its runs near the size were on one thread, so its cost on four is uncertain mostly by its serial share, which the
-    first runs on four pin down. The half-width predicted is within 10% of the mean of refits on noisy runs, and within
-    15% where the runs are three times quieter or twice as noisy as the method's runs are taken to be, which the fit
-    weighs the share's prior against.
+    first runs on four pin down by their wall times, their CPU time unknown. The half-width predicted is within 10% of
+    the mean of refits on noisy runs, and within 15% where the runs are three times quieter or twice as noisy as the
+    method's runs are taken to be, which the fit weighs the share's prior against.
     """
     step = Step("nfs_cado")
     config = make_config(max_threads=4, max_job_duration=300.0, use_nfs_cado=True, cado_nfs_path="cado-nfs.py")
@@ -851,7 +874,7 @@ def test_runs_on_a_final_methods_threads_narrow_it_as_a_refit_does(runs: int, sc
         model = FactoringModel(config, CostSource.from_runs(before), job_limit=config.job_limit)
         assessment = assess(model, Setup(100, 100, frozenset({step.method}), 4))
         i, term = next((i, x) for i, x in enumerate(assessment.terms) if x.step == step)
-        informs = [x for j, x in Planner(assessment).informs(Sample(step, 100, 4)) if j == i]
+        informs = [(*x[:4], 0.0) for j, x in Planner(assessment).informs(Sample(step, 100, 4)) if j == i]
         predicted.append(PlanState(assessment).narrowed(i, informs * runs)[0])
         fit = CostFit.fit(step, [*before, *(noisy_run(rng, step, 100, 4, scale) for _ in range(runs))])
         estimate = None if fit is None else fit.estimate(100, threads=4)
@@ -865,19 +888,67 @@ def test_runs_on_a_final_methods_threads_narrow_it_as_a_refit_does(runs: int, sc
     assert sum(predicted) == pytest.approx(sum(refitted), rel=tolerance)
 
 
+@pytest.mark.parametrize("before_threads", [1, 2])
+@pytest.mark.parametrize("runs", [1, 2, 5])
+def test_runs_whose_cpu_time_shows_the_serial_share_narrow_a_term_as_a_refit_does(
+    runs: int, before_threads: int
+) -> None:
+    """Test that runs of SIQS on its job's threads, whose CPU time shows the share, narrow its term as refitting does.
+
+    Each observes the share as well as its cost, so the first pins it down further than it would by its wall time
+    alone. The runs before may be on one thread, or half of them on two, whose CPU time has already shown the share.
+    The half-width predicted is within 10% of the mean of refits on noisy runs.
+    """
+    step = Step("siqs")
+    config = make_config(max_threads=4, max_job_duration=15.0)
+    predicted: list[float] = []
+    blind: list[float] = []
+    refitted: list[float] = []
+
+    for seed in range(5):
+        rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+        before = [
+            dataclasses.replace(noisy_run(rng, step, d, t), cpu_use=simulated_cpu_use(rng, step, t) if t > 1 else None)
+            for d in range(75, 86)
+            for t in (1, before_threads)
+        ]
+        model = FactoringModel(config, CostSource.from_runs(before), job_limit=config.job_limit)
+        assessment = assess(model, Setup(80, 80, frozenset({step.method}), 4))
+        i, term = next((i, x) for i, x in enumerate(assessment.terms) if x.step == step)
+        informs = [x for j, x in Planner(assessment).informs(Sample(step, 80, 4)) if j == i]
+        predicted.append(PlanState(assessment).narrowed(i, informs * runs)[0])
+        blind.append(PlanState(assessment).narrowed(i, [(*x[:4], 0.0) for x in informs] * runs)[0])
+        made = [
+            dataclasses.replace(noisy_run(rng, step, 80, 4), cpu_use=simulated_cpu_use(rng, step, 4))
+            for _ in range(runs)
+        ]
+        fit = CostFit.fit(step, [*before, *made])
+        estimate = None if fit is None else fit.estimate(80, threads=4)
+
+        assert estimate is not None
+        assert term.threads == 4
+        assert all(x[4] > 0 for x in informs)
+        assert any(x[4] > 0 for x in term.window) == (before_threads > 1)
+
+        refitted.append(estimate.half_width)
+
+    assert sum(predicted) == pytest.approx(sum(refitted), rel=0.1)
+    assert sum(predicted) < (0.8 if before_threads == 1 else 1.0) * sum(blind)
+
+
 def test_the_serial_share_plays_no_part_where_no_run_nor_the_estimate_is_on_several_threads() -> None:
     """Test that a fit's variance with the serial share is the one without it where every run is on one thread.
 
     Where runs on one thread count alone can't tell the share from the cost, its prior decides, and with none, nothing
     does, so the variance is infinite.
     """
-    window = [(1.0, -1.0, 0.0, 0.0), (0.5, 2.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)]
+    window = [(1.0, -1.0, 0.0, 0.0, 0.0), (0.5, 2.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0, 0.0)]
     moments = _Moments(window, (0.5, 1.0), serial_precision=2.0)
 
     assert moments._variance4() == pytest.approx(moments._variance3())
     assert moments.variance() == moments._variance3()
-    assert _Moments([(1.0, 0.0, 0.0, 1.0)], (0.0, 0.0), point=1.0).variance() == math.inf
-    assert _Moments([(1.0, 0.0, 0.0, 1.0)], (1.0, 1.0), point=1.0, serial_precision=1.0).variance() < math.inf
+    assert _Moments([(1.0, 0.0, 0.0, 1.0, 0.0)], (0.0, 0.0), point=1.0).variance() == math.inf
+    assert _Moments([(1.0, 0.0, 0.0, 1.0, 0.0)], (1.0, 1.0), point=1.0, serial_precision=1.0).variance() < math.inf
     assert _Moments((), (1.0, 1.0), point=1.0, serial_precision=1.0).variance() == math.inf
 
 
@@ -994,7 +1065,7 @@ def test_a_negligible_term_with_no_estimate_settles_and_a_needed_one_doesnt() ->
     roughly; one the model needs counts at least the precision, so that a run for it is chosen.
     """
     setup = Setup(60, 60, frozenset({"tf", "ecm"}), 4)
-    known = Term(60, Step("tf"), "TF", 0.9, 0.01, 10.0, known=True, cost=1.0, window=((1.0, 0, 0.0, 0.0),) * 10)
+    known = Term(60, Step("tf"), "TF", 0.9, 0.01, 10.0, known=True, cost=1.0, window=((1.0, 0, 0.0, 0.0, 0.0),) * 10)
     tiny = Term(60, ecm_step(13), "ECM t13 (the next level)", 1e-7, MAX_HALF_WIDTH, 1.0, known=False, cost=0.1)
     outline = SizeSummary(60, ("TF",), 0, "siqs", 1, 1, 1.0, 0.0, ())
     candidates = (Candidate(Sample(ecm_step(13), 60, level=13), "run", 0.1, 0.1),)
@@ -1020,7 +1091,7 @@ def test_a_known_estimate_with_no_runs_near_is_narrowed_by_a_run_not_widened() -
     term = Term(60, ecm_step(15), "ECM t15", 0.5, 0.2, 5.0, known=True, cost=1.0, noise=0.05)
     assessment = Assessment(setup, (term,), (), ())
     state = PlanState(assessment)
-    narrowed = [state.narrowed(0, [(1.0, 0, 0.0, 0.0)] * n)[0] for n in (1, 2, 8)]
+    narrowed = [state.narrowed(0, [(1.0, 0, 0.0, 0.0, 0.0)] * n)[0] for n in (1, 2, 8)]
 
     assert narrowed[0] < 0.2
     assert narrowed[0] > narrowed[1] > narrowed[2]
@@ -1040,7 +1111,7 @@ def test_a_term_no_run_narrows_counts_for_nothing_in_choosing_runs_but_keeps_its
     outline = SizeSummary(60, ("TF",), 0, "siqs", 1, 1, 1.0, 0.0, ())
 
     for half_width, chosen in ((0.05, False), (0.4, True)):
-        window = ((1.0, 0, 0.0, 0.0),) * 5
+        window = ((1.0, 0, 0.0, 0.0, 0.0),) * 5
         tf = Term(60, Step("tf"), "TF", 0.5, half_width, 5.0, known=True, cost=0.01, window=window)
         terms = (tf, siqs)
         stuck = _stuck(terms, candidates)
@@ -1059,7 +1130,7 @@ def test_a_known_term_no_run_narrows_is_no_reason_where_it_keeps_its_size_within
     the precision, leaves the spread within it.
     """
     setup = Setup(60, 60, frozenset({"tf", "siqs"}), 4)
-    window = ((1.0, 0, 0.0, 0.0),) * 5
+    window = ((1.0, 0, 0.0, 0.0, 0.0),) * 5
     tf = Term(60, Step("tf"), "TF", 0.5, 0.05, 5.0, known=True, cost=0.01, window=window)
     siqs = Term(60, Step("siqs"), "SIQS", 0.5, MAX_HALF_WIDTH, 1.0, known=False, role="final")
     terms = (tf, siqs)
@@ -1120,7 +1191,7 @@ def test_a_size_whose_cofactors_have_no_final_cost_says_so_and_draws_no_runs_for
 def test_a_run_that_may_not_be_usable_gives_a_term_with_no_estimate_one_only_with_that_chance() -> None:
     """Test that a run likely to find the factor gains a term with no estimate only its chance of giving it one."""
     setup = Setup(60, 60, frozenset({"rho", "siqs"}), 4)
-    run = (1.0, 0, 0.0, 0.0)
+    run = (1.0, 0, 0.0, 0.0, 0.0)
 
     for weight, needed in ((0.3, False), (0.01, True)):
         term = Term(60, Step("rho"), "Rho", weight, MAX_HALF_WIDTH, 1.0, known=False, cost=0.2, needed=needed)
@@ -1148,7 +1219,7 @@ def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_n
     setup = sim.setup(60, 61, ["tf", "ecm", "siqs"])
     assessor = _Assessor(model, setup)
     step = ecm_step(5)
-    term = Term(60, step, "ECM t5", 0.1, 0.2, 5.0, known=True, cost=0.1, window=((1.0, 0, 0.0, 0.0),) * 5)
+    term = Term(60, step, "ECM t5", 0.1, 0.2, 5.0, known=True, cost=0.1, window=((1.0, 0, 0.0, 0.0, 0.0),) * 5)
     terms = [term]
     plan = dataclasses.replace(model.fresh_plan(60), lacking=(step,))
     reasons = _needed(assessor, plan, 60, terms)
@@ -1324,7 +1395,9 @@ def test_a_check_is_made_once_no_other_run_is_worth_making() -> None:
     setup = realistic_setup(60, 60, ("siqs", "ecm"))
     sample = Sample(ecm_step(25), 60, level=25, check_curves=43)
     check = Candidate(sample, "check", 10.0, 12.0)
-    siqs = Term(60, Step("siqs"), "SIQS", 1.0, 0.5, 5.0, known=True, cost=1.0, role="final", window=((1.0, 0, 0, 0),))
+    siqs = Term(
+        60, Step("siqs"), "SIQS", 1.0, 0.5, 5.0, known=True, cost=1.0, role="final", window=((1.0, 0, 0, 0, 0.0),)
+    )
     run = Candidate(Sample(Step("siqs"), 60), "run", 1.0, 1.2)
     assessment = Assessment(setup, (siqs,), (check, run), ())
 
@@ -1343,7 +1416,9 @@ def test_no_check_is_made_while_the_runs_in_flight_have_only_used_up_the_assessm
     setup = realistic_setup(60, 60, ("siqs", "ecm"))
     sample = Sample(ecm_step(25), 60, level=25, check_curves=43)
     check = Candidate(sample, "check", 10.0, 12.0)
-    siqs = Term(60, Step("siqs"), "SIQS", 1.0, 0.5, 5.0, known=True, cost=1.0, role="final", window=((1.0, 0, 0, 0),))
+    siqs = Term(
+        60, Step("siqs"), "SIQS", 1.0, 0.5, 5.0, known=True, cost=1.0, role="final", window=((1.0, 0, 0, 0, 0.0),)
+    )
     run = Candidate(Sample(Step("siqs"), 60), "run", 1.0, 1.2)
     planner = Planner(Assessment(setup, (siqs,), (check, run), ()))
     in_flight = [run.sample] * planner.need(run.sample)
