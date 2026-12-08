@@ -134,16 +134,6 @@ def test_submit_logs_a_warning_from_the_service(mersenne_ca: MersenneCA, monkeyp
     assert messages == ["mersenne.ca reported a warning for 100 <3>: already known\n"]
 
 
-def test_submit_leaves_a_request_error_for_another_attempt(
-    mersenne_ca: MersenneCA, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Test that a submission the service could not be asked about is worth another attempt."""
-    submission = Submission(n=100, prime_factors=(2, 2, 5, 5), composite_factors=(), expires_at=0.0)
-    monkeypatch.setattr(HttpClient, "request", Mock(side_effect=requests.RequestException("unreachable")))
-
-    assert mersenne_ca._submit_number(submission) is SubmitOutcome.FAILED
-
-
 def test_submit_keeps_a_refused_request_for_the_next_run(
     mersenne_ca: MersenneCA, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -222,11 +212,7 @@ def test_fetch_maps_criteria(mersenne_ca: MersenneCA, monkeypatch: pytest.Monkey
             "return_pretest_ratio": 1,
             "gimps_login": "tester",
         },
-        data=None,
-        files=None,
-        json=None,
         timeout=30.0,
-        max_attempts=None,
         wait=mersenne_ca._fetch_wait,
     )
 

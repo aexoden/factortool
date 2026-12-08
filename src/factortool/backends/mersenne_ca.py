@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, ClassVar, cast, override
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-import requests
+    import requests
 
 from loguru import logger
 
@@ -174,7 +174,7 @@ class MersenneCA(BaseBackend):
         }
 
         return parse_assignments(
-            self._service_request("GET", API_URL, params=params, timeout=30.0, wait=self._fetch_wait).text
+            self._http_client.request("GET", API_URL, params=params, timeout=30.0, wait=self._fetch_wait).text
         )
 
     @override
@@ -205,15 +205,14 @@ class MersenneCA(BaseBackend):
         }
 
         try:
-            response = self._service_request("POST", API_URL, files=payload, timeout=30.0, wait=self._submission_wait)
+            response = self._http_client.request(
+                "POST", API_URL, files=payload, timeout=30.0, wait=self._submission_wait
+            )
         except PermanentHttpError as e:
             logger.error(
                 "Leaving the factorization for {} for the next run: {}", format_number(submission.n, truncate=False), e
             )
             return SubmitOutcome.DEFERRED
-        except requests.RequestException as e:
-            logger.warning("Error reporting factorization for {}: {}", format_number(submission.n, truncate=False), e)
-            return SubmitOutcome.FAILED
 
         return self._log_response(submission.n, response)
 

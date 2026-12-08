@@ -325,7 +325,7 @@ class FactorDB(BaseBackend):
             {"jsonrpc": "2.0", "id": i, "method": method, "params": params} for i, (method, params) in enumerate(calls)
         ]
 
-        response = self._service_request("POST", API_URL, json=payload, timeout=timeout, wait=wait)
+        response = self._http_client.request("POST", API_URL, json=payload, timeout=timeout, wait=wait)
 
         return parse_rpc_batch(cast("object", response.json()), len(calls))
 

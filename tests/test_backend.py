@@ -1314,9 +1314,6 @@ def test_fetch_downloads_the_smallest_composites(factordb: FactorDB, http_reques
     http_request.assert_called_once_with(
         "POST",
         API_URL,
-        params=None,
-        data=None,
-        files=None,
         json=[
             {
                 "jsonrpc": "2.0",
@@ -1326,7 +1323,6 @@ def test_fetch_downloads_the_smallest_composites(factordb: FactorDB, http_reques
             }
         ],
         timeout=DOWNLOAD_TIMEOUT,
-        max_attempts=None,
         wait=factordb._fetch_wait,
     )
 
@@ -1866,7 +1862,7 @@ def test_base_close_does_not_count_request_spacing_as_a_stall(config: Config, mo
     class SpacedBackend(FakeBackend):
         @override
         def _submit_number(self, submission: Submission) -> SubmitOutcome:
-            _ = self._service_request("POST", "https://example.invalid/", timeout=1.0, wait=self._submission_wait)
+            _ = self._http_client.request("POST", "https://example.invalid/", timeout=1.0, wait=self._submission_wait)
             return super()._submit_number(submission)
 
     backend = SpacedBackend(config, FactoringModel(config), ())

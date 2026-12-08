@@ -34,6 +34,8 @@ from factortool.interrupt import Interrupted
 
 from .helpers import fake_time
 
+URL = "https://example.com/"
+
 
 @pytest.mark.parametrize(
     ("identity", "encoded"),
@@ -106,12 +108,12 @@ def make_client(
     outcomes: Sequence[requests.Response | requests.RequestException],
     **options: Unpack[ClientOptions],
 ) -> tuple[HttpClient, list[float]]:
-    """Build a client whose requests yield the given outcomes in order, recording sleeps instead of sleeping.
+    """Build a client whose requests yield the given outcomes in order, on a clock of its own.
 
-    The clock starts at START_TIME and only advances by the recorded sleeps.
+    The clock starts at START_TIME and advances only by the sleeps recorded, as the waits sleeping builds record them.
 
     Returns:
-        tuple[HttpClient, list[float]]: The constructed HTTP client and the recorded sleep durations.
+        tuple[HttpClient, list[float]]: The constructed HTTP client and the sleeps its clock advances by.
     """
     client = HttpClient("Test", 1.0, **options)
     remaining = iter(outcomes)
@@ -128,10 +130,57 @@ def make_client(
     monkeypatch.setattr(client.session, "request", fake_request)
     monkeypatch.setattr(
         "factortool.http.time",
-        fake_time(sleep=sleeps.append, time=lambda: START_TIME + sum(sleeps), monotonic=lambda: sum(sleeps)),
+        fake_time(time=lambda: START_TIME + sum(sleeps), monotonic=lambda: sum(sleeps)),
     )
 
     return client, sleeps
+
+
+def sleeping(sleeps: list[float]) -> Callable[[float], bool]:
+    """Build a wait that records its sleeps on a client's clock, as a backend's wait does without an interrupt.
+
+    Args:
+        sleeps: The sleeps make_client returned with the client, which its clock advances by.
+
+    Returns:
+        Callable[[float], bool]: The wait, which never abandons the request.
+    """
+
+    def wait(delay: float) -> bool:
+        sleeps.append(delay)
+        return False
+
+    return wait
+
+
+def get(client: HttpClient, wait: Callable[[float], bool]) -> requests.Response:
+    """Make a GET request, waiting between attempts with the given wait.
+
+    Returns:
+        requests.Response: The response.
+    """
+    return client.request("GET", URL, timeout=3.0, wait=wait)
+
+
+def giving_up_after(sleeps: list[float], waits: int) -> Callable[[float], bool]:
+    """Build a wait that sleeps as sleeping does, abandoning the request when it is called for the given time.
+
+    Args:
+        sleeps: The sleeps make_client returned with the client.
+        waits: The call to the wait, counting those for a rate limit, that abandons the request.
+
+    Returns:
+        Callable[[float], bool]: The wait.
+    """
+    sleep = sleeping(sleeps)
+    calls = 0
+
+    def wait(delay: float) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls >= waits or sleep(delay)
+
+    return wait
 
 
 @pytest.mark.parametrize(
@@ -146,17 +195,17 @@ def make_client(
     ],
     ids=["429", "503", "500", "408", "timeout", "connection"],
 )
-def test_every_failure_counts_toward_max_attempts(
+def test_every_failure_is_retried_until_the_wait_gives_up(
     monkeypatch: pytest.MonkeyPatch, failure: Callable[[], requests.Response | requests.RequestException]
 ) -> None:
-    """Tests that each kind of failure gives up after max_attempts requests, without sleeping after the last."""
-    max_attempts = 3
-    client, sleeps = make_client(monkeypatch, [failure() for _ in range(max_attempts + 1)])
+    """Tests that each kind of failure is retried, waiting before each attempt, until the wait abandons the request."""
+    waits = 3
+    client, sleeps = make_client(monkeypatch, [failure() for _ in range(waits + 1)])
 
-    with pytest.raises(requests.RequestException, match=f"Giving up after {max_attempts} attempts"):
-        _ = client.request("GET", "https://example.com/", max_attempts=max_attempts)
+    with pytest.raises(Interrupted):
+        _ = get(client, giving_up_after(sleeps, waits))
 
-    assert len(sleeps) == max_attempts - 1
+    assert len(sleeps) == waits - 1
 
 
 def test_every_attempt_is_logged_with_its_duration(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,7 +232,7 @@ def test_every_attempt_is_logged_with_its_duration(monkeypatch: pytest.MonkeyPat
     sink = logger.add(messages.append, format="{message}", filter=lambda record: record["level"].name == "DEBUG")
 
     try:
-        _ = client.request("GET", "https://example.com/")
+        _ = get(client, sleeping(sleeps))
     finally:
         logger.remove(sink)
 
@@ -195,15 +244,12 @@ def test_every_attempt_is_logged_with_its_duration(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.parametrize("status_code", [400, 403, 404, 405, 422])
-@pytest.mark.parametrize("max_attempts", [5, None], ids=["limited", "unlimited"])
-def test_permanent_client_errors_are_not_retried(
-    monkeypatch: pytest.MonkeyPatch, status_code: int, max_attempts: int | None
-) -> None:
+def test_permanent_client_errors_are_not_retried(monkeypatch: pytest.MonkeyPatch, status_code: int) -> None:
     """Tests that a permanent client error fails on the first attempt without sleeping."""
     client, sleeps = make_client(monkeypatch, [make_response(status_code), make_response(200)])
 
     with pytest.raises(PermanentHttpError, match=f"Unexpected HTTP {status_code}.*Not retrying"):
-        _ = client.request("GET", "https://example.com/", max_attempts=max_attempts)
+        _ = get(client, sleeping(sleeps))
 
     assert sleeps == []
 
@@ -215,25 +261,17 @@ def test_service_specific_transient_status_codes_are_retried(monkeypatch: pytest
         monkeypatch, [make_response(405), make_response(405), ok], transient_status_codes={405}
     )
 
-    assert client.request("GET", "https://example.com/") is ok
+    assert get(client, sleeping(sleeps)) is ok
     assert sleeps == [1.0, 2.0]
 
 
-def test_service_specific_transient_status_codes_count_toward_max_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests that a status code the service reports as transient still gives up after max_attempts."""
-    client, _ = make_client(monkeypatch, [make_response(405)] * 3, transient_status_codes={405})
-
-    with pytest.raises(requests.RequestException, match=r"Transient HTTP 405 from Test\. Giving up after 2 attempts"):
-        _ = client.request("GET", "https://example.com/", max_attempts=2)
-
-
-def test_unlimited_attempts_retry_until_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests that max_attempts=None keeps retrying and returns the eventual success."""
+def test_failures_are_retried_until_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests that failures are retried for as long as the wait allows, returning the eventual success."""
     failures = 10
     ok = make_response(200)
     client, sleeps = make_client(monkeypatch, [make_response(503)] * failures + [ok])
 
-    assert client.request("GET", "https://example.com/", max_attempts=None) is ok
+    assert get(client, sleeping(sleeps)) is ok
     assert len(sleeps) == failures
 
 
@@ -244,7 +282,7 @@ def test_rate_limit_does_not_advance_backoff(monkeypatch: pytest.MonkeyPatch) ->
         [make_response(503), make_response(429, {"Retry-After": "7"}), make_response(503), make_response(200)],
     )
 
-    _ = client.request("GET", "https://example.com/")
+    _ = get(client, sleeping(sleeps))
 
     assert sleeps == [1.0, 7.0, 2.0]
 
@@ -290,15 +328,15 @@ def test_rate_limit_is_reported_and_holds_back_later_requests(monkeypatch: pytes
         on_rate_limit=on_rate_limit,
     )
 
-    with pytest.raises(requests.RequestException, match="Giving up after 1 attempts"):
-        _ = client.request("GET", "https://example.com/", max_attempts=1)
+    with pytest.raises(Interrupted):
+        _ = get(client, giving_up_after(sleeps, 1))
 
     on_rate_limit.assert_called_once_with(START_TIME + 60.0)
     assert client.rate_limited_until == pytest.approx(START_TIME + 60.0)
     assert sleeps == []
 
-    with pytest.raises(requests.RequestException, match="Giving up after 1 attempts"):
-        _ = client.request("GET", "https://example.com/", max_attempts=1)
+    with pytest.raises(Interrupted):
+        _ = get(client, giving_up_after(sleeps, 2))
 
     assert sleeps == [60.0]
 
@@ -323,7 +361,7 @@ def test_a_rate_limit_from_a_previous_run_holds_back_the_first_request(monkeypat
     """Tests that a client told of a rate limit already in effect waits for it before sending anything."""
     client, sleeps = make_client(monkeypatch, [make_response(200)], rate_limited_until=START_TIME + 45.0)
 
-    _ = client.request("GET", "https://example.com/")
+    _ = get(client, sleeping(sleeps))
 
     assert sleeps == [45.0]
 
@@ -334,14 +372,14 @@ def test_an_abandoned_wait_abandons_the_request(monkeypatch: pytest.MonkeyPatch)
     client, sleeps = make_client(monkeypatch, [make_response(503)] * 2, rate_limited_until=START_TIME + 45.0)
 
     with pytest.raises(Interrupted):
-        _ = client.request("GET", "https://example.com/", max_attempts=None, wait=wait)
+        _ = get(client, wait)
 
     wait.assert_called_once_with(45.0)
 
     client, _ = make_client(monkeypatch, [make_response(503)] * 2)
 
     with pytest.raises(Interrupted):
-        _ = client.request("GET", "https://example.com/", max_attempts=None, wait=wait)
+        _ = get(client, wait)
 
     wait.assert_called_with(1.0)
     assert sleeps == []
@@ -443,8 +481,8 @@ def test_requests_are_spaced_by_the_request_interval(monkeypatch: pytest.MonkeyP
     """Tests that consecutive requests wait out the request interval, but a retry's backoff already counts toward it."""
     client, sleeps = make_client(monkeypatch, [make_response(200), make_response(503), make_response(200)])
 
-    _ = client.request("GET", "https://example.com/")
-    _ = client.request("GET", "https://example.com/")
+    _ = get(client, sleeping(sleeps))
+    _ = get(client, sleeping(sleeps))
 
     assert sleeps == [1.0, 1.0]
 
@@ -453,9 +491,9 @@ def test_await_ready_does_not_claim_the_next_request(monkeypatch: pytest.MonkeyP
     """Tests that waiting until a request could be sent leaves the turn for the request itself."""
     client, sleeps = make_client(monkeypatch, [make_response(200), make_response(200)])
 
-    _ = client.request("GET", "https://example.com/")
-    client.await_ready()
-    _ = client.request("GET", "https://example.com/")
+    _ = get(client, sleeping(sleeps))
+    client.await_ready(sleeping(sleeps))
+    _ = get(client, sleeping(sleeps))
 
     assert sleeps == [1.0]
 
@@ -473,8 +511,8 @@ def test_a_rate_limit_received_while_awaiting_a_turn_is_honored(monkeypatch: pyt
         return send(*args, **kwargs)
 
     def other_thread_request() -> None:
-        with pytest.raises(requests.RequestException, match="Giving up after 1 attempts"):
-            _ = client.request("GET", "https://example.com/", max_attempts=1)
+        with pytest.raises(Interrupted):
+            _ = get(client, giving_up_after(sleeps, 1))
 
     def wait(delay: float) -> bool:
         if len(sent_at) == 1:
@@ -486,9 +524,9 @@ def test_a_rate_limit_received_while_awaiting_a_turn_is_honored(monkeypatch: pyt
         return False
 
     monkeypatch.setattr(client.session, "request", recording_send)
-    _ = client.request("GET", "https://example.com/")
+    _ = get(client, sleeping(sleeps))
     rate_limited_at = START_TIME + sum(sleeps)
-    _ = client.request("GET", "https://example.com/", wait=wait)
+    _ = get(client, wait)
 
     assert len(sent_at) == 3
     assert sent_at[2] >= client.rate_limited_until

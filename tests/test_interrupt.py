@@ -354,16 +354,6 @@ def test_interruptible_backoff_abandons_the_retry() -> None:
         client._pause(LONG_WAIT, interrupts.wait)
 
 
-def test_backoff_is_not_interruptible_by_default() -> None:
-    """Test that a backoff is not interruptible by default."""
-    client = HttpClient("test", 1.0, "test/1")
-    start = time.monotonic()
-
-    client._pause(TINY_WAIT, None)
-
-    assert time.monotonic() - start >= TINY_WAIT
-
-
 def test_interrupted_is_not_mistaken_for_a_transport_error() -> None:
     """Test that Interrupted is not a requests exception."""
     assert not issubclass(Interrupted, requests.RequestException)

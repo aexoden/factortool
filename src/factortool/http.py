@@ -99,7 +99,7 @@ def parse_http_date(value: str, now: dt.datetime) -> dt.datetime:
     return date
 
 
-def get_too_many_requests_delay(response: requests.Response, default_delay: float = DEFAULT_RATE_LIMIT_DELAY) -> float:
+def get_too_many_requests_delay(response: requests.Response) -> float:
     """Get the delay time from a 429 Too Many Requests response.
 
     Returns:
@@ -108,7 +108,7 @@ def get_too_many_requests_delay(response: requests.Response, default_delay: floa
     retry_after = response.headers.get("Retry-After")
 
     if not retry_after:
-        return default_delay
+        return DEFAULT_RATE_LIMIT_DELAY
 
     try:
         delay = float(int(retry_after))
@@ -119,7 +119,7 @@ def get_too_many_requests_delay(response: requests.Response, default_delay: floa
             retry_date = parse_http_date(retry_after, now)
         except ValueError:
             logger.warning("Failed to parse Retry-After header: {}", retry_after)
-            return default_delay
+            return DEFAULT_RATE_LIMIT_DELAY
 
         delay = (retry_date - now).total_seconds()
 
@@ -140,11 +140,10 @@ class PermanentHttpError(requests.RequestException):
 
 
 class HttpClient:
-    """HTTP client that retries transient failures with exponential backoff.
+    """HTTP client that retries transient failures with exponential backoff until told to give up.
 
     Requests, including each retry, are spaced at least request_interval apart across all threads. Client errors (4xx)
-    other than 408, 429 and those given as transient_status_codes are treated as permanent and fail immediately
-    regardless of max_attempts.
+    other than 408, 429 and those given as transient_status_codes are treated as permanent and fail immediately.
     """
 
     def __init__(  # ruff: ignore[too-many-arguments] (Each option configures how a different service is contacted)
@@ -189,19 +188,17 @@ class HttpClient:
         """When request_interval allows the next request, as a time.monotonic() value."""
         return self._next_request_at
 
-    def _pause(self, delay: float, wait: Callable[[float], bool] | None) -> None:
+    def _pause(self, delay: float, wait: Callable[[float], bool]) -> None:
         """Wait between attempts, abandoning the request if the wait function indicates so.
 
         Raises:
             Interrupted: If the wait was abandoned.
         """
-        if wait is None:
-            time.sleep(max(0.0, delay))
-        elif wait(delay):
+        if wait(delay):
             msg = f"Abandoned a request to {self._service_name} while waiting to send it"
             raise Interrupted(msg)
 
-    def _await_turn(self, wait: Callable[[float], bool] | None, *, reserve: bool, announce: bool) -> None:
+    def _await_turn(self, wait: Callable[[float], bool], *, reserve: bool, announce: bool) -> None:
         """Wait until any rate limit has ended and request_interval has passed since the last request.
 
         If reserve is set, the turn is claimed for a request about to be sent.
@@ -224,7 +221,7 @@ class HttpClient:
 
             self._pause(remaining, wait)
 
-    def await_ready(self, wait: Callable[[float], bool] | None = None) -> None:
+    def await_ready(self, wait: Callable[[float], bool]) -> None:
         """Wait until a request could be sent without delay, for callers that prepare a request as late as possible.
 
         Raises:
@@ -274,11 +271,10 @@ class HttpClient:
         data: Mapping[str, str] | None = None,
         files: Mapping[str, tuple[None, str]] | None = None,
         json: object = None,
-        max_attempts: int | None = 5,
-        timeout: float = 3.0,
-        wait: Callable[[float], bool] | None = None,
+        timeout: float,
+        wait: Callable[[float], bool],
     ) -> requests.Response:
-        """Perform an HTTP request, retrying transient failures with exponential backoff.
+        """Perform an HTTP request, retrying transient failures with exponential backoff until the wait gives up.
 
         Args:
             method (str): HTTP method (e.g., "GET", "POST").
@@ -287,9 +283,8 @@ class HttpClient:
             data (Mapping[str, str] | None): Form data for the request.
             files (Mapping[str, tuple[None, str]] | None): Files to upload with the request.
             json (object): JSON payload for the request, or None for no JSON body.
-            max_attempts (int | None): Maximum number of attempts, or None for unlimited retries.
             timeout (float): Timeout for the request in seconds.
-            wait (Callable[[float], bool] | None): Waits for the given number of seconds before an attempt, returning
+            wait (Callable[[float], bool]): Waits for the given number of seconds before an attempt, returning
                 True to abandon the request instead.
 
         Returns:
@@ -298,17 +293,15 @@ class HttpClient:
         Raises:
             Interrupted: If the wait abandoned the request.
             PermanentHttpError: Immediately on a permanent client error.
-            requests.RequestException: If the request still fails after the maximum number of attempts.
         """
         delay = RETRY_DELAY
-        attempts = 0
+        announce = True
 
         while True:
-            self._await_turn(wait, reserve=True, announce=attempts == 0)
+            self._await_turn(wait, reserve=True, announce=announce)
 
-            attempts += 1
+            announce = False
             rate_limit_delay: float | None = None
-            error: requests.RequestException | None = None
 
             start_time = time.monotonic()
 
@@ -330,11 +323,9 @@ class HttpClient:
 
                 reason, rate_limit_delay = retry
             except requests.Timeout as e:
-                error = e
                 reason = f"HTTP timeout contacting {self._service_name}: {e}"
                 logger.debug("{} {} timed out after {:.2f}s", method, url, time.monotonic() - start_time)
             except requests.HTTPError as e:
-                error = e
                 status = e.response.status_code if e.response is not None else None
                 reason = f"Unexpected HTTP {status} from {self._service_name}: {e}"
 
@@ -342,15 +333,10 @@ class HttpClient:
                     msg = f"{reason}. Not retrying a client error."
                     raise PermanentHttpError(msg) from e
             except requests.RequestException as e:
-                error = e
                 reason = f"HTTP error contacting {self._service_name}: {e}"
                 logger.debug(
                     "{} {} failed after {:.2f}s: {}", method, url, time.monotonic() - start_time, type(e).__name__
                 )
-
-            if max_attempts is not None and attempts >= max_attempts:
-                msg = f"{reason}. Giving up after {attempts} attempts."
-                raise requests.RequestException(msg) from error
 
             if rate_limit_delay is not None:
                 logger.warning("{}. Retrying in {:.0f} seconds...", reason, rate_limit_delay)

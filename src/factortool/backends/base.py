@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Sequence
 
 import requests
 
@@ -799,35 +799,6 @@ class BaseBackend(ABC):
                 outcomes.append(self._submit_number(submission))
 
         return outcomes
-
-    def _service_request(  # ruff: ignore[too-many-arguments] (Mirrors HttpClient.request)
-        self,
-        method: str,
-        url: str,
-        *,
-        params: Mapping[str, int | str] | None = None,
-        data: Mapping[str, str] | None = None,
-        files: Mapping[str, tuple[None, str]] | None = None,
-        json: object = None,
-        timeout: float,
-        wait: Callable[[float], bool],
-    ) -> requests.Response:
-        """Perform a fetch or submission request, retrying transient failures until the wait abandons the attempt.
-
-        Returns:
-            requests.Response: The HTTP response.
-        """
-        return self._http_client.request(
-            method,
-            url,
-            params=params,
-            data=data,
-            files=files,
-            json=json,
-            timeout=timeout,
-            max_attempts=None,
-            wait=wait,
-        )
 
     def _fetch_wait(self, delay: float) -> bool:
         """Wait before another attempt at a fetch, ending early if an interrupt arrives or a submission is refused.
