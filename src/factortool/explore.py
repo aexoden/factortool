@@ -568,7 +568,7 @@ class Explorer:
             tuple[list[int], list[str]]: The sizes, and the steps.
         """
         unsettled = [x for x in self.assessment.sizes if not x.settled]
-        precision = math.log1p(self.assessment.setup.precision)
+        precision = self.assessment.setup.log_precision
         labels: set[str] = set()
 
         # As the report names them (tune.planner._summary, SizeSummary.reasons): each term with no estimate near its

@@ -278,6 +278,11 @@ class Setup:
     only: frozenset[int] | None = None
 
     @property
+    def log_precision(self) -> float:
+        """The precision as a half-width in the log, as the terms' half-widths are."""
+        return math.log1p(self.precision)
+
+    @property
     def sizes(self) -> tuple[int, ...]:
         """The sizes tuned."""
         return tuple(d for d in range(self.min_digits, self.max_digits + 1) if self.only is None or d in self.only)
@@ -1313,7 +1318,7 @@ def _summary(setup: Setup, terms: Sequence[Term], planned: SizeSummary) -> SizeS
     Returns:
         SizeSummary: The summary.
     """
-    precision = math.log1p(setup.precision)
+    precision = setup.log_precision
     named = {x.step for x in planned.reasons}
     unknown = [term for term in terms if not term.known and term.matters(precision) and term.label not in named]
     counted = [term for term in terms if term.known or not term.matters(precision)]
@@ -1652,7 +1657,7 @@ def _given_up(assessment: Assessment, blocked: Collection[tuple[int, str]]) -> d
     Returns:
         defaultdict[int, list[Unsettled]]: The reasons, by size.
     """
-    precision = math.log1p(assessment.setup.precision)
+    precision = assessment.setup.log_precision
     given_up: defaultdict[int, list[Unsettled]] = defaultdict(list)
     by_size: defaultdict[int, list[Term]] = defaultdict(list)
     finals = {x.digits: x.final_method for x in assessment.sizes if not x.settled}
@@ -1726,7 +1731,7 @@ def _unmeasurable(
     Returns:
         list[SizeSummary]: The summaries.
     """
-    precision = math.log1p(setup.precision)
+    precision = setup.log_precision
     by_size: defaultdict[int, list[Term]] = defaultdict(list)
 
     for term in (terms[i] for i in stuck):
@@ -1914,14 +1919,14 @@ class PlanState:
         terms = assessment.terms
         self._terms: tuple[Term, ...] = terms
         self._blocked: frozenset[int] = frozenset(blocked) | assessment.stuck
-        self._precision: float = math.log1p(assessment.setup.precision) ** 2
+        self._precision: float = assessment.setup.log_precision**2
         self.half_width: list[float] = [x.half_width for x in terms]
         self.dof: list[float] = [x.dof for x in terms]
         self.known: list[bool] = [x.known for x in terms]
 
         # The chance each term has an estimate once the runs counted end, one for a term counted as known, and the part
         # one with none counts for until it has: at least the precision.
-        precision = math.log1p(assessment.setup.precision)
+        precision = assessment.setup.log_precision
         self.found: list[float] = [1.0 if x.known or not x.matters(precision) else 0.0 for x in terms]
         self._missing: list[float] = [max((x.weight * MAX_HALF_WIDTH) ** 2, self._precision) for x in terms]
         self.moments: list[_Moments] = [
@@ -2191,7 +2196,7 @@ class Planner:
         state = PlanState(self.assessment, self._blocked)
         grouped = _group(self.informs(sample))
         heaviest = max((runs[0][0] for runs in grouped.values()), default=0.0)
-        target = math.log1p(self.assessment.setup.precision) ** 2 / 10
+        target = self.assessment.setup.log_precision**2 / 10
         share = self.usable(sample)
         need = 0
 
