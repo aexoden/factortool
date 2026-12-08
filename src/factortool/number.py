@@ -1529,14 +1529,16 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
     def factor_final(self) -> None:
         """Finish each remaining composite the model chooses to finish, with its cheapest final method.
 
-        That includes a composite a final method leaves, if the model chooses to finish it too, and each composite is
-        tried once. Where the model explores another final method's cost, that runs instead.
+        That includes a composite a final method leaves, if the model chooses to finish it too, or another copy of one
+        it finished. Each run splits its composite or sets the number aside, so the runs come to an end, but as a guard,
+        a composite whose run left the factors as they were isn't run again. Where the model explores another final
+        method's cost, that runs instead.
         """
-        tried: set[int] = set()
+        unchanged: set[int] = set()
 
         while self.active:
             for n in self.composite_factors:
-                if n in tried:
+                if n in unchanged:
                     continue
 
                 job = (job_cpus(), self._sized.get(n))
@@ -1552,9 +1554,13 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                             FINAL_METHOD_NAMES.get(chosen or "", chosen),
                         )
 
-                    tried.add(n)
                     self.started = True
+                    before = sorted(self.composite_factors)
                     self._factor_final(n, decision.final_method, explored=decision.explore)
+
+                    if sorted(self.composite_factors) == before:
+                        unchanged.add(n)
+
                     break
             else:
                 break

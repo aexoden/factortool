@@ -686,6 +686,21 @@ def test_composite_cofactors_left_by_a_final_method_get_their_own_steps(monkeypa
     assert [message.rstrip("\n") for message in messages] == ["SIQS left the composite factor 35 <2> of 105 <3>"]
 
 
+def test_every_copy_of_a_repeated_composite_is_finished(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite a final method leaves twice is finished in both copies, not only in the first."""
+    number = Number(3 * 1001 * 1001, make_config(), FinishingModel({"siqs": 1.0}), None)
+
+    def run_final(_self: Number, n: int, _method: str, **_kwargs: object) -> list[int]:
+        return {3 * 1001 * 1001: [3, 1001, 1001], 1001: [11, 91], 91: [7, 13]}[n]
+
+    monkeypatch.setattr("factortool.number.Number._run_final", run_final, raising=True)
+
+    number.factor_final()
+
+    assert number.factored
+    assert sorted(number.prime_factors) == [3, 7, 7, 11, 11, 13, 13]
+
+
 def final_warnings(number: Number, results: dict[int, list[int]], monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Finish a number with final methods returning the given factors, capturing the warnings logged.
 
