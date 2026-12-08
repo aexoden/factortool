@@ -952,10 +952,16 @@ def run_cado_nfs(method: str, n: int, threads: int, cado_nfs_path: Path, work_pa
             # CADO-NFS requires an absolute path to its working directory. Its parameter files give its server a
             # fixed port, which would stop a second CADO-NFS from running at the same time; port 0 lets it pick one.
             # Parameters must directly follow the number, as CADO-NFS takes them together as one list of arguments.
+            # Left to itself, it splits its threads among clients of two threads each, so that an odd number of
+            # threads sieves on one more, taking a CPU the job wasn't given. A client of one thread for each uses
+            # exactly them; one client of all of them would select polynomials on only a few, as it splits its threads
+            # among the few leading coefficients of each workunit.
             cmd = [
                 str(cado_nfs_path.absolute()),
                 str(n),
                 "server.port=0",
+                "--client-threads",
+                "1",
                 "-t",
                 str(threads),
                 "--workdir",

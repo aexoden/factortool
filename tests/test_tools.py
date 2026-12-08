@@ -205,6 +205,26 @@ def test_cado_nfs_picks_a_free_port(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert cast("list[str]", run_tool.call_args.args[0])[1:3] == ["15", "server.port=0"]
 
 
+@pytest.mark.parametrize("threads", [1, 3, 4])
+def test_cado_nfs_runs_a_client_of_one_thread_for_each(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, threads: int
+) -> None:
+    """Test that CADO-NFS runs a client of one thread for each of its threads, so that it uses exactly them.
+
+    Its own default, clients of two threads each, would sieve on one more than an odd number of threads, taking a CPU
+    the job wasn't given.
+    """
+    run_tool = Mock(return_value=CompletedTool([], 0, "3 5\n", ""))
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+
+    _ = run_cado_nfs("CADO-NFS", 15, threads, Path("cado-nfs.py"), tmp_path)
+
+    cmd = cast("list[str]", run_tool.call_args.args[0])
+
+    assert cmd[cmd.index("--client-threads") + 1] == "1"
+    assert cmd[cmd.index("-t") + 1] == str(threads)
+
+
 def test_a_tool_given_no_input_reads_from_the_null_device(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a tool given no input doesn't inherit the terminal, which it would be stopped for reading."""
     popen = Mock(wraps=tools._ToolProcess)

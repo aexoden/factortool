@@ -362,6 +362,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   retried.
 - CADO-NFS no longer fails when another CADO-NFS is already running on the
   machine, as its server now listens on a free port rather than always 8001.
+- CADO-NFS uses exactly the threads its job is given, running a client of one
+  thread for each. It split them among clients of two threads each, so that a
+  job given an odd number sieved on one more, taking a CPU from other jobs.
 - State files are replaced more reliably on Windows, and a failed write no
   longer leaves a temporary file behind.
 
