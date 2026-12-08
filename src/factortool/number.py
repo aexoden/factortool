@@ -12,7 +12,6 @@ import time
 
 from dataclasses import dataclass, field
 from enum import Enum
-from functools import cache
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, override
 
 if TYPE_CHECKING:
@@ -173,14 +172,13 @@ class EcmRun(NamedTuple):
     found: tuple[int, ...] | None = None
 
 
-@cache
 def factor_ecm(  # ruff: ignore[too-many-arguments] (The curves and which chunk they are, apart from the run's place)
     n: int,
     level: int,
     yafu: YafuPaths,
     runs: RunLog | None = None,
     *,
-    curves: int | None = None,
+    curves: int,
     part: int | None = None,
 ) -> EcmRun:
     """Factor a number using a level of ECM's schedule via YAFU, with as many threads as the current job's CPUs.
@@ -190,10 +188,9 @@ def factor_ecm(  # ruff: ignore[too-many-arguments] (The curves and which chunk 
         level: The level, whose B1 the curves have.
         yafu: Where YAFU and its files are.
         runs: Where to record the run, or None not to record it.
-        curves: The curves to run, or by default the level's.
-        part: Which chunk of a level run as several the curves are (ChunkedLevel), so that chunks of the same curves
-            each run, rather than one being taken from the cache for another, or None for a level run whole. A chunk's
-            factors aren't logged here, as its number logs those that are new to it.
+        curves: The curves to run.
+        part: Which chunk of a level run as several the curves are (ChunkedLevel), or None for a level run whole. A
+            chunk's factors aren't logged here, as its number logs those that are new to it.
 
     Returns:
         EcmRun: The factors found and the curves run.
@@ -202,8 +199,7 @@ def factor_ecm(  # ruff: ignore[too-many-arguments] (The curves and which chunk 
         ToolFailure: If YAFU fails.
         YafuError: If ECM has now failed too many times in a row.
     """
-    level_curves, b1 = ECM_CURVES[level]
-    (factors, _, _), work, found = run_ecm(n, level_curves if curves is None else curves, b1, yafu, runs)
+    (factors, _, _), work, found = run_ecm(n, curves, ECM_CURVES[level][1], yafu, runs)
 
     if len(factors) > 1 and part is None:
         log_factor_result(["ECM"], n, factors)
@@ -333,7 +329,6 @@ def check_yafu_nfs_output(output: str) -> str | None:
     return None
 
 
-@cache
 def factor_yafu(n: int, method: str, yafu: YafuPaths, runs: RunLog | None = None) -> list[int]:
     """Factor a number using YAFU with a specified method, with as many threads as the current job's CPUs.
 
@@ -398,7 +393,6 @@ def run_yafu_method(n: int, method: str, yafu: YafuPaths, runs: RunLog | None) -
     return MethodRun(result.factors, result.execution_time, threads)
 
 
-@cache
 def factor_yafu_direct(n: int, yafu: YafuPaths, runs: RunLog | None = None, *, work: float | None = None) -> list[int]:
     """Factor a number using YAFU's automatic method selection, with as many threads as the current job's CPUs.
 
@@ -428,7 +422,6 @@ def factor_yafu_direct(n: int, yafu: YafuPaths, runs: RunLog | None = None, *, w
     return factors
 
 
-@cache
 def factor_nfs_cado(n: int, cado_nfs_path: Path, work_path: Path, runs: RunLog | None = None) -> list[int]:
     """Factor a number using CADO-NFS, with as many threads as the current job's CPUs.
 
@@ -479,7 +472,6 @@ def run_nfs_cado(n: int, cado_nfs_path: Path, work_path: Path, runs: RunLog | No
     return MethodRun(result.factors, result.execution_time, threads)
 
 
-@cache
 def factor_tf(n: int, runs: RunLog | None = None) -> list[int]:
     """Factor a number using trial factoring.
 
@@ -652,9 +644,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
     _progress: dict[int, CompositeProgress]
 
-    # The composites and ECM levels already run on them. A level is run only once per composite, as ECM's runs are
-    # cached, so running it again would only count the same curves twice, and a composite that would run one again is
-    # finished instead.
+    # The composites and ECM levels already run on them. A level is run only once per composite, and a composite that
+    # would run one again, as one YAFU ran fewer curves of than asked, is finished instead.
     _ecm_runs: set[tuple[int, int]]
 
     # The final method each composite's job was last sized for (final_cpus), so that one that runs another instead is
@@ -1248,12 +1239,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         def run(n: int, progress: CompositeProgress) -> MethodOutcome:
             self._ecm_runs.add((n, level))
-            curves = level_curves_left(progress, level)
-
-            if curves == ECM_CURVES[level][0]:
-                factors, work, found = factor_ecm(n, level, *self._yafu_args)
-            else:
-                factors, work, found = factor_ecm(n, level, *self._yafu_args, curves=curves)
+            factors, work, found = factor_ecm(n, level, *self._yafu_args, curves=level_curves_left(progress, level))
 
             after = progress.after_ecm(work)
 

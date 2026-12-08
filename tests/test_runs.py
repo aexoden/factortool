@@ -279,7 +279,7 @@ def test_each_method_is_recorded_under_its_key(
     config = make_config(work_path=tmp_path)
 
     if method == "ecm":
-        _ = number_module.factor_ecm(C90, 2, config.yafu_paths, run_log)
+        _ = number_module.factor_ecm(C90, 2, config.yafu_paths, run_log, curves=ECM_CURVES[2][0])
     elif method == "yafu":
         _ = number_module.factor_yafu_direct(C90, config.yafu_paths, run_log)
     elif method == "nfs_cado":
@@ -400,7 +400,7 @@ def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
     config = make_config(work_path=tmp_path)
 
     with pytest.raises(ToolFailure):
-        _ = number_module.factor_ecm(C90, 3, config.yafu_paths, run_log)
+        _ = number_module.factor_ecm(C90, 3, config.yafu_paths, run_log, curves=ECM_CURVES[3][0])
 
     curves, b1 = ECM_CURVES[3]
     assert stored_runs(database) == [("ecm", str(C90), 90, 1, None, "tool_failure", b1, None, curves)]

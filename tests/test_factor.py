@@ -412,7 +412,7 @@ def test_tools_are_given_the_threads_their_method_can_use(
 
     with CpuPool(4).job(4):
         if tool == "ecm":
-            _ = factor_ecm(C90, 2, yafu)
+            _ = factor_ecm(C90, 2, yafu, curves=ECM_CURVES[2][0])
         elif tool == "yafu_direct":
             _ = factor_yafu_direct(C90, yafu)
         elif tool == "nfs_cado":
@@ -442,7 +442,7 @@ def failing_tools(tmp_path: Path) -> dict[str, tuple[Callable[[], object], type[
     yafu = config.yafu_paths
 
     return {
-        "ecm": (lambda: factor_ecm(C90, 2, yafu), YafuError),
+        "ecm": (lambda: factor_ecm(C90, 2, yafu, curves=ECM_CURVES[2][0]), YafuError),
         "rho": (lambda: factor_yafu(C90, "rho", yafu), YafuError),
         "siqs": (lambda: factor_yafu(C90, "siqs", yafu), YafuError),
         "yafu_direct": (lambda: factor_yafu_direct(C90, yafu), YafuError),
@@ -741,7 +741,7 @@ def test_an_exploration_does_not_rename_the_method_for_later_composites(monkeypa
 
     number._model = ScriptedModel(script)
 
-    def factor_ecm(_n: int, level: int, *_args: object) -> EcmRun:
+    def factor_ecm(_n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
         return ecm_run([7, 11], level)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
@@ -812,7 +812,7 @@ def test_ecm_runs_each_composite_up_to_its_own_level(monkeypatch: pytest.MonkeyP
     number._model = ecm_to(lambda digits: 3 if digits < 40 else 5)
     calls: list[tuple[int, int]] = []
 
-    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
+    def factor_ecm(n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
         calls.append((n, level))
         return ecm_run([n], level)
 
@@ -845,7 +845,7 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
         calls.append((method, n))
         return [n] if method == "pm1" else splits[n]
 
-    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
+    def factor_ecm(n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
         calls.append((f"ecm{level}", n))
         return ecm_run(splits.get(n, [n]), level)
 
@@ -968,7 +968,7 @@ def test_ecm_records_the_work_as_it_ran(
     monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "")), raising=True)
     config = make_config(work_path=tmp_path)
 
-    run = factor_ecm(C90, 2, config.yafu_paths)
+    run = factor_ecm(C90, 2, config.yafu_paths, curves=ECM_CURVES[2][0])
 
     assert run == EcmRun([C90], expected)
 
@@ -990,8 +990,7 @@ def test_a_composite_left_partway_through_a_level_catches_up(monkeypatch: pytest
 
     assert number.factor_stage(ecm_stage(14)) is None
 
-    # The curves of a level asked for in full aren't given, as before levels could be run in part.
-    assert runs == [(13, 1), (14, None)]
+    assert runs == [(13, 1), (14, ECM_CURVES[14][0])]
     assert number._progress_of(number.n).ecm_level == 14
 
 
@@ -1022,12 +1021,12 @@ def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monke
     assert number.factor_stage(ecm_stage(13)) is None
 
     # The cofactor inherits the curves run before the factor was found, and runs only those left.
-    assert calls == [(number.n, 13, None), (cofactor, 13, 1)]
+    assert calls == [(number.n, 13, ECM_CURVES[13][0]), (cofactor, 13, 1)]
     assert number._progress_of(cofactor).ecm_level == 13
 
 
 def test_a_level_that_ran_short_without_a_factor_is_not_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a level ECM ran too few curves of without a factor isn't run again, as the run is cached."""
+    """Test that a level ECM ran too few curves of without a factor isn't run again: the composite is finished."""
     number = make_number(10**40 + 1)
     number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
     number._model = ecm_to(15)
@@ -1269,7 +1268,7 @@ def test_the_factors_ecm_reports_finding_tell_them_from_the_cofactor(monkeypatch
     number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
     curves, b1 = ECM_CURVES[13]
 
-    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
+    def factor_ecm(n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
         if n == number.n:
             return EcmRun([cofactor, found], EcmWork(b1=b1, curves=curves), (found,))
 

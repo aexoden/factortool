@@ -2060,7 +2060,7 @@ def test_resumed_work_continues_ecm_from_the_level_reached(monkeypatch: pytest.M
     levels: list[int] = []
     retained_levels: list[int] = []
 
-    def factor_ecm(n: int, level: int, *_args: object) -> EcmRun:
+    def factor_ecm(n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
         retained_levels.append(retained(config)[0].progress[0].ecm_level)
         levels.append(level)
         return ecm_run([n], level)

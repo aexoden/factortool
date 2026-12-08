@@ -1275,7 +1275,7 @@ def test_a_level_of_ecm_of_one_chunk_runs_as_before(monkeypatch: pytest.MonkeyPa
     number = chunked_number(monkeypatch, CHUNKED, 1)
 
     assert FactorEngine(make_config(max_threads=4), InterruptState()).run([number]) == EngineStatus.SUCCESS
-    assert runs.ecm == [(CHUNKED, None, 0)]
+    assert runs.ecm == [(CHUNKED, ECM_CURVES[CHUNKED_LEVEL][0], 0)]
     assert runs.finished == [CHUNKED]
 
 
