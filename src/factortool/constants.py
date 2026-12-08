@@ -24,9 +24,10 @@ FINAL_METHOD_NAMES: dict[str, str] = {
 }
 
 # The parameters of the pretests run through YAFU, passed explicitly so that they are known whatever yafu.ini says:
-# rho's iterations for each of the up to three polynomials it tries, which are YAFU's default, and P-1's bounds, whose
-# B1 is YAFU's default. P-1's B2 is otherwise GMP-ECM's default, which isn't reported.
-RHO_ITERATIONS = 1000
+# rho's limit on the gcds it takes on each polynomial, YAFU's default, and P-1's bounds, whose B1 is YAFU's default.
+# YAFU calls rho's limit (-rhomax) its iterations, but it counts gcds, each taken after up to 256 iterations. P-1's B2
+# is otherwise GMP-ECM's default, which isn't reported.
+RHO_GCDS = 1000
 PM1_B1 = 100_000
 PM1_B2 = 10_000_000
 

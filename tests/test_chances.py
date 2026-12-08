@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import math
 
+from typing import cast
+
 import numpy as np
 import pytest
 
+from factortool import chances
 from factortool.chances import (
     MAX_FACTOR_DIGITS,
     dickman_rho,
@@ -19,6 +22,7 @@ from factortool.chances import (
     size_bins,
     smooth_chance,
 )
+from factortool.constants import RHO_GCDS
 from factortool.ecm import gmp_ecm_default_b2
 
 
@@ -68,8 +72,65 @@ def test_pretest_chances() -> None:
     pm1 = pretest_chance("pm1")
 
     assert list(tf[:8]) == [1, 1, 1, 1, 1, 1, 0, 0]
-    assert rho[5] > 0.9 > rho[6] > rho[7]
     assert pm1[10] > pm1[20] > pm1[30]
+
+    # As measured of YAFU's serial rho: every factor of up to 11 digits, and of 12 and 13 digits, a third and a
+    # twentieth of those in each size, which the chance at the middle of the size overstates.
+    assert list(rho[:10]) == pytest.approx([1.0] * 10, abs=1e-6)
+    assert rho[10] > 0.99
+    assert 0.35 < rho[11] < 0.55
+    assert 0.03 < rho[12] < 0.1
+    assert not rho[30]
+
+
+def _yafu_rho_finds(tail: int, cycle: int, gcds: int) -> bool:
+    """Follow YAFU's rho (brent_loop) on a sequence with a tail and a cycle of the given lengths.
+
+    Returns:
+        bool: Whether it finds the factor within its limit on gcds.
+    """
+    r, m, x, y, taken = 1, 256, 0, 0, 0
+
+    while True:
+        x = y
+        y += r + 1
+        k = 0
+
+        while k < r:
+            steps = min(m, r - k)
+            found = any(x >= tail and (y + i - x) % cycle == 0 for i in range(1, steps + 1))
+            y += steps
+            k += m
+            taken += 1
+
+            if taken > gcds:
+                return False
+
+            if found:
+                return True
+
+        r *= 2
+
+
+@pytest.mark.parametrize(
+    ("tail", "cycle"),
+    [(0, 1), (5, 3), (100, 7), (300, 200), (511, 255), (512, 257), (1100, 900), (2000, 1500), (3000, 70), (4096, 4095)],
+)
+def test_rho_reach_follows_yafus_loop(tail: int, cycle: int) -> None:
+    """The longest tail with which rho finds each length of cycle is where YAFU's loop stops finding it."""
+    cycles, reach = chances._rho_reach()
+    longest = cast("list[float]", reach[cycles == cycle].tolist())[0]
+
+    assert _yafu_rho_finds(tail, cycle, RHO_GCDS) == (tail <= longest)
+
+
+def test_rho_reach_ends_at_the_limit_on_gcds() -> None:
+    """Rho finds cycles up to the round its gcds run out in, and those of that round only up to its last gcd."""
+    cycles, reach = chances._rho_reach()
+    longest = int(cycles[reach >= 0].max())
+
+    assert _yafu_rho_finds(0, longest, RHO_GCDS)
+    assert not _yafu_rho_finds(0, longest + 1, RHO_GCDS)
 
 
 def test_size_bins_follow_mertens() -> None:

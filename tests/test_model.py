@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 if TYPE_CHECKING:
+    import numpy.typing as npt
+
     from factortool.database import StateDatabase
     from factortool.progress import PretestMethod
 
@@ -41,9 +43,11 @@ from factortool.model import (
     Decision,
     EcmBound,
     FactoringModel,
+    Stage,
     default_ecm_level,
     ecm_batches,
     load_ecm_bounds,
+    pretests_run,
     reported_ecm_level,
     stage_position,
 )
@@ -374,8 +378,53 @@ def test_children_cost_more_the_larger_they_are(costs: CostSource) -> None:
     """Test that the expected cost of completing a cofactor grows with its size."""
     model = FactoringModel(make_config(), costs)
 
-    assert model.children_values(40)[0] < model.children_values(60)[0] < model.children_values(80)[0]
-    assert model.children_values(1)[0] == 0
+    assert model.children_values(40)[0, 0] < model.children_values(60)[0, 0] < model.children_values(80)[0, 0]
+    assert model.children_values(1)[0, 0] == 0
+
+
+def test_a_cofactor_counts_only_the_pretests_it_ran(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a cofactor's cost doesn't count what a pretest it skipped would have ruled out.
+
+    Rho priced out of running, a cofactor skips it, so its chance can't change the cost from any point.
+    """
+    runs = [
+        run if run.step != Step("rho") else CostRun(run.step, run.digits, run.log_n, None, 1000.0)
+        for run in realistic_runs()
+    ]
+    model = FactoringModel(make_config(), CostSource.from_runs(runs))
+    blind = FactoringModel(make_config(), CostSource.from_runs(runs))
+    rho = STAGES.index(Stage("rho"))
+    detect = blind._detect
+
+    def unseeing(stage: int, digits: int) -> FloatArray:
+        return detect(stage, digits) * (stage != rho)
+
+    monkeypatch.setattr(blind, "_detect", unseeing)
+    tf = pretests_run([STAGES.index(Stage("tf"))])
+    seen = cast("list[list[float]]", model.children_values(60).tolist())
+    unseen = cast("list[list[float]]", blind.children_values(60).tolist())
+
+    assert seen[0][0] == pytest.approx(unseen[0][0])
+    assert seen[tf][FIRST_ECM_STAGE] == pytest.approx(unseen[tf][FIRST_ECM_STAGE])
+    assert seen[tf | 1 << rho][FIRST_ECM_STAGE] != pytest.approx(unseen[tf | 1 << rho][FIRST_ECM_STAGE])
+
+
+def test_a_cofactor_counts_the_pretests_its_composite_ran_before(
+    costs: CostSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that the cofactors of a composite's plans count the pretests it ran before them as run."""
+    model = FactoringModel(make_config(), costs)
+    child_costs = Mock(wraps=model._child_costs)
+    monkeypatch.setattr(model, "_child_costs", child_costs)
+    tf = pretests_run([STAGES.index(Stage("tf"))])
+
+    _ = model.decide(CompositeProgress(n=10**69 + 1).after("tf"))
+
+    # The composite's own chains, rather than those of the cofactors valued along the way.
+    calls = [x for x in child_costs.call_args_list if x.args[3] == 70]
+
+    assert calls
+    assert all(np.all(cast("npt.NDArray[np.intp]", x.args[1]) & tf) for x in calls)
 
 
 def test_the_model_is_loaded_from_the_runs_recorded(database: StateDatabase) -> None:
@@ -426,7 +475,7 @@ def test_a_stage_with_no_cost_is_never_free() -> None:
 
     assert final is not None
     assert report.cost is not None
-    assert 0.02 * final.cost < model.children_values(90)[0] < final.cost
+    assert 0.02 * final.cost < model.children_values(90)[0, 0] < final.cost
     assert 0.02 * final.cost < report.cost < final.cost
 
 

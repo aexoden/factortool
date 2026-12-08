@@ -31,7 +31,7 @@ from factortool.constants import (
     PM1_B1,
     PM1_B2,
     PM1_EFFECTIVE_B2,
-    RHO_ITERATIONS,
+    RHO_GCDS,
 )
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.jobs import Duration, job_cpus, limit_threads
@@ -281,7 +281,7 @@ def yafu_options(method: str, threads: int) -> list[str]:
         options.extend(["-threads", str(threads)])
 
     if method == "rho":
-        options.extend(["-rhomax", str(RHO_ITERATIONS)])
+        options.extend(["-rhomax", str(RHO_GCDS)])
     elif method == "pm1":
         options.extend(["-B1pm1", str(PM1_B1), "-B2pm1", str(PM1_B2)])
 
@@ -295,7 +295,7 @@ def yafu_options(method: str, threads: int) -> list[str]:
 # The parameters of each pretest, recorded with its runs.
 PRETEST_PARAMETERS: dict[str, dict[str, int]] = {
     "tf": {"bound": SMALL_PRIME_LIMIT},
-    "rho": {"iterations": RHO_ITERATIONS},
+    "rho": {"gcds": RHO_GCDS},
     "pm1": {"b1": PM1_B1, "b2": PM1_EFFECTIVE_B2},
 }
 

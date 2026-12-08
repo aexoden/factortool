@@ -19,12 +19,12 @@ import numpy.typing as npt
 
 from scipy import special as scipy_special
 
-from factortool.constants import PM1_B1, PM1_EFFECTIVE_B2, RHO_ITERATIONS
+from factortool.constants import PM1_B1, PM1_EFFECTIVE_B2, RHO_GCDS
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.util import SMALL_PRIME_LIMIT
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from factortool.progress import PretestMethod
 
@@ -37,8 +37,14 @@ ECM_EXTRA_SMOOTHNESS = 3.134
 # p - 1 is even, and as likely smooth as a number this much smaller in the log. GMP-ECM's value.
 PM1_EXTRA_SMOOTHNESS = 1.2269688
 
-# The polynomials YAFU's rho tries, each with RHO_ITERATIONS iterations, until one finds a factor.
+# The polynomials YAFU's rho tries, each until it has taken RHO_GCDS gcds, until one finds a factor.
 RHO_POLYNOMIALS = 3
+
+# The iterations of rho between its gcds, once its rounds are that long. YAFU's fixed value.
+_RHO_GCD_ITERATIONS = 256
+
+# The largest chance of rho on one polynomial below which a factor's chance is taken as zero, as are larger factors'.
+_RHO_NEGLIGIBLE = 1e-15
 
 EULER_GAMMA = 0.5772156649015329
 
@@ -202,11 +208,103 @@ def ecm_chance(b1: int, b2: int | None, curves: int, efficiency: float = 1.0) ->
 
 
 @cache
+def _rho_reach() -> tuple[FloatArray, FloatArray]:
+    """Give, for each length of the cycle rho's sequence modulo a prime may fall into, the longest tail rho finds.
+
+    The tail is the part of the sequence before the cycle, and rho must find the prime within its limit on gcds. YAFU
+    runs Brent's variant in rounds of r = 1, 2, 4, ... iterations. A round fixes x at the sequence's position P, steps
+    r + 1 further, then compares x with each of the next r values, the product of the differences taken into a gcd
+    every _RHO_GCD_ITERATIONS of them (or at the round's end). It finds the prime once x is in the cycle (P at least the
+    tail) and a compared value lies a whole number of cycles on, at the first multiple of the cycle's length from r + 2
+    to 2r + 1, if that comes by its last gcd.
+
+    Returns:
+        tuple[FloatArray, FloatArray]: Each length of cycle, and the longest tail with which it is found, or -1 if
+            it isn't found with any.
+    """
+    rounds: list[tuple[int, int, int]] = []
+    r, position, gcds = 1, 0, 0
+
+    while gcds < RHO_GCDS:
+        rounds.append((r, position, gcds))
+        position += 2 * r + 1
+        gcds += math.ceil(r / _RHO_GCD_ITERATIONS)
+        r *= 2
+
+    cycle = np.arange(1, r + 1, dtype=np.float64)
+    reach = np.full_like(cycle, -1.0)
+
+    for r, position, gcds in rounds:
+        compared = np.ceil((r + 2) / cycle) * cycle
+        gcd = gcds + np.ceil((compared - r - 1) / _RHO_GCD_ITERATIONS)
+        reach = np.where((compared <= 2 * r + 1) & (gcd <= RHO_GCDS), position, reach)
+
+    return cycle, reach
+
+
+@cache
+def _rho_certain() -> float:
+    """Give the largest prime YAFU's rho always finds.
+
+    Its sequence modulo such a prime, of at most that many values, has fallen into a cycle rho detects (_rho_reach) by
+    then.
+
+    Returns:
+        float: The prime's bound.
+    """
+    cycle, reach = _rho_reach()
+    found_by = np.minimum.accumulate(np.where(reach >= 0, reach + cycle, -1.0))
+
+    return cast("list[float]", cycle.tolist())[int(np.argmin(found_by >= cycle))] - 1
+
+
+def _rho_polynomial_chance(log_p: float) -> float:
+    """Give the chance that YAFU's rho finds a prime p with one polynomial.
+
+    The sequence is taken as a random mapping's, whose tail mu and cycle length lambda have a chance of about
+    exp(-(mu + lambda)^2 / 2p) / p (Flajolet and Odlyzko), summed over those rho finds (_rho_reach). That is too rough
+    for primes rho always finds (_rho_certain).
+
+    Returns:
+        float: The chance.
+    """
+    if log_p <= math.log(_rho_certain()):
+        return 1.0
+
+    cycle, reach = _rho_reach()
+    scale = math.sqrt(2) * math.exp(log_p / 2)
+    erf = cast("Callable[[FloatArray], FloatArray]", scipy_special.erf)
+    found = erf((cycle + reach + 1) / scale) - erf(cycle / scale)
+    chance = math.sqrt(math.pi) / scale * float(found[reach >= 0].sum())
+
+    return min(chance, 1.0)
+
+
+def _rho_chance(log_p: FloatArray) -> FloatArray:
+    """Give the chance that YAFU's rho finds a prime factor of each size with any of its polynomials.
+
+    Its polynomials are taken as independent.
+
+    Returns:
+        FloatArray: The chances.
+    """
+    chance = np.zeros_like(log_p)
+
+    for i, size in enumerate(cast("list[float]", log_p.tolist())):
+        if (polynomial := _rho_polynomial_chance(size)) < _RHO_NEGLIGIBLE:
+            break
+
+        chance[i] = polynomial
+
+    return 1 - (1 - chance) ** RHO_POLYNOMIALS
+
+
+@cache
 def pretest_chance(method: PretestMethod) -> FloatArray:
     """Give the chance that a pretest, with the parameters factortool runs it with, finds a prime factor of each size.
 
-    Trial factoring finds every prime below its bound. Each polynomial of rho finds a prime p within k iterations if its
-    sequence modulo p has repeated by then, which it has with a chance of about 1 - exp(-k^2 / 2p).
+    Trial factoring finds every prime below its bound. Rho finds a prime once its sequence modulo the prime has fallen
+    into a cycle it detects (_rho_chance).
 
     Returns:
         FloatArray: The chances, by size bin.
@@ -216,7 +314,7 @@ def pretest_chance(method: PretestMethod) -> FloatArray:
     if method == "tf":
         chance = (log_p < math.log(SMALL_PRIME_LIMIT)).astype(np.float64)
     elif method == "rho":
-        chance = -np.expm1(-RHO_POLYNOMIALS * RHO_ITERATIONS**2 * np.exp(-log_p) / 2)
+        chance = _rho_chance(log_p)
     else:
         chance = smooth_chance(log_p - PM1_EXTRA_SMOOTHNESS, PM1_B1, PM1_EFFECTIVE_B2)
 

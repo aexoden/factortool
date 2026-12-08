@@ -966,7 +966,8 @@ def stopped_run(step: Step, digits: int) -> CostRun:
 def test_a_step_whose_runs_mostly_find_the_factor_is_out_of_reach_there_and_below() -> None:
     """Test that a pretest isn't run at or below a size where most of its runs found the factor."""
     sim = simulation()
-    _ = sim.tune(sim.setup(60, 62, ["rho", "siqs"]), refit_every=6)
+    _ = sim.tune(sim.setup(60, 62, ["siqs"]), refit_every=6)
+    sim.runs += [dataclasses.replace(stopped_run(Step("rho"), 60), stopped=False)]
     sim.runs += [stopped_run(Step("rho"), 62)] * REACH_RUNS
     assessment = sim.assessment(sim.setup(60, 66, ["rho", "siqs"]))
     rho = [x.sample.digits for x in assessment.candidates if x.sample.step == Step("rho")]

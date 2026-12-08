@@ -76,7 +76,7 @@ from factortool.progress import CompositeProgress, EcmWork, level_curves_left
 from factortool.scaling import JobSizing, ThreadScaling
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from factortool.config import Config
     from factortool.database import StateDatabase
@@ -112,6 +112,19 @@ STAGES: tuple[Stage, ...] = (
 )
 
 FIRST_ECM_STAGE = 3
+
+# The sets of pretests a composite may have run, as pretests_run numbers them.
+PRETEST_SETS = 2**FIRST_ECM_STAGE
+
+
+def pretests_run(stages: Iterable[int]) -> int:
+    """Number the set of pretests among some stages, by the bits of their indices into STAGES.
+
+    Returns:
+        int: The number, below PRETEST_SETS.
+    """
+    return sum(1 << stage for stage in set(stages) if stage < FIRST_ECM_STAGE)
+
 
 _STAGE_INDEX: dict[Stage, int] = {stage: i for i, stage in enumerate(STAGES)}
 
@@ -1415,6 +1428,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             return default, None, None
 
         posterior = self.posterior(progress, digits)
+        ran = pretests_run(_STAGE_INDEX[Stage(method)] for method in progress.completed)
         best_cost, best_plan = final_cost.cost, list[int]()
         limit = final_cost.cost * (1 - _RUN_MARGIN)
 
@@ -1424,7 +1438,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         for start in range(0, len(plans), _PLAN_BATCH):
             batch = plans[start : start + _PLAN_BATCH]
-            chains = self._chain_values(posterior, batch, final_cost.cost, digits, strict=True, partial=partial)
+            chains = self._chain_values(
+                posterior, batch, final_cost.cost, digits, strict=True, partial=partial, ran=ran
+            )
 
             # A cofactor a stage of a plan may leave has no final method's cost near its size, so finding a factor
             # can't be valued, and rather than take it as free, the built-in policy decides.
@@ -1574,7 +1590,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             int: The size, or zero if every smaller size has one.
         """
         for size in range(digits - 1, 1, -1):
-            if math.isnan(cast("list[float]", self.children_values(size).tolist())[-1]):
+            if math.isnan(cast("list[list[float]]", self.children_values(size).tolist())[0][-1]):
                 return size
 
         return 0
@@ -1852,19 +1868,25 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         *,
         strict: bool,
         partial: Mapping[int, tuple[float, FloatArray]] | None = None,
+        ran: int = 0,
     ) -> FloatArray:
         """Give the expected cost of completing a composite from each point of each of some plans.
 
         The costs are found by backward induction.
 
         At each point, the composite either runs the plan's next stage, or is finished, whichever is cheaper, or where
-        strict is unset, as for a cofactor's chain, which has no plans to choose among, skips the stage, taken as
+        strict is unset, as for a cofactor's chain, which has no plans to choose among, skips a level of ECM, taken as
         costing what going on from the next point does. A stage that finds a factor leaves a cofactor to complete, from
-        the stage after it (_child_costs). Where that cofactor's cost isn't known, a cofactor's chain skips the stage,
-        and otherwise the cost from that point on isn't known either.
+        the stage after it (_child_costs). Where that cofactor's cost isn't known, a cofactor's chain skips a level of
+        ECM, and otherwise the cost from that point on isn't known either.
+
+        The points after a skipped level count it as run, which a later level, finding much of what it would have,
+        mostly makes good. A pretest finds factors the levels of ECM don't all find, so a cofactor's chain doesn't skip
+        one, and runs instead each subset of its pretests (children_values).
 
         A stage partial gives takes its cost and chances from there, as a level of ECM run in part does
-        (_partial_stages).
+        (_partial_stages). The cofactors a plan's steps leave have run the pretests the composite ran before the plans
+        (ran, as pretests_run gives it) as well as the plan's.
 
         The plans are valued together, each shorter one padded at its end with points that cost nothing and find
         nothing, which leave the final method's cost there as it is.
@@ -1879,10 +1901,51 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         if not length:
             return values
 
+        costs, detects, pretests, next_stages = self._plan_steps(
+            plans, length, digits, strict=strict, partial=partial, ran=ran
+        )
+        points = chain_points(posterior, detects)
+        children = self._child_costs(points, pretests, next_stages, digits)
+
+        with np.errstate(invalid="ignore"):
+            for i in range(length - 1, -1, -1):
+                after = values[:, i + 1]
+                run = costs[:, i] + children[:, i] + (1 - points.splits[:, i]) * after
+                unknown = np.isnan(run)
+                known = np.minimum(final_cost, run)
+
+                if strict:
+                    values[:, i] = np.where(unknown, math.nan, known)
+                else:
+                    skips = next_stages[:, i] > FIRST_ECM_STAGE
+                    skipped = np.minimum(final_cost, after)
+                    values[:, i] = np.where(skips, np.where(unknown, skipped, np.minimum(known, after)), known)
+
+        return values
+
+    def _plan_steps(  # ruff: ignore[too-many-arguments] (The plans, how their steps are costed and what came before)
+        self,
+        plans: Sequence[Sequence[int]],
+        length: int,
+        digits: int,
+        *,
+        strict: bool,
+        partial: Mapping[int, tuple[float, FloatArray]] | None,
+        ran: int,
+    ) -> tuple[FloatArray, FloatArray, npt.NDArray[np.intp], npt.NDArray[np.intp]]:
+        """Lay out the steps of some plans for _chain_values, each padded to a length with steps that do nothing.
+
+        The pretests run by each step count those the composite ran before the plans (ran, as pretests_run gives it).
+
+        Returns:
+            tuple[FloatArray, FloatArray, npt.NDArray[np.intp], npt.NDArray[np.intp]]: By plan and step, the cost, the
+                chance of finding a factor of each size bin, the pretests run by then (pretests_run), and the next
+                stage.
+        """
         partial = partial or {}
-        bins = factor_bins(digits)
-        detects = np.zeros((len(plans), length, bins), dtype=np.float64)
+        detects = np.zeros((len(plans), length, factor_bins(digits)), dtype=np.float64)
         costs = np.zeros((len(plans), length), dtype=np.float64)
+        pretests = np.full((len(plans), length), ran, dtype=np.intp)
         next_stages = np.full((len(plans), length), len(STAGES), dtype=np.intp)
 
         for p, plan in enumerate(plans):
@@ -1892,35 +1955,24 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
                 else:
                     costs[p, i], detect = self._stage_cost(stage, digits, strict=strict), self._detect(stage, digits)
 
-                detects[p, i] = detect[:bins]
+                detects[p, i] = detect[: detects.shape[-1]]
+                pretests[p, i] = ran | pretests_run(plan[: i + 1])
                 next_stages[p, i] = stage + 1
 
-        points = chain_points(posterior, detects)
-        children = self._child_costs(points, next_stages, digits)
+        return costs, detects, pretests, next_stages
 
-        with np.errstate(invalid="ignore"):
-            for i in range(length - 1, -1, -1):
-                after = values[:, i + 1]
-                run = costs[:, i] + children[:, i] + (1 - points.splits[:, i]) * after
-                unknown = np.isnan(run)
-
-                if strict:
-                    values[:, i] = np.where(unknown, math.nan, np.minimum(final_cost, run))
-                else:
-                    known = np.minimum(np.minimum(final_cost, run), after)
-                    values[:, i] = np.where(unknown, np.minimum(final_cost, after), known)
-
-        return values
-
-    def _child_costs(self, points: ChainPoints, next_stages: npt.NDArray[np.intp], digits: int) -> FloatArray:
+    def _child_costs(
+        self, points: ChainPoints, pretests: npt.NDArray[np.intp], next_stages: npt.NDArray[np.intp], digits: int
+    ) -> FloatArray:
         """Give the expected cost of completing what each step of a chain leaves, times the chance it finds a factor.
 
         A factor found is taken as prime, and the cofactor is composite unless none of the factors still expected lie
         below half its size. A composite cofactor costs what one of its size does from the stage after the one that
-        found the factor (children_values).
+        found the factor, having run the pretests the composite has (children_values).
 
         Args:
             points: The chain's points.
+            pretests: The pretests run by each step, as pretests_run gives them, by chain and step.
             next_stages: The stage after each step's, by chain and step.
             digits: The composite's size.
 
@@ -1929,7 +1981,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
                 has no cost.
         """
         cofactor_values, cofactor_bins = self._cofactors(digits)
-        values = np.moveaxis(cofactor_values[:, next_stages], 0, -1)[..., np.newaxis, :]
+        values = np.moveaxis(cofactor_values[:, pretests, next_stages], 0, -1)[..., np.newaxis, :]
         weights = points.found * -np.expm1(-points.left[..., cofactor_bins])
         unknown = np.isnan(values)
         costs = np.sum(weights * np.where(unknown, 0.0, values), axis=(-2, -1))
@@ -1940,9 +1992,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """Give the cofactors a factor of each size bin leaves a composite of a size: their costs and bins.
 
         Returns:
-            tuple[FloatArray, npt.NDArray[np.intp]]: The cost of completing each cofactor from each stage
-                (children_values), by the found factor's size bin, and the index of the last size bin of factor each
-                cofactor may have, below which a factor left makes it composite.
+            tuple[FloatArray, npt.NDArray[np.intp]]: The cost of completing each cofactor from each stage, having run
+                each set of pretests (children_values), by the found factor's size bin, and the index of the last size
+                bin of factor each cofactor may have, below which a factor left makes it composite.
         """
         with self._lock:
             cached = self._cofactor_costs.get(digits)
@@ -1961,16 +2013,18 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         return cached
 
     def children_values(self, digits: int) -> FloatArray:
-        """Give the expected cost of completing a composite cofactor of a size from each stage.
+        """Give the expected cost of completing a composite cofactor of a size from each stage, after some pretests.
 
-        It is taken to have had no pretesting elsewhere and every stage before, to skip any stage not worth running, and
-        a cost below every size a step has runs at is taken at the smallest, as a cofactor may be smaller than any size
-        run (_clamp). A stage with no cost isn't run (_stage_cost). Its final method's cost is bounded by that of a
-        larger size where none is near its own (_cofactor_final_cost), and with none there either, the cofactor's cost
-        isn't known: it is never taken as free, which would make finding a factor seem to finish the composite.
+        It is taken to have had no pretesting elsewhere and every level of ECM before, to run the subset of its
+        remaining pretests that costs least, then to skip any level of ECM not worth running (_chain_values), and a cost
+        below every size a step has runs at is taken at the smallest, as a cofactor may be smaller than any size run
+        (_clamp). A stage with no cost isn't run (_stage_cost). Its final method's cost is bounded by that of a larger
+        size where none is near its own (_cofactor_final_cost), and with none there either, the cofactor's cost isn't
+        known: it is never taken as free, which would make finding a factor seem to finish the composite.
 
         Returns:
-            FloatArray: The cost from each stage, by index into STAGES, and from past them all, NaN where unknown.
+            FloatArray: The cost by the pretests run, as pretests_run gives them, of which only those before the stage
+                count, and from each stage, by index into STAGES, and from past them all, NaN where unknown.
         """
         with self._lock:
             cached = self._children.get(digits)
@@ -1978,7 +2032,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         if cached is not None:
             return cached
 
-        values = np.zeros(len(STAGES) + 1, dtype=np.float64)
+        values = np.zeros((PRETEST_SETS, len(STAGES) + 1), dtype=np.float64)
 
         if digits >= 2:  # ruff: ignore[magic-value-comparison] (The smallest composite has a digit)
             for smaller in range(2, digits):
@@ -1989,14 +2043,51 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             if math.isnan(final_cost):
                 values[:] = math.nan
             else:
-                plan = list(range(FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1))
-                posterior = FactorPosterior.fresh(digits, theoretical_weights())
-                chain = cast("FloatArray", self._chain_values(posterior, [plan], final_cost, digits, strict=False)[0])
-                values[: len(plan)] = chain[: len(plan)]
-                values[len(plan) :] = final_cost
+                values[:] = self._cofactor_chains(digits, final_cost)
+
+        values.flags.writeable = False
 
         with self._lock:
             self._children[digits] = values
+
+        return values
+
+    def _cofactor_chains(self, digits: int, final_cost: float) -> FloatArray:
+        """Value a cofactor's chains, each running a set of pretests and then ECM, for children_values.
+
+        From a pretest, the cofactor runs the cheapest subset of those from it, and from a level of ECM, it goes on,
+        having run those its set did.
+
+        Returns:
+            FloatArray: The costs, as children_values gives them.
+        """
+        ecm = range(FIRST_ECM_STAGE, FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1)
+        sets = [
+            subset
+            for count in range(FIRST_ECM_STAGE + 1)
+            for subset in itertools.combinations(range(FIRST_ECM_STAGE), count)
+        ]
+        posterior = FactorPosterior.fresh(digits, theoretical_weights())
+        chains = cast(
+            "list[list[float]]",
+            self._chain_values(posterior, [[*x, *ecm] for x in sets], final_cost, digits, strict=False).tolist(),
+        )
+        values = np.full((PRETEST_SETS, len(STAGES) + 1), final_cost, dtype=np.float64)
+
+        for chain, pretests in zip(chains, sets, strict=True):
+            levels = chain[len(pretests) : len(pretests) + len(ecm)]
+            values[pretests_run(pretests), FIRST_ECM_STAGE : FIRST_ECM_STAGE + len(ecm)] = levels
+
+        for run in range(PRETEST_SETS):
+            for stage in range(FIRST_ECM_STAGE):
+                before = tuple(x for x in range(stage) if run >> x & 1)
+                starts = [
+                    chain[len(before)]
+                    for chain, pretests in zip(chains, sets, strict=True)
+                    if pretests[: len(before)] == before and all(x >= stage for x in pretests[len(before) :])
+                ]
+                # Where every subset's cost is unknown, so is the cost.
+                values[run, stage] = min((x for x in starts if not math.isnan(x)), default=math.nan)
 
         return values
 

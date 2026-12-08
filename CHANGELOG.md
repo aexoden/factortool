@@ -316,11 +316,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   run at once, so make sure there is memory enough for them. A tool that fails
   three times in a row ends the run once the other numbers being factored have
   finished.
-- Rho runs 1,000 iterations and P-1 runs with B1 = 100,000 and B2 = 10^7,
-  given to YAFU explicitly so that `yafu.ini` no longer changes them. Rho and
-  P-1's B1 are YAFU's defaults, but P-1's B2 was GMP-ECM's default of
-  39,772,318, which YAFU doesn't report, and is now 14,897,226 once GMP-ECM
-  has rounded it up, so P-1 is a little quicker and finds a little less.
+- Rho takes at most 1,000 gcds on each polynomial, YAFU's `rhomax`, which
+  YAFU calls iterations though each gcd follows up to 256 of them, and P-1 runs
+  with B1 = 100,000 and B2 = 10^7, given to YAFU explicitly so that `yafu.ini`
+  no longer changes them. Rho's limit and P-1's B1 are YAFU's defaults, but
+  P-1's B2 was GMP-ECM's default of 39,772,318, which YAFU doesn't report, and
+  is now 14,897,226 once GMP-ECM has rounded it up, so P-1 is a little quicker
+  and finds a little less.
 - Every logged number shows its digit count.
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.
