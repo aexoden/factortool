@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import functools
 import itertools
 import math
 import os
@@ -34,6 +35,8 @@ import pytest
 
 from factortool.constants import ECM_CURVES
 from factortool.costs import (
+    ECM_B1_WINDOW,
+    ECM_BATCH_CURVES,
     ECM_STARTUP,
     ECM_STARTUP_B1,
     CostEstimate,
@@ -73,6 +76,7 @@ from factortool.tune.planner import (
     MAX_HALF_WIDTH,
     MIN_TUNE_DIGITS,
     PAIR_DIGITS,
+    STALL_REFITS,
     Assessment,
     Candidate,
     Planner,
@@ -89,6 +93,7 @@ from factortool.tune.planner import (
     TuningRuns,
     Unsettled,
     _Assessor,  # ruff: ignore[import-private-name] (Tested directly)
+    _checks,  # ruff: ignore[import-private-name] (Tested directly)
     _Forecast,  # ruff: ignore[import-private-name] (Tested directly)
     _may_be_cheaper,  # ruff: ignore[import-private-name] (Tested directly)
     _Moments,  # ruff: ignore[import-private-name] (Tested directly)
@@ -97,6 +102,7 @@ from factortool.tune.planner import (
     _summary,  # ruff: ignore[import-private-name] (Tested directly)
     _unmeasurable,  # ruff: ignore[import-private-name] (Tested directly)
     assess,
+    check_curves,
     collapse_levels,
     ecm_step,
     load_tuning,
@@ -106,7 +112,7 @@ from factortool.tune.report import format_table, print_forecast, report, short_r
 from factortool.util import format_duration
 
 from .helpers import fake_time, flat, make_config
-from .test_model import realistic_runs
+from .test_model import AVX, log_n, realistic_runs
 
 #
 # A synthetic cost law, and tuning simulated against it
@@ -235,8 +241,20 @@ class Simulation:
         for count, wall in zip(threads, self._walls[id(run.candidate)].pop(0), strict=True):
             # A run that finds the factor stops early, so its cost is only part of the step's.
             stopped = self.found is not None and self._random.random() < self.found(sample.step, sample.digits)
+            check = sample.check_curves is not None
             self.runs.append(
-                CostRun(sample.step, sample.digits, log_n, None, wall * count, units, stopped, count, tuning=True)
+                CostRun(
+                    sample.step,
+                    sample.digits,
+                    log_n,
+                    None,
+                    wall * count,
+                    units,
+                    stopped,
+                    count,
+                    tuning=True,
+                    ecm_check=check,
+                )
             )
 
         if sample.pair is not None:
@@ -1166,6 +1184,297 @@ def test_samples_describe_their_runs() -> None:
     assert str(Sample(Step("siqs"), 90, 4)) == "SIQS at 90 digits on 4 threads"
     assert str(Sample(Step("siqs"), 90, 3, pair=2)) == "SIQS at 90 digits on 2 and then 3 threads"
     assert str(Sample(ecm_step(25), 70, level=25)) == f"ECM t25 (8 curves of B1 = {ECM_CURVES[25][1]}) at 70 digits"
+    assert (
+        str(Sample(ecm_step(25), 70, level=25, check_curves=43))
+        == f"ECM t25 check (43 curves of B1 = {ECM_CURVES[25][1]}) at 70 digits"
+    )
+
+
+#
+# Checks of ECM's estimates
+#
+
+
+@functools.cache
+def realistic_model(*, up_to: int | None = None) -> FactoringModel:
+    """Build production's model from realistic runs of every step (test_model.realistic_runs), on eight CPUs.
+
+    Args:
+        up_to: The largest size whose runs of ECM's curves are kept, if not all.
+
+    Returns:
+        FactoringModel: The model.
+    """
+    runs = [x for x in realistic_runs() if up_to is None or x.step.b1 is None or x.digits <= up_to]
+    config = make_config(max_threads=8)
+
+    return FactoringModel(config, CostSource.from_runs(runs), job_limit=config.job_limit)
+
+
+def realistic_setup(
+    min_digits: int, max_digits: int, methods: Sequence[str] = ("tf", "rho", "pm1", "ecm", "siqs")
+) -> Setup:
+    """Give a setup on eight CPUs.
+
+    Returns:
+        Setup: The setup.
+    """
+    return Setup(min_digits, max_digits, frozenset(methods), 8)
+
+
+def checks(assessment: Assessment) -> list[Candidate]:
+    """Give the checks of ECM's estimates an assessment has due.
+
+    Returns:
+        list[Candidate]: The checks.
+    """
+    return [x for x in assessment.candidates if x.kind == "check"]
+
+
+def test_ecm_is_checked_once_a_b1_window_at_the_largest_size_whose_plan_runs_the_level() -> None:
+    """Test that the levels checked are a window of B1 apart, from the highest planned down, at their largest sizes.
+
+    A level whose run in production is no larger than a batch isn't checked, nor does it take a window.
+    """
+    model = realistic_model()
+    setup = realistic_setup(70, 95)
+    due = checks(assess(model, setup))
+    planned: dict[int, int] = {}
+
+    for digits in setup.sizes:
+        for stage in model.fresh_plan(digits).stages:
+            if (level := STAGES[stage.stage].level) is not None:
+                planned[level] = max(planned.get(level, 0), digits)
+
+    larger = [x for x in planned if check_curves(model, x, planned[x]) is not None]
+    levels = [cast("int", x.sample.level) for x in due]
+    log_b1s = [math.log(ECM_CURVES[x][1]) for x in levels]
+
+    assert len(levels) >= 2
+    assert levels == sorted(levels, reverse=True)
+    assert levels[0] == max(larger)
+    assert all(abs(a - b) >= ECM_B1_WINDOW for a, b in itertools.combinations(log_b1s, 2))
+    assert all(any(abs(math.log(ECM_CURVES[x][1]) - y) < ECM_B1_WINDOW for y in log_b1s) for x in larger)
+    assert set(planned) - set(larger)
+    assert all(x.sample.digits == planned[cast("int", x.sample.level)] for x in due)
+    assert all(x.sample.curves == check_curves(model, cast("int", x.sample.level), x.sample.digits) for x in due)
+    assert all(x.interval is not None and x.wall is not None and x.interval[0] < x.wall < x.interval[1] for x in due)
+
+    # --methods without ECM makes none.
+    assert not checks(assess(model, realistic_setup(70, 95, ("tf", "rho", "pm1", "siqs"))))
+
+
+def test_a_check_runs_a_whole_level_or_its_first_chunk_where_larger_than_a_batch() -> None:
+    """Test that a check asks for the curves factortool would, only where more than a batch, as YAFU rounds both.
+
+    A level of no more curves than a batch is no larger, and a level divided into chunks runs its first, which may be
+    a batch's curves where a curve takes long enough.
+    """
+    model = realistic_model()
+
+    assert check_curves(model, 15, 80) is None
+    assert check_curves(model, 20, 80) == ECM_CURVES[20][0]
+    assert model.ecm_chunks(20, 80, ECM_CURVES[20][0]) == (ECM_CURVES[20][0],)
+    assert (chunks := model.ecm_chunks(30, 80, ECM_CURVES[30][0]))[0] < ECM_CURVES[30][0]
+    assert check_curves(model, 30, 80) == chunks[0]
+    assert model.ecm_chunks(35, 80, ECM_CURVES[35][0])[0] == ecm_batch(35)
+    assert check_curves(model, 35, 80) is None
+
+
+def test_a_check_is_due_once_its_level_has_an_estimate_and_until_one_is_made() -> None:
+    """Test that a level with no estimate at its size isn't checked yet, though it keeps its window, until it has one.
+
+    A check made at a size tuned keeps its window from being checked again.
+    """
+    model = realistic_model(up_to=80)
+    setup = realistic_setup(70, 100)
+
+    def due(planned: dict[int, int], model: FactoringModel = model) -> list[Sample]:
+        assessor = _Assessor(model, setup, TuningRuns())
+        assessor.planned_levels = planned
+        return [x.sample for x in _checks(assessor, model, setup)]
+
+    assert due({30: 100}) == []
+    assert due({30: 100, 28: 80}) == []
+    assert [x.level for x in due({30: 80, 28: 80})] == [30]
+
+    # With a check of the level made, the next level down a window of B1 away is checked.
+    b1 = ECM_CURVES[30][1]
+    made = CostRun(Step("ecm", b1), 80, log_n(80), None, 10.0, 40, threads=1, engines=AVX, tuning=True, ecm_check=True)
+    checked = FactoringModel(make_config(max_threads=8), CostSource.from_runs([*realistic_runs(), made]))
+
+    assert made.ecm_check
+    assert [x.level for x in due({30: 80, 28: 80, 25: 80}, checked)] == [25]
+
+
+def test_a_check_is_made_once_no_other_run_is_worth_making() -> None:
+    """Test that a check is chosen last, once, while it fits the time left, and not again while it is being made."""
+    setup = realistic_setup(60, 60, ("siqs", "ecm"))
+    sample = Sample(ecm_step(25), 60, level=25, check_curves=43)
+    check = Candidate(sample, "check", 10.0, 12.0, interval=(8.0, 12.0))
+    siqs = Term(60, Step("siqs"), "SIQS", 1.0, 0.5, 5.0, known=True, cost=1.0, role="final", window=((1.0, 0, 0, 0),))
+    run = Candidate(Sample(Step("siqs"), 60), "run", 1.0, 1.2)
+    assessment = Assessment(setup, (siqs,), (check, run), ())
+
+    assert Planner(assessment).next_run() == run
+    assert Planner(dataclasses.replace(assessment, terms=())).next_run() == check
+    assert Planner(dataclasses.replace(assessment, terms=())).next_run([sample]) is None
+    assert Planner(dataclasses.replace(assessment, terms=())).next_run(time_left=11.0) is None
+
+
+def test_no_check_is_made_while_the_runs_in_flight_have_only_used_up_the_assessment() -> None:
+    """Test that a check waits while the assessment, with no runs in flight, still has a run worth making.
+
+    The runs being made may do all it asks for, but the refit after them may ask for more, so until then nothing is
+    chosen rather than the check.
+    """
+    setup = realistic_setup(60, 60, ("siqs", "ecm"))
+    sample = Sample(ecm_step(25), 60, level=25, check_curves=43)
+    check = Candidate(sample, "check", 10.0, 12.0, interval=(8.0, 12.0))
+    siqs = Term(60, Step("siqs"), "SIQS", 1.0, 0.5, 5.0, known=True, cost=1.0, role="final", window=((1.0, 0, 0, 0),))
+    run = Candidate(Sample(Step("siqs"), 60), "run", 1.0, 1.2)
+    planner = Planner(Assessment(setup, (siqs,), (check, run), ()))
+    in_flight = [run.sample] * planner.need(run.sample)
+
+    assert planner._best_run(planner._count(in_flight), Counter(in_flight), lambda _: True) is None
+    assert planner.next_run(in_flight) is None
+
+    # A forecast, with no refit to come, counts the runs it lists as doing what they are for, and lists the check after.
+    assert simulate(Assessment(setup, (siqs,), (check, run), ()), cpus=1, duration=lambda _: 1.0)[-1].candidate == check
+
+
+def test_a_check_counts_toward_giving_up_on_no_term() -> None:
+    """Test that the stall guard doesn't count a check as a run aimed at the terms it narrows, as it does a batch."""
+    term = Term(60, ecm_step(25), "ECM t25", 1.0, 0.5, 5.0, known=True, cost=1.0)
+    assessment = Assessment(realistic_setup(60, 60, ("ecm",)), (term,), (), ())
+    guard = StallGuard()
+
+    for _ in range(STALL_REFITS):
+        guard.observe(assessment, assessment, [Sample(ecm_step(25), 60, level=25, check_curves=43)])
+
+    assert not guard.blocked
+
+    for _ in range(STALL_REFITS):
+        guard.observe(assessment, assessment, [Sample(ecm_step(25), 60, level=25)])
+
+    assert guard.blocked == {(60, "ECM t25")}
+
+
+def test_a_check_likely_to_find_the_factor_is_not_made() -> None:
+    """Test that a level isn't checked where its check is more likely than not to find the factor, by its own curves.
+
+    A check's chance of being usable is that of its own curves, below a batch's.
+    """
+    model = realistic_model()
+    setup = realistic_setup(50, 100)
+
+    def due(planned: dict[int, int]) -> list[Candidate]:
+        assessor = _Assessor(model, setup, TuningRuns())
+        assessor.planned_levels = planned
+        return _checks(assessor, model, setup)
+
+    assert 2 * model.ecm_found_chance(25, 50, ECM_CURVES[25][0]) > 1
+    assert due({25: 50}) == []
+    assert [x.sample.digits for x in due({25: 56})] == [56]
+    assert (check := due({25: 56})[0]).usable == 1 - model.ecm_found_chance(25, 56, ECM_CURVES[25][0])
+    assert check.usable < model.usable(ecm_step(25), 56)
+
+
+def test_production_assessing_its_batch_makes_no_checks() -> None:
+    """Test that production's assessment of its batch's sizes has no checks, which only tune makes."""
+    setup = dataclasses.replace(realistic_setup(70, 95), only=frozenset({80, 95}))
+
+    assert checks(assess(realistic_model(), realistic_setup(70, 95)))
+    assert not checks(assess(realistic_model(), setup))
+
+
+def test_simulated_tuning_checks_ecm_and_pools_the_check_with_its_batches() -> None:
+    """Test that tuning makes the checks due, each once, records them as checks, and ends with none due."""
+    sim = simulation()
+    setup = sim.setup(60, 70, ["tf", "rho", "pm1", "ecm", "siqs"])
+    runs, assessment = sim.tune(setup, refit_every=6)
+    made = of(runs, "ecm", "check")
+
+    assert made
+    assert len({x.candidate.sample for x in made}) == len(made)
+    assert all(x.candidate.sample.curves > ECM_BATCH_CURVES for x in made)
+    assert [x.step.b1 for x in sim.runs if x.ecm_check] == [x.candidate.sample.step.b1 for x in made]
+    assert assessment.settled
+    assert not checks(assessment)
+
+
+def test_a_check_is_not_counted_where_a_batch_finds_the_factor() -> None:
+    """Test that a check isn't counted among the runs that show where ECM finds the factor, which are of batches.
+
+    That holds however it ended, even having stopped after a batch's curves, and only runs marked as checks are.
+    """
+    b1 = ECM_CURVES[30][1]
+    batch = CostRun(Step("ecm", b1), 80, log_n(80), None, 1.0, 8, stopped=True, engines=AVX, tuning=True)
+    checks = [
+        dataclasses.replace(batch, units=40, stopped=False, ecm_check=True),
+        dataclasses.replace(batch, ecm_check=True),
+    ]
+    source = CostSource.from_runs([batch, *checks])
+
+    assert source.made[Step("ecm", b1)] == {80: 1}
+    assert source.split[Step("ecm", b1)] == {80: 1}
+    assert not dataclasses.replace(batch, units=40, stopped=False).ecm_check
+
+
+def test_tunes_checks_are_recorded_as_such(database: StateDatabase) -> None:
+    """Test that a check of ECM is recorded as one, and read back so, and a run of the same curves that isn't isn't."""
+    info = SessionInfo(backend="tune", factoring_mode="standard", yafu_version="1")
+    runs = RunLog(database, start_session(database, info), tuning=True)
+    b1 = ECM_CURVES[30][1]
+    n = 10**79 + 1
+
+    for check in (True, False):
+        with logged_run(runs, "ecm", n, 1) as entry:
+            entry.ecm_check = check
+            entry.finish([n], 10.0, 10.0, EcmWork(b1=b1, curves=40))
+
+    loaded = load_tuning_runs(database, Versions(cpu_model(), "1", None))
+
+    assert [x.ecm_check for x in loaded] == [True, False]
+
+
+def test_a_forecast_lists_the_checks_tuning_would_make(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that --plan lists the checks of ECM's estimates, and says what they are."""
+    assessment = assess(realistic_model(), realistic_setup(70, 80))
+    print_forecast(assessment, 8, None)
+    output = flat(capsys.readouterr().out)
+
+    assert all(str(x.sample) in output for x in checks(assessment))
+    assert "check: a run of a level of ECM as factortool makes it" in output
+
+
+@pytest.mark.parametrize(
+    ("factors", "seconds", "level", "message"),
+    [
+        ([10**59 + 1], 10.0, "info", "within the 95% interval"),
+        ([10**59 + 1], 13.0, "warning", "outside the 95% interval"),
+        ([3, 10**59 + 1], 1.0, "info", "found the factor"),
+    ],
+    ids=["within", "outside", "split"],
+)
+def test_a_check_is_logged_beside_its_estimate(
+    monkeypatch: pytest.MonkeyPatch, factors: list[int], seconds: float, level: str, message: str
+) -> None:
+    """Test that a check is logged with its cost beside its estimate, warned of outside its interval."""
+    logged = {"info": Mock(), "warning": Mock()}
+
+    for name, mock in logged.items():
+        monkeypatch.setattr(f"factortool.tune.main.logger.{name}", mock, raising=True)
+
+    sample = Sample(ecm_step(25), 60, level=25, check_curves=43)
+    tune_main.log_check(Candidate(sample, "check", 10.0, 12.0, interval=(8.0, 12.0)), MethodRun(factors, seconds, 1))
+    call = logged[level].call_args
+
+    assert message in cast("str", call.args[0])
+    assert call.args[1] == sample
+
+    if len(factors) == 1:
+        assert call.args[3] == pytest.approx(seconds / 10.0)
 
 
 def test_a_forecast_lists_the_runs_it_expects_and_their_time(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1818,16 +2127,19 @@ def test_composites_carry_on_from_those_already_run(tmp_path: Path, database: St
 def test_each_method_is_run_with_its_cpus(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
 ) -> None:
-    """Test that each method is run through its own run function, on its threads, a pair on both of its counts."""
+    """Test that each method is run through its own run function, on its threads, a pair on both of its counts.
+
+    A check of ECM asks for its curves, rather than a batch's.
+    """
     calls: list[tuple[str, int, int]] = []
     ecm_calls: list[tuple[object, ...]] = []
 
     def record(name: str) -> Callable[..., object]:
-        def run(n: int, *args: object) -> object:
+        def run(n: int, *args: object, check: bool = False) -> object:
             calls.append((name, n, job_cpus()))
 
             if name == "ecm":
-                ecm_calls.append(args[:2])
+                ecm_calls.append((*args[:2], check))
 
             return (MethodRun([1], 0.0, 1), EcmWork(b1=11000, curves=8)) if name == "ecm" else MethodRun([1], 0.0, 1)
 
@@ -1848,25 +2160,28 @@ def test_each_method_is_run_with_its_cpus(
             Sample(ECM_STARTUP, 30),
             Sample(ecm_step(15), 30, level=15),
             Sample(ecm_step(30), 30, level=30),
+            Sample(ecm_step(30), 30, level=30, check_curves=40),
             Sample(Step("nfs_cado"), 60, 2),
             Sample(Step("siqs"), 30, 3, pair=2),
         )
     ):
-        tuner._run(sample, i)
+        _ = tuner._run(sample, i)
 
     assert calls == [
         ("tf", 0, 1),
         ("ecm", 1, 1),
         ("ecm", 2, 1),
         ("ecm", 3, 1),
-        ("nfs_cado", 4, 2),
-        ("yafu_method", 5, 2),
-        ("yafu_method", 5, 3),
+        ("ecm", 4, 1),
+        ("nfs_cado", 5, 2),
+        ("yafu_method", 6, 2),
+        ("yafu_method", 6, 3),
     ]
     assert ecm_calls == [
-        (1, ECM_STARTUP_B1),
-        (ECM_CURVES[15][0], ECM_CURVES[15][1]),
-        (ecm_batch(30), ECM_CURVES[30][1]),
+        (1, ECM_STARTUP_B1, False),
+        (ECM_CURVES[15][0], ECM_CURVES[15][1], False),
+        (ecm_batch(30), ECM_CURVES[30][1], False),
+        (40, ECM_CURVES[30][1], True),
     ]
 
 
@@ -1947,12 +2262,29 @@ def test_a_session_ending_in_an_error_reports_it(
 def test_an_interrupted_run_ends_tuning_as_interrupted(tmp_path: Path, database: StateDatabase) -> None:
     """Test that a run abandoned by an interrupt is noted, so that tuning ends as interrupted."""
     tuner = make_tuner(tmp_path, database, arguments())
-    future: concurrent.futures.Future[None] = concurrent.futures.Future()
+    future: concurrent.futures.Future[MethodRun] = concurrent.futures.Future()
     future.set_exception(Interrupted())
     tuner._running[future] = Candidate(Sample(Step("tf"), 30), "run", 0.01, 0.01)
     tuner._finish_run(future)
 
     assert tuner._interrupted
+
+
+def test_a_check_that_ends_is_logged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase) -> None:
+    """Test that a check is logged as it ends, beside its estimate, and other runs aren't."""
+    log_check = Mock()
+    monkeypatch.setattr("factortool.tune.main.log_check", log_check, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+    check = Candidate(Sample(ecm_step(25), 60, level=25, check_curves=43), "check", 10.0, 12.0, interval=(8.0, 12.0))
+    result = MethodRun([10**59 + 1], 10.0, 1)
+
+    for candidate in (Candidate(Sample(ecm_step(25), 60, level=25), "run", 1.0, 1.2), check):
+        future: concurrent.futures.Future[MethodRun] = concurrent.futures.Future()
+        future.set_result(result)
+        tuner._running[future] = candidate
+        tuner._finish_run(future)
+
+    log_check.assert_called_once_with(check, result)
 
 
 def test_sizes_no_run_would_settle_are_warned_about(

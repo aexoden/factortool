@@ -233,6 +233,10 @@ class CostRun:
     # Whether it is a tuning run, on a balanced semiprime, so that whether it found the factor shows the step's reach.
     tuning: bool = False
 
+    # Whether it is tuning's check of ECM's estimate, a level run as factortool runs it rather than a batch of its
+    # curves (tune.planner, Planner.next_run), as recorded with it.
+    ecm_check: bool = False
+
 
 @dataclass(frozen=True)
 class Versions:
@@ -355,7 +359,7 @@ def _load_runs(database: StateDatabase, versions: Versions, *, tuning: bool | No
             db.execute(
                 "SELECT runs.method, runs.n, runs.digits, runs.wall_time, runs.cpu_time, runs.threads, runs.outcome, "
                 "runs.ecm_b1, runs.ecm_curves, runs.ecm_stage1_engine, runs.ecm_stage2_engine, runs.parameter_set, "
-                "sessions.yafu_version, sessions.cado_nfs_version, runs.tuning FROM runs "
+                "sessions.yafu_version, sessions.cado_nfs_version, runs.tuning, runs.ecm_check FROM runs "
                 "JOIN sessions ON sessions.id = runs.session_id "
                 "WHERE (? IS NULL OR runs.tuning = ?) AND runs.outcome IN ('split', 'no_factor') "
                 "AND runs.wall_time > 0 AND sessions.cpu_model IS ? ORDER BY runs.id",
@@ -383,6 +387,7 @@ type _RawRow = tuple[
     str | None,
     str | None,
     int,
+    int,
 ]
 
 
@@ -404,6 +409,7 @@ class _RunRow(NamedTuple):
     yafu: str | None
     cado_nfs: str | None
     tuning: int
+    ecm_check: int
 
 
 def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
@@ -439,7 +445,17 @@ def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
     engines = (row.stage1_engine, row.stage2_engine)
 
     return CostRun(
-        step, row.digits, log_n, row.parameter_set, cost, curves, stopped, row.threads, engines, bool(row.tuning)
+        step,
+        row.digits,
+        log_n,
+        row.parameter_set,
+        cost,
+        curves,
+        stopped,
+        row.threads,
+        engines,
+        bool(row.tuning),
+        bool(row.ecm_check) and step != ECM_STARTUP,
     )
 
 

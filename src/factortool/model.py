@@ -158,6 +158,21 @@ USABLE_PRIOR_RUNS = 1.0
 FOUND_CLAMP_DIGITS = SLOPE_WINDOW * NEAR_DIGITS
 
 
+def _balanced_chance(chance: FloatArray, digits: int) -> float:
+    """Give the chance a step finds either factor of a balanced semiprime of a size, its chance by factor size given.
+
+    Its two factors have about half the size's digits each.
+
+    Returns:
+        float: The chance.
+    """
+    chances = cast("list[float]", chance.tolist())
+    small = min(max(digits // 2, 1), len(chances))
+    large = min(max(digits - digits // 2, 1), len(chances))
+
+    return 1 - (1 - chances[small - 1]) * (1 - chances[large - 1])
+
+
 def stops_on_factor(step: Step) -> bool:
     """Whether a step's runs stop once they find a factor, as rho's, P-1's and ECM's do, its start-up's included.
 
@@ -293,7 +308,8 @@ class CostSource:
 
     The sizes are those of every run. Of the tuning runs of each step that stops once it finds a factor, made counts
     those at each size, and split those that found the factor, which show where the step is out of reach
-    (FactoringModel.reach).
+    (FactoringModel.reach); checks of ECM (CostRun.ecm_check), which aren't batches, are left out however they
+    ended.
     """
 
     fits: Mapping[Step, StepFit]
@@ -315,7 +331,8 @@ class CostSource:
         for run in runs:
             sizes.setdefault(run.step, set()).add(run.digits)
 
-            if run.tuning and stops_on_factor(run.step):
+            # A check of ECM's estimate runs a whole level, or a chunk, not a batch, which theory's chance is of.
+            if run.tuning and stops_on_factor(run.step) and not run.ecm_check:
                 made.setdefault(run.step, Counter())[run.digits] += 1
 
                 if run.stopped:
@@ -763,20 +780,26 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         if step == ECM_STARTUP:
             chance = ecm_chance(ECM_STARTUP_B1, None, 1)
         elif step.method == "ecm" and step.b1 in levels:
-            level = levels[step.b1]
-            work = self.planned_work(level, digits, ecm_batch(level))
-            efficiency = self._efficiency.of((work.stage1_engine, work.stage2_engine))
-            chance = ecm_chance(work.b1, work.b2, work.curves, efficiency)
+            return self.ecm_found_chance(levels[step.b1], digits, ecm_batch(levels[step.b1]))
         elif step.method in {"rho", "pm1"}:
             chance = pretest_chance(cast("PretestMethod", step.method))
         else:
             return 0.0
 
-        chances = cast("list[float]", chance.tolist())
-        small = min(max(digits // 2, 1), len(chances))
-        large = min(max(digits - digits // 2, 1), len(chances))
+        return _balanced_chance(chance, digits)
 
-        return 1 - (1 - chances[small - 1]) * (1 - chances[large - 1])
+    def ecm_found_chance(self, level: int, digits: int, curves: int) -> float:
+        """Give theory's chance that a run of some curves of a level of ECM finds a balanced semiprime's factor.
+
+        The curves run with the bounds and engines planned at the size (planned_work), as YAFU rounds them.
+
+        Returns:
+            float: The chance.
+        """
+        work = self.planned_work(level, digits, curves)
+        efficiency = self._efficiency.of((work.stage1_engine, work.stage2_engine))
+
+        return _balanced_chance(ecm_chance(work.b1, work.b2, work.curves, efficiency), digits)
 
     def _partial_stage(
         self, progress: CompositeProgress, digits: int, position: int

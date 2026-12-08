@@ -796,13 +796,31 @@ factor is within its reach there, so its cost run in full doesn't matter, and
 `factortool` costs it there, at any size below, as at the smallest size where its
 runs went in full, if that is within 15 digits.
 
-`--plan` lists the runs tuning would make, in order, with each one's predicted
-time and the total, and makes none. It is a forecast from the costs measured so
-far: each run changes them, and with them the runs that follow, so the runs
-actually made differ, and the forecast of a range not yet tuned is rough. It
-can't foresee runs changing which final methods may be the cheapest, so where
-one has no runs near a size, it may list several times more runs than are made,
-or several times fewer.
+`factortool` runs a level of ECM as all its curves at once, or where they would
+take more than a minute, in parts of about a minute, while `tune` measures ECM
+in batches of at most eight curves, and the cost of the larger runs is
+extrapolated from those. Once no other run is needed, `tune` checks that: it
+runs one level as `factortool` would, all its curves or its first part, in each
+range of B1 a level's estimate is drawn from (about five levels of the
+schedule), from the highest level the sizes' plans run down, and each at the
+largest size whose plan runs it. Only a level `factortool` runs as more curves
+than a batch, and whose run there is less likely than not to find the factor,
+is checked, and only once the batches give it an estimate at that
+size. Each check is logged as it ends, its cost beside the estimate from the
+runs before it and the interval 95% of runs lie in, and warned of where it lies
+outside that: ECM's costs near that level, extrapolated from the batches, are
+then off by about as much. A check counts among ECM's runs like any other, but
+doesn't settle a size or keep one from settling. One that finds the factor
+checks nothing, and is made again on another composite. `--methods` without
+`ecm` makes none, and `--time-limit` applies to them as to any run.
+
+`--plan` lists the runs tuning would make, checks included, in order, with each
+one's predicted time and the total, and makes none. It is a forecast from the
+costs measured so far: each run changes them, and with them the runs that
+follow, so the runs actually made differ, and the forecast of a range not yet
+tuned is rough. It can't foresee runs changing which final methods may be the
+cheapest, so where one has no runs near a size, it may list several times more
+runs than are made, or several times fewer.
 
 Tuning ends with a table giving, for each size, the pretests chosen for a fresh
 composite, the highest level of ECM, the final method and its threads, the

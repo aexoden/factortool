@@ -106,7 +106,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   don't narrow is given up on rather than run for ever. A size is settled only
   once `factortool` chooses each of its steps from measured costs, and a step
   with no runs near that couldn't move its expected cost by a tenth of the
-  precision doesn't keep it from settling.
+  precision doesn't keep it from settling. Once no other run is needed, it
+  checks what its batches of ECM predict of the whole levels, or minute-long
+  parts of them, that `factortool` runs: in each range of B1 its estimates are
+  drawn from, one level `factortool` runs as more curves than a batch is run as
+  `factortool` would, at the largest size planned to run it, and logged beside
+  its estimate, with a warning where it lies outside the interval 95% of runs
+  do.
   `--plan` lists the runs it would make and their predicted time without making
   any. It ends with a table of each size's plan, expected cost and how closely
   that is known, and a summary of the final method chosen by range of sizes.

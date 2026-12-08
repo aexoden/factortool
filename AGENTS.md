@@ -251,7 +251,8 @@ for its sizes (`group_reasons`, `explain`: what keeps them, what it means, what
 to do, `Tuner.failure` replacing the time limit where a tool failed). A step
 that mostly finds the factor at a size isn't a term there or below
 (`FactoringModel.reach`, one rule for tune and production, from tuning runs
-only, `CostSource.made`/`split`: `REACH_RUNS` runs near, a run more likely
+only, `CostSource.made`/`split`, which leave tune's checks of ECM out:
+`REACH_RUNS` runs near, a run more likely
 than not to find it; a level of ECM wherever a lower one is), and the model
 costs it there as at the smallest size its runs went in full, if within
 `FOUND_CLAMP_DIGITS` of the reach (`FactoringModel._found`); nor is one
@@ -275,7 +276,20 @@ cheapest (`_Assessor.final_contenders`: within `SAMPLE_COST_LIMIT` of the
 cheapest, and the interval of the ratio of its cost to the cheapest's, their
 half-widths combined in quadrature, reaching one, `_may_be_cheaper`), waiting
 for its CPUs as production's jobs do; no run starts whose predicted longest time
-passes `--time-limit`. A term with an estimate but no runs in its window
+passes `--time-limit`. Once no such run is worth making, nor any by the
+assessment itself with none in flight (`Planner._runs_left`, but in a forecast),
+it takes a check of ECM (`_checks`, kind `"check"`): a run of a level as
+production makes it (`check_curves`: the whole level or its first chunk,
+`Sample.check_curves`), where that is more curves than a batch as YAFU rounds
+them and no more likely than not to find the factor
+(`FactoringModel.ecm_found_chance`, which is also its chance of being usable),
+once the level has an estimate at the largest size whose fresh plan runs it, one
+a window of `ECM_B1_WINDOW` from the highest planned down, a check made in full
+holding its window (`CostRun.ecm_check`, from the runs' `ecm_check` column,
+which `run_ecm(check=True)` sets). Production's assessments (`Setup.only`) have
+none. A check is pooled like any run, but no term needs it or counts on it
+(`_stuck`, `StallGuard.observe`), and tune logs it
+beside its estimate (`log_check`). A term with an estimate but no runs in its window
 combines a run with its estimate's own variance, so a run never widens it. A
 term no run may make informs (`Assessment.stuck`) counts for nothing in choosing
 (`PlanState`), as one given up on does, so its size's other terms are narrowed
@@ -330,7 +344,8 @@ within reach has no estimate. Estimates are cached on the fit.
 
 ECM's curves are one model (`EcmFit`), not a fit per B1: a run costs S + curves
 × exp(a + α ln(B1/B1₀) + β (d − d₀)), every run of ECM of any curve count
-(tuning's batches, an older schedule's, production's whole levels) pooled, but
+(tuning's batches and checks, an older schedule's, production's whole levels)
+pooled, but
 each pair of engines (`CostRun.engines`) fitted apart. At (B1₀, d₀) it fits the
 pair's runs within `NEAR_DIGITS` and `ECM_B1_WINDOW` in ln B1, the product of
 the two tricube weights, by Gauss-Newton on the log cost (`_EcmWindowFit`): S

@@ -198,6 +198,11 @@ SCHEMA: tuple[str, ...] = (
     -- counted them, are cleared too.
     UPDATE runs SET cpu_time = NULL WHERE method = 'nfs_cado';
     """,
+    """
+    -- Whether a tuning run of ECM is a check of its estimate, a level run as factortool runs it rather than a batch of
+    -- a few of its curves. Earlier runs are none.
+    ALTER TABLE runs ADD COLUMN ecm_check INTEGER NOT NULL DEFAULT 0 CHECK (ecm_check IN (0, 1));
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)

@@ -174,6 +174,9 @@ class RunEntry:
     parameters: dict[str, int] | None = None
     parameter_set: str | None = None
 
+    # Whether it is tuning's check of ECM's estimate, a level run as factortool runs it.
+    ecm_check: bool = False
+
     def finish(
         self, factors: list[int], wall_time: float, cpu_time: float | None, ecm_work: EcmWork | None = None
     ) -> None:
@@ -261,8 +264,8 @@ class RunLog:
                 run_id = db.execute(
                     "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, "
                     "concurrent_jobs, tuning, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, "
-                    "ecm_stage2_engine, parameters, parameter_set, fresh) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "ecm_stage2_engine, parameters, parameter_set, fresh, ecm_check) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         self._session_id,
                         entry.method,
@@ -284,6 +287,7 @@ class RunLog:
                         None if entry.parameters is None else json.dumps(entry.parameters, sort_keys=True),
                         entry.parameter_set,
                         None if fresh is None else int(fresh),
+                        int(self._tuning and entry.ecm_check),
                     ),
                 ).lastrowid
                 _ = db.executemany(

@@ -16,7 +16,9 @@ hold, the runs already being made counted as if done, a run of a step that stops
 of a run it is likely to be usable (Planner.next_run). Before that, a step with no runs at all is probed once, where it
 is cheapest, a final method where its first run is short and again a few digits above (_probes), and a final method is
 run on the two thread counts production would give it either side of where that count changes, on the same composite,
-to measure how it scales there.
+to measure how it scales there. Once no run is worth making, a level of ECM that production runs as more curves than
+tuning's batches is run once as production would, a level a window of B1, to check what the batches predict of it
+(_checks); a check is reported, not counted toward the target.
 """
 
 from __future__ import annotations
@@ -74,7 +76,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from factortool.config import Config
-    from factortool.costs import StepFit, Versions
+    from factortool.costs import CostRun, StepFit, Versions
     from factortool.database import StateDatabase
 
 TuneMethod = Literal["tf", "rho", "pm1", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
@@ -232,7 +234,8 @@ def _t(dof: float) -> float:
 class Sample:
     """A run for tuning to make: a step at a size on some threads, and for ECM, the level whose curves it runs.
 
-    A pair is two runs on the same composite, the first on the pair's threads, the second on the sample's.
+    A pair is two runs on the same composite, the first on the pair's threads, the second on the sample's. A check runs
+    a level's curves as factortool would run them at the size (check_curves), rather than a batch.
     """
 
     step: Step
@@ -240,6 +243,7 @@ class Sample:
     threads: int = 1
     level: int | None = None
     pair: int | None = None
+    check_curves: int | None = None
 
     @property
     def cpus(self) -> int:
@@ -248,7 +252,10 @@ class Sample:
 
     @property
     def curves(self) -> int:
-        """The curves a run of ECM asks for: a batch of its level's, or one for the start-up."""
+        """The curves a run of ECM asks for: a check's, a batch of its level's, or one for the start-up."""
+        if self.check_curves is not None:
+            return self.check_curves
+
         return 1 if self.level is None else ecm_batch(self.level)
 
     @override
@@ -262,7 +269,8 @@ class Sample:
 
         if self.level is not None:
             b1 = ECM_CURVES[self.level][1]
-            name = f"{name} t{self.level} ({format_count(self.curves, 'curve')} of B1 = {b1})"
+            check = " check" if self.check_curves is not None else ""
+            name = f"{name} t{self.level}{check} ({format_count(self.curves, 'curve')} of B1 = {b1})"
 
         if self.pair is not None:
             return f"{name} at {self.digits} digits on {self.pair} and then {format_count(self.threads, 'thread')}"
@@ -459,16 +467,21 @@ class Candidate:
 
     The time expected is the estimate's, and the longest the high end of a single run's interval where the estimate is
     from runs near the size, or else the estimate itself, projected there. A probe is the first run of a step with no
-    runs, and a pair runs a final method on two thread counts.
+    runs, a pair runs a final method on two thread counts, and a check runs a level of ECM as factortool would, to
+    compare its cost with the estimate (_checks).
     """
 
     sample: Sample
-    kind: Literal["probe", "pair", "run"]
+    kind: Literal["probe", "pair", "run", "check"]
     wall: float | None
     longest: float | None
 
     # The chance the run is usable, as it doesn't find the factor and stop early (_Assessor.usable).
     usable: float = 1.0
+
+    # For a check, the interval a single run's cost lies in with 95% confidence, by the estimate it checks, in seconds
+    # of a CPU.
+    interval: tuple[float, float] | None = None
 
     @property
     def cost(self) -> float | None:
@@ -619,8 +632,10 @@ class _Assessor:
         self._forecasts: dict[tuple[Step, int, int, int], _Forecast | None] = {}
         self._threads: dict[tuple[str, int], int] = {}
 
-        # The sizes at which each final method may be the cheapest.
+        # The sizes at which each final method may be the cheapest, and the largest whose fresh plan runs each level of
+        # ECM.
         self.contenders: dict[str, set[int]] = {}
+        self.planned_levels: dict[int, int] = {}
 
         # The first run of each final method with no runs, or the second of one with runs at one size, where it is to
         # be made; where one couldn't be made, as it would take too long, its size and time; and what tuning leaves
@@ -654,6 +669,19 @@ class _Assessor:
             bool: True if it has.
         """
         return self._ecm is not None if step.method == "ecm" else step in self._fits
+
+    def ecm_checks(self) -> list[CostRun]:
+        """Give the checks of ECM's estimates made in full (CostRun.ecm_check), uncontended, at the sizes tuned.
+
+        Returns:
+            list[CostRun]: The runs.
+        """
+        if self._ecm is None:
+            return []
+
+        sizes = set(self._setup.sizes)
+
+        return [run for runs in self._ecm.runs.values() for run in runs if run.ecm_check and run.digits in sizes]
 
     def sizes(self, step: Step) -> tuple[int, ...]:
         """Give the sizes a step other than ECM's curves has runs at.
@@ -1165,6 +1193,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
 
         if stage.level is not None:
             last_ecm = max(last_ecm, stage.level)
+            assessor.planned_levels[stage.level] = max(assessor.planned_levels.get(stage.level, 0), digits)
 
         forecast = assessor.forecast(step, digits, curves=curves)
         parts.append((step, _stage_label(planned.stage), reached, forecast))
@@ -1490,6 +1519,67 @@ def _pairs(assessor: _Assessor, setup: Setup, tuning: TuningRuns) -> list[Candid
     return pairs
 
 
+def check_curves(model: FactoringModel, level: int, digits: int) -> int | None:
+    """Give the curves a check of a level of ECM at a size asks for, if factortool's run there is larger than a batch.
+
+    factortool runs a fresh composite's level whole, or where the model divides it into chunks, as those
+    (FactoringModel.ecm_chunks), the first of which a check runs. It is larger than tuning's batch (ecm_batch) if it
+    runs more curves, as YAFU rounds both for the engine planned there (ecm_at_once).
+
+    Returns:
+        int | None: The curves, as factortool asks for them, or None if its run is no larger than a batch.
+    """
+    curves = model.ecm_chunks(level, digits, ECM_CURVES[level][0])[0]
+    at_once = ecm_at_once(model.planned_work(level, digits).stage1_engine)
+
+    return curves if ecm_run_curves(curves, at_once) > ecm_run_curves(ecm_batch(level), at_once) else None
+
+
+def _checks(assessor: _Assessor, model: FactoringModel, setup: Setup) -> list[Candidate]:
+    """Give the checks of ECM's estimates due: a run of a level as factortool makes it, to compare with its estimate.
+
+    A level's estimate is from tuning's batches of a few curves near its B1 (ECM_B1_WINDOW), so one check a window
+    tests what they predict of factortool's far larger runs there. The levels checked are among those the fresh plans
+    of the sizes tuned run, where factortool's run is larger than a batch (check_curves) and, by theory's chance for
+    its curves (FactoringModel.ecm_found_chance), no more likely than not to find the factor, as FactoringModel.reach
+    has it, so that a check that finds it, and is made again, isn't made without end; each at the largest size whose
+    plan runs it: those with a check made already at a size tuned, and then, from the highest down, each not within
+    ECM_B1_WINDOW of another. A check is due once its level has an estimate at its size, and once made, isn't due
+    again unless the check finds the factor, which leaves its cost unmeasured. Checks narrow the terms as runs do, but
+    no term needs them, so none settles or unsettles a size.
+
+    Returns:
+        list[Candidate]: The checks due, the highest level first.
+    """
+    if "ecm" not in setup.methods:
+        return []
+
+    chosen = [math.log(run.step.b1 or 1) for run in assessor.ecm_checks()]
+    checks: list[Candidate] = []
+
+    for level, digits in sorted(assessor.planned_levels.items(), reverse=True):
+        step = ecm_step(level)
+        log_b1 = math.log(ECM_CURVES[level][1])
+
+        if (
+            (curves := check_curves(model, level, digits)) is None
+            or 2 * (usable := 1 - model.ecm_found_chance(level, digits, curves)) < 1
+            or any(abs(log_b1 - x) < ECM_B1_WINDOW for x in chosen)
+        ):
+            continue
+
+        chosen.append(log_b1)
+        forecast = assessor.forecast(step, digits, curves=curves)
+
+        if forecast is None or (estimate := forecast.estimate) is None:
+            continue
+
+        sample = Sample(step, digits, level=level, check_curves=curves)
+        checks.append(Candidate(sample, "check", forecast.cost, forecast.longest, usable, estimate.run_range))
+
+    return checks
+
+
 def _runs(assessor: _Assessor, setup: Setup, terms: Sequence[Term], model: FactoringModel) -> list[Candidate]:
     """Give the runs that may narrow a term: of each step a term is narrowed by, at each size it may be run at.
 
@@ -1582,6 +1672,8 @@ def assess(model: FactoringModel, setup: Setup, tuning: TuningRuns | None = None
         *_probes(assessor, setup),
         *_pairs(assessor, setup, tuning),
         *_runs(assessor, setup, terms, model),
+        # Production assesses only its batch's sizes (Setup.only), and never makes a check.
+        *(_checks(assessor, model, setup) if setup.only is None else []),
     ]
     unrun = sorted(
         {
@@ -1592,8 +1684,9 @@ def assess(model: FactoringModel, setup: Setup, tuning: TuningRuns | None = None
         }
         | {x.final_method for x in sizes if x.final_method not in setup.methods}
     )
-    usable = {(x.sample.step, x.sample.digits): x.usable for x in candidates if x.usable < 1}
-    stuck = _stuck(terms, candidates)
+    usable = {(x.sample.step, x.sample.digits): x.usable for x in candidates if x.usable < 1 and x.kind != "check"}
+    # A check is made once, for its own sake, so it isn't counted on to narrow a term.
+    stuck = _stuck(terms, [x for x in candidates if x.kind != "check"])
 
     return Assessment(
         setup,
@@ -2085,14 +2178,19 @@ def _group(informs: Iterable[tuple[int, _Run]]) -> dict[int, list[_Run]]:
 class Planner:
     """Chooses the runs tuning makes from an assessment, counting those being made as if made (module docstring)."""
 
-    def __init__(self, assessment: Assessment, blocked: Collection[tuple[int, str]] = ()) -> None:
+    def __init__(
+        self, assessment: Assessment, blocked: Collection[tuple[int, str]] = (), *, forecast: bool = False
+    ) -> None:
         """Index the assessment's terms by the runs that narrow them, and by size.
 
         Args:
             assessment: The assessment.
             blocked: The terms given up on, by size and label (StallGuard), which no run is chosen for.
+            forecast: Whether the runs are a forecast with no refit to come (simulate), whose runs counted as made do
+                what they are for, so that a check may follow them.
         """
         self.assessment: Assessment = assessment
+        self._forecast: bool = forecast
         self._by_step: dict[Step, dict[int, list[int]]] = {}
         self._informs: dict[Sample, list[tuple[int, _Run]]] = {}
         self._blocked: list[int] = [i for i, x in enumerate(assessment.terms) if (x.digits, x.label) in blocked]
@@ -2112,8 +2210,10 @@ class Planner:
         self._sizes: dict[Sample, frozenset[int]] = {}
         self._gains_at: dict[int, set[Sample]] = {}
 
-        # How many runs of each sample its own terms need (need).
+        # How many runs of each sample its own terms need (need), and whether the assessment itself has a run worth
+        # making, once asked (_runs_left).
         self._needs: dict[Sample, int] = {}
+        self._any_run: bool | None = None
 
         for i, term in enumerate(assessment.terms):
             # Every level of ECM is narrowed by runs of ECM near its B1, so they are indexed together.
@@ -2302,9 +2402,12 @@ class Planner:
         A probe comes first, unless its step is already being run, then the cheapest pair due that isn't being made,
         and then the run that most reduces how far the sizes are from the target per second of a CPU it is predicted to
         hold, at least RUN_OVERHEAD, the runs being made counted as made, each as the share of a run it is likely to be
-        usable (usable), but none of a sample made as many times as its own terms need (need) since the assessment. No
-        run is started that is predicted to take longer than the time left, at the high end of its interval where that
-        is known, or for a probe, PROBE_SAFETY times its rough time.
+        usable (usable), but none of a sample made as many times as its own terms need (need) since the assessment.
+        Once no such run is worth making, and the assessment itself, with no run in flight, has none either, the
+        cheapest check of ECM's estimates due (_checks) that isn't being made comes last, so that it tests what the
+        batches predict once the terms need no more of them, and doesn't stand in for them. No run is started that is
+        predicted to take longer than the time left, at the high end of its interval where that is known, or for a
+        probe, PROBE_SAFETY times its rough time.
 
         Args:
             in_flight: The runs being made.
@@ -2338,11 +2441,45 @@ class Planner:
         if pairs:
             return min(pairs, key=lambda x: (x.cost or 0.0, x.sample.digits))
 
-        state = self._count(in_flight)
         made = Counter(in_flight)
+
+        if (best := self._best_run(self._count(in_flight), made, fits)) is not None:
+            return best
+
+        # Runs in flight may do what the assessment asks for before the refit after them, which may ask for more, so a
+        # check waits until the assessment itself has no run worth making.
+        if not any(x.kind == "check" for x in candidates) or (not self._forecast and self._runs_left()):
+            return None
+
+        checks = [x for x in candidates if x.kind == "check" and x.sample not in made and fits(x)]
+
+        return min(checks, key=lambda x: (x.cost or 0.0, -x.sample.digits)) if checks else None
+
+    def _runs_left(self) -> bool:
+        """Whether the assessment itself, with no run in flight, has a run worth making, whatever the time left.
+
+        Returns:
+            bool: True if it has.
+        """
+        if self._any_run is None:
+            state = PlanState(self.assessment, self._blocked)
+            self._any_run = any(
+                state.gain(self.informs(x.sample), share=self.usable(x.sample)) > _MIN_GAIN
+                for x in self.assessment.candidates
+                if x.kind == "run" and x.cost is not None
+            )
+
+        return self._any_run
+
+    def _best_run(self, state: PlanState, made: Counter[Sample], fits: Callable[[Candidate], bool]) -> Candidate | None:
+        """Give the run that most reduces how far the sizes are from the target per second of a CPU (next_run).
+
+        Returns:
+            Candidate | None: The run, or None if none is worth making.
+        """
         best: tuple[float, Candidate] | None = None
 
-        for candidate in candidates:
+        for candidate in self.assessment.candidates:
             if candidate.kind != "run" or (cost := candidate.cost) is None or not fits(candidate):
                 continue
 
@@ -2381,7 +2518,8 @@ class StallGuard:
         planner = Planner(before)
         aimed: dict[tuple[int, str], Term] = {}
 
-        for sample in finished:
+        # A check is made for its own sake, not aimed at a term (_checks), so it doesn't count toward giving one up.
+        for sample in (x for x in finished if x.check_curves is None):
             for i, (weight, _, _, _) in planner.informs(sample):
                 if weight >= STALL_AIM:
                     term = before.terms[i]
@@ -2417,9 +2555,10 @@ class PlanOutcome:
 class PlanSession:
     """Chooses tuning's runs from each assessment in turn, the stall guard comparing each with the one before."""
 
-    def __init__(self, guard: StallGuard | None = None) -> None:
-        """Start with no assessment, and the given stall guard or a new one."""
+    def __init__(self, guard: StallGuard | None = None, *, forecast: bool = False) -> None:
+        """Start with no assessment, and the given stall guard or a new one, for a forecast if so (Planner)."""
         self.guard: StallGuard = guard or StallGuard()
+        self._forecast: bool = forecast
         self.assessment: Assessment | None = None
         self._planner: Planner | None = None
 
@@ -2429,7 +2568,7 @@ class PlanSession:
             self.guard.observe(self.assessment, assessment, finished)
 
         self.assessment = assessment
-        self._planner = Planner(assessment, self.guard.blocked)
+        self._planner = Planner(assessment, self.guard.blocked, forecast=self._forecast)
 
     def next_run(self, in_flight: Sequence[Sample] = (), time_left: float | None = None) -> Candidate | None:
         """Choose the next run to make, if any, as Planner.next_run, the planner kept until the next assessment.
@@ -2494,7 +2633,7 @@ def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what
     Returns:
         list[Scheduled]: The runs made, in the order they started.
     """
-    session = PlanSession(guard)
+    session = PlanSession(guard, forecast=finished is None)
     session.adopt(assessment)
     clock = 0.0
     running: list[Scheduled] = []

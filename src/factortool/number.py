@@ -229,12 +229,12 @@ class MethodRun(NamedTuple):
     threads: int
 
 
-def run_ecm(
-    n: int, curves: int, b1: int, yafu: YafuPaths, runs: RunLog | None
+def run_ecm(  # ruff: ignore[too-many-arguments] (The curves, where they run, and whether tuning checks with them)
+    n: int, curves: int, b1: int, yafu: YafuPaths, runs: RunLog | None, *, check: bool = False
 ) -> tuple[MethodRun, EcmWork, tuple[int, ...] | None]:
     """Run curves of ECM with a B1 on a number via YAFU, with as many threads as the current job's CPUs.
 
-    The run is recorded in the run log, if any.
+    The run is recorded in the run log, if any, as tuning's check of ECM's estimate if it is one.
 
     Returns:
         tuple[MethodRun, EcmWork, tuple[int, ...] | None]: The factors found, the time taken and the threads used, the
@@ -248,6 +248,8 @@ def run_ecm(
     expression, options = ecm_command(n, curves=curves, b1=b1, threads=threads)
 
     with logged_run(runs, "ecm", n, threads) as run:
+        run.ecm_check = check
+
         # A run that fails or is abandoned is recorded with the curves it was asked for.
         run.ecm_work = EcmWork(b1=b1, curves=curves)
         result = run_yafu("ECM", n, expression, threads, yafu, *options)

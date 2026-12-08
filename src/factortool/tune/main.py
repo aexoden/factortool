@@ -53,7 +53,7 @@ from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool, limit_threads
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel
-from factortool.number import run_ecm, run_nfs_cado, run_tf, run_yafu_method
+from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
 from factortool.tools import ToolError, ToolFailure, abandon_tools, yafu_version
 from factortool.tune.planner import (
@@ -460,15 +460,15 @@ class Tuner:
         self._lock: threading.Lock = threading.Lock()
         self._next_index: dict[int, int] = {}
         self._start: float = time.monotonic()
-        self._running: dict[concurrent.futures.Future[None], Candidate] = {}
+        self._running: dict[concurrent.futures.Future[MethodRun], Candidate] = {}
 
         # How many runs have started, and when each running run did, as its place among them, so that the runs being
         # made are given to the planner in the order they started (_counted).
         self._started: int = 0
-        self._started_at: dict[concurrent.futures.Future[None], int] = {}
+        self._started_at: dict[concurrent.futures.Future[MethodRun], int] = {}
 
         # When each running run started, by the clock, so that its CPU time held is known as it ends (_refit_due).
-        self._began: dict[concurrent.futures.Future[None], float] = {}
+        self._began: dict[concurrent.futures.Future[MethodRun], float] = {}
         self._tool_error: ToolError | None = None
         self._interrupted: bool = False
         self._unversioned: bool = False
@@ -686,10 +686,13 @@ class Tuner:
 
         return composite(digits, index)
 
-    def _run(self, sample: Sample, n: int) -> None:
+    def _run(self, sample: Sample, n: int) -> MethodRun:
         """Make a run as a job of its own holding its CPUs, recording it as a tuning run.
 
         A pair's runs are made one after the other, on the same composite, the job holding the CPUs of the larger.
+
+        Returns:
+            MethodRun: How the run ended, of a pair the second.
 
         Raises:
             ToolFailure: If the tool fails.
@@ -699,13 +702,16 @@ class Tuner:
         with self._pool.job(sample.cpus):
             if sample.pair is not None:
                 with limit_threads(sample.pair):
-                    self._run_method(sample, n)
+                    _ = self._run_method(sample, n)
 
             with limit_threads(sample.threads):
-                self._run_method(sample, n)
+                return self._run_method(sample, n)
 
-    def _run_method(self, sample: Sample, n: int) -> None:
+    def _run_method(self, sample: Sample, n: int) -> MethodRun:
         """Run a sample's method on a composite with the current job's threads, recording it as a tuning run.
+
+        Returns:
+            MethodRun: How the run ended.
 
         Raises:
             ToolFailure: If the tool fails.
@@ -716,19 +722,20 @@ class Tuner:
         yafu = self._config.yafu_paths._replace(work=self._config.tune_work_path)
 
         if method == "tf":
-            _ = run_tf(n, self._runs)
-        elif method == "ecm_startup":
-            _ = run_ecm(n, 1, ECM_STARTUP_B1, yafu, self._runs)
-        elif method == "ecm":
-            _ = run_ecm(n, sample.curves, sample.step.b1 or ECM_STARTUP_B1, yafu, self._runs)
-        elif method == "nfs_cado":
+            return run_tf(n, self._runs)
+
+        if method in {"ecm", "ecm_startup"}:
+            b1 = sample.step.b1 or ECM_STARTUP_B1
+            return run_ecm(n, sample.curves, b1, yafu, self._runs, check=sample.check_curves is not None)[0]
+
+        if method == "nfs_cado":
             if self._config.cado_nfs_path is None:  # pragma: no cover (validate_arguments requires it)
                 msg = "CADO-NFS is not configured"
                 raise ToolFailure(msg)
 
-            _ = run_nfs_cado(n, self._config.cado_nfs_path, self._config.tune_work_path, self._runs)
-        else:
-            _ = run_yafu_method(n, "nfs" if method == "nfs_yafu" else method, yafu, self._runs)
+            return run_nfs_cado(n, self._config.cado_nfs_path, self._config.tune_work_path, self._runs)
+
+        return run_yafu_method(n, "nfs" if method == "nfs_yafu" else method, yafu, self._runs)
 
     def _time_left(self) -> float | None:
         """Give the seconds left before no more runs are started, if limited.
@@ -925,7 +932,7 @@ class Tuner:
                     self._unassessed = self._unassessed[self._submitted :]
                     self._submitted = 0
                 else:
-                    self._finish_run(cast("concurrent.futures.Future[None]", future))
+                    self._finish_run(cast("concurrent.futures.Future[MethodRun]", future))
                     ended = True
 
             if ended:
@@ -1072,14 +1079,15 @@ class Tuner:
 
         return [sample for _, sample in sorted([*running, *ended], key=operator.itemgetter(0))]
 
-    def _finish_run(self, future: concurrent.futures.Future[None]) -> None:
-        """Note how a run ended, logging a failure, and keeping a tool's repeated failure or an interrupt for later."""
-        sample = self._running.pop(future).sample
+    def _finish_run(self, future: concurrent.futures.Future[MethodRun]) -> None:
+        """Note how a run ended, logging a failure or a check, and keeping a tool's repeated failure or an interrupt."""
+        choice = self._running.pop(future)
+        sample = choice.sample
         started = self._started_at.pop(future, -1)
         held = (time.monotonic() - self._began.pop(future, time.monotonic())) * sample.cpus
 
         try:
-            future.result()
+            run = future.result()
         except ToolFailure as e:
             logger.error("{}. Another composite will be run in its place", e)
         except ToolError as e:
@@ -1089,6 +1097,45 @@ class Tuner:
         else:
             logger.debug("Finished {}", sample)
             self._unassessed.append((started, sample, held))
+
+            if choice.kind == "check":
+                log_check(choice, run)
+
+
+def log_check(choice: Candidate, run: MethodRun) -> None:
+    """Log how a check of ECM's estimate ended: its cost beside the estimate from the runs before it.
+
+    A check whose cost lies outside the interval a single run's lies in by the estimate (Candidate.interval) is warned
+    of, as the cost of ECM extrapolated from tuning's batches is then off near its level. One that found the factor
+    stopped early, so it checks nothing, and another is made in its place.
+    """
+    sample = choice.sample
+
+    if len(run.factors) > 1:
+        logger.info("{} found the factor, so it checks nothing, and another composite will be run in its place", sample)
+        return
+
+    if choice.wall is None or choice.interval is None:  # pragma: no cover (a check is made only with an estimate)
+        return
+
+    actual = run.execution_time * run.threads
+    low, high = choice.interval
+    args = (sample, format_duration(actual), actual / choice.wall, format_duration(choice.wall))
+    interval = (format_duration(low), format_duration(high))
+
+    if low <= actual <= high:
+        logger.info(
+            "Checked {}: it took {}, {:.2f} times the {} estimated, within the 95% interval of a run, {} to {}",
+            *args,
+            *interval,
+        )
+    else:
+        logger.warning(
+            "Checked {}: it took {}, {:.2f} times the {} estimated, outside the 95% interval of a run, {} to {}, so "
+            "ECM's costs near this level, extrapolated from tuning's batches of a few curves, may be off about as much",
+            *args,
+            *interval,
+        )
 
 
 def lock_tuning(config: Config) -> contextlib.ExitStack:

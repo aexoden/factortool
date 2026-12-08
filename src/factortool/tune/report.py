@@ -49,6 +49,12 @@ NEXT_LEVEL = " (the next level)"
 # The status of a size whose reasons don't fit the table at all.
 SEE_BELOW = "see below"
 
+# What a check of ECM's estimate is, said below a forecast that lists one.
+CHECK_NOTE = (
+    "check: a run of a level of ECM as factortool makes it, all its curves or, where it divides them, the first part, "
+    "made once tuning's batches of a few curves have estimated it, to check that estimate. It settles nothing."
+)
+
 
 def terminal_width() -> int | None:
     """Give the terminal's width, or None where the output isn't a terminal, so that nothing is fitted to a width.
@@ -907,6 +913,9 @@ def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None, 
                     width,
                 )
             )
+
+        if any(x.candidate.kind == "check" for x in runs):
+            print(_paragraph(CHECK_NOTE, width))
 
     if (note := threads_note(assessment, table=False)) is not None:
         print(_paragraph(note, width))
