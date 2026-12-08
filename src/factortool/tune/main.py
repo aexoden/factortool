@@ -69,6 +69,7 @@ from factortool.tune.planner import (
     Setup,
     TuneMethod,
     assess,
+    check_results,
     configured_methods,
     load_tuning,
     unsettled_reasons,
@@ -219,7 +220,8 @@ def refit(path: Path, versions: Versions, production: Config, setup: Setup) -> A
     """Fit the costs from every run made on the given CPU with the given YAFU and the latest CADO-NFS, and assess them.
 
     The model is production's, from tuning's and production's runs alike, and sizes final methods' jobs with the
-    production configuration's CPUs and job limit.
+    production configuration's CPUs and job limit. The assessment holds the checks of ECM's estimates made, each beside
+    the estimate of the runs but the checks (check_results), for the report.
 
     Args:
         path: The state database.
@@ -239,7 +241,9 @@ def refit(path: Path, versions: Versions, production: Config, setup: Setup) -> A
     versions = dataclasses.replace(versions, cado_nfs=latest_cado_nfs_version(database))
     model = FactoringModel.load(production, database, versions, job_limit=production.job_limit)
 
-    return assess(model, setup, load_tuning(database, versions))
+    return dataclasses.replace(
+        assess(model, setup, load_tuning(database, versions)), checks=check_results(model, setup)
+    )
 
 
 @dataclass(frozen=True)

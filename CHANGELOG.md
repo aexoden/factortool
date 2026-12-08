@@ -112,7 +112,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   drawn from, one level `factortool` runs as more curves than a batch is run as
   `factortool` would, at the largest size planned to run it, and logged beside
   its estimate, with a warning where it lies outside the interval 95% of runs
-  do.
+  do; the report compares each check with what the other runs alone predict.
   `--plan` lists the runs it would make and their predicted time without making
   any. It ends with a table of each size's plan, expected cost and how closely
   that is known, and a summary of the final method chosen by range of sizes.

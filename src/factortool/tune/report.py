@@ -26,6 +26,7 @@ from factortool.tune.planner import (
     FINAL_METHODS,
     METHOD_NAMES,
     Assessment,
+    CheckResult,
     PlanNote,
     SizeSummary,
     Unsettled,
@@ -806,6 +807,7 @@ def report(
     print()
     print(_paragraph(final_summary(assessment.sizes), width))
     _print_unsettled(assessment, reasons, failure, width)
+    _print_checks(assessment.checks, width)
 
 
 def _excluded_only(reasons: Mapping[int, Sequence[Unsettled]]) -> bool:
@@ -861,6 +863,130 @@ def _print_unsettled(
 
     for note in notes:
         print(_paragraph(explain_note(note), width))
+
+
+def _print_checks(checks: Sequence[CheckResult], width: int | None) -> None:
+    """Print each check of ECM's estimates beside the estimate of the runs but the checks, and what a miss means."""
+    if not checks:
+        return
+
+    print()
+    print(
+        _paragraph(
+            "Checks of ECM: a level run as factortool runs it, all its curves or its first part, beside the estimate "
+            "from every run but the checks (tuning's batches of a few curves and any of factortool's own runs) and the "
+            "interval 95% of runs lie in, in seconds of a CPU.",
+            width,
+        )
+    )
+
+    for line in format_table(fit_check_columns(check_rows(checks), width)):
+        print(line)
+
+    print(_paragraph(explain_checks(checks), width))
+
+
+# The columns of the checks' table left out, in turn, where it is wider than the terminal: B1 only where every check's
+# level names it.
+_CHECK_OPTIONAL_COLUMNS = ("B1", "Curves", "Interval")
+
+
+def check_rows(checks: Sequence[CheckResult]) -> list[list[str]]:
+    """Give the checks' table, the first row its headings.
+
+    Returns:
+        list[list[str]]: The rows.
+    """
+    rows = [["Level", "B1", "Digits", "Curves", "Estimate", "Interval", "Actual", "Ratio", "Within"]]
+
+    for check in checks:
+        interval = "-" if check.interval is None else "\u2013".join(format_cost(x) for x in check.interval)
+        rows.append(
+            [
+                "-" if check.level is None else f"t{check.level}",
+                str(check.b1),
+                str(check.digits),
+                str(check.curves),
+                "-" if check.estimate is None else format_cost(check.estimate),
+                interval,
+                format_cost(check.actual),
+                "-" if check.ratio is None else f"{check.ratio:.2f}",
+                {None: "-", True: "yes", False: "no"}[check.within],
+            ]
+        )
+
+    return rows
+
+
+def fit_check_columns(rows: list[list[str]], width: int | None) -> list[list[str]]:
+    """Leave out the checks' optional columns, in turn, until the table fits the width, if any.
+
+    Returns:
+        list[list[str]]: The rows, with the columns kept.
+    """
+    if width is None:
+        return rows
+
+    for heading in _CHECK_OPTIONAL_COLUMNS:
+        if max(len(x) for x in format_table(rows)) <= width:
+            break
+
+        column = rows[0].index(heading)
+
+        # B1 is the only name of a check's level off the schedule.
+        if heading == "B1" and any(row[0] == "-" for row in rows[1:]):
+            continue
+
+        rows = [row[:column] + row[column + 1 :] for row in rows]
+
+    return rows
+
+
+def explain_checks(checks: Sequence[CheckResult]) -> str:
+    """Say what the checks of ECM's estimates show: that they hold, or where they miss, and what a miss may mean.
+
+    About one check in 20 lies outside its 95% interval by chance, so a miss alone may mean nothing, but several on the
+    same side of their estimates more likely mean the extrapolation from the batches is off.
+
+    Returns:
+        str: The explanation.
+    """
+    missed = [x for x in checks if x.within is False]
+    unknown = [x for x in checks if x.within is None]
+    text = ""
+
+    if missed:
+        levels = ", ".join(f"t{x.level}" if x.level is not None else f"B1 = {x.b1}" for x in missed)
+        above = {(x.ratio or 0.0) > 1 for x in missed}
+
+        if len(missed) == 1:
+            text = (
+                f"The check of {levels} lies outside its interval. About 1 check in 20 does by chance, so this may "
+                "mean nothing, or that the cost extrapolated from tuning's batches, and factortool's costs of the "
+                "levels of ECM near it, are off there by about its ratio."
+            )
+        elif len(above) == 1:
+            side, estimates = ("above", "too low") if above == {True} else ("below", "too high")
+            text = (
+                f"The checks of {levels} lie outside their intervals, all {side} their estimates. About 1 check in 20 "
+                "does by chance, but several on the same side more likely mean that the costs extrapolated from "
+                f"tuning's batches are {estimates} there, and factortool's costs of the levels of ECM near each off by "
+                "about its ratio."
+            )
+        else:
+            text = (
+                f"The checks of {levels} lie outside their intervals, some above their estimates and some below. "
+                "About 1 check in 20 does by chance, so they may mean nothing, or that the costs extrapolated from "
+                "tuning's batches, and factortool's costs of the levels of ECM near each, are off there by about its "
+                "ratio."
+            )
+    elif not unknown:
+        text = "Every check lies within its interval, so ECM's costs extrapolated from tuning's batches hold there."
+
+    if unknown:
+        text += (" " if text else "") + "A check with no estimate (-) has no other runs near it to compare with."
+
+    return text
 
 
 def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None, width: int | None = None) -> None:

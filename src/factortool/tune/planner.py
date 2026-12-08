@@ -526,6 +526,40 @@ class SizeSummary:
 
 
 @dataclass(frozen=True)
+class CheckResult:
+    """A check of ECM's estimate made (_checks), beside the estimate of every run but the checks (check_results).
+
+    The estimate is held out from the checks, of every run but them (tuning's batches and any of factortool's own runs),
+    so that each is judged against what those predict of a run as factortool makes it, not a fit it is part of.
+    """
+
+    b1: int
+    digits: int
+    curves: int
+
+    # The check's cost, and the estimate's mean and the interval a single run's cost lies in with 95% confidence, in
+    # seconds of a CPU, or None where no runs but the checks are near it.
+    actual: float
+    estimate: float | None
+    interval: tuple[float, float] | None
+
+    @property
+    def level(self) -> int | None:
+        """The level of the schedule the check's B1 is of, if any."""
+        return ECM_LEVELS.get(self.b1)
+
+    @property
+    def ratio(self) -> float | None:
+        """The check's cost over the estimate, if any."""
+        return None if self.estimate is None else self.actual / self.estimate
+
+    @property
+    def within(self) -> bool | None:
+        """Whether the check's cost lies within the interval of a run, if any."""
+        return None if self.interval is None else self.interval[0] <= self.actual <= self.interval[1]
+
+
+@dataclass(frozen=True)
 class Assessment:
     """How far each size is from tuning's target, and the runs that may bring it closer."""
 
@@ -543,6 +577,10 @@ class Assessment:
     # runs it may make (_Assessor.usable), and the terms no run it may make narrows, by index.
     usable: Mapping[tuple[Step, int], float] = field(default_factory=dict[tuple[Step, int], float])
     stuck: frozenset[int] = frozenset()
+
+    # The checks of ECM's estimates made at the sizes tuned, each beside the estimate from the runs but the checks, for
+    # tune's report (check_results); production's assessments have none.
+    checks: tuple[CheckResult, ...] = ()
 
     @property
     def settled(self) -> bool:
@@ -676,12 +714,7 @@ class _Assessor:
         Returns:
             list[CostRun]: The runs.
         """
-        if self._ecm is None:
-            return []
-
-        sizes = set(self._setup.sizes)
-
-        return [run for runs in self._ecm.runs.values() for run in runs if run.ecm_check and run.digits in sizes]
+        return made_checks(self._ecm, self._setup)
 
     def sizes(self, step: Step) -> tuple[int, ...]:
         """Give the sizes a step other than ECM's curves has runs at.
@@ -1127,6 +1160,58 @@ class _Assessor:
             self.contenders.setdefault(method, set()).add(digits)
 
         return contenders
+
+
+def made_checks(ecm: EcmFit | None, setup: Setup) -> list[CostRun]:
+    """Give the checks of ECM's estimates in a fit of ECM (CostRun.ecm_check) made at the sizes a setup tunes.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    if ecm is None:
+        return []
+
+    sizes = set(setup.sizes)
+
+    return [run for runs in ecm.runs.values() for run in runs if run.ecm_check and run.digits in sizes]
+
+
+def check_results(model: FactoringModel, setup: Setup) -> tuple[CheckResult, ...]:
+    """Compare each check of ECM's estimates made at the sizes tuned with the estimate of every run but the checks.
+
+    The estimate is of the check's own curves, B1, engines and number, from ECM's fit (EcmFit) of the same runs as the
+    model's, the checks left out, so that it is what the other runs (tuning's batches and any of factortool's own)
+    predict.
+
+    Returns:
+        tuple[CheckResult, ...]: The checks, the highest B1 first, then the smallest size.
+    """
+    ecm = next((fit.ecm for fit in model.fits.values() if isinstance(fit, EcmLevelFit)), None)
+
+    if not (made := made_checks(ecm, setup)) or ecm is None:
+        return ()
+
+    held_out = EcmFit.fit([run for runs in ecm.runs.values() for run in runs if not run.ecm_check], ecm.startup)
+    results: list[CheckResult] = []
+
+    for run in sorted(made, key=lambda x: (-(x.step.b1 or 0), x.digits)):
+        b1 = run.step.b1 or 0
+        estimate = (
+            None if held_out is None else held_out.estimate(b1, run.units, run.digits, run.engines, log_n=run.log_n)
+        )
+        total = None if estimate is None else estimate.total
+        results.append(
+            CheckResult(
+                b1,
+                run.digits,
+                run.units,
+                run.cost,
+                None if total is None else total.cost,
+                None if total is None else total.run_range,
+            )
+        )
+
+    return tuple(results)
 
 
 def _may_be_cheaper(forecast: _Forecast, cheapest: _Forecast) -> bool:

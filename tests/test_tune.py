@@ -42,6 +42,7 @@ from factortool.costs import (
     CostEstimate,
     CostFit,
     CostRun,
+    EcmLevelFit,
     Step,
     Versions,
     load_tuning_runs,
@@ -79,6 +80,7 @@ from factortool.tune.planner import (
     STALL_REFITS,
     Assessment,
     Candidate,
+    CheckResult,
     Planner,
     PlanOutcome,
     PlanSession,
@@ -103,12 +105,21 @@ from factortool.tune.planner import (
     _unmeasurable,  # ruff: ignore[import-private-name] (Tested directly)
     assess,
     check_curves,
+    check_results,
     collapse_levels,
     ecm_step,
     load_tuning,
     simulate,
 )
-from factortool.tune.report import format_table, print_forecast, report, short_reason
+from factortool.tune.report import (
+    check_rows,
+    explain_checks,
+    fit_check_columns,
+    format_table,
+    print_forecast,
+    report,
+    short_reason,
+)
 from factortool.util import format_duration
 
 from .helpers import fake_time, flat, make_config
@@ -1446,6 +1457,187 @@ def test_a_forecast_lists_the_checks_tuning_would_make(capsys: pytest.CaptureFix
 
     assert all(str(x.sample) in output for x in checks(assessment))
     assert "check: a run of a level of ECM as factortool makes it" in output
+
+
+def test_a_check_is_judged_against_the_estimate_of_the_runs_but_the_checks() -> None:
+    """Test that each check made at a size tuned is compared with what the other runs predict of its run.
+
+    The estimate leaves the checks out, so it is the batches' alone, and a check within its run interval is judged so,
+    and one outside it not.
+    """
+    runs = realistic_runs()
+    batches = cast("EcmLevelFit", realistic_model().fits[ecm_step(30)]).ecm
+    made: list[CostRun] = []
+
+    for level, digits, scale in ((30, 80, 1.0), (25, 75, 1.5), (25, 110, 1.0)):
+        curves, b1 = ECM_CURVES[level]
+        estimate = batches.estimate(b1, curves, digits, AVX, log_n=log_n(digits))
+        assert estimate is not None
+        cost = estimate.total.cost * scale
+        made.append(
+            CostRun(
+                Step("ecm", b1), digits, log_n(digits), None, cost, curves, engines=AVX, tuning=True, ecm_check=True
+            )
+        )
+
+    model = FactoringModel(make_config(max_threads=8), CostSource.from_runs([*runs, *made]))
+    results = check_results(model, realistic_setup(70, 90))
+
+    assert [(x.level, x.digits) for x in results] == [(30, 80), (25, 75)]
+    assert [x.within for x in results] == [True, False]
+    assert [x.ratio for x in results] == pytest.approx([1.0, 1.5], rel=1e-9)
+    assert all(x.curves == ECM_CURVES[cast("int", x.level)][0] for x in results)
+    assert not check_results(realistic_model(), realistic_setup(70, 90))
+
+
+def test_simulated_tuning_reports_each_check_it_made() -> None:
+    """Test that the checks a simulated tune made are each compared with the batches' estimate, which holds.
+
+    A check that found the factor stopped early and checks nothing, so only those that went in full are reported.
+    """
+    sim = simulation()
+    setup = sim.setup(60, 70, ["tf", "rho", "pm1", "ecm", "siqs"])
+    runs, _ = sim.tune(setup, refit_every=6)
+    made = [x for x in sim.runs if x.ecm_check]
+    sim.runs.extend(dataclasses.replace(x, cost=x.cost / 2, stopped=True) for x in made)
+    results = check_results(sim.model(), setup)
+
+    assert made
+    assert len(made) == len(of(runs, "ecm", "check"))
+    assert sorted((x.b1, x.digits, x.curves, x.actual) for x in results) == sorted(
+        (x.step.b1, x.digits, x.units, x.cost) for x in made
+    )
+    assert all(x.within for x in results)
+
+
+def check_result(level: int, actual: float, estimate: float | None = 10.0, b1: int | None = None) -> CheckResult:
+    """Build a check of a level at 80 digits, with a run interval of 20% either side of its estimate.
+
+    Returns:
+        CheckResult: The check.
+    """
+    interval = None if estimate is None else (estimate / 1.2, estimate * 1.2)
+
+    return CheckResult(b1 or ECM_CURVES[level][1], 80, ECM_CURVES[level][0], actual, estimate, interval)
+
+
+def test_the_report_compares_each_check_with_its_estimate(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that the report lists each check beside its estimate and interval, and says what a miss means."""
+    sim = simulation()
+    _, assessment = sim.tune(sim.setup(60, 60, ["siqs"]))
+    checked = dataclasses.replace(assessment, checks=(check_result(30, 10.5), check_result(25, 15.0)))
+    report(checked, width=200)
+    output = flat(capsys.readouterr().out)
+
+    assert "Checks of ECM" in output
+    assert "Level B1 Digits Curves Estimate Interval Actual Ratio Within" in output
+    assert f"t30 {ECM_CURVES[30][1]} 80 {ECM_CURVES[30][0]} 10 8.33\u201312 10.5 1.05 yes" in output
+    assert "t25" in output
+    assert "1.50 no" in output
+    assert "The check of t25 lies outside its interval" in output
+
+    report(dataclasses.replace(assessment, checks=(check_result(30, 10.5),)), width=200)
+    output = flat(capsys.readouterr().out)
+
+    assert "Every check lies within its interval" in output
+
+    report(dataclasses.replace(assessment, checks=(check_result(30, 10.5, None), check_result(25, 15.0))), width=200)
+    output = flat(capsys.readouterr().out)
+
+    assert f"t30 {ECM_CURVES[30][1]} 80 {ECM_CURVES[30][0]} - - 10.5 - -" in output
+    assert "A check with no estimate (-)" in output
+
+    report(assessment)
+
+    assert "Checks of ECM" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("actuals", "expected"),
+    [
+        ((15.0,), "The check of t25 lies outside its interval. About 1 check in 20 does by chance, so this may mean"),
+        ((15.0, 15.0), "The checks of t30, t25 lie outside their intervals, all above their estimates."),
+        ((5.0, 5.0), "all below their estimates. About 1 check in 20 does by chance, but several on the same side"),
+        ((15.0, 5.0), "The checks of t30, t25 lie outside their intervals, some above their estimates and some below."),
+    ],
+)
+def test_the_report_says_what_checks_outside_their_intervals_may_mean(
+    actuals: tuple[float, ...], expected: str
+) -> None:
+    """Test that a miss may be chance, as 1 in 20 is, and several on one side more likely mean the costs are off."""
+    levels = (25,) if len(actuals) == 1 else (30, 25)
+    text = explain_checks(list(map(check_result, levels, actuals, strict=True)))
+
+    assert expected in text
+    assert "About 1 check in 20" in text
+    assert ("too low" in text) == (actuals == (15.0, 15.0))
+    assert ("too high" in text) == (actuals == (5.0, 5.0))
+
+
+def test_a_check_off_the_schedule_is_named_by_its_b1(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that a check whose B1 is no level of the schedule, as an older schedule's, is named by its B1."""
+    sim = simulation()
+    _, assessment = sim.tune(sim.setup(60, 60, ["siqs"]))
+    check = check_result(30, 15.0, b1=12345)
+    report(dataclasses.replace(assessment, checks=(check,)), width=200)
+    output = flat(capsys.readouterr().out)
+
+    assert check.level is None
+    assert f"- 12345 80 {ECM_CURVES[30][0]} 10 8.33\u201312 15 1.50 no" in output
+    assert "The check of B1 = 12345 lies outside its interval" in output
+
+    # Narrowed, the table keeps the B1, as nothing else names the check's level.
+    report(dataclasses.replace(assessment, checks=(check,)), width=40)
+
+    assert "12345" in capsys.readouterr().out
+
+
+def test_the_checks_table_fits_the_terminal() -> None:
+    """Test that the checks' table leaves out B1, the curves and the interval, in turn, to fit a narrow terminal."""
+    rows = check_rows([check_result(30, 10.5), check_result(25, 15.0)])
+    widest = max(len(x) for x in format_table(rows))
+
+    assert fit_check_columns(rows, None) == rows
+    assert fit_check_columns(rows, widest) == rows
+    assert fit_check_columns(rows, widest - 1)[0] == [
+        "Level",
+        "Digits",
+        "Curves",
+        "Estimate",
+        "Interval",
+        "Actual",
+        "Ratio",
+        "Within",
+    ]
+    assert fit_check_columns(rows, 40)[0] == ["Level", "Digits", "Estimate", "Actual", "Ratio", "Within"]
+
+
+def test_a_refit_compares_the_checks_recorded_with_their_estimates(database: StateDatabase) -> None:
+    """Test that a refit, as tune makes it from the database, gives the assessment the checks recorded at its sizes."""
+    info = SessionInfo(backend="tune", factoring_mode="standard", yafu_version="1")
+    runs = RunLog(database, start_session(database, info), tuning=True)
+    curves, b1 = ECM_CURVES[30]
+
+    for digits in range(76, 85):
+        n = int(f"1{'0' * (digits - 2)}1")
+
+        for _ in range(3):
+            with logged_run(runs, "ecm", n, 1) as entry:
+                entry.finish([n], 8.0, 8.0, EcmWork(b1=b1, curves=8))
+
+    with logged_run(runs, "ecm", 10**79 + 1, 1) as entry:
+        entry.ecm_check = True
+        entry.finish([10**79 + 1], curves, curves, EcmWork(b1=b1, curves=curves))
+
+    try:
+        assessment = tune_main.refit(
+            database.path, Versions(cpu_model(), "1", None), make_config(max_threads=8), realistic_setup(80, 80)
+        )
+    finally:
+        tune_main.close_refit_database(database.path)
+
+    assert [(x.b1, x.digits, x.curves) for x in assessment.checks] == [(b1, 80, curves)]
+    assert assessment.checks[0].estimate is not None
 
 
 @pytest.mark.parametrize(
