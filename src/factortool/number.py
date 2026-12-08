@@ -594,6 +594,16 @@ class EcmChunk(NamedTuple):
     part: int
 
 
+def _warn_incomplete_level(n: int, level: int, curves: int) -> None:
+    """Warn that a level of ECM ran short of its curves on a composite without finding a factor."""
+    logger.warning(
+        "ECM ran only {} at level {} on {} without finding a factor, so the level is left incomplete",
+        format_count(curves, "curve"),
+        level,
+        format_number(n),
+    )
+
+
 def _split_by(n: int, factor: int) -> list[int]:
     """Split a number by its greatest common divisor with a factor, if that is a proper divisor of it.
 
@@ -1237,12 +1247,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             after = progress.after_ecm(work)
 
             if len(factors) == 1 and after.ecm_level < level:
-                logger.warning(
-                    "ECM ran only {} at level {} on {} without finding a factor, so the level is left incomplete",
-                    format_count(work.curves, "curve"),
-                    level,
-                    format_number(n),
-                )
+                _warn_incomplete_level(n, level, work.curves)
 
             return factors, after, found
 
@@ -1345,7 +1350,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             bool: True if it is.
         """
         with self._lock:
-            return chunk.part in chunk.level.outstanding and chunk.part not in chunk.level.started
+            return chunk.part in chunk.level.outstanding - chunk.level.started
 
     def claim_ecm_chunk(self, level: ChunkedLevel) -> EcmChunk | None:
         """Claim the first chunk of a level of ECM still to start, for the caller to run (run_ecm_chunk with claimed).
@@ -1356,13 +1361,23 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         with self._lock:
             pending = sorted(level.outstanding - level.started)
 
-            if not pending or not self.active:
-                return None
+            return EcmChunk(level, pending[0]) if pending and self._start_chunk(level, pending[0]) else None
 
-            level.started.add(pending[0])
-            self.started = True
+    def _start_chunk(self, level: ChunkedLevel, index: int) -> bool:
+        """Mark a chunk of a level of ECM as started, if it is still to start and the number is being factored.
 
-            return EcmChunk(level, pending[0])
+        Requires the lock.
+
+        Returns:
+            bool: True if it was marked, False if it isn't to run.
+        """
+        if index not in level.outstanding - level.started or not self.active:
+            return False
+
+        level.started.add(index)
+        self.started = True
+
+        return True
 
     def run_ecm_chunk(self, chunk: EcmChunk, *, claimed: bool = False) -> None:
         """Run a chunk of a level of ECM, unless it has been dropped or the number is no longer being factored.
@@ -1380,12 +1395,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         level, index = chunk
 
         with self._lock:
-            if not claimed:
-                if index not in level.outstanding or index in level.started or not self.active:
-                    return
-
-                level.started.add(index)
-                self.started = True
+            if not claimed and not self._start_chunk(level, index):
+                return
 
         try:
             with tool_failures.counted_once(level):
@@ -1487,12 +1498,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 and level.n in self.composite_factors
                 and self._progress_of(level.n).ecm_level < level.level
             ):
-                logger.warning(
-                    "ECM ran only {} at level {} on {} without finding a factor, so the level is left incomplete",
-                    format_count(level.curves_run, "curve"),
-                    level.level,
-                    format_number(level.n),
-                )
+                _warn_incomplete_level(level.n, level.level, level.curves_run)
 
             self._finish()
 

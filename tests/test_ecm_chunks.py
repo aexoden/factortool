@@ -26,6 +26,7 @@ from factortool.model import FIRST_ECM_STAGE
 from factortool.number import ChunkedLevel, EcmChunk, EcmRun, Number, refine_by_found
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.tools import ToolFailure
+from factortool.util import format_number
 
 from .helpers import TOOL_STOP_TIMEOUT, ecm_to, make_config, schedule_work
 
@@ -142,6 +143,28 @@ def test_a_level_divided_into_chunks_is_returned_for_its_chunks_to_run(monkeypat
     assert number._progress_of(COFACTOR).ecm_level == LEVEL
     assert number.factor_stage(STAGE) is None
     assert number.needs_final()
+
+
+def test_a_level_whose_chunks_ran_short_of_their_curves_is_warned_about(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a level whose chunks all ran, but fewer curves than asked, without a factor, says it is incomplete."""
+
+    def short(n: int, curves: int, part: int) -> EcmRun:
+        return nothing(n, curves - 10, part)
+
+    number, level, _ = chunked_number(monkeypatch, COFACTOR, (40, 40, 31), short)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        for chunk in level.chunks:
+            number.run_ecm_chunk(chunk)
+            _ = number.end_ecm_chunk(chunk)
+    finally:
+        logger.remove(sink)
+
+    assert number._progress_of(COFACTOR).ecm_level < LEVEL
+    expected = f"ECM ran only 81 curves at level {LEVEL} on {format_number(COFACTOR)} without finding a factor"
+    assert messages == [f"{expected}, so the level is left incomplete\n"]
 
 
 def test_a_chunk_counted_as_ended_twice_ends_the_level_once(monkeypatch: pytest.MonkeyPatch) -> None:

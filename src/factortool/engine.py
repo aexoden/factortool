@@ -86,11 +86,6 @@ def _stage_description(stage: int) -> str:
     return f"ECM at t-level {info.level} with {format_count(curves, 'curve')} of B1 = {b1}"
 
 
-def _factor_final(number: Number) -> None:
-    """Finish a number's composites with their final methods (Number.factor_final), which runs no level of ECM."""
-    number.factor_final()
-
-
 def _stage_step(stage: int) -> Step:
     """The step running a stage, or an earlier one, on each composite of a number whose model chooses it.
 
@@ -112,7 +107,7 @@ def _stage_step(stage: int) -> Step:
 # methods, which they left, goes through them again.
 STEPS: tuple[Step, ...] = (
     *(_stage_step(stage) for stage in range(1, len(STAGES))),
-    Step("final factoring", lambda number: number.needs_final(), _factor_final),
+    Step("final factoring", lambda number: number.needs_final(), lambda number: number.factor_final()),
 )
 
 FINAL_STEP = len(STEPS) - 1
@@ -211,9 +206,7 @@ class FactorEngine:
                 logger.warning("Abandoned {}, as the hard time limit was reached", e)
                 return None
 
-            with self._expired_lock:
-                self._expired.add(number)
-
+            self._mark_expired(number)
             logger.warning("Abandoned {}, as the assignment for {} has expired", e, format_number(number.n))
 
         return None
@@ -245,9 +238,7 @@ class FactorEngine:
         if number.expires_at is None or not number.cannot_finish(left := number.expires_at - time.time()):
             return False
 
-        with self._expired_lock:
-            self._expired.add(number)
-
+        self._mark_expired(number)
         logger.warning(
             "Skipping {}, as finishing it would take longer than the {:.0f}s left before its assignment expires, even "
             "on {}",
@@ -258,6 +249,11 @@ class FactorEngine:
         number.drop_assignment()
 
         return True
+
+    def _mark_expired(self, number: Number) -> None:
+        """Count a number as expired for the rest of the run, as its work would be thrown away."""
+        with self._expired_lock:
+            self._expired.add(number)
 
     def _is_expired(self, number: Number) -> bool:
         """Check if a number's assignment is expired, or its tool was abandoned at its expiry, without logging it.
@@ -573,8 +569,6 @@ class FactorEngine:
         leads, claimed = chunk.part == 0, False
 
         while True:
-            ended = False
-
             try:
                 _ = self._attempt(number, partial(Number.run_ecm_chunk, chunk=chunk, claimed=claimed))
             finally:

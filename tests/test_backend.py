@@ -2067,7 +2067,7 @@ def test_resumed_work_continues_ecm_from_the_level_reached(monkeypatch: pytest.M
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
     backend._model = ecm_to(5)
-    monkeypatch.setattr("factortool.number.Number.factor_final", Mock(), raising=True)
+    monkeypatch.setattr("factortool.number.Number.factor_final", Mock(return_value=None), raising=True)
 
     try:
         (number,) = backend.resume()
