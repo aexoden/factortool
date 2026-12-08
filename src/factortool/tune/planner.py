@@ -75,7 +75,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from factortool.config import Config
-    from factortool.costs import CostRun, StepFit
+    from factortool.costs import CostRun, Engines, StepFit
 
 TuneMethod = Literal["tf", "rho", "pm1", "ecm", "siqs", "nfs_yafu", "nfs_cado"]
 
@@ -456,6 +456,9 @@ class Candidate:
     # threads follows.
     rough: float | None = None
 
+    # For a check, what every run but the checks predicts of it (held_out_estimate), to judge it by as it ends.
+    held_out: HeldOutEstimate | None = None
+
     @property
     def cost(self) -> float | None:
         """The seconds of a CPU its job is predicted to hold its CPUs for."""
@@ -496,6 +499,17 @@ class SizeSummary:
     def settled(self) -> bool:
         """Whether the expected cost is known closely enough."""
         return not self.reasons
+
+
+@dataclass(frozen=True)
+class HeldOutEstimate:
+    """What every run of ECM but the checks predicts of a check: the mean and the interval a single run's cost lies in.
+
+    Both are in seconds of a CPU, and None where no runs but the checks are near it.
+    """
+
+    estimate: float | None = None
+    interval: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -593,8 +607,9 @@ class _Assessor:
         self.setup: Setup = setup
         self._fits: Mapping[Step, StepFit] = model.fits
 
-        # The fit of ECM's curves, if it has runs.
+        # The fit of ECM's curves, if it has runs, and the fit of those but the checks, which judges the checks.
         self.ecm: EcmFit | None = next((fit.ecm for fit in model.fits.values() if isinstance(fit, EcmLevelFit)), None)
+        self.held_out: EcmFit | None = None if self.ecm is None else held_out_fit(self.ecm)
         self._forecasts: dict[tuple[Step, int, int, int], _Forecast | None] = {}
         self._threads: dict[tuple[str, int], int] = {}
 
@@ -1062,12 +1077,44 @@ def made_checks(ecm: EcmFit | None, setup: Setup) -> list[CostRun]:
     return [run for runs in ecm.runs.values() for run in runs if run.ecm_check and run.digits in sizes]
 
 
+def held_out_fit(ecm: EcmFit) -> EcmFit | None:
+    """Fit ECM from every run of a fit but the checks, so that a check is judged by what the other runs predict.
+
+    Returns:
+        EcmFit | None: The fit, or None if there are no runs but the checks.
+    """
+    return EcmFit.fit([run for runs in ecm.runs.values() for run in runs if not run.ecm_check], ecm.startup)
+
+
+def held_out_estimate(  # ruff: ignore[too-many-arguments] (The fit, and the check's run)
+    held_out: EcmFit | None,
+    b1: int,
+    curves: int,
+    digits: int,
+    *,
+    engines: Engines | None = None,
+    log_n: float | None = None,
+) -> HeldOutEstimate:
+    """Give what the runs but the checks (held_out_fit) predict of a check's run.
+
+    Returns:
+        HeldOutEstimate: The prediction, empty where no runs but the checks are near the check.
+    """
+    estimate = None if held_out is None else held_out.estimate(b1, curves, digits, engines, log_n=log_n)
+
+    if estimate is None:
+        return HeldOutEstimate()
+
+    return HeldOutEstimate(estimate.total.cost, estimate.total.run_range)
+
+
 def check_results(runs: Iterable[CostRun], setup: Setup) -> tuple[CheckResult, ...]:
     """Compare each check of ECM's estimates made at the sizes tuned with the estimate of every run but the checks.
 
     The estimate is of the check's own curves, B1, engines and number, from a fit of ECM (EcmFit) of the runs given,
     those the model is fitted from, the checks left out, so that it is what the other runs (tuning's batches and any of
-    factortool's own) predict. Tuning makes the comparison once, as it ends.
+    factortool's own) predict. Tuning logs each check as it ends by the same rule, from the runs made before it
+    (Candidate.held_out), and reports them all by it as it ends, from every run made by then.
 
     Returns:
         tuple[CheckResult, ...]: The checks, the highest B1 first, then the smallest size.
@@ -1078,25 +1125,13 @@ def check_results(runs: Iterable[CostRun], setup: Setup) -> tuple[CheckResult, .
     if not (made := made_checks(ecm, setup)) or ecm is None:
         return ()
 
-    held_out = EcmFit.fit([run for runs in ecm.runs.values() for run in runs if not run.ecm_check], ecm.startup)
+    held_out = held_out_fit(ecm)
     results: list[CheckResult] = []
 
     for run in sorted(made, key=lambda x: (-(x.step.b1 or 0), x.digits)):
         b1 = run.step.b1 or 0
-        estimate = (
-            None if held_out is None else held_out.estimate(b1, run.units, run.digits, run.engines, log_n=run.log_n)
-        )
-        total = None if estimate is None else estimate.total
-        results.append(
-            CheckResult(
-                b1,
-                run.digits,
-                run.units,
-                run.cost,
-                None if total is None else total.cost,
-                None if total is None else total.run_range,
-            )
-        )
+        predicted = held_out_estimate(held_out, b1, run.units, run.digits, engines=run.engines, log_n=run.log_n)
+        results.append(CheckResult(b1, run.digits, run.units, run.cost, predicted.estimate, predicted.interval))
 
     return tuple(results)
 
@@ -1518,7 +1553,8 @@ def _checks(assessor: _Assessor) -> list[Candidate]:
             continue
 
         sample = Sample(step, digits, level=level, check_curves=curves)
-        checks.append(Candidate(sample, "check", forecast.cost, forecast.longest, usable))
+        held_out = held_out_estimate(assessor.held_out, ECM_CURVES[level][1], curves, digits)
+        checks.append(Candidate(sample, "check", forecast.cost, forecast.longest, usable, held_out=held_out))
 
     return checks
 

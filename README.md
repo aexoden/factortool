@@ -703,13 +703,13 @@ range of B1 a level's estimate is drawn from (about five levels of the
 schedule), from the highest level the sizes' plans run down, and each at the
 largest size whose plan runs it. Only a level `factortool` runs as more curves
 than a batch, and whose run there is less likely than not to find the factor,
-is checked, and only once the batches give it an estimate at that size. As
-tuning ends, each check made at the sizes tuned is judged against the estimate
-from every run but the checks (tuning's batches and any of `factortool`'s own
-runs, so that a check is judged by what those predict) and the interval 95% of
-runs lie in. Each is logged, and warned of where it lies outside that interval:
-ECM's costs near that level, extrapolated from the batches, may then be off by
-about as much. The report then lists them: each level, its B1, size and curves,
+is checked, and only once the batches give it an estimate at that size. As each
+check ends, it is judged against the estimate from every run but the checks
+(tuning's batches and any of `factortool`'s own runs, so that a check is judged
+by what those predict) and the interval 95% of runs lie in. It is logged, and
+warned of where it lies outside that interval: ECM's costs near that level,
+extrapolated from the batches, may then be off by about as much. The report
+then lists every check made at the sizes tuned: each level, its B1, size and curves,
 the estimate and its interval, the check's own cost, their ratio, and whether it
 lies within the interval. About 1 check in 20 lies outside its interval by
 chance, so one that does may mean nothing, or that `factortool`'s costs of the

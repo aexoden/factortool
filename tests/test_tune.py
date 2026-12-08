@@ -66,6 +66,7 @@ from factortool.progress import EcmWork
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
 from factortool.tools import ToolFailure, YafuError
 from factortool.tune import main as tune_main
+from factortool.tune import report as tune_report
 from factortool.tune.main import (
     Arguments,
     Tuner,
@@ -81,6 +82,7 @@ from factortool.tune.planner import (
     Assessment,
     Candidate,
     CheckResult,
+    HeldOutEstimate,
     Planner,
     PlanOutcome,
     PlanSession,
@@ -358,6 +360,7 @@ def test_simulated_tuning_settles_every_size_sweeping_upward_and_checks_ecm() ->
 
     assert made
     assert len({x.candidate.sample for x in made}) == len(made)
+    assert all(x.candidate.held_out is not None and x.candidate.held_out.estimate is not None for x in made)
     assert all(x.candidate.sample.curves > ECM_BATCH_CURVES for x in made)
     assert [x.step.b1 for x in sim.runs if x.ecm_check] == [x.candidate.sample.step.b1 for x in made]
     assert not checks(assessment)
@@ -1544,13 +1547,16 @@ def test_a_check_off_the_schedule_is_named_by_its_b1(capsys: pytest.CaptureFixtu
 def test_a_check_is_logged_beside_its_estimate(
     monkeypatch: pytest.MonkeyPatch, actual: float, estimate: float | None, level: str, message: str
 ) -> None:
-    """Test that a check is logged with its cost beside its estimate, warned of outside its interval."""
+    """Test that a check is logged as it ends beside its held-out estimate, warned of outside its interval."""
     logged = {"info": Mock(), "warning": Mock()}
 
     for name, mock in logged.items():
         monkeypatch.setattr(f"factortool.tune.main.logger.{name}", mock, raising=True)
 
-    tune_main.log_checks([check_result(25, actual, estimate)])
+    expected = check_result(25, actual, estimate)
+    sample = Sample(ecm_step(25), 80, level=25, check_curves=ECM_CURVES[25][0])
+    held_out = HeldOutEstimate(expected.estimate, expected.interval)
+    tune_main.log_check(Candidate(sample, "check", 10.0, 12.0, held_out=held_out), MethodRun([10**79 + 1], actual, 1))
     call = logged[level].call_args
 
     assert message in cast("str", call.args[0])
@@ -2183,12 +2189,12 @@ def test_a_tuning_session_is_recorded_run_and_reported(
 ) -> None:
     """Test that tune records a session, makes its runs, and reports each size, then the checks made at its sizes.
 
-    A check is judged as tuning ends, against the estimate of the other runs of ECM recorded.
+    The checks are reported as tuning ends, against the estimate of the other runs of ECM recorded.
     """
     monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value="1"), raising=True)
     fake_yafu_methods(monkeypatch)
-    log_checks = Mock()
-    monkeypatch.setattr("factortool.tune.main.log_checks", log_checks, raising=True)
+    print_checks = Mock(wraps=tune_report.print_checks)
+    monkeypatch.setattr("factortool.tune.main.print_checks", print_checks, raising=True)
     config = make_config(work_path=tmp_path, state_path=database.path.parent, max_threads=2)
     info = SessionInfo(backend="tune", factoring_mode="standard", yafu_version="1")
     earlier = RunLog(database, start_session(database, info), tuning=True)
@@ -2208,7 +2214,7 @@ def test_a_tuning_session_is_recorded_run_and_reported(
     assert tune_main.tune(arguments(), config, database, InterruptState()) == ExitStatus.SUCCESS
 
     output = flat(capsys.readouterr().out)
-    results = cast("tuple[CheckResult, ...]", log_checks.call_args.args[0])
+    results = cast("tuple[CheckResult, ...]", print_checks.call_args.args[0])
 
     assert "Every size is settled, but for the steps" in output
     assert "Checks of ECM" in output
@@ -2390,11 +2396,12 @@ def test_an_interrupted_run_ends_tuning_as_interrupted(tmp_path: Path, database:
 def test_a_check_that_finds_the_factor_is_logged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
 ) -> None:
-    """Test that a check that found the factor is logged as checking nothing, and a batch that did isn't."""
+    """Test that a check is logged as it ends, as checking nothing if it found the factor, and a batch isn't logged."""
     info = Mock()
     monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
     tuner = make_tuner(tmp_path, database, arguments())
-    check = Candidate(Sample(ecm_step(25), 60, level=25, check_curves=43), "check", 10.0, 12.0)
+    held_out = HeldOutEstimate(10.0, (8.0, 12.0))
+    check = Candidate(Sample(ecm_step(25), 60, level=25, check_curves=43), "check", 10.0, 12.0, held_out=held_out)
     batch = Candidate(Sample(ecm_step(25), 60, level=25), "run", 1.0, 1.2)
 
     for candidate, factors in ((batch, [3, 10**59 + 1]), (check, [10**60 + 1]), (check, [3, 10**59 + 1])):
@@ -2403,8 +2410,10 @@ def test_a_check_that_finds_the_factor_is_logged(
         tuner._running[future] = candidate
         tuner._finish_run(future)
 
-    info.assert_called_once()
-    assert "found the factor, so it checks nothing" in cast("str", info.call_args.args[0])
+    assert [cast("str", x.args[0]).split(":")[0] for x in info.call_args_list] == [
+        "Checked {}",
+        "{} found the factor, so it checks nothing, and another will be run in its place",
+    ]
 
 
 def test_sizes_no_run_would_settle_are_warned_about(

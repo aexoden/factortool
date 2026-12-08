@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     import contextlib
 
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from factortool.config import Config
@@ -65,6 +65,7 @@ from factortool.tune.planner import (
     Assessment,
     Candidate,
     CheckResult,
+    HeldOutEstimate,
     PlanOutcome,
     PlanSession,
     Sample,
@@ -1093,45 +1094,55 @@ class Tuner:
             logger.debug("Finished {}", sample)
             self._unassessed.append((started, sample, held))
 
-            # A check that found the factor stopped early, and another is made in its place (planner._checks).
-            if choice.kind == "check" and len(run.factors) > 1:
-                logger.info("{} found the factor, so it checks nothing, and another will be run in its place", sample)
+            if choice.kind == "check":
+                log_check(choice, run)
 
 
-def log_checks(checks: Iterable[CheckResult]) -> None:
-    """Log each check of ECM's estimates made at the sizes tuned beside the estimate of every run but the checks.
+def log_check(choice: Candidate, run: MethodRun) -> None:
+    """Log how a check of ECM's estimates ended, beside what the runs but the checks made before it predicted.
 
-    A check whose cost lies outside the interval a single run's lies in by the estimate is warned of, as the cost of
-    ECM extrapolated from tuning's batches may then be off near its level; the report says what that may mean.
+    A check whose cost lies outside the interval a single run's lies in by that estimate (Candidate.held_out) is warned
+    of, as the cost of ECM extrapolated from tuning's batches may then be off near its level; the report at the end
+    judges every check again by the same rule, from every run made by then. A check that found the factor stopped
+    early, so it checks nothing, and another is made in its place (planner._checks).
     """
-    for check in checks:
-        name = f"t{check.level}" if check.level is not None else f"B1 = {check.b1}"
-        what = f"ECM {name} ({format_count(check.curves, 'curve')}) at {check.digits} digits"
-        actual = format_duration(check.actual)
+    sample = choice.sample
 
-        if check.estimate is None or check.interval is None:
-            logger.info("Checked {}: it took {}, and no other runs are near it to compare with", what, actual)
-            continue
+    if len(run.factors) > 1:
+        logger.info("{} found the factor, so it checks nothing, and another will be run in its place", sample)
+        return
 
-        args = (what, actual, check.actual / check.estimate, format_duration(check.estimate))
-        low, high = (format_duration(x) for x in check.interval)
+    held_out = choice.held_out or HeldOutEstimate()
+    b1, curves = sample.step.b1 or 0, sample.check_curves or 0
+    check = CheckResult(
+        b1, sample.digits, curves, run.execution_time * run.threads, held_out.estimate, held_out.interval
+    )
+    name = f"t{check.level}" if check.level is not None else f"B1 = {check.b1}"
+    what = f"ECM {name} ({format_count(check.curves, 'curve')}) at {check.digits} digits"
+    actual = format_duration(check.actual)
 
-        if check.within:
-            logger.info(
-                "Checked {}: it took {}, {:.2f} times the {} estimated, within the 95% interval of a run, {} to {}",
-                *args,
-                low,
-                high,
-            )
-        else:
-            logger.warning(
-                "Checked {}: it took {}, {:.2f} times the {} estimated, outside the 95% interval of a run, {} to {}, "
-                "so ECM's costs near this level, extrapolated from tuning's batches of a few curves, may be off about "
-                "as much",
-                *args,
-                low,
-                high,
-            )
+    if check.estimate is None or check.interval is None:
+        logger.info("Checked {}: it took {}, and no other runs are near it to compare with", what, actual)
+        return
+
+    args = (what, actual, check.actual / check.estimate, format_duration(check.estimate))
+    low, high = (format_duration(x) for x in check.interval)
+
+    if check.within:
+        logger.info(
+            "Checked {}: it took {}, {:.2f} times the {} estimated, within the 95% interval of a run, {} to {}",
+            *args,
+            low,
+            high,
+        )
+    else:
+        logger.warning(
+            "Checked {}: it took {}, {:.2f} times the {} estimated, outside the 95% interval of a run, {} to {}, so "
+            "ECM's costs near this level, extrapolated from tuning's batches of a few curves, may be off about as much",
+            *args,
+            low,
+            high,
+        )
 
 
 def lock_tuning(config: Config) -> contextlib.ExitStack:
@@ -1219,7 +1230,6 @@ def tune(
     # The checks are judged once, as tuning ends, against what the runs but the checks predict of them. They come after
     # the report, so that if they can't be judged, the report is still printed.
     checks = () if tuner.assessment is None else check_results(load_cost_runs(database, versions), tuner.setup)
-    log_checks(checks)
     print_checks(checks)
 
     return status

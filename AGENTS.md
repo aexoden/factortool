@@ -272,10 +272,12 @@ whose fresh plan runs it, one a window of `ECM_B1_WINDOW` from the highest
 planned down, a check made in full holding its window (`CostRun.ecm_check`, from
 the runs' `ecm_check` column, which `run_ecm(check=True)` sets). Production's
 assessments (`Setup.only`) have none. A check is pooled like any run, but no
-term needs it or counts on it (`_stuck`, `StallGuard.observe`). As tuning
-ends, `check_results` sets each check made at its sizes beside the estimate of
-an `EcmFit` of every run but the checks, which tune logs (`log_checks`) and
-tabulates (`print_checks`), explaining it (`explain_checks`, a miss as possibly
+term needs it or counts on it (`_stuck`, `StallGuard.observe`). Each check is
+set beside the estimate of an `EcmFit` of every run but the checks
+(`held_out_fit`, `held_out_estimate`), which the candidate carries
+(`Candidate.held_out`) and tune logs as the check ends (`log_check`); as tuning
+ends, `check_results` does the same for each check made at its sizes, which
+tune tabulates (`print_checks`), explaining it (`explain_checks`, a miss as possibly
 chance, one in 20 being, several on one side as likely meaning the estimates are
 off). A
 term with an estimate but no runs in its window combines a run with its
