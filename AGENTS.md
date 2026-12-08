@@ -195,11 +195,9 @@ tuning runs (`RunLog(tuning=True)`). A level of ECM runs in batches of up to
 `ECM_BATCH_CURVES` or `ECM_LARGE_BATCH_CURVES` curves (`ecm_batches`), a large
 one where its B1 has fewer near the size than small
 (`_Assessor.ecm_sample`), so that the fit tells a run's fixed cost from its
-curves', and YAFU's start-up is its own step
-(`ECM_STARTUP`, runs at `ECM_STARTUP_B1`); each level's estimate comes from the
-one ECM model (`EcmLevelFit`, below), and a level whose start-up error would
-narrow more from a start-up run than a batch's (`EcmEstimate.startup_dominates`)
-is a term of the start-up's runs, so runs of the start-up are made for it. Runs
+curves'; each level's estimate comes from the one ECM model (`EcmLevelFit`,
+below). The runs earlier versions made of YAFU's start-up alone, at
+`LEGACY_ECM_STARTUP_B1`, are left out of the costs and the efficiency. Runs
 of rho, P-1 and ECM that found a factor stopped early, so they count as made but
 aren't fitted; a run of such a step is valued, and counted while being made, as
 the share of a run it is usable (`FactoringModel.usable`: the tuning runs near
@@ -342,15 +340,15 @@ ECM's curves are one model (`EcmFit`), not a fit per B1: a run costs S + curves
 pooled, but
 each pair of engines (`CostRun.engines`) fitted apart. At (B1₀, d₀) it fits the
 pair's runs within `NEAR_DIGITS` and `ECM_B1_WINDOW` in ln B1, the product of
-the two tricube weights, by Gauss-Newton on the log cost (`_EcmWindowFit`): S
-has a prior from the `ECM_STARTUP` `CostFit` at d₀ (or `ECM_DEFAULT_STARTUP`,
-weak, without one, as production makes no start-up runs), α one of
+the two tricube weights, by Gauss-Newton on the log cost (`_EcmWindowFit`): S,
+a run's fixed cost, which grows with B1, has a weak prior (`ECM_DEFAULT_STARTUP`,
+`ECM_STARTUP_PRIOR_SD`), so runs of two curve counts decide it, α one of
 N(`ECM_B1_EXPONENT`, `ECM_B1_EXPONENT_SD`²), β one centred like `CostFit`'s
 slope (`EcmFit._slope`: one solve of the same fit over `SLOPE_WINDOW` ×
 `NEAR_DIGITS` at scale one, `_EcmWindowFit.quick`, whose parameters also start
 the fit at the size), and a only a weak one. A run's variance in the log is
 `ECM_NOISE_SHARE`² + (`ECM_NOISE_SECONDS` / cost)², times a scale fitted with a
-`NOISE_PRIOR_RUNS` prior, so runs that are nearly all start-up count by what
+`NOISE_PRIOR_RUNS` prior, so runs that are nearly all fixed cost count by what
 they tell (their derivative in a is small) rather than being dropped. The same
 locality property holds and is tested. The engine pair is the one asked for (the
 model passes `planned_work`'s) or of the nearest runs (`engines_near`); curves
@@ -358,7 +356,7 @@ are rounded to what the pair's stage-1 engine runs at once (`ecm_at_once`, a
 per-engine constant). `fit_costs` exposes each schedule level with runs within
 reach in ln B1 as a step (`EcmLevelFit`, a run of the level's curves), so
 `Mapping[Step, StepFit]` serves the planner and model as before;
-`EcmFit.estimate` gives an `EcmEstimate` (total, S, `startup_dominates`, engines).
+`EcmFit.estimate` gives an `EcmEstimate` (total, S, engines).
 
 **Model** (`model.py`): `FactoringModel` decides each composite's next stage
 (`STAGES`: TF, rho, P-1, each ECM level) or final method from its state, its

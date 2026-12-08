@@ -35,7 +35,6 @@ from factortool.costs import (
     ECM_B1_WINDOW,
     ECM_BATCH_CURVES,
     ECM_NOISE_SHARE,
-    ECM_STARTUP,
     NEAR_DIGITS,
     NOISE_PRIOR_RUNS,
     CostEstimate,
@@ -89,7 +88,6 @@ METHOD_NAMES: dict[str, str] = {
     "tf": "TF",
     "rho": "Rho",
     "pm1": "P-1",
-    "ecm_startup": "ECM start-up",
     "ecm": "ECM",
     **FINAL_METHOD_NAMES,
 }
@@ -117,18 +115,18 @@ MAX_FORECAST_RUNS = 10_000
 
 # A rough cost of each step, only to bound and size the first run of a step with no runs, which has no estimate: the
 # seconds a run takes on one thread at ROUGH_DIGITS, and the growth of its log per digit, of the order of recorded runs.
-# A level of ECM costs the start-up and ROUGH_CURVE_SECONDS times B1 a curve. They never decide whether a step is worth
-# measuring, only where its first run is short enough to make (_Assessor.plan_final_probes).
+# A run of ECM costs ROUGH_ECM_FIXED_SECONDS and ROUGH_CURVE_SECONDS times B1 a curve. They never decide whether a step
+# is worth measuring, only where its first run is short enough to make (_Assessor.plan_final_probes).
 ROUGH_DIGITS = 60
 ROUGH_COSTS: dict[str, tuple[float, float]] = {
     "tf": (0.005, 0.0),
     "rho": (0.2, 0.0),
     "pm1": (0.05, 0.0),
-    "ecm_startup": (0.035, 0.0),
     "siqs": (2.0, 0.18),
     "nfs_cado": (30.0, 0.09),
     "nfs_yafu": (40.0, 0.09),
 }
+ROUGH_ECM_FIXED_SECONDS = 0.035
 ROUGH_CURVE_SECONDS = 1.5e-6
 
 
@@ -166,7 +164,7 @@ def rough_cost(step: Step, digits: int, curves: int = 1) -> float:
         float: The cost, in seconds of a CPU.
     """
     if step.method == "ecm":
-        return ROUGH_COSTS["ecm_startup"][0] + curves * ROUGH_CURVE_SECONDS * (step.b1 or 0)
+        return ROUGH_ECM_FIXED_SECONDS + curves * ROUGH_CURVE_SECONDS * (step.b1 or 0)
 
     cost, growth = ROUGH_COSTS[step.method]
 
@@ -242,7 +240,7 @@ class Sample:
 
     @property
     def curves(self) -> int:
-        """The curves a run of ECM asks for: a check's, a batch of its level's, or one for the start-up."""
+        """The curves a run of ECM asks for: a check's or a batch of its level's, and one for any other step."""
         if self.check_curves is not None:
             return self.check_curves
 
@@ -371,8 +369,8 @@ class Term:
     """A step's part in the uncertainty of a size's expected cost.
 
     Its weight is its share of the expected cost, and its half-width that of the interval of its cost's mean, in the
-    log, or MAX_HALF_WIDTH where it has no estimate. The runs of its step (for a level of ECM, of ECM near its B1, or of
-    the start-up where that narrows it more) narrow it.
+    log, or MAX_HALF_WIDTH where it has no estimate. The runs of its step (for a level of ECM, of ECM near its B1)
+    narrow it.
     """
 
     digits: int
@@ -584,9 +582,6 @@ class _Forecast:
     # The interval of the mean cost, of the estimate or of the projection, in seconds of a CPU.
     low: float = 0.0
     high: float = math.inf
-
-    # For a level of ECM, whether runs of YAFU's start-up would narrow its estimate more than runs of its curves.
-    startup_dominates: bool = False
 
 
 def configured_methods(config: Config) -> tuple[TuneMethod, ...]:
@@ -847,7 +842,7 @@ class _Assessor:
         return _Forecast(projected.cost, projected.cost, None, projected.low, projected.high)
 
     def _ecm_forecast(self, b1: int, digits: int, curves: int) -> _Forecast | None:
-        """Predict the cost of a run of some curves of ECM with a B1 at a size, YAFU's start-up included (forecast).
+        """Predict the cost of a run of some curves of ECM with a B1 at a size, its fixed cost included (forecast).
 
         Returns:
             _Forecast | None: The prediction, or None where ECM has no runs at all.
@@ -862,7 +857,7 @@ class _Assessor:
             if not total.extrapolated and total.run_interval is not None:
                 longest = max(longest, math.exp(total.run_interval[1]))
 
-            return _Forecast(total.cost, longest, total, total.low, total.high, estimate.startup_dominates)
+            return _Forecast(total.cost, longest, total, total.low, total.high)
 
         if ecm.sizes(b1):
             projected = ecm.project(b1, curves, digits)
@@ -1109,7 +1104,7 @@ def held_out_fit(ecm: EcmFit) -> EcmFit | None:
     Returns:
         EcmFit | None: The fit, or None if there are no runs but the checks.
     """
-    return EcmFit.fit([run for runs in ecm.runs.values() for run in runs if not run.ecm_check], ecm.startup)
+    return EcmFit.fit([run for runs in ecm.runs.values() for run in runs if not run.ecm_check])
 
 
 def held_out_estimate(  # ruff: ignore[too-many-arguments] (The fit, and the check's run)
@@ -1146,7 +1141,7 @@ def check_results(runs: Iterable[CostRun], setup: Setup) -> tuple[CheckResult, .
         tuple[CheckResult, ...]: The checks, the highest B1 first, then the smallest size.
     """
     usable = usable_runs(runs)
-    ecm = EcmFit.fit(usable, CostFit.fit(ECM_STARTUP, usable))
+    ecm = EcmFit.fit(usable)
 
     if not (made := made_checks(ecm, setup)) or ecm is None:
         return ()
@@ -1249,8 +1244,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
             continue
 
         weight = 0.0 if forecast is None else share * forecast.cost / total
-        key = ECM_STARTUP if forecast is not None and forecast.startup_dominates else step
-        terms.append(assessor.term(digits, key, label, weight, forecast))
+        terms.append(assessor.term(digits, step, label, weight, forecast))
 
     next_level = last_ecm + 1
 
@@ -1261,8 +1255,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     ):
         forecast = assessor.forecast(step, digits, curves=model.planned_work(next_level, digits).curves)
         weight = 0.0 if forecast is None else reached * forecast.cost / total
-        key = ECM_STARTUP if forecast is not None and forecast.startup_dominates else step
-        terms.append(assessor.term(digits, key, f"{step_name(step)} (the next level)", weight, forecast, "next"))
+        terms.append(assessor.term(digits, step, f"{step_name(step)} (the next level)", weight, forecast, "next"))
 
     final_weight = 0.0 if final_forecast is None else reached * final_forecast.cost / total
     terms.extend(_final_terms(assessor, digits, final, contenders, (reached / total, final_weight)))
@@ -1318,10 +1311,10 @@ def _needed(assessor: _Assessor, plan: FreshPlan, digits: int, terms: list[Term]
             detail: UnmeasurableDetail = "engines" if step.method == "ecm" else "model"
             reasons.append(Unsettled("unmeasurable", name, detail=detail, effect="policy"))
         elif matched:
-            # A level of ECM whose start-up dominated its uncertainty needs runs of its own curves to have a cost.
+            # A step the model lacks a cost for, whose terms have no estimate, needs runs to have one.
             for i in matched:
                 terms[i] = dataclasses.replace(
-                    terms[i], step=step, needed=True, known=False, half_width=MAX_HALF_WIDTH, dof=1.0, window=()
+                    terms[i], needed=True, known=False, half_width=MAX_HALF_WIDTH, dof=1.0, window=()
                 )
         elif step.method not in setup.methods:
             excluded.append(name)
@@ -1481,7 +1474,7 @@ def collapse_levels(labels: Iterable[str]) -> list[str]:
 def _probes(assessor: _Assessor) -> list[Candidate]:
     """Give the first run of each step tuning runs that has no runs at all, where it is cheapest.
 
-    A pretest, YAFU's start-up and ECM are probed at the smallest size within reach, ECM at the level the built-in
+    A pretest and ECM are probed at the smallest size within reach, ECM at the level the built-in
     policy runs to there, and a final method as _Assessor.plan_final_probes decides. Each is predicted to take its
     rough cost (ROUGH_COSTS), and at most PROBE_SAFETY times that.
 
@@ -1496,9 +1489,6 @@ def _probes(assessor: _Assessor) -> list[Candidate]:
         return next((d for d in setup.sizes if d > assessor.model.reach(step)), None)
 
     steps = [Step(x) for x in PRETESTS if x in methods]
-
-    if "ecm" in methods:
-        steps.append(ECM_STARTUP)
 
     probes.extend(
         Sample(step, digits) for step in steps if not assessor.has_fit(step) and (digits := first(step)) is not None
@@ -1992,13 +1982,12 @@ class PlanState:
     A run narrows a term it informs as adding it to the term's fit would (_Moments), the half-width scaling with the
     square root of the variance and with the t quantile of the degrees of freedom the run adds, and a run that may find
     the factor, and so not be usable, counts as that share of a run. A term with no estimate takes the half-width of a
-    fit of its prior noise once runs inform it, and one with an estimate but no runs near it in its fit, as a level of
-    ECM whose start-up has none near, adds that fit to what its estimate knows. A term with no estimate that doesn't
-    matter (Term.matters) counts at MAX_HALF_WIDTH, as if known that roughly, and one that does at least the precision,
-    so that a run for it is chosen if any narrows it; a run that may not be usable gives it an estimate only with that
-    chance, its part the expected one (found). A term given up on (StallGuard), and one no run tuning may make narrows
-    (Assessment.stuck), counts for nothing, so that its size's other terms are narrowed only to the precision, and no
-    run is chosen for it in vain.
+    fit of its prior noise once runs inform it, and one with an estimate but no runs near it in its fit adds that fit to
+    what its estimate knows. A term with no estimate that doesn't matter (Term.matters) counts at MAX_HALF_WIDTH, as if
+    known that roughly, and one that does at least the precision, so that a run for it is chosen if any narrows it; a
+    run that may not be usable gives it an estimate only with that chance, its part the expected one (found). A term
+    given up on (StallGuard), and one no run tuning may make narrows (Assessment.stuck), counts for nothing, so that its
+    size's other terms are narrowed only to the precision, and no run is chosen for it in vain.
     """
 
     def __init__(self, assessment: Assessment, blocked: Collection[int] = ()) -> None:

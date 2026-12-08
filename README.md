@@ -371,14 +371,15 @@ counting more: those of [`tune`](#tuning) and those `factortool` itself made
 alike, leaving out any that other work slowed down. So tune up to the sizes you
 factor, and again after upgrading YAFU or CADO-NFS or moving to another CPU. How
 a final method's cost changes with its threads is fitted from runs on different
-numbers of threads near the size. A level of ECM costs YAFU's start-up and its
-curves, each curve's cost estimated from the runs of ECM within five digits of
-the size and within about four levels of its B1, however many curves they ran,
-those of AVX-ECM and GMP-ECM apart, so a level with no runs of its own between
-levels that have them is costed too, as are the curves AVX-ECM rounds a level up
-to. A step with no cost near a size isn't weighed against the others: where the
-built-in policy runs it, it is run, and otherwise it isn't. The built-in policy
-runs every pretest, ECM to a third of the composite's digits, and finishes
+numbers of threads near the size. A level of ECM costs a fixed part, YAFU's
+start-up and what else a run pays once, and its curves, each estimated, with
+the fixed part, from the runs of ECM within five digits of the size and within
+about four levels of its B1, however many curves they ran, those of AVX-ECM and
+GMP-ECM apart, so a level with no runs of its own between levels that have them
+is costed too, as are the curves AVX-ECM rounds a level up to. A step with no
+cost near a size isn't weighed against the others: where the built-in policy
+runs it, it is run, and otherwise it isn't. The built-in policy runs every
+pretest, ECM to a third of the composite's digits, and finishes
 composites of more than 95 digits with NFS, if a method of it is enabled, and
 otherwise with SIQS. Where no final method has a
 cost near a size, it decides every step. A cofactor a step may leave with no
@@ -468,7 +469,7 @@ holding fewer CPUs than it needs. The log says why each exploration is run.
 When the batch's sizes aren't settled, the log says so once, with what they lack
 and the `tune` command that would measure it, at sizes of 20 digits and up
 (`--plan` shows how long it would take). `tune` is still needed for what real
-work can't measure, such as YAFU's start-up, the efficiency of ECM's curves and
+work can't measure, such as ECM's fixed cost, the efficiency of ECM's curves and
 how a final method scales with threads, for sizes ahead of those you factor, and
 to measure them quickly.
 

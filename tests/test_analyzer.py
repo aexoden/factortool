@@ -23,7 +23,7 @@ from loguru import logger
 from factortool.analyzer import main as analyzer_main
 from factortool.analyzer.main import NO_DATA_EXIT_STATUS, main
 from factortool.constants import ECM_CURVES
-from factortool.costs import ECM_B1_WINDOW, ECM_STARTUP, ECM_STARTUP_B1, NEAR_DIGITS
+from factortool.costs import ECM_B1_WINDOW, NEAR_DIGITS
 from factortool.database import StateDatabase
 from factortool.exit_status import ExitStatus
 from factortool.model import Estimate
@@ -71,12 +71,12 @@ def record_tuning(
                 "outcome, ecm_b1, ecm_curves) VALUES (1, ?, ?, ?, 0, ?, 1, 1, 'no_factor', ?, ?)",
                 [
                     (
-                        "ecm" if run.step == ECM_STARTUP else run.step.method,
+                        run.step.method,
                         "1" + "0" * (run.digits - 2) + "1",
                         run.digits,
                         run.cost,
-                        ECM_STARTUP_B1 if run.step == ECM_STARTUP else run.step.b1,
-                        run.units if run.step.method in {"ecm", "ecm_startup"} else None,
+                        run.step.b1,
+                        run.units if run.step.method == "ecm" else None,
                     )
                     for run in runs
                 ],

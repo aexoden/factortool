@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from factortool.chances import ECM_EXTRA_SMOOTHNESS, smooth_chance
-from factortool.costs import ECM_STARTUP_B1, Engines, Versions
+from factortool.costs import LEGACY_ECM_STARTUP_B1, Engines, Versions
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.efficiency import EcmEfficiency, EcmTrial, fit_ecm_efficiency, fit_efficiency, load_ecm_trials
 
@@ -62,7 +62,7 @@ def test_each_pair_of_engines_is_fitted_apart() -> None:
 
 
 def test_trials_are_the_tuning_runs_of_ecm_on_this_machine(database: StateDatabase) -> None:
-    """Test that the trials are the finished tuning runs of ECM with these tools, leaving out the start-up's."""
+    """Test that the trials are the finished tuning runs of ECM with these tools, but earlier versions' start-up's."""
     with database.transaction() as db:
         _ = db.execute(
             "INSERT INTO sessions (id, started_at, backend, factoring_mode, cpu_model, yafu_version) "
@@ -74,7 +74,7 @@ def test_trials_are_the_tuning_runs_of_ecm_on_this_machine(database: StateDataba
             [
                 (1, "ecm", "1001", 1, "split", 11000, "avx-ecm", "avx-ecm"),
                 (1, "ecm", "1003", 1, "no_factor", 11000, None, None),
-                (1, "ecm", "1003", 1, "no_factor", ECM_STARTUP_B1, None, None),
+                (1, "ecm", "1003", 1, "no_factor", LEGACY_ECM_STARTUP_B1, None, None),
                 (1, "ecm", "1003", 0, "no_factor", 11000, None, None),
                 (1, "ecm", "1003", 1, "tool_failure", 11000, None, None),
                 (1, "rho", "1003", 1, "no_factor", None, None, None),

@@ -6,8 +6,9 @@ At the start of a batch, the sizes of its composites are assessed as tuning asse
 at tuning's default precision. Of the runs that would bring them closer to that target, production can make two kinds as
 real work, which may still find factors: a final method that may be the cheapest at a size, run on a composite of that
 size in place of the method chosen, and the next level of ECM beyond those the plan for a fresh composite of the size
-runs, run on a composite that has had them and is to be finished. What real work can't measure, such as YAFU's start-up,
-the efficiency of ECM's curves, how a final method scales with threads, and sizes outside the batch, is left to tune.
+runs, run on a composite that has had them and is to be finished. What real work can't measure, such as a run of
+ECM's fixed cost, the efficiency of ECM's curves, how a final method scales with threads, and sizes outside the batch,
+is left to tune.
 
 Each exploration is valued as tuning values a run: by how much it brings the batch's sizes closer to the target, by the
 assessment's own model of how a run narrows an estimate (tune.planner.PlanState), per second of its surplus, the CPU

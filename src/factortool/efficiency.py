@@ -20,7 +20,7 @@ from scipy import optimize
 
 from factortool.chances import ECM_EXTRA_SMOOTHNESS, FloatArray, smooth_chance
 from factortool.constants import AVX_ECM_CURVES_PER_THREAD
-from factortool.costs import ECM_STARTUP_B1, Engines
+from factortool.costs import LEGACY_ECM_STARTUP_B1, Engines
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.tools import AVX_ECM, GMP_ECM
 
@@ -85,7 +85,7 @@ class EcmEfficiency:
 
 
 def load_ecm_trials(database: StateDatabase, versions: Versions) -> list[EcmTrial]:
-    """Read the tuning runs of ECM made on the given CPU with the given YAFU, leaving out those measuring its start-up.
+    """Read the tuning runs of ECM made on the given CPU with the given YAFU, leaving out those of its start-up.
 
     Returns:
         list[EcmTrial]: The trials.
@@ -102,7 +102,7 @@ def load_ecm_trials(database: StateDatabase, versions: Versions) -> list[EcmTria
                 "WHERE runs.tuning = 1 AND runs.method = 'ecm' AND runs.outcome IN ('split', 'no_factor') "
                 "AND runs.ecm_b1 IS NOT NULL AND runs.ecm_b1 != ? AND runs.ecm_curves > 0 "
                 "AND sessions.cpu_model IS ? AND sessions.yafu_version IS ? ORDER BY runs.id",
-                (ECM_STARTUP_B1, versions.cpu_model, versions.yafu),
+                (LEGACY_ECM_STARTUP_B1, versions.cpu_model, versions.yafu),
             ).fetchall(),
         )
 

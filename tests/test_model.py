@@ -21,7 +21,6 @@ from factortool.chances import ecm_chance
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     ECM_BATCH_CURVES,
-    ECM_STARTUP,
     CostFit,
     CostRun,
     Engines,
@@ -43,6 +42,7 @@ from factortool.model import (
     EcmBound,
     FactoringModel,
     default_ecm_level,
+    ecm_batches,
     load_ecm_bounds,
     reported_ecm_level,
     stage_position,
@@ -103,7 +103,6 @@ def realistic_runs() -> list[CostRun]:
                     CostRun(Step("tf"), digits, log_n(digits), None, 0.002 * jitter),
                     CostRun(Step("rho"), digits, log_n(digits), None, 0.03 * scale * jitter),
                     CostRun(Step("pm1"), digits, log_n(digits), None, 0.08 * scale * jitter),
-                    CostRun(ECM_STARTUP, digits, log_n(digits), None, 0.04 * scale * jitter, AT_ONCE, engines=AVX),
                     CostRun(Step("siqs"), digits, log_n(digits), None, siqs_cost(digits) * jitter),
                 )
             )
@@ -112,9 +111,9 @@ def realistic_runs() -> list[CostRun]:
                 if level > digits // 2 + 10:
                     break
 
-                batch = ecm_run_curves(min(curves, ECM_BATCH_CURVES), AT_ONCE)
-                cost = (0.04 + batch * b1 * 2.5e-6) * scale * jitter
-                runs.append(CostRun(Step("ecm", b1), digits, log_n(digits), None, cost, batch, engines=AVX))
+                for batch in sorted({ecm_run_curves(min(curves, x), AT_ONCE) for x in ecm_batches(level)}):
+                    cost = (0.04 + batch * b1 * 2.5e-6) * scale * jitter
+                    runs.append(CostRun(Step("ecm", b1), digits, log_n(digits), None, cost, batch, engines=AVX))
 
     return runs
 
@@ -319,13 +318,12 @@ def test_tuning_and_production_runs_are_one_source() -> None:
 def test_tuning_batches_and_production_levels_of_ecm_are_one_source() -> None:
     """Test that a level of ECM is costed from tuning's batches and production's whole levels alike, curve by curve.
 
-    Production makes no runs of the start-up, so its runs alone cost a level where tuning has none.
+    Production's runs alone cost a level where tuning has none.
     """
     curves, b1 = ECM_CURVES[30]
     level = ecm_run_curves(curves, AT_ONCE)
     batch = ecm_run_curves(min(curves, ECM_BATCH_CURVES), AT_ONCE)
     runs = [
-        *(CostRun(ECM_STARTUP, d, log_n(d), None, 0.04, AT_ONCE, engines=AVX) for d in (60, 61)),
         *(CostRun(Step("ecm", b1), d, log_n(d), None, 0.04 + batch * 0.01, batch, engines=AVX) for d in (60, 61)),
         *(CostRun(Step("ecm", b1), d, log_n(d), None, 0.04 + level * 0.01, level, engines=AVX) for d in (60, 90)),
     ]
@@ -999,7 +997,6 @@ def ecm_level_model(curve_cost: float, level: int = 30) -> FactoringModel:
     curves, b1 = ECM_CURVES[level]
     batches = [ecm_run_curves(min(curves, ECM_BATCH_CURVES), AT_ONCE), ecm_run_curves(curves, AT_ONCE)]
     runs = [
-        *(CostRun(ECM_STARTUP, d, log_n(d), None, 0.04, AT_ONCE, engines=AVX) for d in (60, 61)),
         *(
             CostRun(Step("ecm", b1), d, log_n(d), None, 0.04 + batch * curve_cost, batch, engines=AVX)
             for d in (60, 61)

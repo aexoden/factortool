@@ -40,8 +40,6 @@ from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     ECM_BATCH_CURVES,
     ECM_LARGE_BATCH_CURVES,
-    ECM_STARTUP,
-    ECM_STARTUP_B1,
     NEAR_DIGITS,
     SLOPE_WINDOW,
     STOPS_ON_FACTOR,
@@ -135,7 +133,7 @@ MIN_SKIP_RUNS = 3
 _RUN_MARGIN = 1e-9
 
 # How long, in seconds of a CPU, a chunk of a level of ECM is sized to take (FactoringModel.ecm_chunks). A minute keeps
-# the start-up each chunk pays again, which the level's cost counts once, small beside its curves.
+# the fixed cost each chunk pays again, which the level's cost counts once, small beside its curves.
 ECM_CHUNK_SECONDS = 60.0
 
 
@@ -175,12 +173,12 @@ def _balanced_chance(chance: FloatArray, digits: int) -> float:
 
 
 def stops_on_factor(step: Step) -> bool:
-    """Whether a step's runs stop once they find a factor, as rho's, P-1's and ECM's do, its start-up's included.
+    """Whether a step's runs stop once they find a factor, as rho's, P-1's and ECM's do.
 
     Returns:
         bool: True if they do.
     """
-    return step.method in STOPS_ON_FACTOR or step == ECM_STARTUP
+    return step.method in STOPS_ON_FACTOR
 
 
 def ecm_batches(level: int) -> tuple[int, int]:
@@ -780,21 +778,18 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """Give theory's chance that a tuning run of a step finds a factor of a balanced semiprime of a size.
 
         A level of ECM runs a small or a large batch of its curves (ecm_batches), as many of each, with the bounds and
-        engines planned there, and the start-up one curve of ECM_STARTUP_B1. Its two factors have about half the size's
-        digits each.
+        engines planned there. Its two factors have about half the size's digits each.
 
         Returns:
             float: The chance, zero for a step that doesn't stop once it finds a factor.
         """
         levels = {b1: level for level, (_, b1) in ECM_CURVES.items()}
 
-        if step == ECM_STARTUP:
-            chance = ecm_chance(ECM_STARTUP_B1, None, 1)
-        elif step.method == "ecm" and step.b1 in levels:
+        if step.method == "ecm" and step.b1 in levels:
             level = levels[step.b1]
 
             return sum(self.ecm_found_chance(level, digits, curves) for curves in ecm_batches(level)) / 2
-        elif step.method in {"rho", "pm1"}:
+        if step.method in {"rho", "pm1"}:
             chance = pretest_chance(cast("PretestMethod", step.method))
         else:
             return 0.0
@@ -898,7 +893,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
     def ecm_chunks_duration(self, level: int, digits: int, chunks: Sequence[int]) -> Duration | None:
         """Estimate how long chunks of a level of ECM on a composite of a size take, one after another, on one CPU.
 
-        Each chunk's estimate is the start-up and its curves' cost (_ecm_curve_cost), taken to the ends of the interval
+        Each chunk's estimate is a run's fixed cost and its curves' (_ecm_curve_cost), taken to the ends of the interval
         a run of the level lies in where that can be trusted, as stage_duration does.
 
         Args:
@@ -1760,14 +1755,14 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """Divide curves of a level of ECM on a composite of a size into chunks, each to run as a single-threaded job.
 
         A level is divided only where an estimate at the size says its curves take longer than ECM_CHUNK_SECONDS in all,
-        start-up included, as without one, the engine and so the curves YAFU rounds a chunk up to aren't known either.
+        fixed cost included, as without one, the engine and so the curves YAFU rounds a chunk up to aren't known either.
         A chunk is then a whole number of the curves YAFU runs at once (costs.ecm_at_once) for the engine planned_work
         gives, sized to take about ECM_CHUNK_SECONDS by the estimate of a curve's cost, and the chunks are as even as
         can be, and as few as that allows. Curves not divided, as are those that would make only one chunk, are one, of
         the curves as given, which YAFU rounds itself. Several chunks' curves add up to the curves as YAFU would round
         them.
 
-        Each chunk pays YAFU's start-up, where the level's cost (stage_estimate) counts it once, which is negligible
+        Each chunk pays a run's fixed cost, where the level's cost (stage_estimate) counts it once, which is negligible
         beside a minute of curves, and the cost model is left to count it once.
 
         Args:
@@ -1796,12 +1791,12 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         return tuple((base + (index < extra)) * at_once for index in range(count))
 
     def _ecm_curve_cost(self, level: int, digits: int, work: EcmWork) -> tuple[float, float] | None:
-        """Estimate YAFU's start-up and a curve's cost in a run of a level of ECM on a composite of a size.
+        """Estimate a run's fixed cost and a curve's in a run of a level of ECM on a composite of a size.
 
         It is the estimate stage_estimate takes a level's cost from, for the curves planned_work gives.
 
         Returns:
-            tuple[float, float] | None: The start-up's and a curve's cost, in seconds of a CPU, or None if there is no
+            tuple[float, float] | None: The fixed cost and a curve's, in seconds of a CPU, or None if there is no
                 estimate at the size.
         """
         b1 = ECM_CURVES[level][1]

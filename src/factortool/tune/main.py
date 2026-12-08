@@ -42,7 +42,6 @@ from factortool.costs import (
     CONTENDED_MIN_TIME,
     CONTENDED_SERIAL_SHARE,
     CONTENDED_SHARE,
-    ECM_STARTUP_B1,
     Versions,
     latest_cado_nfs_version,
     load_cost_runs,
@@ -720,8 +719,8 @@ class Tuner:
         if method == "tf":
             return run_tf(n, self._runs)
 
-        if method in {"ecm", "ecm_startup"}:
-            b1 = sample.step.b1 or ECM_STARTUP_B1
+        if method == "ecm":
+            b1 = cast("int", sample.step.b1)
             return run_ecm(n, sample.curves, b1, yafu, self._runs, check=sample.check_curves is not None)[0]
 
         if method == "nfs_cado":

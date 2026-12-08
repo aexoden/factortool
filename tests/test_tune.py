@@ -38,8 +38,6 @@ from factortool.costs import (
     ECM_B1_WINDOW,
     ECM_BATCH_CURVES,
     ECM_LARGE_BATCH_CURVES,
-    ECM_STARTUP,
-    ECM_STARTUP_B1,
     NEAR_DIGITS,
     CostEstimate,
     CostFit,
@@ -134,7 +132,7 @@ from .test_model import AVX, log_n, realistic_runs
 SERIAL_SHARE = 0.05
 
 # How much runs of each method vary, as a standard deviation in the log.
-NOISE: dict[str, float] = {"siqs": 0.12, "nfs_cado": 0.12, "ecm": 0.03, "ecm_startup": 0.05}
+NOISE: dict[str, float] = {"siqs": 0.12, "nfs_cado": 0.12, "ecm": 0.03}
 
 
 def true_cost(step: Step, digits: int, curves: int = 1) -> float:
@@ -146,7 +144,7 @@ def true_cost(step: Step, digits: int, curves: int = 1) -> float:
     Returns:
         float: The cost, in seconds of a CPU.
     """
-    costs = {"tf": 0.005, "rho": 0.2, "pm1": 0.045, "ecm_startup": 0.035}
+    costs = {"tf": 0.005, "rho": 0.2, "pm1": 0.045}
 
     if step.method in costs:
         return costs[step.method]
@@ -237,7 +235,7 @@ class Simulation:
         """
         sample = run.candidate.sample
         log_n = (sample.digits - 0.5) * math.log(10)
-        units = sample.curves if sample.step.method.startswith("ecm") else 1
+        units = sample.curves if sample.step.method == "ecm" else 1
         wall = self._walls[id(run.candidate)].pop(0)
 
         # A run that finds the factor stops early, so its cost is only part of the step's.
@@ -331,7 +329,7 @@ def test_simulated_tuning_settles_every_size_sweeping_upward_and_checks_ecm() ->
     One simulation serves both, as it is slow.
     """
     sim = simulation()
-    setup = sim.setup(60, 63, ["tf", "rho", "pm1", "ecm", "siqs"])
+    setup = sim.setup(60, 64, ["tf", "rho", "pm1", "ecm", "siqs"])
     runs, assessment = sim.tune(setup, refit_every=6)
 
     assert assessment.settled
@@ -663,7 +661,6 @@ def test_steps_with_no_runs_are_probed_first_in_the_order_they_run() -> None:
     # Each final method's first run is short at the smallest size, so each is probed there, however dear.
     assert started == [
         Sample(Step("tf"), 60),
-        Sample(ECM_STARTUP, 60),
         Sample(ecm_step(20), 60, level=20),
         Sample(Step("siqs"), 60),
         Sample(Step("nfs_cado"), 60),
@@ -920,20 +917,6 @@ def test_a_level_of_ecm_is_out_of_reach_wherever_a_lower_level_is() -> None:
     assert all(x.sample.digits > 62 for x in levels)
 
 
-def test_a_level_whose_start_up_dominates_is_narrowed_by_start_up_runs() -> None:
-    """Test that a level of ECM whose uncertainty is mostly the start-up's is a term of the start-up's runs."""
-    sim = simulation()
-    _ = sim.tune(sim.setup(60, 61, ["ecm", "siqs"]), refit_every=4)
-    assessment = sim.assessment(sim.setup(60, 62, ["ecm", "siqs"]))
-    planner = Planner(assessment)
-    startup = [i for i, x in enumerate(assessment.terms) if x.step == ECM_STARTUP and x.label.startswith("ECM t")]
-
-    assert startup
-    assert {i for i, _ in planner.informs(Sample(ECM_STARTUP, 61))} >= {
-        i for i in startup if abs(assessment.terms[i].digits - 61) <= 5
-    }
-
-
 def rho_finds_the_factor_up_to_63_digits(step: Step, digits: int) -> float:
     """Give the chance a run finds a balanced semiprime's factor: rho's at 63 digits or below, every time.
 
@@ -1029,12 +1012,12 @@ def test_a_negligible_term_with_no_estimate_settles_and_a_needed_one_doesnt() ->
 def test_a_known_estimate_with_no_runs_near_is_narrowed_by_a_run_not_widened() -> None:
     """Test that a run informing a term whose estimate has no runs near in its fit narrows it rather than widens it.
 
-    Such is a level of ECM whose cost is mostly its start-up's, which has no runs near: a first run of the start-up
-    there adds to what the estimate knows. Taken as the only thing known, it made the term wider, so that no run was
-    ever chosen for it, and the size, never settling, drew cheap runs of other steps without end.
+    Such was a level of ECM whose cost was mostly YAFU's start-up's, when that was a step of its own with no runs near:
+    a first run of it there added to what the estimate knew. Taken as the only thing known, it made the term wider, so
+    that no run was ever chosen for it, and the size, never settling, drew cheap runs of other steps without end.
     """
     setup = Setup(60, 60, frozenset({"ecm"}), 4)
-    term = Term(60, ECM_STARTUP, "ECM t2", 0.5, 0.2, 5.0, known=True, cost=1.0, noise=0.05)
+    term = Term(60, ecm_step(15), "ECM t15", 0.5, 0.2, 5.0, known=True, cost=1.0, noise=0.05)
     assessment = Assessment(setup, (term,), (), ())
     state = PlanState(assessment)
     narrowed = [state.narrowed(0, [(1.0, 0, 0.0, 0.0)] * n)[0] for n in (1, 2, 8)]
@@ -1176,12 +1159,12 @@ def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_n
 
 
 def test_a_level_of_ecm_runs_a_batch_of_its_curves() -> None:
-    """Test that a run of a level of ECM asks for its curves, up to a small or large batch, and the start-up for one."""
+    """Test that a run of a level of ECM asks for its curves, up to a small or large batch, and another step for one."""
     assert Sample(ecm_step(15), 60, level=15).curves == ECM_CURVES[15][0]
     assert Sample(ecm_step(30), 60, level=30).curves == ecm_batches(30)[0] == ECM_BATCH_CURVES
     assert Sample(ecm_step(30), 60, level=30, large=True).curves == ecm_batches(30)[1] == ECM_LARGE_BATCH_CURVES
     assert ECM_CURVES[30][0] > ECM_LARGE_BATCH_CURVES
-    assert Sample(ECM_STARTUP, 60).curves == 1
+    assert Sample(Step("rho"), 60).curves == 1
 
 
 def test_a_level_of_ecm_balances_its_small_and_large_batches_near_a_size() -> None:
@@ -2318,9 +2301,9 @@ def test_each_method_is_run_with_its_cpus(
     for i, sample in enumerate(
         (
             Sample(Step("tf"), 30),
-            Sample(ECM_STARTUP, 30),
             Sample(ecm_step(15), 30, level=15),
             Sample(ecm_step(30), 30, level=30),
+            Sample(ecm_step(30), 30, level=30, large=True),
             Sample(ecm_step(30), 30, level=30, check_curves=40),
             Sample(Step("nfs_cado"), 60, 2),
             Sample(Step("siqs"), 30, 3),
@@ -2338,9 +2321,9 @@ def test_each_method_is_run_with_its_cpus(
         ("yafu_method", 6, 3),
     ]
     assert ecm_calls == [
-        (1, ECM_STARTUP_B1, False),
         (ECM_CURVES[15][0], ECM_CURVES[15][1], False),
         (ecm_batches(30)[0], ECM_CURVES[30][1], False),
+        (ecm_batches(30)[1], ECM_CURVES[30][1], False),
         (40, ECM_CURVES[30][1], True),
     ]
 
