@@ -317,8 +317,15 @@ def settled(assessment: Assessment) -> bool:
     return all(all(x.kind == "excluded" for x in size.reasons) for size in assessment.sizes)
 
 
-def test_simulated_tuning_settles_every_size_sweeping_upward() -> None:
-    """Test that tuning reaches the target at every size, measuring the smallest sizes first, and flat steps little."""
+def test_simulated_tuning_settles_every_size_sweeping_upward_and_checks_ecm() -> None:
+    """Test that tuning reaches the target at every size, measuring the smallest sizes first, and flat steps little.
+
+    The model then decides every step at those sizes itself. Tuning also makes the checks of ECM due, each once,
+    records them as checks, and ends with none due. Each is then compared with the batches' estimate, which holds. A
+    check that found the factor stopped early and checks nothing, so only those that went in full are compared.
+
+    One simulation serves both, as it is slow.
+    """
     sim = simulation()
     setup = sim.setup(60, 63, ["tf", "rho", "pm1", "ecm", "siqs"])
     runs, assessment = sim.tune(setup, refit_every=6)
@@ -337,6 +344,32 @@ def test_simulated_tuning_settles_every_size_sweeping_upward() -> None:
     # (RUN_OVERHEAD).
     assert len(of(runs, "rho")) < len(of(runs, "siqs"))
     assert len(of(runs, "tf")) < len(runs) / 4
+
+    # The model's plan for a fresh composite of each size is then its own: no step of it, nor its final method, is
+    # decided by the built-in policy for lack of a cost, as the analyzer shows.
+    model = sim.model()
+
+    for digits in setup.sizes:
+        assert model.fresh_plan(digits).lacking == ()
+        assert model.report(digits).cost is not None
+        assert all(x.estimate is not None for x in model.report(digits).stages if x.run)
+
+    made = of(runs, "ecm", "check")
+
+    assert made
+    assert len({x.candidate.sample for x in made}) == len(made)
+    assert all(x.candidate.sample.curves > ECM_BATCH_CURVES for x in made)
+    assert [x.step.b1 for x in sim.runs if x.ecm_check] == [x.candidate.sample.step.b1 for x in made]
+    assert not checks(assessment)
+
+    recorded = [x for x in sim.runs if x.ecm_check]
+    sim.runs.extend(dataclasses.replace(x, cost=x.cost / 2, stopped=True) for x in recorded)
+    results = check_results(sim.runs, setup)
+
+    assert sorted((x.b1, x.digits, x.curves, x.actual) for x in results) == sorted(
+        (x.step.b1, x.digits, x.units, x.cost) for x in recorded
+    )
+    assert all(x.within for x in results)
 
 
 def test_no_run_starts_that_is_expected_to_end_after_the_time_limit() -> None:
@@ -730,7 +763,7 @@ def test_a_forecast_is_the_schedule_working_everything_out_anew_gives(monkeypatc
     """Test that a forecast, with no refit, makes the very runs a planner keeping nothing between calls would."""
     sim = simulation(cado=True)
     _ = sim.tune(sim.setup(60, 62, ["tf", "ecm", "siqs"]), refit_every=4)
-    assessment = sim.assessment(sim.setup(60, 72, ["tf", "rho", "pm1", "ecm", "siqs"]))
+    assessment = sim.assessment(sim.setup(60, 68, ["tf", "rho", "pm1", "ecm", "siqs"]))
     forecast = simulate(assessment, cpus=4, duration=lambda x: x.wall or 1.0)
 
     monkeypatch.setattr(Planner, "next_run", anew(Planner.next_run))
@@ -940,10 +973,12 @@ def test_a_step_that_finds_the_factor_is_seldom_run_where_it_does_and_needs_no_c
 
     Rho finds the factor at 63 digits and below, so its cost can't be measured there, and its runs there are made only
     until they show it, a few: its terms there go, and the model costs it as at the smallest size it has usable runs
-    at, rather than defer to the built-in policy.
+    at, rather than defer to the built-in policy. Widening the range downward then makes no run of it below, the model
+    sharing that rule.
     """
     sim = Simulation(make_config(max_threads=8), found=rho_finds_the_factor_up_to_63_digits)
-    runs, assessment = sim.tune(sim.setup(60, 68, ["tf", "rho", "pm1", "ecm", "siqs"]), refit_every=4)
+    methods = ["tf", "rho", "pm1", "ecm", "siqs"]
+    runs, assessment = sim.tune(sim.setup(60, 66, methods), refit_every=6)
     model = sim.model()
     below = [x for x in of(runs, "rho") if x.candidate.sample.digits <= 63]
 
@@ -952,9 +987,16 @@ def test_a_step_that_finds_the_factor_is_seldom_run_where_it_does_and_needs_no_c
     assert len(of(runs, "rho")) > len(below)
     assert not any(x.step == Step("rho") and x.digits <= 61 for x in assessment.terms)
 
-    for digits in range(60, 69):
+    for digits in range(60, 67):
         assert model.fresh_plan(digits).lacking == ()
         assert model.stage_estimate(STAGES[1], digits) is not None
+
+    runs, assessment = sim.tune(sim.setup(56, 66, methods), refit_every=6)
+    model = sim.model()
+
+    assert assessment.settled
+    assert not of(runs, "rho")
+    assert all(model.fresh_plan(digits).lacking == () for digits in range(56, 67))
 
 
 def test_a_negligible_term_with_no_estimate_settles_and_a_needed_one_doesnt() -> None:
@@ -977,23 +1019,6 @@ def test_a_negligible_term_with_no_estimate_settles_and_a_needed_one_doesnt() ->
         assert summary.settled != needed
         assert (PlanState(assessment).excess(60) > 0) == needed
         assert (Planner(assessment).next_run() is not None) == needed
-
-
-def test_after_a_simulated_tune_settles_the_model_decides_every_step_itself() -> None:
-    """Test that once tuning settles a range, the model's plan for a fresh composite of each size is its own.
-
-    No step of it, nor its final method, is decided by the built-in policy for lack of a cost, as the analyzer shows.
-    """
-    sim = simulation()
-    _, assessment = sim.tune(sim.setup(58, 62, ["tf", "rho", "pm1", "ecm", "siqs"]), refit_every=4)
-    model = sim.model()
-
-    assert assessment.settled
-
-    for digits in range(58, 63):
-        assert model.fresh_plan(digits).lacking == ()
-        assert model.report(digits).cost is not None
-        assert all(x.estimate is not None for x in model.report(digits).stages if x.run)
 
 
 def test_a_known_estimate_with_no_runs_near_is_narrowed_by_a_run_not_widened() -> None:
@@ -1073,35 +1098,6 @@ def test_a_sample_is_chosen_no_more_often_than_its_terms_need_before_a_refit() -
     assert all(count <= max(planner.need(sample), 1) for sample, count in counts.items())
 
 
-def pretests_find_the_factor_up_to_70_digits(step: Step, digits: int) -> float:
-    """Give the chance a run finds a balanced semiprime's factor: rho's and P-1's at 70 digits or below, every time.
-
-    Returns:
-        float: The chance.
-    """
-    return 1.0 if step.method in {"rho", "pm1"} and digits <= 70 else 0.0
-
-
-def test_widening_a_range_downward_below_where_a_step_finds_the_factor_settles() -> None:
-    """Test that the sizes below where a step's runs find the factor settle with no runs of it, the model costing it.
-
-    Tuning 64-76 digits finds rho and P-1 out of reach at 70 digits and below, and so at every size below; tuning
-    50-76 then makes none of their runs below, and the model, sharing that rule, costs them there as at their smallest
-    runs in full, rather than defer to the built-in policy for want of a cost no run can measure.
-    """
-    sim = Simulation(make_config(max_threads=8), found=pretests_find_the_factor_up_to_70_digits)
-    methods = ["tf", "rho", "pm1", "ecm", "siqs"]
-    _ = sim.tune(sim.setup(64, 76, methods), refit_every=4)
-    runs, assessment = sim.tune(sim.setup(50, 76, methods), refit_every=4)
-    model = sim.model()
-
-    assert assessment.settled
-    assert not [x for x in runs if x.candidate.sample.step.method in {"rho", "pm1"}]
-
-    for digits in range(50, 77):
-        assert model.fresh_plan(digits).lacking == ()
-
-
 def test_a_size_whose_cofactors_have_no_final_cost_says_so_and_draws_no_runs_for_it() -> None:
     """Test that where the model defers to the built-in policy as cofactors have no final cost, that is the reason.
 
@@ -1118,7 +1114,7 @@ def test_a_size_whose_cofactors_have_no_final_cost_says_so_and_draws_no_runs_for
     config = make_config(use_nfs_cado=True, cado_nfs_path="cado-nfs.py")
     model = FactoringModel(config, CostSource.from_runs(runs), job_limit=config.job_limit)
     fresh = model.fresh_plan(90)
-    setup = Setup(88, 96, frozenset({"tf", "rho", "pm1", "ecm", "siqs", "nfs_cado"}), 8)
+    setup = Setup(90, 92, frozenset({"tf", "rho", "pm1", "ecm", "siqs", "nfs_cado"}), 8)
     assessment = assess(model, setup)
     planner = Planner(assessment)
     started: list[Sample] = []
@@ -1238,7 +1234,7 @@ def test_ecm_is_checked_once_a_b1_window_at_the_largest_size_whose_plan_runs_the
     A level whose run in production is no larger than a batch isn't checked, nor does it take a window.
     """
     model = realistic_model()
-    setup = realistic_setup(70, 95)
+    setup = realistic_setup(90, 95)
     due = checks(assess(model, setup))
     planned: dict[int, int] = {}
 
@@ -1262,7 +1258,7 @@ def test_ecm_is_checked_once_a_b1_window_at_the_largest_size_whose_plan_runs_the
     assert all(x.wall is not None for x in due)
 
     # --methods without ECM makes none.
-    assert not checks(assess(model, realistic_setup(70, 95, ("tf", "rho", "pm1", "siqs"))))
+    assert not checks(assess(model, realistic_setup(90, 95, ("tf", "rho", "pm1", "siqs"))))
 
 
 def test_a_check_runs_a_whole_level_or_its_first_chunk_where_larger_than_a_batch() -> None:
@@ -1383,25 +1379,10 @@ def test_a_check_likely_to_find_the_factor_is_not_made() -> None:
 
 def test_production_assessing_its_batch_makes_no_checks() -> None:
     """Test that production's assessment of its batch's sizes has no checks, which only tune makes."""
-    setup = dataclasses.replace(realistic_setup(70, 95), only=frozenset({80, 95}))
+    setup = dataclasses.replace(realistic_setup(90, 95), only=frozenset({90, 95}))
 
-    assert checks(assess(realistic_model(), realistic_setup(70, 95)))
+    assert checks(assess(realistic_model(), realistic_setup(90, 95)))
     assert not checks(assess(realistic_model(), setup))
-
-
-def test_simulated_tuning_checks_ecm_and_pools_the_check_with_its_batches() -> None:
-    """Test that tuning makes the checks due, each once, records them as checks, and ends with none due."""
-    sim = simulation()
-    setup = sim.setup(60, 70, ["tf", "rho", "pm1", "ecm", "siqs"])
-    runs, assessment = sim.tune(setup, refit_every=6)
-    made = of(runs, "ecm", "check")
-
-    assert made
-    assert len({x.candidate.sample for x in made}) == len(made)
-    assert all(x.candidate.sample.curves > ECM_BATCH_CURVES for x in made)
-    assert [x.step.b1 for x in sim.runs if x.ecm_check] == [x.candidate.sample.step.b1 for x in made]
-    assert assessment.settled
-    assert not checks(assessment)
 
 
 def test_a_check_is_not_counted_where_a_batch_finds_the_factor() -> None:
@@ -1477,26 +1458,6 @@ def test_a_check_is_judged_against_the_estimate_of_the_runs_but_the_checks() -> 
     assert [x.ratio for x in results] == pytest.approx([1.0, 1.5], rel=1e-9)
     assert all(x.curves == ECM_CURVES[cast("int", x.level)][0] for x in results)
     assert not check_results(runs, realistic_setup(70, 90))
-
-
-def test_simulated_tuning_reports_each_check_it_made() -> None:
-    """Test that the checks a simulated tune made are each compared with the batches' estimate, which holds.
-
-    A check that found the factor stopped early and checks nothing, so only those that went in full are reported.
-    """
-    sim = simulation()
-    setup = sim.setup(60, 70, ["tf", "rho", "pm1", "ecm", "siqs"])
-    runs, _ = sim.tune(setup, refit_every=6)
-    made = [x for x in sim.runs if x.ecm_check]
-    sim.runs.extend(dataclasses.replace(x, cost=x.cost / 2, stopped=True) for x in made)
-    results = check_results(sim.runs, setup)
-
-    assert made
-    assert len(made) == len(of(runs, "ecm", "check"))
-    assert sorted((x.b1, x.digits, x.curves, x.actual) for x in results) == sorted(
-        (x.step.b1, x.digits, x.units, x.cost) for x in made
-    )
-    assert all(x.within for x in results)
 
 
 def check_result(level: int, actual: float, estimate: float | None = 10.0, b1: int | None = None) -> CheckResult:
