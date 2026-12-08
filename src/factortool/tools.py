@@ -565,7 +565,8 @@ def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keywor
 
     The tool inherits the environment, apart from OMP_NUM_THREADS, which is set to the number of threads the tool is
     allowed, as anything built with OpenMP otherwise uses every available core, and factortool's virtual environment,
-    which is removed from PATH.
+    which is removed from PATH. It inherits the BLAS thread settings factortool sets for itself (BLAS_THREAD_SETTINGS)
+    too, which neither YAFU nor CADO-NFS uses.
 
     A tool with detached_helpers starts helpers that leave its process tree, as CADO-NFS's workers do. On Linux, it is
     run by the reaper script (reaper.py), which kills those helpers once the tool has ended or is killed, and counts
