@@ -8,11 +8,12 @@ import contextlib
 import sqlite3
 import threading
 
+from abc import ABC, abstractmethod
 from collections import Counter
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
 from loguru import logger
@@ -400,6 +401,65 @@ class StateDatabase:
         if self._connection.in_transaction:
             with contextlib.suppress(sqlite3.Error):
                 _ = self._connection.execute("ROLLBACK")
+
+
+class TrackedStore(ABC):
+    """A backend's records, tracked in memory and stored as each changes, rewritten whole after a failed write.
+
+    A run whose writes fail carries on, and the next write, or closing the store, stores everything tracked.
+    """
+
+    def __init__(self, database: StateDatabase, backend_name: str, records: str) -> None:
+        """Initialize the store for a backend, naming its records for the message a failed write logs."""
+        self._database: StateDatabase = database
+        self._backend_name: str = backend_name
+        self._records: str = records
+        self._lock: threading.Lock = threading.Lock()
+        self._write_failed: bool = False
+
+        # Whether the database may not match the records tracked, after a failed write.
+        self._needs_rewrite: bool = False
+
+    def _write(self, write: Callable[[sqlite3.Connection], object]) -> bool:
+        """Apply a write, or rewrite every record tracked if an earlier write failed, logging the first failure.
+
+        Requires the lock.
+
+        Returns:
+            bool: True if the write succeeded.
+        """
+        try:
+            with self._database.transaction() as db:
+                self._write_pending(db, write)
+        except OSError as e:
+            self._needs_rewrite = True
+
+            if not self._write_failed:
+                logger.error("Failed to record {} in {}: {}", self._records, self._database.path, e)
+                self._write_failed = True
+
+            return False
+
+        self._rewritten()
+        return True
+
+    def _write_pending(self, db: sqlite3.Connection, write: Callable[[sqlite3.Connection], object] | None) -> None:
+        """Apply a write, or rewrite every record tracked if an earlier write failed. Requires the lock.
+
+        Once the transaction commits, the caller calls _rewritten.
+        """
+        if self._needs_rewrite:
+            self._rewrite(db)
+        elif write is not None:
+            _ = write(db)
+
+    def _rewritten(self) -> None:
+        """Note that the database matches the records tracked, once a transaction writing them has committed."""
+        self._needs_rewrite = False
+
+    @abstractmethod
+    def _rewrite(self, db: sqlite3.Connection) -> None:
+        """Replace this backend's stored records with the ones tracked. Requires the lock."""
 
 
 def encode_factors(factors: list[int] | tuple[int, ...]) -> list[tuple[str, int]]:

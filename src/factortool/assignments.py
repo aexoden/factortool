@@ -5,10 +5,9 @@
 from __future__ import annotations
 
 import json
-import threading
 import time
 
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast, override
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -21,7 +20,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
 from factortool.constants import MIN_FACTORABLE
-from factortool.database import decode_factors, encode_factors
+from factortool.database import TrackedStore, decode_factors, encode_factors
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.util import format_count
 
@@ -157,7 +156,7 @@ def read_assignments(db: Connection, backend: str) -> list[Assignment]:
     return sorted(assignments, key=lambda x: x.n)
 
 
-class AssignmentStore:
+class AssignmentStore(TrackedStore):
     """Tracks composites assigned to this client that are not yet finished.
 
     Every change is stored as it is made. Other backends' assignments are kept but never returned.
@@ -165,14 +164,8 @@ class AssignmentStore:
 
     def __init__(self, database: StateDatabase, backend_name: str) -> None:
         """Initialize the assignment store."""
-        self._database: StateDatabase = database
-        self._backend_name: str = backend_name
-        self._lock: threading.Lock = threading.Lock()
+        super().__init__(database, backend_name, "assignments")
         self._assignments: dict[int, Assignment] = {}
-        self._write_failed: bool = False
-
-        # Whether the database may not match the tracked assignments, after a failed write.
-        self._needs_rewrite: bool = False
 
     def load(self) -> list[Assignment]:
         """Read the assignments retained by a previous run, discarding any that have expired, and track the rest.
@@ -213,7 +206,7 @@ class AssignmentStore:
                     changed.append(assignment)
 
             if changed:
-                self._write_logged(changed, [])
+                _ = self._write(lambda db: self._insert(db, changed))
 
     def release(self, composites: Iterable[int]) -> None:
         """Stop tracking the given composites, removing any that were tracked."""
@@ -221,7 +214,12 @@ class AssignmentStore:
             released = [n for n in set(composites) if self._assignments.pop(n, None) is not None]
 
             if released:
-                self._write_logged([], released)
+                _ = self._write(
+                    lambda db: db.executemany(
+                        "DELETE FROM assignments WHERE backend = ? AND n = ?",
+                        [(self._backend_name, str(n)) for n in released],
+                    )
+                )
 
     def close(self) -> None:
         """Store the assignments that have not yet expired, removing the rest.
@@ -235,46 +233,20 @@ class AssignmentStore:
             with self._database.transaction() as db:
                 self._rewrite(db)
 
-            self._needs_rewrite = False
+            self._rewritten()
+
             pending = len(self._assignments)
 
         if pending:
             logger.info("Saved {} for the next run", format_count(pending, "unfinished composite"))
 
-    def _write_logged(self, changed: list[Assignment], released: list[int]) -> None:
-        """Store changed assignments and remove released ones, logging the first failure instead of raising it.
-
-        After a failure, the next write stores every tracked assignment instead, as does closing the store. Requires
-        the lock.
-        """
-        try:
-            with self._database.transaction() as db:
-                self._write(db, changed, released)
-        except OSError as e:
-            self._needs_rewrite = True
-
-            if not self._write_failed:
-                logger.error("Failed to record assignments in {}: {}", self._database.path, e)
-                self._write_failed = True
-        else:
-            self._needs_rewrite = False
-
-    def _write(self, db: Connection, changed: list[Assignment], released: list[int]) -> None:
-        """Store changed assignments and remove released ones, or all of them after a failure. Requires the lock."""
-        if self._needs_rewrite:
-            self._rewrite(db)
-            return
-
-        for assignment in changed:
+    def _insert(self, db: Connection, assignments: Iterable[Assignment]) -> None:
+        """Store assignments, replacing any stored for the same composites."""
+        for assignment in assignments:
             insert_assignment(db, self._backend_name, assignment)
 
-        _ = db.executemany(
-            "DELETE FROM assignments WHERE backend = ? AND n = ?", [(self._backend_name, str(n)) for n in released]
-        )
-
+    @override
     def _rewrite(self, db: Connection) -> None:
         """Replace the stored assignments for this backend with the ones tracked. Requires the lock."""
         _ = db.execute("DELETE FROM assignments WHERE backend = ?", (self._backend_name,))
-
-        for assignment in self._assignments.values():
-            insert_assignment(db, self._backend_name, assignment)
+        self._insert(db, self._assignments.values())

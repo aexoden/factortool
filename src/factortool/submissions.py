@@ -4,21 +4,19 @@
 
 from __future__ import annotations
 
-import threading
 import time
 
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast, override
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Iterable
     from sqlite3 import Connection
 
     from factortool.database import StateDatabase
 
-from loguru import logger
 from pydantic import BaseModel, ConfigDict
 
-from factortool.database import decode_factors, encode_factors
+from factortool.database import TrackedStore, decode_factors, encode_factors
 from factortool.util import is_prime
 
 
@@ -54,24 +52,17 @@ def set_rate_limit(db: Connection, backend: str, rate_limited_until: float) -> N
     _ = db.execute("INSERT OR REPLACE INTO rate_limits (backend, until) VALUES (?, ?)", (backend, rate_limited_until))
 
 
-class SubmissionStore:
+class SubmissionStore(TrackedStore):
     """The submissions queued for a backend, stored as each is queued and removed once resolved.
 
-    The submissions are also tracked in memory, so that a run whose writes fail can carry on and store them all once it
-    closes the store. Other backends' submissions are kept but never returned.
+    Other backends' submissions are kept but never returned.
     """
 
     def __init__(self, database: StateDatabase, backend_name: str) -> None:
         """Initialize the store for the given backend."""
-        self._database: StateDatabase = database
-        self._backend_name: str = backend_name
-        self._lock: threading.Lock = threading.Lock()
+        super().__init__(database, backend_name, "pending submissions")
         self._pending: dict[int, Submission] = {}
         self._rate_limited_until: float = 0.0
-        self._write_failed: bool = False
-
-        # Whether the database may not match the pending submissions, after a failed write.
-        self._needs_rewrite: bool = False
 
     @property
     def pending_count(self) -> int:
@@ -180,40 +171,14 @@ class SubmissionStore:
         Raises:
             DatabaseError: If the database cannot be written.
         """
-        with self._lock, self._database.transaction() as db:
-            if self._needs_rewrite:
-                self._rewrite(db)
-                self._needs_rewrite = False
-
-            _ = db.execute("DELETE FROM rate_limits WHERE until <= ?", (time.time(),))
-
-    def _write(self, write: Callable[[Connection], object]) -> bool:
-        """Apply a write, or rewrite every pending submission if an earlier write failed, logging a failure.
-
-        Requires the lock.
-
-        Returns:
-            bool: True if the write succeeded.
-        """
-        try:
+        with self._lock:
             with self._database.transaction() as db:
-                if self._needs_rewrite:
-                    self._rewrite(db)
-                else:
-                    _ = write(db)
-        except OSError as e:
-            # The run continues without storing its submissions, but the next write attempts to store them all.
-            self._needs_rewrite = True
+                self._write_pending(db, None)
+                _ = db.execute("DELETE FROM rate_limits WHERE until <= ?", (time.time(),))
 
-            if not self._write_failed:
-                logger.error("Failed to record pending submissions in {}: {}", self._database.path, e)
-                self._write_failed = True
+            self._rewritten()
 
-            return False
-
-        self._needs_rewrite = False
-        return True
-
+    @override
     def _rewrite(self, db: Connection) -> None:
         """Replace the stored submissions and rate limit for this backend with the ones tracked. Requires the lock."""
         _ = db.execute("DELETE FROM submissions WHERE backend = ?", (self._backend_name,))
