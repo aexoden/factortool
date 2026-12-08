@@ -516,6 +516,9 @@ class SizeSummary:
     # of it is estimated near the size, sizes a first batch by (unsplit_cost).
     unsplit: float = 0.0
 
+    # The levels of ECM the plan runs, in order, as it may skip some below and between them.
+    ecm_levels: tuple[int, ...] = ()
+
     @property
     def settled(self) -> bool:
         """Whether the expected cost is known closely enough."""
@@ -1263,6 +1266,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     reached = 1.0
     parts: list[tuple[Step, str, float, _Forecast | None]] = []
     last_ecm = ECM_MIN_LEVEL - 1
+    ecm_levels: list[int] = []
 
     for planned in plan.stages:
         stage = STAGES[planned.stage]
@@ -1272,6 +1276,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
 
         if stage.level is not None:
             last_ecm = max(last_ecm, stage.level)
+            ecm_levels.append(stage.level)
             assessor.planned_levels[stage.level] = max(assessor.planned_levels.get(stage.level, 0), digits)
 
         forecast = assessor.forecast(step, digits, curves=curves)
@@ -1320,7 +1325,17 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     level = last_ecm if last_ecm >= ECM_MIN_LEVEL else 0
     production = model.job_threads([(final, digits)])
     outline = SizeSummary(
-        digits, pretests, level, final, final_threads, production, plan.cost, 0.0, tuple(reasons), unsplit
+        digits,
+        pretests,
+        level,
+        final,
+        final_threads,
+        production,
+        plan.cost,
+        0.0,
+        tuple(reasons),
+        unsplit,
+        tuple(ecm_levels),
     )
 
     return terms, _summary(setup, terms, outline)

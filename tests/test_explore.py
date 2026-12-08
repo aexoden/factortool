@@ -217,7 +217,7 @@ def test_exploration_stops_once_the_size_is_settled() -> None:
     progress = finishing(model)
     explored = explorer(model, make_config(**CADO))
 
-    claims = [model.decide(progress, claim=True, only="final").explore for _ in range(200)]
+    claims = [model.decide(progress, claim=True, only="final").explore for _ in range(400)]
 
     assert 1 < sum(claims) < len(claims)
     assert claims == sorted(claims, reverse=True)

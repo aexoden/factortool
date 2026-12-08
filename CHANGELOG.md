@@ -133,16 +133,17 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs
   measured and the chance, from theory, that the step finds a factor of each
-  size. Trial factoring, rho, P-1 and ECM are each skipped where they aren't
-  worth their cost, ECM stops where finishing the composite costs less, and the
-  final method is the cheapest. A step's cost at a size is estimated from the
-  runs within a few digits of it, `tune`'s and `factortool`'s own alike, each
-  costing its wall time times its threads, and those that other work slowed down
-  left out. How a final method scales with threads is fitted from runs on
-  different numbers of threads near a size, and from the CPU time of each run on
-  several threads, whose threads idle for the share of it that stays on one,
-  less the CPU time CADO-NFS's server takes beside its clients, as its runs on
-  one thread show it. A level of ECM costs a fixed part,
+  size. Trial factoring, rho, P-1 and each level of ECM are skipped where they
+  aren't worth their cost, so that ECM may start above its lowest levels and
+  skip some between those it runs, ECM stops where finishing the composite costs
+  less, and the final method is the cheapest. A step's cost at a size is
+  estimated from the runs within a few digits of it, `tune`'s and `factortool`'s
+  own alike, each costing its wall time times its threads, and those that other
+  work slowed down left out. How a final method scales with threads is fitted
+  from runs on different numbers of threads near a size, and from the CPU time
+  of each run on several threads, whose threads idle for the share of it that
+  stays on one, less the CPU time CADO-NFS's server takes beside its clients, as
+  its runs on one thread show it. A level of ECM costs a fixed part,
   YAFU's start-up and what else a run pays once, and its curves, each estimated
   from the runs of ECM near both its B1 and the size, whatever number of curves
   they ran, so `tune`'s batches and `factortool`'s whole levels count alike,
@@ -176,11 +177,12 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   measured at its size and why.
 - How much pretesting a backend's composites have had elsewhere, which isn't
   reported, is fitted to what `factortool`'s work finds on them, favouring the
-  latest, so that ECM is cut short on composites that are likely pretested
-  already, such as FactorDB's often are, and each composite's own failed steps
-  make that likelier. How much more often ECM's curves find factors than theory
-  says is fitted to `tune`'s runs. The new `theoretical_chances` setting uses
-  theory alone instead.
+  latest, so that on composites that are likely pretested already, such as
+  FactorDB's often are, ECM skips the levels that pretesting has likely covered
+  and stops sooner, and each composite's own failed steps make that likelier.
+  How much more often ECM's curves find factors than theory says is fitted to
+  `tune`'s runs. The new `theoretical_chances` setting uses theory alone
+  instead.
 - A final method's job, or in `yafu` mode a number's, that would take longer
   than the new `max_job_duration` setting (or `--max-job-duration`, both by
   default ten minutes) on one thread is given the fewest CPUs on which it is

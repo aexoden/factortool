@@ -181,6 +181,20 @@ def test_every_size_settled_says_only_that(capsys: pytest.CaptureFixture[str]) -
     assert lines[-1] == "Every size is settled."
 
 
+def test_the_ecm_column_gives_the_levels_run(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that a plan's ECM is given by the levels it runs, consecutive ones as a range, as it may skip some."""
+    sizes = [
+        summary(60),
+        dataclasses.replace(summary(61), ecm_level=23, ecm_levels=(23,)),
+        dataclasses.replace(summary(62), ecm_level=26, ecm_levels=(16, 17, 18, 23, 25, 26)),
+    ]
+    report(assessment(sizes), width=200)
+    rows = table(capsys.readouterr().out)[1:]
+
+    assert [x.split()[2] for x in rows[:2]] == ["-", "t23"]
+    assert "t16\u2013t18, t23, t25\u2013t26" in rows[2]
+
+
 def test_an_unsettled_size_has_a_short_status_and_an_explanation_below(capsys: pytest.CaptureFixture[str]) -> None:
     """Test that an unsettled size's row gives its status in a few words, and its reason is explained below."""
     sizes = [summary(60), summary(61, [Unsettled("no_runs", "SIQS", effect="policy")], cost=None)]

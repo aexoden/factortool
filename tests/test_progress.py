@@ -40,6 +40,14 @@ def test_extra_curves_at_a_higher_b1_cover_the_levels_below() -> None:
     assert ecm_level_reached((EcmWork(b1=b1, curves=8),)) == 15
 
 
+def test_a_level_run_alone_is_reached_though_the_levels_below_were_skipped() -> None:
+    """Test that a level whose curves have run is reached, even where a level below it asks for more curves."""
+    curves, b1 = ECM_CURVES[ECM_MIN_LEVEL + 1]
+
+    assert curves < ECM_CURVES[ECM_MIN_LEVEL][0]
+    assert ecm_level_reached((EcmWork(b1=b1, curves=curves),)) == ECM_MIN_LEVEL + 1
+
+
 def test_ecm_work_is_appended_in_order() -> None:
     """Test that each run of ECM adds to the composite's work, keeping what ran before it."""
     first, second = EcmWork(b1=11000, curves=16, b2=1784474), EcmWork(b1=50000, curves=8)

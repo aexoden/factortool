@@ -22,6 +22,7 @@ from factortool.pretesting import (
     HALF_LIFE_COMPOSITES,
     FactorPosterior,
     Outcome,
+    chain_points,
     depth_miss,
     factor_bins,
     fit_depth_weights,
@@ -96,6 +97,36 @@ def test_the_chance_of_finding_a_factor_is_shared_among_its_sizes() -> None:
     assert found.sum() == pytest.approx(posterior.split_chance(detect))
     assert found.shape == (len(DEPTHS), factor_bins(70))
     assert 0 < posterior.split_chance(detect) < 1
+
+
+def test_a_chains_points_are_those_of_its_steps_one_at_a_time() -> None:
+    """Test that a chain's points, worked out at once, are those of updating the posterior after each step in turn.
+
+    A depth of negligible weight is left out of them, and changes nothing.
+    """
+    weights = weights_of(none=0.3, t20=0.5, full=0.2 - 1e-14)
+    weights[DEPTHS.index("t40")] = 1e-14
+    posterior = FactorPosterior.fresh(80, weights)
+    steps = [
+        pretest_chance("tf"),
+        pretest_chance("pm1"),
+        *(ecm_chance(ECM_CURVES[x][1], None, 20) for x in (15, 25, 30)),
+    ]
+    detects = np.stack(steps)
+    kept = [i for i, depth in enumerate(DEPTHS) if depth in {"none", "t20", "full"}]
+
+    points = chain_points(posterior, detects)
+    batched = chain_points(posterior, np.stack([detects, detects[::-1]]))
+    current = posterior
+
+    for i, detect in enumerate(steps):
+        assert points.splits[i] == pytest.approx(current.split_chance(detect), rel=1e-9)
+        assert points.found[i] == pytest.approx(current.found(detect)[kept], rel=1e-9, abs=1e-15)
+        assert points.left[i] == pytest.approx(np.cumsum(current.expected * (1 - detect[:40]), axis=1)[kept])
+        current = current.after_miss(1 - detect)
+
+    assert batched.splits[0] == pytest.approx(points.splits)
+    assert batched.splits[1] == pytest.approx(chain_points(posterior, detects[::-1]).splits)
 
 
 def test_the_smallest_factor_found_is_split_exactly_among_its_sizes() -> None:

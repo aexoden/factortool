@@ -79,6 +79,9 @@ HALF_LIFE_COMPOSITES = 1000
 _MIN_WEIGHT = 1e-3
 MAX_OUTCOMES = math.floor(HALF_LIFE_COMPOSITES * math.log2(1 / _MIN_WEIGHT)) + 1
 
+# The weight of a depth below which it is left out of the points of a chain of work (chain_points).
+NEGLIGIBLE_WEIGHT = 1e-12
+
 _EM_ITERATIONS = 200
 _EM_TOLERANCE = 1e-9
 
@@ -271,6 +274,83 @@ class FactorPosterior:
             joint = -np.expm1(-found) * np.exp(-below) / before[:, np.newaxis]
 
         return np.where(before[:, np.newaxis] > 0, joint, 0.0) * self.weights[:, np.newaxis]
+
+
+@dataclass(frozen=True)
+class ChainPoints:
+    """What is known at each point of a chain of work, each step run after those before it all found nothing.
+
+    Each array is by chain, if more than one, and step first: the chance it finds a factor
+    (FactorPosterior.split_chance), the chance the smallest factor it finds is of each depth and size bin
+    (FactorPosterior.found), and the factors expected once it ran, of each depth, up to each size bin.
+    """
+
+    splits: FloatArray
+    found: FloatArray
+    left: FloatArray
+
+
+def chain_points(posterior: FactorPosterior, detects: FloatArray) -> ChainPoints:
+    """Describe each point of some chains of work from a posterior, all of them at once.
+
+    The posterior after several steps that found nothing is that after their misses together, so each point's is had
+    from the start's, as FactorPosterior.after_miss would give it step by step. Depths of no more than
+    NEGLIGIBLE_WEIGHT are left out, which changes each chance by no more than about that, and the found and left
+    arrays are by the depths kept.
+
+    Args:
+        posterior: The posterior at the chain's start.
+        detects: The chance each step finds a factor of each size bin, by chain, if more than one, and step.
+
+    Returns:
+        ChainPoints: The points.
+    """
+    # The depths of negligible weight are left out, as they make no difference to any point but cost as much as any.
+    kept = posterior.weights > NEGLIGIBLE_WEIGHT
+    weights0, expected0 = posterior.weights[kept], posterior.expected[kept]
+    bins = factor_bins(posterior.digits)
+    detect = detects[..., :bins]
+    reach = np.cumprod(np.concatenate([np.ones_like(detect[..., :1, :]), 1 - detect[..., :-1, :]], axis=-2), axis=-2)
+    expected = expected0 * reach[..., np.newaxis, :]
+    chance = _composite_chance(expected)
+    weights = _chain_weights(weights0, expected0, expected, theoretical_weights()[kept])
+    detected = expected * detect[..., np.newaxis, :]
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        missed = np.exp(-detected.sum(axis=-1)) * _composite_chance(expected - detected) / chance
+        joint = -np.expm1(-detected) * np.exp(-(np.cumsum(detected, axis=-1) - detected)) / chance[..., np.newaxis]
+
+    splits = (weights * (1 - np.where(chance > 0, missed, 0.0))).sum(axis=-1)
+    found = np.where(chance[..., np.newaxis] > 0, joint, 0.0) * weights[..., np.newaxis]
+
+    return ChainPoints(splits, found, np.cumsum(expected - detected, axis=-1))
+
+
+def _chain_weights(weights: FloatArray, start: FloatArray, expected: FloatArray, fallback: FloatArray) -> FloatArray:
+    """Give the weights of the depths at each point of chains of work, from those at their start.
+
+    Each is the start's times the chance that the work up to the point found nothing, as FactorPosterior.after_miss
+    would give it, normalized, or the fallback where none has any.
+
+    Args:
+        weights: The weights at the start, by depth.
+        start: The factors expected at the start, by depth and size bin.
+        expected: The factors expected at each point, by chain, if more than one, point, depth and size bin.
+        fallback: The weights where none has any, by depth.
+
+    Returns:
+        FloatArray: The weights, by chain, if more than one, point and depth.
+    """
+    before = _composite_chance(start)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        likelihood = np.exp(expected.sum(axis=-1) - start.sum(axis=-1)) * _composite_chance(expected) / before
+
+    weighted = weights * np.where(before > 0, likelihood, 0.0)
+    sums = weighted.sum(axis=-1, keepdims=True)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(sums > 0, weighted / sums, fallback)
 
 
 def _normalized(weights: FloatArray) -> FloatArray:

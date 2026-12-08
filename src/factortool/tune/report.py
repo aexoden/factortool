@@ -760,7 +760,7 @@ def report(
         [
             str(x.digits),
             ", ".join(x.pretests) or "-",
-            f"t{x.ecm_level}" if x.ecm_level else "-",
+            _ecm_levels(x),
             METHOD_NAMES[x.final_method],
             format_threads(x),
             "built-in" if x.cost is None else format_cost(x.cost),
@@ -798,6 +798,29 @@ def report(
     print()
     print(_paragraph(final_summary(assessment.sizes), width))
     _print_unsettled(assessment, reasons, failure, width)
+
+
+def _ecm_levels(summary: SizeSummary) -> str:
+    """Name the levels of ECM a size's plan runs, consecutive ones as a range, as it may skip some.
+
+    A summary that doesn't list them gives its highest level alone.
+
+    Returns:
+        str: The levels, or "-" for none.
+    """
+    if not summary.ecm_level:
+        return "-"
+
+    levels = summary.ecm_levels or (summary.ecm_level,)
+    ranges: list[list[int]] = []
+
+    for level in levels:
+        if ranges and level == ranges[-1][-1] + 1:
+            ranges[-1].append(level)
+        else:
+            ranges.append([level])
+
+    return ", ".join(f"t{x[0]}" if len(x) == 1 else f"t{x[0]}\u2013t{x[-1]}" for x in ranges)
 
 
 def _excluded_only(reasons: Mapping[int, Sequence[Unsettled]]) -> bool:

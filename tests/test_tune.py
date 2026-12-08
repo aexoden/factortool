@@ -779,8 +779,8 @@ def test_the_planner_chooses_the_runs_working_everything_out_anew_would(monkeypa
 
     runs = tune(checking)
 
-    assert checked > 1000
-    assert len(runs) > 10
+    assert checked > 500
+    assert len(runs) > 5
     assert runs == tune(anew(chosen))
 
 

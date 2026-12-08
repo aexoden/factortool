@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 import numpy as np
 import pytest
 
-from factortool.chances import ecm_chance
+from factortool.chances import FloatArray, ecm_chance
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     ECM_BATCH_CURVES,
@@ -157,6 +157,15 @@ def plan(model: FactoringModel, digits: int, progress: CompositeProgress | None 
     return steps
 
 
+def runs_ecm(decision: Decision) -> bool:
+    """Tell whether a decision runs a level of ECM.
+
+    Returns:
+        bool: True if it does.
+    """
+    return decision.stage is not None and STAGES[decision.stage].level is not None
+
+
 def test_a_composites_position_follows_the_last_stage_it_ran() -> None:
     """Test that a composite may run only the stages after the last one it ran, skipped ones staying skipped."""
     n = 10**40 + 1
@@ -164,7 +173,10 @@ def test_a_composites_position_follows_the_last_stage_it_ran() -> None:
     assert stage_position(CompositeProgress(n=n)) == 0
     assert stage_position(CompositeProgress(n=n, completed=frozenset({"tf", "pm1"}))) == FIRST_ECM_STAGE
     assert stage_position(CompositeProgress(n=n, ecm_work=schedule_work(4))) == FIRST_ECM_STAGE + 5 - ECM_MIN_LEVEL
-    assert stage_position(CompositeProgress(n=n, ecm_work=(EcmWork(b1=11000, curves=1),))) == FIRST_ECM_STAGE
+    assert stage_position(CompositeProgress(n=n, ecm_work=(EcmWork(b1=200, curves=1),))) == FIRST_ECM_STAGE
+    assert stage_position(CompositeProgress(n=n, ecm_work=(EcmWork(b1=11000, curves=1),))) == (
+        FIRST_ECM_STAGE + 12 - ECM_MIN_LEVEL
+    )
 
 
 def test_a_reported_t_level_covers_the_levels_up_to_its_b1() -> None:
@@ -237,6 +249,26 @@ def test_pretesting_elsewhere_makes_ecm_less_worthwhile(costs: CostSource) -> No
     assert sum(step.startswith("ecm") for step in pretested) < sum(step.startswith("ecm") for step in theory)
 
 
+def test_pretesting_elsewhere_skips_the_levels_of_ecm_below_those_still_worth_running(costs: CostSource) -> None:
+    """Test that where most composites were pretested to t20, ECM starts above theory's level, skipping those below.
+
+    The levels pretesting has covered find too little to pay for themselves, but those above still do.
+    """
+    weights = np.zeros(len(DEPTHS), dtype=np.float64)
+    weights[DEPTHS.index("t20")] = 0.9
+    weights[DEPTHS.index("none")] = 0.1
+    model = FactoringModel(make_config(), costs, weights=weights)
+    theory = [int(x.removeprefix("ecm")) for x in plan(FactoringModel(make_config(), costs), 80) if x.startswith("ecm")]
+    pretested = [int(x.removeprefix("ecm")) for x in plan(model, 80) if x.startswith("ecm")]
+    report = model.report(80)
+    first = next(x.stage for x in report.stages if STAGES[x.stage].level is not None and x.run)
+
+    assert pretested
+    assert pretested[0] > theory[0] > ECM_MIN_LEVEL
+    assert [x.stage for x in report.stages if FIRST_ECM_STAGE <= x.stage < first] == list(range(FIRST_ECM_STAGE, first))
+    assert not any(x.run for x in report.stages if FIRST_ECM_STAGE <= x.stage < first)
+
+
 def test_a_split_reweights_the_depths_by_the_factor_found() -> None:
     """Test that a factor trial factoring found rules out every depth that had trial factoring, for the factors left."""
     weights = np.zeros(len(DEPTHS), dtype=np.float64)
@@ -278,9 +310,7 @@ def test_a_cofactor_takes_the_depth_weights_kept_with_it(costs: CostSource) -> N
     untouched = tuple(cast("list[float]", theoretical_weights().tolist()))
 
     assert model.decide(fresh).is_final
-    assert model.decide(fresh.for_factor(n).model_copy(update={"depth_weights": untouched})) == Decision(
-        stage=FIRST_ECM_STAGE
-    )
+    assert runs_ecm(model.decide(fresh.for_factor(n).model_copy(update={"depth_weights": untouched})))
 
 
 def test_a_step_that_costs_more_than_it_saves_is_skipped() -> None:
@@ -575,7 +605,7 @@ def test_decisions_are_cached_by_the_depth_weights_too(costs: CostSource) -> Non
     pretested = base.model_copy(update={"depth_weights": tuple(float(x == "full") for x in DEPTHS)})
     model = FactoringModel(make_config(), costs)
 
-    assert model.decide(untouched) == Decision(stage=FIRST_ECM_STAGE)
+    assert runs_ecm(model.decide(untouched))
     assert model.decide(pretested).is_final
 
 
@@ -590,7 +620,7 @@ def test_decisions_are_cached_by_the_reported_t_level_too(costs: CostSource) -> 
     model = FactoringModel(make_config(), costs)
 
     assert stage_position(lower) == stage_position(higher)
-    assert model.decide(base) == Decision(stage=FIRST_ECM_STAGE)
+    assert runs_ecm(model.decide(base))
     assert model.decide(lower).is_final
 
     _ = model.decide(higher)
@@ -617,24 +647,35 @@ def test_costs_below_the_runs_are_those_of_the_smallest_size_run() -> None:
 
 
 def test_the_report_follows_the_plan_through_ecm(costs: CostSource) -> None:
-    """Test that a report runs the stages the plan does, ECM included, up to the first skipped after the last run."""
+    """Test that a report runs the stages the plan does, ECM included, up to the first skipped after the last run.
+
+    Every stage up to the last run is reported, those skipped included.
+    """
     model = FactoringModel(make_config(), costs)
     report = model.report(70)
     run = [STAGES[x.stage] for x in report.stages if x.run]
+    last_run = max(x.stage for x in report.stages if x.run)
 
     assert [x.method for x in run[:3]] == ["tf", "rho", "pm1"]
-    assert [x.level for x in run[3:]] == list(range(ECM_MIN_LEVEL, ECM_MIN_LEVEL + len(run) - 3))
     assert len(run) > FIRST_ECM_STAGE
+    assert [x.stage for x in report.stages] == list(range(last_run + 2))
     assert not report.stages[-1].run
     assert report.final == Decision(final_method="siqs")
     assert report.cost is not None
     assert all(0 <= x.chance <= 1 for x in report.stages)
 
 
-@pytest.mark.parametrize("digits", [40, 70, 100])
-def test_the_fresh_plan_follows_the_report(costs: CostSource, digits: int) -> None:
-    """Test that a fresh composite's plan runs the stages the report does, with the same chances and final method."""
-    model = FactoringModel(make_config(), costs)
+@pytest.mark.parametrize("pretested", [False, True])
+@pytest.mark.parametrize("digits", [40, 70, 80, 90, 100])
+def test_the_fresh_plan_follows_the_report(costs: CostSource, digits: int, *, pretested: bool) -> None:
+    """Test that a fresh composite's plan runs the stages the report does, with the same chances and final method.
+
+    With pretesting elsewhere, the plan skips levels of ECM, and deciding again after a level may skip more.
+    """
+    weights = np.zeros(len(DEPTHS), dtype=np.float64)
+    weights[DEPTHS.index("t20")] = 0.9
+    weights[DEPTHS.index("none")] = 0.1
+    model = FactoringModel(make_config(), costs, weights=weights if pretested else None)
     report = model.report(digits)
     fresh = model.fresh_plan(digits)
 
@@ -1055,21 +1096,90 @@ def test_a_level_of_ecm_run_in_part_costs_only_the_curves_left() -> None:
     n = int("1" + "0" * 58 + "1")
     progress = partly_run(30, 100, n)
 
-    partial = model._partial_stage(progress, 60, stage_position(progress))
+    partial = model._partial_stages(progress, 60, stage_position(progress))
     full = model.stage_estimate(STAGES[stage], 60)
     left = model._work_estimate(model.planned_work(30, 60, 11), 60, strict=True)
 
-    assert partial is not None
     assert full is not None
     assert left is not None
-    assert partial[0] == stage
-    assert partial[1] == left.cost
-    assert partial[1] < full.cost / 4
-    assert float(partial[2].sum()) < float(model._detect(stage, 60).sum())
+    assert list(partial) == [stage]
+    assert partial[stage][0] == left.cost
+    assert partial[stage][0] < full.cost / 4
+    assert float(partial[stage][1].sum()) < float(model._detect(stage, 60).sum())
 
 
-def no_partial_stage(_progress: CompositeProgress, _digits: int, _position: int) -> None:
-    """Stand in for FactoringModel._partial_stage where no level of ECM counts as run in part."""
+def test_a_level_skipped_up_to_and_run_in_part_costs_only_the_curves_left(costs: CostSource) -> None:
+    """Test that a level run in part above a composite's position, as one its plan skipped up to, costs only the rest.
+
+    Its curves count for the levels below it that need no more, and the levels between are run in part too.
+    """
+    model = FactoringModel(make_config(), costs)
+    digits, level = 80, 23
+    curves, b1 = ECM_CURVES[level]
+    done = 15
+    progress = CompositeProgress(
+        n=int("1" + "0" * (digits - 2) + "1"), completed=PRETESTED, ecm_work=(EcmWork(b1=b1, curves=done),)
+    )
+    position = stage_position(progress)
+    stage = FIRST_ECM_STAGE + level - ECM_MIN_LEVEL
+    left = model._work_estimate(model.planned_work(level, digits, curves - done), digits, strict=True)
+
+    partial = model._partial_stages(progress, digits, position)
+
+    assert left is not None
+    assert position < stage
+    assert stage in partial
+    assert partial[stage][0] == left.cost
+    assert all(position <= x <= stage for x in partial)
+
+
+def test_a_plan_costs_each_level_run_in_part_by_the_curves_left(
+    monkeypatch: pytest.MonkeyPatch, costs: CostSource
+) -> None:
+    """Test that a plan through levels run in part, the first it runs or not, values each by the curves left.
+
+    A composite interrupted in a level its plan skipped up to is at a position below it, with the levels between run
+    in part by its curves too.
+    """
+    model = FactoringModel(make_config(), costs)
+    left = FactoringModel(make_config(), costs)
+    digits, level = 80, 23
+    _, b1 = ECM_CURVES[level]
+    progress = CompositeProgress(
+        n=int("1" + "0" * (digits - 2) + "1"), completed=PRETESTED, ecm_work=(EcmWork(b1=b1, curves=15),)
+    )
+    position = stage_position(progress)
+    plan = list(range(position, FIRST_ECM_STAGE + level - ECM_MIN_LEVEL + 3))
+    posterior = model.posterior(progress, digits)
+    partial = model._partial_stages(progress, digits, position)
+    detect, cost = left._detect, left._stage_cost
+
+    def detect_left(stage: int, size: int) -> FloatArray:
+        return partial[stage][1] if stage in partial else detect(stage, size)
+
+    def cost_left(stage: int, size: int, *, strict: bool) -> float:
+        return partial[stage][0] if stage in partial else cost(stage, size, strict=strict)
+
+    monkeypatch.setattr(left, "_detect", detect_left, raising=True)
+    monkeypatch.setattr(left, "_stage_cost", cost_left, raising=True)
+    final = 1000.0
+
+    assert len([x for x in plan if x in partial]) > 1
+    assert any(x not in partial for x in plan)
+    assert model._chain_values(posterior, [plan], final, digits, strict=True, partial=partial).tolist() == (
+        left._chain_values(posterior, [plan], final, digits, strict=True).tolist()
+    )
+
+
+def no_partial_stages(
+    _progress: CompositeProgress, _digits: int, _position: int
+) -> dict[int, tuple[float, FloatArray]]:
+    """Stand in for FactoringModel._partial_stages where no level of ECM counts as run in part.
+
+    Returns:
+        dict[int, tuple[float, FloatArray]]: No stages.
+    """
+    return {}
 
 
 def test_a_composite_at_a_level_of_ecm_not_yet_run_is_costed_as_before(
@@ -1078,7 +1188,7 @@ def test_a_composite_at_a_level_of_ecm_not_yet_run_is_costed_as_before(
     """Test that a fresh composite, or one at a level it hasn't started, is decided as if no level ran in part."""
     model = FactoringModel(make_config(), costs)
     unchanged = FactoringModel(make_config(), costs)
-    monkeypatch.setattr(unchanged, "_partial_stage", no_partial_stage, raising=True)
+    monkeypatch.setattr(unchanged, "_partial_stages", no_partial_stages, raising=True)
 
     for digits in (50, 70, 90):
         n = int("1" + "0" * (digits - 2) + "1")
@@ -1086,7 +1196,7 @@ def test_a_composite_at_a_level_of_ecm_not_yet_run_is_costed_as_before(
         for progress in (CompositeProgress(n=n), partly_run(20, 0, n)):
             position = stage_position(progress)
 
-            assert model._partial_stage(progress, digits, position) is None
+            assert not model._partial_stages(progress, digits, position)
             assert model._best_plan(progress, digits, position) == unchanged._best_plan(progress, digits, position)
 
 
@@ -1096,7 +1206,7 @@ def test_a_composite_at_a_level_of_ecm_run_in_part_expects_to_cost_less(
     """Test that a composite nearly through a level of ECM expects to cost less than if it were taken to run it all."""
     model = FactoringModel(make_config(), costs)
     whole = FactoringModel(make_config(), costs)
-    monkeypatch.setattr(whole, "_partial_stage", no_partial_stage, raising=True)
+    monkeypatch.setattr(whole, "_partial_stages", no_partial_stages, raising=True)
     digits = 90
     level = 25
     progress = partly_run(level, ECM_CURVES[level][0] - 2, int("1" + "0" * (digits - 2) + "1"))
@@ -1108,6 +1218,23 @@ def test_a_composite_at_a_level_of_ecm_run_in_part_expects_to_cost_less(
     assert cost is not None
     assert whole_cost is not None
     assert cost < whole_cost
+
+
+def test_plans_valued_together_are_valued_as_each_alone(costs: CostSource) -> None:
+    """Test that plans of different lengths valued together have each the values it has alone, the same past its end."""
+    model = FactoringModel(make_config(), costs)
+    digits = 80
+    posterior = model.posterior(CompositeProgress(n=int("1" + "0" * (digits - 2) + "1")), digits)
+    plans = [[0, 2, *range(20, 30)], [1, 25], [FIRST_ECM_STAGE + 5]]
+    final = 40.0
+
+    together = cast("list[list[float]]", model._chain_values(posterior, plans, final, digits, strict=True).tolist())
+
+    for plan, values in zip(plans, together, strict=True):
+        alone = cast("list[list[float]]", model._chain_values(posterior, [plan], final, digits, strict=True).tolist())
+
+        assert values[: len(plan) + 1] == pytest.approx(alone[0])
+        assert all(x == final for x in values[len(plan) :])
 
 
 def test_a_stage_likely_takes_the_low_end_of_a_runs_interval_and_at_most_the_high_end() -> None:

@@ -8,7 +8,7 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, PositiveInt
 
-from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MIN_FACTORABLE
+from factortool.constants import ECM_CURVES, MIN_FACTORABLE
 
 # The methods run once on each composite before ECM.
 PretestMethod = Literal["tf", "rho", "pm1"]
@@ -27,31 +27,25 @@ class EcmWork(BaseModel):
 
 
 def ecm_level_reached(work: tuple[EcmWork, ...]) -> int:
-    """The highest level of the ECM schedule the given work completes, along with every level below it.
+    """The highest level of the ECM schedule the given work completes.
 
-    A level is complete when the curves run with at least its B1 number at least as many as the schedule asks for.
+    A level is complete when the curves run with at least its B1 number at least as many as the schedule asks for. The
+    levels below it need not be, as the model may skip levels.
 
     Returns:
-        int: The level, or zero if not even the first level is complete.
+        int: The level, or zero if the work completes none.
     """
-    reached = 0
-
-    for level in range(ECM_MIN_LEVEL, max(ECM_CURVES) + 1):
-        curves, b1 = ECM_CURVES[level]
-
-        if sum(x.curves for x in work if x.b1 >= b1) < curves:
-            break
-
-        reached = level
-
-    return reached
+    return max(
+        (level for level, (curves, b1) in ECM_CURVES.items() if sum(x.curves for x in work if x.b1 >= b1) >= curves),
+        default=0,
+    )
 
 
 def level_curves_left(progress: CompositeProgress, level: int) -> int:
     """Give the curves of a level of ECM left to run on a composite, as a run interrupted may have run some.
 
     They are the level's curves less those run on it with at least the level's B1, as ecm_level_reached counts them,
-    or all of the level's if that leaves none, as for a level whose lower levels are incomplete.
+    or all of the level's if that leaves none.
 
     Returns:
         int: The curves.
