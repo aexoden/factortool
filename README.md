@@ -238,10 +238,8 @@ the configuration file.
   `factortool.db`: automatic batch sizes, unsent results, rate limits imposed by
   the backends, mersenne.ca assignments and the pretesting it reported, tool
   failure counts, and a record of every factoring run with the factors it
-  found, which the steps are chosen from. The [thread
-  benchmark](#thread-benchmark) also keeps its measurements here by default. The
-  `stats.json` earlier versions kept here is no longer used, and can be deleted.
-  Default `state`.
+  found, which the steps are chosen from. The `stats.json` earlier versions kept
+  here is no longer used, and can be deleted. Default `state`.
 - `theoretical_chances`: Whether to take the chance of each step finding a
   factor from theory alone, as for composites with no pretesting elsewhere,
   rather than fitting it to what factortool's work has found, as described
@@ -606,104 +604,6 @@ on it to that share of its digits as a t-level, as mersenne.ca reports for most
 of its composites (0.31 is YAFU's default), with its steps from the first that
 the reported pretest leaves.
 
-## Thread Benchmark
-
-`benchmark-threads` measures how best to divide a number of CPUs between ECM,
-SIQS, YAFU NFS or CADO-NFS jobs: one job given every CPU, or several jobs at
-once, each given a share:
-
-```sh
-taskset -c 0-3 uv run benchmark-threads --methods siqs --digits 70,80
-```
-
-For each number of CPUs in `--cpus` (by default, the number the process may
-use), it times every layout that keeps them all busy: for 4 CPUs, 4 jobs of 1
-thread, 2 jobs of 2 threads and 1 job of 4 threads. A number larger than the
-CPUs available is refused. The CPUs counted are logical ones, and the operating
-system decides which a job runs on, so pinning the benchmark with `taskset` to
-CPUs kept otherwise idle gives steadier timings. On a machine with simultaneous
-multithreading, choosing one logical CPU of each physical core (which `lscpu -e`
-lists) measures the cores alone. By default it times SIQS (`--methods` takes any
-of `siqs`, `nfs_yafu`, `nfs_cado` and `ecm`). `--digits` is required. YAFU NFS
-needs at least 85 digits and CADO-NFS at least 57, and CADO-NFS must be
-configured with `cado_nfs_path` and `use_nfs_cado`. A run of YAFU NFS in which
-YAFU doesn't run its own NFS, as when it can't find its GGNFS sievers, counts as
-a failure of YAFU, as it does for `factortool`, so three in a row end the
-benchmark.
-
-ECM is timed at each t-level in `--ecm-levels` (required with `ecm`, and like
-`--curves` given only with it), running a fixed number of curves on each
-composite with the B1 `factortool` uses at that level, rather than the level's
-own number of curves:
-
-```sh
-taskset -c 0-3 uv run benchmark-threads --methods ecm --ecm-levels 25,30 --digits 90
-```
-
-`--curves` sets the curves a composite, by default 8 times the number of CPUs,
-and must be a multiple of each number of CPUs, so that every thread runs as
-many. YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up a count
-that isn't a multiple, which would give some layouts more work than others, so
-each run's curves are checked against YAFU's output and a run that differs
-fails, leaving its layout's round for the next run. As YAFU itself worked, such
-failures don't end the benchmark as repeated tool failures do. With AVX-ECM,
-`--curves` must then be a multiple of 8 times each number of CPUs, as the
-default is. The composites' factors must be at least 10 digits larger than the
-level, so that ECM is unlikely to find one and stop early: a t-level of L needs
-composites of at least 2 × (L + 10) digits. Should it find a factor anyway, that
-run fails in the same way.
-
-Each number of CPUs is timed for `--rounds` rounds (3 by default). A round is a
-set of `--composites` balanced semiprimes (twice the CPUs by default, and a
-multiple of each number of CPUs, so that every job gets as many), generated from
-`--seed` (0 by default), and every layout factors the same ones, so that the
-layouts are compared on equal work. The layouts of a round are timed one after
-another, in the opposite order in every other round and rotated every two
-rounds, so that a change in the machine's load falls on all of them alike. A
-layout's jobs each take the next of the round's composites as they finish the
-last, as a long batch would. If one fails, the others are abandoned. The tools
-are run with the options `factortool` uses, but aren't recorded as runs, so they
-don't count towards the costs the steps are chosen from.
-
-Every layout's round is kept as soon as it finishes in `benchmark/threads.json`
-under `state_path`, or in the file given with `--results-path`, and one already
-there is not timed again, so a large set of measurements can be made over
-several runs, and repeating a run only reports on it. Raising `--rounds` later
-times only the new rounds. Rounds are told apart by the CPUs available (on
-Linux, which ones; elsewhere, how many), so a run under a different `taskset`
-restriction times its layouts again, and the report gives it its own table. A
-layout's round on which a tool fails is left for the next run, and the log says
-how many were.
-
-The report has a table for each method, digit count and number of CPUs asked
-for, and for ECM each t-level and number of curves, combining the rounds of
-every seed, with a row for each layout measured. It summarizes only the rounds
-every layout has measured, so that each row is of the same composites, and says
-how many it left out. Each row gives:
-
-- the rounds measured,
-- the time a round took per composite in it (the inverse of the throughput),
-- the relative standard deviation of the round times, which includes the
-  differences between the rounds' composites,
-- how busy the jobs were: the share of the round for which they had a composite
-  to factor, which falls short of 100% when some jobs finish their last
-  composite while others are still working,
-- the throughput compared with a single job given every CPU (`Round`), as the
-  geometric mean over the rounds, with the lowest and highest of them. As both
-  factored the same composites, ranges that stay on one side of 1.00 over
-  several rounds suggest a real difference, and ranges straddling it call for
-  more rounds.
-- the same comparison over the time the jobs were busy (the second `Busy` and
-  `Range`), leaving out the wait for the last job of a round. A long batch,
-  whose jobs rarely run out of work, would come closer to this figure.
-
-The benchmark works in `benchmark` under `work_path`, and locks only that
-directory, so it can run alongside `factortool`, though the two then compete for
-the CPUs and distort the timings. Interrupts work much as they do for
-`factortool`: the first lets the current layout finish its round, the second
-lets it finish only the composites it has started, leaving its round for the
-next run, and the third abandons those too.
-
 ## Tuning
 
 `tune` measures how long each step of `standard` mode takes over a range of
@@ -902,9 +802,9 @@ needs about four times as many, and chooses between SIQS and NFS little better,
 as their time varies by 10–20% between numbers of the same size.
 
 `tune` works in `tune` under `work_path`, and locks only that directory, so it
-can run alongside `factortool` on other CPUs. Interrupts work as for the thread
-benchmark: the first stops new runs from starting, and the third abandons those
-running. Several NFS jobs may run at once, each needing its own memory.
+can run alongside `factortool` on other CPUs. The first interrupt stops new runs
+from starting, and the third abandons those running. Several NFS jobs may run at
+once, each needing its own memory.
 
 ## Exit Statuses
 
@@ -925,14 +825,10 @@ The analyzer exits with status 2 for invalid arguments, configuration or a state
 database it can't read, and with status 1 if no step has tuning or production
 runs near the requested digit count.
 
-The thread benchmark uses the same statuses as `factortool` where they apply: 0,
-1, 2 (including a results file it can't read), 3 (another benchmark is running),
-4, 6 (a measurement could not be saved) and 130.
-
-`tune` does too: 0 (including stopping at its time limit), 1, 2 (including a
-YAFU whose version is unknown), 3 (another `tune` is running), 4 (including a
-CADO-NFS whose revision can't be read), 6 (the state database couldn't be read
-or written) and 130.
+`tune` uses the same statuses as `factortool` where they apply: 0 (including
+stopping at its time limit), 1, 2 (including a YAFU whose version is unknown), 3
+(another `tune` is running), 4 (including a CADO-NFS whose revision can't be
+read), 6 (the state database couldn't be read or written) and 130.
 
 ## Development
 

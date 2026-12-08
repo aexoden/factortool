@@ -34,7 +34,6 @@ Source = "https://github.com/aexoden/factortool"
 
 [project.scripts]
 analyzer = "factortool.analyzer.main:main"
-benchmark-threads = "factortool.benchmark.threads:main"
 factortool = "factortool.cli.main:main"
 tune = "factortool.tune.main:main"
 

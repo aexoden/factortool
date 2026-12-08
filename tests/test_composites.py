@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
 # ruff:file-ignore[suspicious-non-cryptographic-random-usage] (seeded for reproducible composites)
-"""Tests for the generation of benchmark composites."""
+"""Tests for the generation of tuning's composites."""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ import random
 
 import pytest
 
-from factortool.benchmark.composites import MIN_DIGITS, balanced_semiprime, balanced_semiprime_factors
+from factortool.tune.composites import MIN_DIGITS, balanced_semiprime, balanced_semiprime_factors
 from factortool.util import is_prime
 
-# Sizes from the smallest allowed through those a benchmark would use.
+# Sizes from the smallest allowed through those tuning would use.
 DIGIT_COUNTS = [MIN_DIGITS, MIN_DIGITS + 1, 20, 31, 60, 90, 120]
 
 # Enough draws per size to make an occasional wrong size or prime likely to show.

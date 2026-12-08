@@ -138,39 +138,25 @@ def test_the_engines_and_b2_of_ecm_are_read_from_yafus_progress(output: str, exp
     assert tools.parse_yafu_ecm_stages(output) == expected
 
 
-@pytest.mark.parametrize(("problem", "expected"), [(None, None), ("it ran 32 curves", "it ran 32 curves")])
+@pytest.mark.parametrize(
+    ("problem", "expected"), [(None, None), ("yafu.ini silences its output", "yafu.ini silences its output")]
+)
 def test_yafu_output_is_checked_as_asked(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, problem: str | None, expected: str | None
 ) -> None:
-    """Test that a problem check_output finds in YAFU's output fails the run, and is given in the message."""
-    output = "ecm: 32/16 curves\n***factors found***\nC2 = 15\n"
+    """Test that a problem check_tool finds in YAFU's output fails the run, and is given in the message."""
+    output = "ecm: process took 0.1 seconds.\n***factors found***\nC2 = 15\n"
     monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "")), raising=True)
     check = Mock(return_value=problem)
     yafu = make_config(work_path=tmp_path).yafu_paths
 
     if expected is None:
-        assert run_yafu("ECM", 15, "ecm(15, 16)", 2, yafu, check_output=check)[0] == [15]
+        assert run_yafu("ECM", 15, "ecm(15, 16)", 2, yafu, check_tool=check)[0] == [15]
     else:
         with pytest.raises(ToolFailure, match=f"YAFU failed for ecm\\(15, 16\\): {expected}"):
-            _ = run_yafu("ECM", 15, "ecm(15, 16)", 2, yafu, check_output=check)
+            _ = run_yafu("ECM", 15, "ecm(15, 16)", 2, yafu, check_tool=check)
 
     check.assert_called_once_with(output)
-
-
-def test_a_problem_in_yafu_output_is_not_counted_towards_a_broken_installation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Test that failures check_output finds don't add up to the error that ends factoring, as YAFU itself worked."""
-    monkeypatch.setattr(
-        "factortool.tools.run_tool",
-        Mock(return_value=CompletedTool([], 0, "C2 = 15\n", "")),
-        raising=True,
-    )
-    yafu = make_config(work_path=tmp_path).yafu_paths
-
-    for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES + 1):
-        with pytest.raises(ToolFailure, match="wrong"):
-            _ = run_yafu("ECM", 15, "ecm(15, 16)", 2, yafu, check_output=lambda _output: "wrong")
 
 
 def test_yafu_factors_are_checked_before_its_output(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -180,7 +166,7 @@ def test_yafu_factors_are_checked_before_its_output(monkeypatch: pytest.MonkeyPa
     check = Mock(return_value="wrong")
 
     with pytest.raises(ToolFailure, match="do not multiply back"):
-        _ = run_yafu("ECM", 15, "ecm(15, 16)", 2, make_config(work_path=tmp_path).yafu_paths, check_output=check)
+        _ = run_yafu("ECM", 15, "ecm(15, 16)", 2, make_config(work_path=tmp_path).yafu_paths, check_tool=check)
 
     check.assert_not_called()
 

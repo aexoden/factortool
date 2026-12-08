@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
-"""Generation of composites of known structure for benchmarking."""
+"""Generation of composites of known structure for tuning."""
 
 from __future__ import annotations
 

@@ -187,19 +187,6 @@ opens the state database read-only (`StateDatabase(read_only=True)`, which
 requires the current schema), taking the YAFU version from the latest session on
 the CPU (`costs.latest_versions`).
 
-**Benchmark** (`benchmark/`): `benchmark-threads` (`threads.py`) times ECM,
-SIQS, YAFU NFS and CADO-NFS through `run_yafu` and `run_cado_nfs` directly, so
-no runs are recorded, on seeded balanced semiprimes from `composites.py`.
-ECM runs a fixed number of curves at a level's B1, and its `check_output`
-rejects a run whose curves differ (AVX-ECM rounds them up to 8 a thread). YAFU
-NFS uses `run_yafu`'s `check_tool` with `number.check_yafu_nfs_output`, as
-`factor_yafu` does, so YAFU not running its own NFS counts as a failure of YAFU.
-Each round is one set of composites that every layout (threads × jobs using
-exactly `--cpus`) factors, so layouts are compared round by round on the same
-work. It keeps its measurements apart from real work
-(`Config.thread_benchmark_path`), and works in and locks only
-`Config.benchmark_work_path`, so it can run alongside factortool.
-
 **Tuning** (`tune/`, `costs.py`): `tune` (`tune/main.py`) runs the steps on
 generated balanced semiprimes through the `run_*` functions of `number.py`,
 which record a run, as jobs of a `CpuPool`, recording them in the database as

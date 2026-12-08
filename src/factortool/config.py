@@ -302,19 +302,9 @@ class Config(BaseModel):
         return self.state_path / "factortool.db"
 
     @property
-    def benchmark_work_path(self) -> Path:
-        """Path to the benchmarks' own working directory within the working directory."""
-        return self.work_path / "benchmark"
-
-    @property
     def tune_work_path(self) -> Path:
         """Path to the tune command's own working directory within the working directory."""
         return self.work_path / "tune"
-
-    @property
-    def thread_benchmark_path(self) -> Path:
-        """Path to the thread benchmark's measurements, kept within the state directory but apart from real work."""
-        return self.state_path / "benchmark" / "threads.json"
 
     @property
     def yafu_paths(self) -> YafuPaths:

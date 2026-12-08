@@ -36,7 +36,6 @@ import click
 from loguru import logger
 
 from factortool.arguments import CONTEXT_SETTINGS, CommaSeparated, ConfigArguments, config_options, parse_command
-from factortool.benchmark.composites import balanced_semiprime
 from factortool.cli.main import validate_tools
 from factortool.config import load_config
 from factortool.costs import (
@@ -56,6 +55,7 @@ from factortool.model import FactoringModel
 from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
 from factortool.tools import ToolError, ToolFailure, abandon_tools, yafu_version
+from factortool.tune.composites import balanced_semiprime
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
     METHOD_NAMES,

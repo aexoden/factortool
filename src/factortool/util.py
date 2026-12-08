@@ -241,18 +241,3 @@ def remove_stale_work_dirs(base_path: Path) -> None:
                 logger.warning("Failed to remove stale working directory {}: {}", path, e)
             else:
                 logger.info("Removed stale working directory {}", path)
-
-
-def safe_write(path: Path, data: bytes) -> None:
-    """Safely write data to a file by using a temporary file and renaming it.
-
-    The temporary file is removed if the write or the rename fails.
-    """
-    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, suffix=".tmp", delete_on_close=False) as f:
-        _ = f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-
-        # Windows can't rename a file that is still open.
-        f.close()
-        _ = Path(f.name).replace(path)

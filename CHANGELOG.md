@@ -194,12 +194,6 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   finished, as its work would be thrown away, and its assignment is given up so
   that later runs don't resume it. The analyzer shows the threads each final
   method runs on and how long it takes, and takes `--max-job-duration` too.
-- A `benchmark-threads` utility, which finds how best to divide a number of
-  CPUs between concurrent ECM, SIQS, YAFU NFS or CADO-NFS jobs, by timing each
-  division on the same generated balanced semiprimes and comparing its
-  throughput with a single job's. ECM runs a fixed number of curves on each
-  composite at the B1 of each t-level asked for. Its measurements are kept, so
-  they can be gathered over several runs.
 
 ### Changed
 
