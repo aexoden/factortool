@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import bisect
 import functools
+import itertools
 import math
 
 from dataclasses import dataclass, field
@@ -1391,6 +1392,23 @@ def _floats(values: FloatArray) -> list[float]:
     return cast("list[float]", values.tolist())
 
 
+def _weighted_median(values: FloatArray, weights: FloatArray) -> float:
+    """Give the median of values each counted by a weight, as np.median gives it of each repeated its weight's times.
+
+    A fractional weight, as a group's half of its runs, counts as that share of a value.
+
+    Returns:
+        float: The median.
+    """
+    ordered = sorted(zip(_floats(values), _floats(weights), strict=True))
+    cumulative = list(itertools.accumulate(weight for _, weight in ordered))
+    half = cumulative[-1] / 2
+    low = bisect.bisect_left(cumulative, half)
+    high = min(bisect.bisect_right(cumulative, half), len(ordered) - 1)
+
+    return (ordered[low][0] + ordered[high][0]) / 2
+
+
 def _tricube(u: FloatArray) -> FloatArray:
     """Give the tricube weight of distances as shares of a window's reach, zero at or beyond it.
 
@@ -1413,9 +1431,24 @@ class EcmEstimate:
     engines: Engines
 
 
+class _EcmRow(NamedTuple):
+    """A run of ECM, or a group's share of runs (_EcmRuns.grouped), as a fit takes it."""
+
+    digits: int
+    b1: int
+    curves: int
+    log_n: float
+    log_cost: float
+
+    # The runs the row stands for, and the sum of squares of their logs of cost about its line in the log of the number
+    # that it doesn't carry itself.
+    runs: float = 1.0
+    residual: float = 0.0
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class _EcmRuns:
-    """A pair of engines' runs of ECM, in order of size, and otherwise in the order they came in."""
+    """A pair of engines' runs of ECM, or rows standing for them (_EcmRow), in order of size."""
 
     digits: tuple[int, ...]
     sizes: npt.NDArray[np.int64]
@@ -1423,21 +1456,79 @@ class _EcmRuns:
     log_b1: FloatArray
     curves: FloatArray
     log_cost: FloatArray
+    count: FloatArray
+    residual: FloatArray
 
     @classmethod
     def of(cls, runs: Sequence[CostRun]) -> _EcmRuns:
-        """Gather runs, already in order.
+        """Gather runs, already in order, a row for each.
 
         Returns:
             _EcmRuns: The runs.
         """
+        return cls._of_rows(
+            [_EcmRow(run.digits, run.step.b1 or 1, run.units, run.log_n, math.log(run.cost)) for run in runs]
+        )
+
+    @classmethod
+    def grouped(cls, runs: Sequence[CostRun]) -> _EcmRuns:
+        """Gather runs, already in order, into rows standing for the runs of each size, B1 and count of curves.
+
+        A fit takes a row as the runs it stands for. One run is a row of its own. Several are two rows of half their
+        count each, either side of their mean log of the number, with the runs' first and second moments of the logs
+        of the number and of the cost, so that a fit linear in the two takes them exactly as it would the runs, and a
+        fit of ECM's cost, all but linear across a single size, very nearly.
+
+        Returns:
+            _EcmRuns: The rows.
+        """
+        groups: dict[tuple[int, int, int], list[CostRun]] = {}
+
+        for run in runs:
+            groups.setdefault((run.digits, run.step.b1 or 1, run.units), []).append(run)
+
+        # The runs are in order of size, and so are their groups.
+        rows: list[_EcmRow] = []
+
+        for (digits, b1, curves), group in groups.items():
+            xs, ys = [run.log_n for run in group], [math.log(run.cost) for run in group]
+            n = float(len(group))
+            x_mean, y_mean = math.fsum(xs) / n, math.fsum(ys) / n
+            x = np.array(xs, dtype=np.float64)
+            y = np.array(ys, dtype=np.float64)
+            sxx = float((x - x_mean) @ (x - x_mean))
+            sxy = float((x - x_mean) @ (y - y_mean))
+            syy = float((y - y_mean) @ (y - y_mean))
+
+            if sxx <= 0:
+                rows.append(_EcmRow(digits, b1, curves, x_mean, y_mean, n, syy))
+                continue
+
+            dx = math.sqrt(sxx / n)
+            dy = sxy / (n * dx)
+            residual = max(syy - sxy * sxy / sxx, 0.0) / 2
+            rows.extend(
+                _EcmRow(digits, b1, curves, x_mean + sign * dx, y_mean + sign * dy, n / 2, residual) for sign in (1, -1)
+            )
+
+        return cls._of_rows(rows)
+
+    @classmethod
+    def _of_rows(cls, rows: Sequence[_EcmRow]) -> _EcmRuns:
+        """Gather rows, already in order.
+
+        Returns:
+            _EcmRuns: The rows.
+        """
         return cls(
-            digits=tuple(run.digits for run in runs),
-            sizes=np.array([run.digits for run in runs], dtype=np.int64),
-            log_n=np.array([run.log_n for run in runs], dtype=np.float64),
-            log_b1=np.array([math.log(run.step.b1 or 1) for run in runs], dtype=np.float64),
-            curves=np.array([run.units for run in runs], dtype=np.float64),
-            log_cost=np.array([math.log(run.cost) for run in runs], dtype=np.float64),
+            digits=tuple(row.digits for row in rows),
+            sizes=np.array([row.digits for row in rows], dtype=np.int64),
+            log_n=np.array([row.log_n for row in rows], dtype=np.float64),
+            log_b1=np.array([math.log(row.b1) for row in rows], dtype=np.float64),
+            curves=np.array([row.curves for row in rows], dtype=np.float64),
+            log_cost=np.array([row.log_cost for row in rows], dtype=np.float64),
+            count=np.array([row.runs for row in rows], dtype=np.float64),
+            residual=np.array([row.residual for row in rows], dtype=np.float64),
         )
 
     def near(self, log_b1: float, digits: int, distance: int) -> tuple[npt.NDArray[np.int64], FloatArray]:
@@ -1484,7 +1575,8 @@ class _EcmWindowFit:
     (ECM_DEFAULT_STARTUP), alpha one about ECM_B1_EXPONENT, beta one from a wider window (EcmFit._slope), and a only a
     weak one about what the runs first suggest. The parameters are fitted by
     Gauss-Newton, the scale re-estimated from them in turn, and the covariance allows for the weights not being
-    precisions.
+    precisions. It takes the rows of grouped runs (_EcmRuns.grouped) as the runs they stand for, their spread about
+    the rows counted in the scale.
     """
 
     def __init__(
@@ -1505,14 +1597,18 @@ class _EcmWindowFit:
         """
         index, weights = window
         log_b1, log_n = centre
-        self._weights: FloatArray = weights
+        count = runs.count[index]
+        self._weights: FloatArray = weights * count
+        self._squares: FloatArray = weights * weights * count
+        self._residual: FloatArray = weights * runs.residual[index]
+        self._runs: int = round(float(count.sum()))
         self._b1: FloatArray = runs.log_b1[index] - log_b1
         self._x: FloatArray = (runs.log_n[index] - log_n) / math.log(10)
         self._curves: FloatArray = runs.curves[index]
         self._y: FloatArray = runs.log_cost[index]
         startup = _STARTUP_PRIOR
         excess = np.maximum(np.exp(self._y) - math.exp(startup[0]), 0.05 * np.exp(self._y))
-        guess = float(np.median(np.log(excess / self._curves) - self._b1 - slope[0] * self._x))
+        guess = _weighted_median(np.log(excess / self._curves) - self._b1 - slope[0] * self._x, count)
         self._mean: FloatArray = np.array([startup[0], guess, ECM_B1_EXPONENT, slope[0]], dtype=np.float64)
         self._precision: FloatArray = (
             1 / np.array([startup[1], _ECM_CURVE_PRIOR_SD, ECM_B1_EXPONENT_SD, slope[1]], dtype=np.float64) ** 2
@@ -1622,7 +1718,8 @@ class _EcmWindowFit:
             variance = _ecm_variance(cost)
             residuals = self._y - _log(cost)
             dof = self._dof(jacobian, self._weights / (scale * variance))
-            scale = (NOISE_PRIOR_RUNS + float(self._weights @ (residuals**2 / variance))) / dof
+            within = float(self._residual @ (1 / variance))
+            scale = (NOISE_PRIOR_RUNS + float(self._weights @ (residuals**2 / variance)) + within) / dof
 
         variance = scale * _ecm_variance(cost)
         parameters = self._solve(parameters, self._weights / variance)
@@ -1630,7 +1727,7 @@ class _EcmWindowFit:
         variance = scale * _ecm_variance(cost)
         precision = self._weights / variance
         inverse = np.linalg.inv(jacobian.T @ (precision[:, None] * jacobian) + np.diag(self._precision))
-        middle = jacobian.T @ ((self._weights**2 / variance)[:, None] * jacobian) + np.diag(self._precision)
+        middle = jacobian.T @ ((self._squares / variance)[:, None] * jacobian) + np.diag(self._precision)
 
         return _EcmSolution(
             parameters=parameters,
@@ -1638,7 +1735,7 @@ class _EcmWindowFit:
             scale=scale,
             dof=self._dof(jacobian, precision),
             extrapolated=extrapolated,
-            runs=len(self._y),
+            runs=self._runs,
             slope=slope,
         )
 
@@ -1657,10 +1754,13 @@ class EcmFit:
     ECM_B1_EXPONENT, and beta toward the same fit over the runs within SLOPE_WINDOW times NEAR_DIGITS, itself drawn
     toward the asymptotic cost's (law_slope), as CostFit's slope is. So a run changes the estimates within NEAR_DIGITS
     and ECM_B1_WINDOW of it, and those up to SLOPE_WINDOW times as far in size only through their slope's prior. A B1
-    and size with no runs of the pair within both has no estimate.
+    and size with no runs of the pair within both has no estimate. The fits take the runs of each size, B1 and count of
+    curves together (_EcmRuns.grouped), so that their time follows how many of those there are rather than the runs.
     """
 
-    pairs: Mapping[Engines, _EcmRuns]
+    # Each pair's runs, grouped as its fits take them (_EcmRuns.grouped), which have the same sizes and B1s and so
+    # answer what is within reach too.
+    groups: Mapping[Engines, _EcmRuns]
 
     # Each pair's runs, in order of size.
     runs: Mapping[Engines, tuple[CostRun, ...]]
@@ -1694,9 +1794,14 @@ class EcmFit:
         pairs = sorted(by_pair, key=_engines_key)
 
         return cls(
-            pairs={pair: _EcmRuns.of(by_pair[pair]) for pair in pairs},
+            groups={pair: _EcmRuns.grouped(by_pair[pair]) for pair in pairs},
             runs={pair: tuple(by_pair[pair]) for pair in pairs},
         )
+
+    @functools.cached_property
+    def pairs(self) -> Mapping[Engines, _EcmRuns]:
+        """Each pair's runs, a row for each, as tuning's planner counts them, gathered when first asked for."""
+        return {pair: _EcmRuns.of(runs) for pair, runs in self.runs.items()}
 
     def sizes(self, b1: int, engines: Engines | None = None) -> tuple[int, ...]:
         """Give the sizes of the runs of a pair, or of any, within ECM_B1_WINDOW of a B1, in order.
@@ -1712,7 +1817,7 @@ class EcmFit:
             sorted(
                 {
                     runs.digits[i]
-                    for pair, runs in self.pairs.items()
+                    for pair, runs in self.groups.items()
                     if engines in {None, pair}
                     for i in _indices(np.flatnonzero(np.abs(runs.log_b1 - log_b1) < ECM_B1_WINDOW))
                 }
@@ -1733,7 +1838,7 @@ class EcmFit:
         """
         best: tuple[float, Engines] | None = None
 
-        for pair, runs in self.pairs.items():
+        for pair, runs in self.groups.items():
             index, weights = runs.near(math.log(b1), digits, NEAR_DIGITS)
 
             if index.size and (best is None or float(weights.max()) > best[0]):
@@ -1747,10 +1852,10 @@ class EcmFit:
         Returns:
             bool: True if they have.
         """
-        pairs = list(self.pairs) if engines is None else [engines]
+        pairs = list(self.groups) if engines is None else [engines]
 
         return any(
-            pair in self.pairs and self.pairs[pair].near(math.log(b1), digits, NEAR_DIGITS)[0].size for pair in pairs
+            pair in self.groups and self.groups[pair].near(math.log(b1), digits, NEAR_DIGITS)[0].size for pair in pairs
         )
 
     def estimate(
@@ -1813,7 +1918,7 @@ class EcmFit:
 
         solution: _EcmSolution | None = None
 
-        if (runs := self.pairs.get(engines)) is not None:
+        if (runs := self.groups.get(engines)) is not None:
             index, weights = runs.near(math.log(b1), digits, NEAR_DIGITS)
 
             if index.size:
@@ -1852,7 +1957,7 @@ class EcmFit:
         law = law_slope("ecm", log_n)
         deviation = slope_sd("ecm", law, law)
         slope = (law, deviation, deviation)
-        runs = self.pairs[engines]
+        runs = self.groups[engines]
         index, weights = runs.near(math.log(b1), digits, SLOPE_WINDOW * NEAR_DIGITS)
         start: FloatArray | None = None
 

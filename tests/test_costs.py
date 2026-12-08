@@ -13,9 +13,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from factortool.costs import StepFit
+    from factortool.costs import FloatArray, StepFit
     from factortool.database import StateDatabase
 
+import numpy as np
 import pytest
 
 from factortool.constants import AVX_ECM_CURVES_PER_THREAD, ECM_CURVES
@@ -1060,6 +1061,80 @@ def test_batches_of_two_counts_tell_a_runs_fixed_cost_from_its_curves() -> None:
     assert relative_width(ecm_at(two, b1, curves, 60).total) < relative_width(ecm_at(one, b1, curves, 60).total) / 2
     assert ecm_at(two, b1, curves, 60).total.cost == pytest.approx(truth, rel=0.05)
     assert ecm_at(two, b1, curves, 60).startup == pytest.approx(ECM_TRUE_STARTUP, rel=0.25)
+
+
+def spread_ecm_runs(sizes: range, levels: range, copies: int, seed: int = 0) -> list[CostRun]:
+    """Make several runs of each size, level and curves, on numbers spread across the size, their cost following each.
+
+    Returns:
+        list[CostRun]: The runs.
+    """
+    rng = random.Random(seed)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+    runs: list[CostRun] = []
+
+    for run in ecm_law_runs(levels, sizes, level_curves, seed=seed):
+        for _ in range(copies):
+            shift = rng.random()
+            cost = noisy(ecm_true_cost(run.step.b1 or 0, run.units, run.digits) * math.pow(1.05, shift), rng)
+            runs.append(dataclasses.replace(run, log_n=run.log_n + shift * math.log(10), cost=cost))
+
+    return runs
+
+
+def moments(weights: FloatArray, x: FloatArray, y: FloatArray) -> tuple[float, ...]:
+    """Give the total weight, the weighted means of x and y, and their weighted second moments about them.
+
+    Returns:
+        tuple[float, ...]: The weight, the means, and the moments of x by x, x by y, and y by y.
+    """
+    n = float(weights @ np.ones_like(weights))
+    dx, dy = x - float(weights @ x) / n, y - float(weights @ y) / n
+
+    return (
+        n,
+        float(weights @ x) / n,
+        float(weights @ y) / n,
+        *(float(weights @ (a * b)) for a, b in ((dx, dx), (dx, dy), (dy, dy))),
+    )
+
+
+def test_grouped_runs_of_ecm_keep_their_moments() -> None:
+    """Test that the rows a fit takes for each size, B1 and curves' runs keep the moments a linear fit takes of them.
+
+    Their counts, means, and second moments of the logs of the number and of the cost are the runs', the part of the
+    cost's that the rows' line doesn't carry kept apart.
+    """
+    runs = spread_ecm_runs(range(60, 61), range(25, 26), 7)
+    rows = ecm_fit(runs).groups[AVX]
+    by_curves = {run.units for run in runs}
+
+    assert len(rows.digits) == 2 * len(by_curves)
+
+    for curves in by_curves:
+        mine = [run for run in runs if run.units == curves]
+        x = np.array([run.log_n for run in mine])
+        y = np.array([math.log(run.cost) for run in mine])
+        row = np.equal(rows.curves, curves)
+        *kept, yy = moments(rows.count[row], rows.log_n[row], rows.log_cost[row])
+        residual = float(rows.residual[row] @ np.ones_like(rows.residual[row]))
+
+        assert (*kept, yy + residual) == pytest.approx(moments(np.ones_like(x), x, y))
+
+
+def test_a_fit_of_grouped_runs_of_ecm_is_that_of_the_runs() -> None:
+    """Test that ECM's cost fitted from grouped runs is all but that fitted from each run, interval and count too."""
+    fit = ecm_fit(spread_ecm_runs(range(55, 66, 2), range(20, 31), 5, seed=3))
+    each = EcmFit(groups=fit.pairs, runs=fit.runs)
+
+    for level in (21, 25, 29):
+        curves, b1 = ECM_CURVES[level]
+
+        for digits in (56, 60, 64):
+            grouped, single = ecm_at(fit, b1, curves, digits).total, ecm_at(each, b1, curves, digits).total
+
+            assert grouped.cost == pytest.approx(single.cost, rel=1e-3)
+            assert grouped.half_width == pytest.approx(single.half_width, rel=1e-2)
+            assert grouped.runs == single.runs
 
 
 @pytest.mark.parametrize("seed", range(3))
