@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from factortool.chances import ecm_chance, pretest_chance
-from factortool.constants import ECM_CURVES
+from factortool.constants import ECM_CURVES, SERIAL_RHO_POLYNOMIALS
 from factortool.efficiency import EcmEfficiency
 from factortool.pretesting import (
     DEPTHS,
@@ -213,15 +213,18 @@ def add_run(
         )
 
 
-def add_session(database: StateDatabase, backend: str, mode: str = "standard") -> int:
-    """Record a session of a backend.
+def add_session(
+    database: StateDatabase, backend: str, mode: str = "standard", rho_polynomials: int | None = None
+) -> int:
+    """Record a session of a backend, whose YAFU's rho may have reported its polynomials.
 
     Returns:
         int: The session's id.
     """
     with database.transaction() as db:
         cursor = db.execute(
-            "INSERT INTO sessions (started_at, backend, factoring_mode) VALUES (0, ?, ?)", (backend, mode)
+            "INSERT INTO sessions (started_at, backend, factoring_mode, rho_polynomials) VALUES (0, ?, ?, ?)",
+            (backend, mode, rho_polynomials),
         )
 
     assert cursor.lastrowid is not None
@@ -287,6 +290,20 @@ def test_another_backends_reported_pretest_is_not_read(database: StateDatabase) 
     (outcome,) = load_outcomes(database, "factordb", EcmEfficiency())
 
     assert len(outcome.misses) == 1
+
+
+def test_rho_missed_with_the_polynomials_its_session_ran(database: StateDatabase) -> None:
+    """Test that a run of rho missed as its session's YAFU's rho does, or its serial rho's, where that is unknown."""
+    vector = add_session(database, "factordb", rho_polynomials=8)
+    unknown = add_session(database, "factordb")
+    add_run(database, vector, "rho", 10**30 + 3)
+    add_run(database, unknown, "rho", 10**40 + 7)
+
+    first, second = load_outcomes(database, "factordb", EcmEfficiency())
+
+    assert first.misses[0] == pytest.approx(1 - pretest_chance("rho", 8))
+    assert second.misses[0] == pytest.approx(1 - pretest_chance("rho", SERIAL_RHO_POLYNOMIALS))
+    assert first.misses[0][11] < second.misses[0][11]
 
 
 def test_unsplit_composites_end_without_a_find(database: StateDatabase) -> None:

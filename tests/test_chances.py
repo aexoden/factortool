@@ -83,6 +83,19 @@ def test_pretest_chances() -> None:
     assert not rho[30]
 
 
+def test_vectorized_rho_finds_more_with_more_polynomials() -> None:
+    """Vectorized rho's eight polynomials find more than serial rho's three."""
+    # As measured of YAFU's vectorized rho: 12 and 13-digit factors two thirds and a fifth of the time, which the
+    # chance at the middle of the size overstates.
+    serial = pretest_chance("rho")
+    vector = pretest_chance("rho", 8)
+
+    assert np.all(vector >= serial)
+    assert 0.6 < vector[11] < 0.9
+    assert 0.1 < vector[12] < 0.25
+    assert miss_chance(["rho"], 8) == pytest.approx(1 - vector)
+
+
 def _yafu_rho_finds(tail: int, cycle: int, gcds: int) -> bool:
     """Follow YAFU's rho (brent_loop) on a sequence with a tail and a cycle of the given lengths.
 

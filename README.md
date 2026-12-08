@@ -177,7 +177,9 @@ taskset -c 12-15 uv run tune --max-digits 100
 - Tune from 20 digits (the default `--min-digits`) up to the largest composites
   you factor, as finding a factor leaves smaller cofactors.
 - Tune again after upgrading YAFU or CADO-NFS, or on another CPU: runs count
-  only on the same CPU model and tool versions.
+  only on the same CPU model and tool versions. Builds of YAFU that report the
+  same version count as one, so a YAFU rebuilt from its repository keeps the
+  earlier build's runs, however its speed changed.
 - Tune on the cores `factortool` uses, with as little else running as you can.
   Runs slowed by other work are warned about and left out.
 - Tune on as many CPUs as `factortool` uses, or the scaling of final methods

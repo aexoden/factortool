@@ -113,6 +113,7 @@ class SessionInfo:
     skip_count: int | None = None
     sequential: bool | None = None
     yafu_version: str | None = None
+    rho_polynomials: int | None = None
 
 
 def start_session(database: StateDatabase, info: SessionInfo) -> int:
@@ -133,7 +134,8 @@ def start_session(database: StateDatabase, info: SessionInfo) -> int:
             "int",
             db.execute(
                 "INSERT INTO sessions (started_at, backend, factoring_mode, min_digits, max_digits, skip_count, "
-                "sequential, cpu_model, cpu_set, yafu_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "sequential, cpu_model, cpu_set, yafu_version, rho_polynomials) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     time.time(),
                     info.backend,
@@ -145,6 +147,7 @@ def start_session(database: StateDatabase, info: SessionInfo) -> int:
                     model,
                     cpus,
                     info.yafu_version,
+                    info.rho_polynomials,
                 ),
             ).lastrowid,
         )

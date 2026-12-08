@@ -71,7 +71,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   The pretests record the parameters they're given, YAFU's NFS the large prime
   bounds it chose, and CADO-NFS its parameter file. Each invocation records its
   backend, fetch options, the CPU it ran on, and the versions of YAFU (with the
-  GMP-ECM and GMP it was built with) and CADO-NFS, the latter as the revision
+  GMP-ECM and GMP it was built with, and how many polynomials its rho runs, 8
+  in builds with its vectorized rho) and CADO-NFS, the latter as the revision
   its programs report once it has run.
 - A `tune` utility, which measures how long each step of `standard` mode takes
   over a range of sizes (or a single size) on generated balanced semiprimes,

@@ -66,7 +66,7 @@ from factortool.number import MethodRun
 from factortool.progress import EcmWork
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
 from factortool.scaling import CPU_SERIAL_SD, CPU_SHARE_METHODS, DEFAULT_SERVER_SHARE, SERVER_METHODS
-from factortool.tools import ToolFailure, YafuError
+from factortool.tools import ToolFailure, YafuBuild, YafuError
 from factortool.tune import main as tune_main
 from factortool.tune import report as tune_report
 from factortool.tune.main import (
@@ -2242,7 +2242,7 @@ def test_a_contended_run_is_warned_about(
 
 def test_tuning_needs_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase) -> None:
     """Test that tuning refuses to start without YAFU's version, as its runs couldn't be told apart by it."""
-    monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value=None), raising=True)
+    monkeypatch.setattr("factortool.tune.main.probe_yafu", Mock(return_value=YafuBuild()), raising=True)
     config = make_config(work_path=tmp_path)
 
     assert tune_main.tune(arguments(), config, database, InterruptState()) == ExitStatus.INVALID_INPUT
@@ -2255,7 +2255,7 @@ def test_the_plan_option_forecasts_and_runs_nothing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Test that --plan prints a forecast of the runs, and makes none, nor records a session."""
-    monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value="1"), raising=True)
+    monkeypatch.setattr("factortool.tune.main.probe_yafu", Mock(return_value=YafuBuild("1")), raising=True)
     run_functions = {name: Mock() for name in ("run_tf", "run_ecm", "run_yafu_method", "run_nfs_cado")}
 
     for name, mock in run_functions.items():
@@ -2279,7 +2279,7 @@ def test_a_tuning_session_is_recorded_run_and_reported(
 
     The checks are reported as tuning ends, against the estimate of the other runs of ECM recorded.
     """
-    monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value="1"), raising=True)
+    monkeypatch.setattr("factortool.tune.main.probe_yafu", Mock(return_value=YafuBuild("1", 8)), raising=True)
     fake_yafu_methods(monkeypatch)
     print_checks = Mock(wraps=tune_report.print_checks)
     monkeypatch.setattr("factortool.tune.main.print_checks", print_checks, raising=True)
@@ -2310,14 +2310,14 @@ def test_a_tuning_session_is_recorded_run_and_reported(
     assert results[0].estimate is not None
 
     with database.transaction() as db:
-        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (2,)
+        assert db.execute("SELECT yafu_version, rho_polynomials FROM sessions").fetchall() == [("1", None), ("1", 8)]
 
 
 def test_checks_that_cant_be_judged_leave_the_report_printed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Test that a database error judging the checks as tuning ends comes after the report, and is reported."""
-    monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value="1"), raising=True)
+    monkeypatch.setattr("factortool.tune.main.probe_yafu", Mock(return_value=YafuBuild("1")), raising=True)
     fake_yafu_methods(monkeypatch)
     load_cost_runs = Mock(side_effect=DatabaseError("disk I/O error"))
     monkeypatch.setattr("factortool.tune.main.load_cost_runs", load_cost_runs, raising=True)
@@ -2463,7 +2463,7 @@ def test_a_session_ending_in_an_error_reports_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, error: Exception, status: ExitStatus
 ) -> None:
     """Test that a tool failing repeatedly, or a failed refit, ends tuning with its status rather than a traceback."""
-    monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value="1"), raising=True)
+    monkeypatch.setattr("factortool.tune.main.probe_yafu", Mock(return_value=YafuBuild("1")), raising=True)
     monkeypatch.setattr(Tuner, "run", Mock(side_effect=error), raising=True)
     config = make_config(work_path=tmp_path, state_path=database.path.parent)
 

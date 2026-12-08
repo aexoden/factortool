@@ -54,7 +54,7 @@ from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel
 from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
-from factortool.tools import ToolError, ToolFailure, abandon_tools, yafu_version
+from factortool.tools import ToolError, ToolFailure, abandon_tools, probe_yafu
 from factortool.tune.composites import balanced_semiprime
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
@@ -1182,7 +1182,8 @@ def tune(
     Raises:
         OSError: If the state database cannot be read or written.
     """
-    yafu = yafu_version(config.yafu_paths._replace(work=config.tune_work_path))
+    build = probe_yafu(config.yafu_paths._replace(work=config.tune_work_path))
+    yafu = build.version
 
     # Costs are compared only between runs of the same YAFU, so runs of an unknown one can't be used.
     if yafu is None:
@@ -1207,6 +1208,7 @@ def tune(
         min_digits=args.min_digits,
         max_digits=args.max_digits,
         yafu_version=yafu,
+        rho_polynomials=build.rho_polynomials,
     )
     runs = RunLog(database, start_session(database, info), tuning=True)
     tuner = Tuner(

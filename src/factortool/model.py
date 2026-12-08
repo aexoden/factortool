@@ -38,7 +38,7 @@ import numpy as np
 import numpy.typing as npt
 
 from factortool.chances import MAX_FACTOR_DIGITS, FloatArray, ecm_chance, miss_chance, pretest_chance
-from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, SERIAL_RHO_POLYNOMIALS
 from factortool.costs import (
     ECM_BATCH_CURVES,
     ECM_LARGE_BATCH_CURVES,
@@ -411,6 +411,30 @@ def load_ecm_bounds(database: StateDatabase, versions: Versions) -> dict[int, li
     return bounds
 
 
+def latest_rho_polynomials(database: StateDatabase, versions: Versions) -> int:
+    """Read the polynomials rho runs that the latest session on the given CPU with the given YAFU found.
+
+    Builds of YAFU that report the same version may differ, so the latest session's is taken as the build's now.
+
+    Returns:
+        int: The polynomials, or SERIAL_RHO_POLYNOMIALS if no session found them.
+
+    Raises:
+        DatabaseError: If the database cannot be read.
+    """
+    with database.transaction() as db:
+        row = cast(
+            "tuple[int] | None",
+            db.execute(
+                "SELECT rho_polynomials FROM sessions WHERE cpu_model IS ? AND yafu_version IS ? "
+                "AND rho_polynomials IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (versions.cpu_model, versions.yafu),
+            ).fetchone(),
+        )
+
+    return SERIAL_RHO_POLYNOMIALS if row is None else row[0]
+
+
 def _clamp(fits: Mapping[Step, StepFit], steps: Sequence[Step], digits: int) -> int:
     """Give the size to estimate steps' costs at: the given one, or the smallest any of them has runs at, if larger.
 
@@ -516,6 +540,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         ecm_bounds: Mapping[int, Sequence[EcmBound]] | None = None,
         *,
         job_limit: float | None = None,
+        rho_polynomials: int = SERIAL_RHO_POLYNOMIALS,
     ) -> None:
         """Initialize the model.
 
@@ -527,8 +552,10 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             ecm_bounds: The B2 and engines runs of ECM had, by B1, which planned ECM is taken to have too.
             job_limit: How long in seconds a final method's job may take before it is given more CPUs, or None for no
                 limit, which leaves each on one.
+            rho_polynomials: The polynomials YAFU's rho runs.
         """
         self._config: Config = config
+        self._rho_polynomials: int = rho_polynomials
         self._costs: CostSource = costs or CostSource({})
         self._sizing: JobSizing = JobSizing(config.max_threads, job_limit)
         self._efficiency: EcmEfficiency = efficiency or EcmEfficiency()
@@ -575,14 +602,15 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """
         costs = CostSource.from_runs(load_cost_runs(database, versions))
         bounds = load_ecm_bounds(database, versions)
+        polynomials = latest_rho_polynomials(database, versions)
 
         if config.theoretical_chances or not chances:
-            return cls(config, costs, ecm_bounds=bounds, job_limit=job_limit)
+            return cls(config, costs, ecm_bounds=bounds, job_limit=job_limit, rho_polynomials=polynomials)
 
         efficiency = fit_ecm_efficiency(load_ecm_trials(database, versions))
         weights = fit_depth_weights(load_outcomes(database, backend or config.backend, efficiency))
 
-        return cls(config, costs, efficiency, weights, bounds, job_limit=job_limit)
+        return cls(config, costs, efficiency, weights, bounds, job_limit=job_limit, rho_polynomials=polynomials)
 
     @property
     def weights(self) -> FloatArray:
@@ -812,7 +840,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
             return sum(self.ecm_found_chance(level, digits, curves) for curves in ecm_batches(level)) / 2
         if step.method in {"rho", "pm1"}:
-            chance = pretest_chance(cast("PretestMethod", step.method))
+            chance = pretest_chance(cast("PretestMethod", step.method), self._rho_polynomials)
         else:
             return 0.0
 
@@ -1624,7 +1652,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """
         digits = len(str(progress.n)) if digits is None else digits
         weights = self._depth_weights(progress)
-        miss = miss_chance(progress.completed)
+        miss = miss_chance(progress.completed, self._rho_polynomials)
 
         if progress.reported_t_level is not None:
             miss *= reported_miss(progress.reported_t_level)
@@ -1688,7 +1716,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         if isinstance(run, EcmWork):
             return self._work_chance(run)
 
-        return pretest_chance(run)
+        return pretest_chance(run, self._rho_polynomials)
 
     def _plans(
         self, digits: int, position: int, final_cost: float, partial: Mapping[int, tuple[float, FloatArray]]
@@ -1760,7 +1788,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         stage_info = STAGES[stage]
 
         if stage_info.level is None:
-            detect = pretest_chance(cast("PretestMethod", stage_info.method))
+            detect = pretest_chance(cast("PretestMethod", stage_info.method), self._rho_polynomials)
         else:
             detect = self._work_chance(self.planned_work(stage_info.level, digits))
 

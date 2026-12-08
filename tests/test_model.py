@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 import numpy as np
 import pytest
 
-from factortool.chances import FloatArray, ecm_chance
+from factortool.chances import FloatArray, ecm_chance, pretest_chance
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     ECM_BATCH_CURVES,
@@ -46,6 +46,7 @@ from factortool.model import (
     Stage,
     default_ecm_level,
     ecm_batches,
+    latest_rho_polynomials,
     load_ecm_bounds,
     pretests_run,
     reported_ecm_level,
@@ -449,6 +450,27 @@ def test_the_model_is_loaded_from_the_runs_recorded(database: StateDatabase) -> 
     assert estimate.cost == pytest.approx(siqs_cost(55), rel=0.25)
     assert list(theory.weights) == [1.0] + [0.0] * (len(DEPTHS) - 1)
     assert theory.efficiency.pooled == pytest.approx(1.0)
+
+
+def test_rhos_polynomials_are_the_latest_sessions_with_the_cpu_and_yafu(database: StateDatabase) -> None:
+    """Test that the model takes rho's polynomials from the latest session that found them on the CPU and YAFU."""
+    sessions = [("CPU", "3", 3), ("CPU", "3", 8), ("CPU", "3", None), ("CPU", "4", 3), ("Other", "3", 3)]
+
+    with database.transaction() as db:
+        _ = db.executemany(
+            "INSERT INTO sessions (started_at, backend, factoring_mode, cpu_model, yafu_version, rho_polynomials) "
+            "VALUES (0, 'tune', 'standard', ?, ?, ?)",
+            sessions,
+        )
+
+    versions = Versions(cpu_model="CPU", yafu="3", cado_nfs=None)
+    model = FactoringModel.load(make_config(), database, versions, chances=False)
+
+    assert latest_rho_polynomials(database, versions) == 8
+    assert latest_rho_polynomials(database, Versions(cpu_model="CPU", yafu="4", cado_nfs=None)) == 3
+    assert latest_rho_polynomials(database, Versions(cpu_model="Other", yafu="3", cado_nfs=None)) == 3
+    assert latest_rho_polynomials(database, Versions(cpu_model="CPU", yafu="5", cado_nfs=None)) == 3
+    assert np.array_equal(model._detect(STAGES.index(Stage("rho")), 70), pretest_chance("rho", 8))
 
 
 def ecm_runs_up_to(level: int) -> list[CostRun]:

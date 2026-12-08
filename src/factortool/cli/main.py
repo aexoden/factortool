@@ -27,7 +27,7 @@ from factortool.backends.base import Backend, FetchCriteria
 from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
 from factortool.config import BackendName, FactoringMode, load_config
-from factortool.constants import DEFAULT_TARGET_DURATION
+from factortool.constants import DEFAULT_TARGET_DURATION, SERIAL_RHO_POLYNOMIALS
 from factortool.costs import Versions, session_versions
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
@@ -36,10 +36,10 @@ from factortool.explore import explorer_for, load_troubled, notice
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import DirectoryInUseError, lock_directories
-from factortool.model import FactoringModel
+from factortool.model import FactoringModel, latest_rho_polynomials
 from factortool.number import Number, Outcome
 from factortool.runs import RunLog, SessionInfo, start_session
-from factortool.tools import ToolError, tool_failures, yafu_version
+from factortool.tools import ToolError, probe_yafu, tool_failures
 from factortool.tune.planner import unsplit_cost
 from factortool.util import format_count, format_number, remove_stale_work_dirs, setup_logger
 
@@ -695,11 +695,12 @@ def start_exploring(session: Session, numbers: Collection[Number]) -> None:
 
 
 def record_session(args: Arguments, config: Config, database: StateDatabase) -> int:
-    """Record the start of the session, with what it fetches and YAFU's version, exiting if it can't be recorded.
+    """Record the start of the session, with what it fetches and the YAFU it runs, exiting if it can't be recorded.
 
     Returns:
         int: The session's id.
     """
+    yafu = probe_yafu(config.yafu_paths)
     info = SessionInfo(
         backend=config.backend,
         factoring_mode=config.factoring_mode,
@@ -707,7 +708,8 @@ def record_session(args: Arguments, config: Config, database: StateDatabase) -> 
         max_digits=args.max_digits or None,
         skip_count=args.skip_count,
         sequential=args.fetch_sequentially,
-        yafu_version=yafu_version(config.yafu_paths),
+        yafu_version=yafu.version,
+        rho_polynomials=yafu.rho_polynomials,
     )
 
     try:
@@ -728,13 +730,14 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
     Returns:
         FactoringModel: The model.
     """
+    polynomials = SERIAL_RHO_POLYNOMIALS
+
     try:
+        versions = session_versions(database, session_id)
+        polynomials = latest_rho_polynomials(database, versions)
+
         return FactoringModel.load(
-            config,
-            database,
-            session_versions(database, session_id),
-            job_limit=config.job_limit,
-            chances=config.factoring_mode == "standard",
+            config, database, versions, job_limit=config.job_limit, chances=config.factoring_mode == "standard"
         )
     except OSError as e:
         logger.error("Unable to read the runs in {}: {}", config.state_path, e)
@@ -744,7 +747,7 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
         logger.error(
             "Unable to fit the costs of the runs in {}, so the built-in policy decides: {}", config.state_path, e
         )
-        return FactoringModel(config, job_limit=config.job_limit)
+        return FactoringModel(config, job_limit=config.job_limit, rho_polynomials=polynomials)
 
 
 def open_state(config: Config) -> StateDatabase:

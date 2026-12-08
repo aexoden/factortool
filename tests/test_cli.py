@@ -53,7 +53,7 @@ from factortool.model import Decision, FactoringModel
 from factortool.number import Number
 from factortool.progress import CompositeProgress
 from factortool.runs import RunLog
-from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuError, tool_failures
+from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuBuild, YafuError, tool_failures
 from factortool.util import WORK_DIR_MARKER
 
 from .helpers import make_config, make_model, make_number, state_database
@@ -68,11 +68,11 @@ CARRIED_OVER = [100, 102]
 FETCHED = [104, 106, 108]
 
 
-# Every run asks YAFU for its version, which the stand-in for YAFU can't give.
+# Every run asks YAFU for its version and rho's polynomials, which the stand-in for YAFU can't give.
 @pytest.fixture(autouse=True)  # ruff: ignore[pytest-fixture-autouse] (See the comment above)
 def _no_yafu_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Leave YAFU's version unknown rather than run the stand-in for YAFU to ask it."""
-    monkeypatch.setattr("factortool.cli.main.yafu_version", Mock(return_value=None), raising=True)
+    """Leave YAFU's build unknown rather than run the stand-in for YAFU to ask it."""
+    monkeypatch.setattr("factortool.cli.main.probe_yafu", Mock(return_value=YafuBuild()), raising=True)
 
 
 def write_config(tmp_path: Path, **overrides: object) -> None:
@@ -1459,14 +1459,15 @@ def test_the_session_records_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
     monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=FakeBackend(assigns_work=False)))
     monkeypatch.setattr("factortool.cli.main.FactorEngine.run", Mock(return_value=EngineStatus.SUCCESS), raising=True)
-    monkeypatch.setattr("factortool.cli.main.yafu_version", Mock(return_value="3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)"))
+    build = YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8)
+    monkeypatch.setattr("factortool.cli.main.probe_yafu", Mock(return_value=build))
 
     main()
 
     with state_database(make_config(state_path=tmp_path / "state")).transaction() as db:
-        versions = db.execute("SELECT yafu_version, cado_nfs_version FROM sessions").fetchall()
+        versions = db.execute("SELECT yafu_version, rho_polynomials, cado_nfs_version FROM sessions").fetchall()
 
-    assert versions == [("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", None)]
+    assert versions == [("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8, None)]
 
 
 def test_a_session_that_cannot_be_recorded_ends_the_run_as_a_configuration_error(

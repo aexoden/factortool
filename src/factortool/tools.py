@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
-from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES, RHO_GCDS, SERIAL_RHO_POLYNOMIALS
 from factortool.interrupt import Interrupted
 from factortool.util import CADO_NFS_WORK_DIR_PREFIX, YAFU_WORK_DIR_PREFIX, format_number, get_work_dir
 
@@ -819,26 +819,66 @@ def parse_yafu_version(output: str) -> str | None:
     return f"{version['version']} (GMP-ECM {libraries['ecm']}, {libraries['library']} {libraries['gmp']})"
 
 
-def yafu_version(yafu: YafuPaths) -> str | None:
-    """Ask YAFU for its version, which it reports only when verbose, so that runs can be told apart by it.
+# YAFU's report of starting rho: its vectorized rho's polynomials, run at once, or its serial rho's first polynomial.
+YAFU_VECTOR_RHO_PATTERN = re.compile(r"^rho: x\^2 \+ \{[0-9,]+\} \((?P<lanes>[0-9]+) lanes\)", re.MULTILINE)
+YAFU_SERIAL_RHO_PATTERN = re.compile(r"^rho: x\^2 \+ [0-9]+, starting", re.MULTILINE)
 
-    A failure is logged rather than raised, and doesn't count towards YAFU's failures, as the version is only recorded.
+# A small composite for rho to start on, to report its polynomials, whose factors it finds at once.
+_RHO_PROBE = 1_000_000_007 * 1_000_000_009
+
+
+def parse_yafu_rho_polynomials(output: str) -> int | None:
+    """Read how many polynomials YAFU's rho runs from its report of starting.
 
     Returns:
-        str | None: The version, as parse_yafu_version gives it, or None if YAFU didn't report it.
+        int | None: The polynomials, or None if YAFU didn't report starting rho.
     """
+    if (vector := YAFU_VECTOR_RHO_PATTERN.search(output)) is not None:
+        return int(vector["lanes"])
+
+    return SERIAL_RHO_POLYNOMIALS if YAFU_SERIAL_RHO_PATTERN.search(output) else None
+
+
+class YafuBuild(NamedTuple):
+    """What a build of YAFU reports of itself: its version, and how many polynomials its rho runs."""
+
+    version: str | None = None
+    rho_polynomials: int | None = None
+
+
+def probe_yafu(yafu: YafuPaths) -> YafuBuild:
+    """Ask YAFU for its version, which it reports only when verbose, and run rho, to see how many polynomials it runs.
+
+    The version tells runs apart, and builds of one version may run different numbers of rho's polynomials. A failure
+    is logged rather than raised, and doesn't count towards YAFU's failures, as what it reports is only recorded.
+
+    Returns:
+        YafuBuild: The version, as parse_yafu_version gives it, and the polynomials, each None if YAFU didn't report
+            it.
+    """
+    expression = f"rho({_RHO_PROBE})"
+
     try:
         with get_work_dir(yafu.work, yafu.ini, YAFU_WORK_DIR_PREFIX) as work_dir:
             # As in run_yafu, the expression is given both ways. YAFU only prints its banner with -v.
-            result = run_tool([str(yafu.binary), "1", "-v"], work_dir, 1, stdin="1\n", description="YAFU's version")
+            result = run_tool(
+                [str(yafu.binary), expression, "-v", "-rhomax", str(RHO_GCDS)],
+                work_dir,
+                1,
+                stdin=f"{expression}\n",
+                description="YAFU's version",
+            )
     except (OSError, subprocess.CalledProcessError) as e:
         logger.warning("Unable to ask YAFU for its version: {}", _describe_tool_failure(e))
-        return None
+        return YafuBuild()
 
     if (version := parse_yafu_version(result.stdout)) is None:
         logger.warning("YAFU didn't report its version, which it doesn't if yafu.ini silences it")
 
-    return version
+    if (polynomials := parse_yafu_rho_polynomials(result.stdout)) is None:
+        logger.warning("YAFU didn't report the polynomials its rho runs, so it is taken to run its serial rho's")
+
+    return YafuBuild(version, polynomials)
 
 
 # The revision CADO-NFS's programs report at the start of their output, such as "# (381dd22fd+) .../las ...".

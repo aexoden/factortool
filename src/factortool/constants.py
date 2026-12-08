@@ -28,6 +28,10 @@ FINAL_METHOD_NAMES: dict[str, str] = {
 # YAFU calls rho's limit (-rhomax) its iterations, but it counts gcds, each taken after up to 256 iterations. P-1's B2
 # is otherwise GMP-ECM's default, which isn't reported.
 RHO_GCDS = 1000
+
+# The polynomials YAFU's serial rho tries in turn, each until it has taken RHO_GCDS gcds, until one finds a factor. Its
+# vectorized rho, in builds with AVX2 or AVX-512 since December 2026, runs more at once, each as far.
+SERIAL_RHO_POLYNOMIALS = 3
 PM1_B1 = 100_000
 PM1_B2 = 10_000_000
 

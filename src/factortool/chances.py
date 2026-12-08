@@ -19,7 +19,7 @@ import numpy.typing as npt
 
 from scipy import special as scipy_special
 
-from factortool.constants import PM1_B1, PM1_EFFECTIVE_B2, RHO_GCDS
+from factortool.constants import PM1_B1, PM1_EFFECTIVE_B2, RHO_GCDS, SERIAL_RHO_POLYNOMIALS
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.util import SMALL_PRIME_LIMIT
 
@@ -36,9 +36,6 @@ ECM_EXTRA_SMOOTHNESS = 3.134
 
 # p - 1 is even, and as likely smooth as a number this much smaller in the log. GMP-ECM's value.
 PM1_EXTRA_SMOOTHNESS = 1.2269688
-
-# The polynomials YAFU's rho tries, each until it has taken RHO_GCDS gcds, until one finds a factor.
-RHO_POLYNOMIALS = 3
 
 # The iterations of rho between its gcds, once its rounds are that long. YAFU's fixed value.
 _RHO_GCD_ITERATIONS = 256
@@ -280,14 +277,14 @@ def _rho_polynomial_chance(log_p: float) -> float:
     return min(chance, 1.0)
 
 
-def _rho_chance(log_p: FloatArray) -> FloatArray:
-    """Give the chance that YAFU's rho finds a prime factor of each size with any of its polynomials.
-
-    Its polynomials are taken as independent.
+@cache
+def _rho_polynomial_chances() -> FloatArray:
+    """Give the chance that YAFU's rho finds a prime factor of each size with one polynomial.
 
     Returns:
-        FloatArray: The chances.
+        FloatArray: The chances, by size bin.
     """
+    log_p = size_bins()[0]
     chance = np.zeros_like(log_p)
 
     for i, size in enumerate(cast("list[float]", log_p.tolist())):
@@ -296,15 +293,19 @@ def _rho_chance(log_p: FloatArray) -> FloatArray:
 
         chance[i] = polynomial
 
-    return 1 - (1 - chance) ** RHO_POLYNOMIALS
+    return chance
 
 
 @cache
-def pretest_chance(method: PretestMethod) -> FloatArray:
+def pretest_chance(method: PretestMethod, rho_polynomials: int = SERIAL_RHO_POLYNOMIALS) -> FloatArray:
     """Give the chance that a pretest, with the parameters factortool runs it with, finds a prime factor of each size.
 
     Trial factoring finds every prime below its bound. Rho finds a prime once its sequence modulo the prime has fallen
-    into a cycle it detects (_rho_chance).
+    into a cycle it detects (_rho_polynomial_chance), with any of its polynomials, taken as independent.
+
+    Args:
+        method: The pretest.
+        rho_polynomials: The polynomials YAFU's rho runs, for rho.
 
     Returns:
         FloatArray: The chances, by size bin.
@@ -314,7 +315,7 @@ def pretest_chance(method: PretestMethod) -> FloatArray:
     if method == "tf":
         chance = (log_p < math.log(SMALL_PRIME_LIMIT)).astype(np.float64)
     elif method == "rho":
-        chance = _rho_chance(log_p)
+        chance = 1 - (1 - _rho_polynomial_chances()) ** rho_polynomials
     else:
         chance = smooth_chance(log_p - PM1_EXTRA_SMOOTHNESS, PM1_B1, PM1_EFFECTIVE_B2)
 
@@ -323,8 +324,12 @@ def pretest_chance(method: PretestMethod) -> FloatArray:
     return chance
 
 
-def miss_chance(pretests: Iterable[PretestMethod]) -> FloatArray:
+def miss_chance(pretests: Iterable[PretestMethod], rho_polynomials: int = SERIAL_RHO_POLYNOMIALS) -> FloatArray:
     """Give the chance that the given pretests miss a prime factor of each size bin.
+
+    Args:
+        pretests: The pretests.
+        rho_polynomials: The polynomials YAFU's rho runs, for rho.
 
     Returns:
         FloatArray: The chances, by size bin.
@@ -332,6 +337,6 @@ def miss_chance(pretests: Iterable[PretestMethod]) -> FloatArray:
     miss = np.ones(MAX_FACTOR_DIGITS, dtype=np.float64)
 
     for method in pretests:
-        miss *= 1 - pretest_chance(method)
+        miss *= 1 - pretest_chance(method, rho_polynomials)
 
     return miss

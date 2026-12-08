@@ -25,10 +25,13 @@ from factortool.tools import (
     ToolDeadlineExceeded,
     ToolFailure,
     ToolFailures,
+    YafuBuild,
     YafuError,
     parse_yafu_ecm_found,
     parse_yafu_factors,
+    parse_yafu_rho_polynomials,
     parse_yafu_version,
+    probe_yafu,
     read_cado_nfs_revision,
     run_cado_nfs,
     run_tool,
@@ -36,7 +39,6 @@ from factortool.tools import (
     time_left,
     tool_deadline,
     tool_failures,
-    yafu_version,
 )
 
 if TYPE_CHECKING:
@@ -574,14 +576,42 @@ def test_yafus_version_is_read_from_its_banner(output: str, expected: str | None
     assert parse_yafu_version(output) == expected
 
 
-def test_yafu_is_asked_for_its_version_verbosely(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that YAFU is run with -v, as it reports its version only when verbose."""
-    run_tool = Mock(return_value=CompletedTool([], 0, YAFU_BANNER, ""))
+VECTOR_RHO = "rho: x^2 + {3,2,1,4,5,6,7,8} (8 lanes), starting 1000 iterations on C19\n"
+SERIAL_RHO = "rho: x^2 + 3, starting 1000 iterations on C19 \n"
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [(VECTOR_RHO, 8), (SERIAL_RHO, 3), ("rho: x^2 + {3,2,1,4} (4 lanes), starting 9 iterations\n", 4), ("", None)],
+    ids=["vector", "serial", "four-lanes", "silent"],
+)
+def test_rhos_polynomials_are_read_from_its_start(output: str, expected: int | None) -> None:
+    """Test that rho's polynomials are its vectorized rho's lanes, or its serial rho's three."""
+    assert parse_yafu_rho_polynomials(output) == expected
+
+
+def test_yafu_is_asked_for_its_version_verbosely_while_running_rho(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that YAFU is run with -v, as it reports its version only when verbose, on rho, to report its polynomials."""
+    run_tool = Mock(return_value=CompletedTool([], 0, YAFU_BANNER + VECTOR_RHO, ""))
     monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
 
-    assert yafu_version(make_config(work_path=tmp_path).yafu_paths) == "3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)"
+    build = probe_yafu(make_config(work_path=tmp_path).yafu_paths)
+
+    assert build == YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8)
     assert "-v" in run_tool.call_args.args[0]
-    assert run_tool.call_args.kwargs["stdin"] == "1\n"
+    assert run_tool.call_args.args[0][-2:] == ["-rhomax", "1000"]
+    assert run_tool.call_args.kwargs["stdin"] == f"rho({1_000_000_007 * 1_000_000_009})\n"
+
+
+def test_a_yafu_that_reports_no_rho_leaves_its_polynomials_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a YAFU that reports its version but not starting rho leaves only rho's polynomials unknown."""
+    monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, YAFU_BANNER, "")))
+
+    assert probe_yafu(make_config(work_path=tmp_path).yafu_paths) == YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)")
 
 
 def test_a_yafu_that_cannot_give_its_version_is_not_counted_as_failing(
@@ -591,7 +621,7 @@ def test_a_yafu_that_cannot_give_its_version_is_not_counted_as_failing(
     monkeypatch.setattr("factortool.tools.run_tool", Mock(side_effect=OSError("no yafu")), raising=True)
 
     for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES):
-        assert yafu_version(make_config(work_path=tmp_path).yafu_paths) is None
+        assert probe_yafu(make_config(work_path=tmp_path).yafu_paths) == YafuBuild()
 
     assert tool_failures._streaks == {}
 

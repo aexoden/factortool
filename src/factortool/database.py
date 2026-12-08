@@ -209,6 +209,11 @@ SCHEMA: tuple[str, ...] = (
     ALTER TABLE runs DROP COLUMN cpus;
     ALTER TABLE runs DROP COLUMN concurrent_jobs;
     """,
+    """
+    -- The polynomials the session's YAFU runs rho with, as it reported them, which builds of one version may differ
+    -- in. Earlier sessions didn't ask.
+    ALTER TABLE sessions ADD COLUMN rho_polynomials INTEGER CHECK (rho_polynomials > 0);
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)
