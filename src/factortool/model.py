@@ -304,16 +304,15 @@ class Explorer(Protocol):
 
 @dataclass(frozen=True)
 class CostSource:
-    """The costs to estimate steps from: the fit of each step's runs, tuning and production alike, and their sizes.
+    """The costs to estimate steps from: the fit of each step's runs, tuning and production alike.
 
-    The sizes are those of every run. Of the tuning runs of each step that stops once it finds a factor, made counts
+    Of the tuning runs of each step that stops once it finds a factor, made counts
     those at each size, and split those that found the factor, which show where the step is out of reach
     (FactoringModel.reach); checks of ECM (CostRun.ecm_check), which aren't batches, are left out however they
     ended.
     """
 
     fits: Mapping[Step, StepFit]
-    sizes: Mapping[Step, frozenset[int]]
     made: Mapping[Step, Mapping[int, int]] = field(default_factory=dict[Step, "Mapping[int, int]"])
     split: Mapping[Step, Mapping[int, int]] = field(default_factory=dict[Step, "Mapping[int, int]"])
 
@@ -324,13 +323,10 @@ class CostSource:
         Returns:
             CostSource: The costs.
         """
-        sizes: dict[Step, set[int]] = {}
         made: dict[Step, Counter[int]] = {}
         split: dict[Step, Counter[int]] = {}
 
         for run in runs:
-            sizes.setdefault(run.step, set()).add(run.digits)
-
             # A check of ECM's estimate runs a whole level, or a chunk, not a batch, which theory's chance is of.
             if run.tuning and stops_on_factor(run.step) and not run.ecm_check:
                 made.setdefault(run.step, Counter())[run.digits] += 1
@@ -338,7 +334,7 @@ class CostSource:
                 if run.stopped:
                     split.setdefault(run.step, Counter())[run.digits] += 1
 
-        return cls(fit_costs(runs), {step: frozenset(digits) for step, digits in sizes.items()}, made, split)
+        return cls(fit_costs(runs), made, split)
 
 
 @dataclass(frozen=True)
@@ -500,7 +496,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
                 limit, which leaves each on one.
         """
         self._config: Config = config
-        self._costs: CostSource = costs or CostSource({}, {})
+        self._costs: CostSource = costs or CostSource({})
         self._sizing: JobSizing = JobSizing(config.max_threads, job_limit)
         self._efficiency: EcmEfficiency = efficiency or EcmEfficiency()
         self._weights: FloatArray = theoretical_weights() if weights is None else weights

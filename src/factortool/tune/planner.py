@@ -344,9 +344,9 @@ class Unsettled:
     """Why a size isn't settled: the kind of reason, the step it is about, and the numbers that say how far off it is.
 
     The kinds are: no_runs, the step has no runs near the size; too_wide, more runs are needed, as its interval is
-    half_width wide (in the log) for share of the cost, where target would do; always_split, the step's runs there find
-    the factor, so its cost can't be measured, yet the model needs it; too_noisy, runs aimed at it didn't narrow it, its
-    runs varying by spread (in the log); unmeasurable, no run tuning may make gives it what the model needs, for the
+    half_width wide (in the log); always_split, the step's runs there find the factor, so its cost can't be measured,
+    yet the model needs it; too_noisy, runs aimed at it didn't narrow it, its runs varying by spread (in the log);
+    unmeasurable, no run tuning may make gives it what the model needs, for the
     reason detail gives, if any; excluded, its method isn't among those tuned; first_run_too_long, its method's first
     run, at digits, would take about seconds, the method being eligible from eligible_from; cofactors, the cofactors a
     stage may leave, up to digits, have no final method's cost, so the built-in policy decides; time_limit, tuning
@@ -357,8 +357,6 @@ class Unsettled:
     kind: UnsettledKind
     step: str
     half_width: float | None = None
-    share: float | None = None
-    target: float | None = None
     spread: float | None = None
     seconds: float | None = None
     digits: int | None = None
@@ -666,7 +664,6 @@ class _Assessor:
         self._setup: Setup = setup
         self._fits: Mapping[Step, StepFit] = model.fits
         self._ecm: EcmFit | None = next((fit.ecm for fit in model.fits.values() if isinstance(fit, EcmLevelFit)), None)
-        self._precision: float = math.log1p(setup.precision)
         self._forecasts: dict[tuple[Step, int, int, int], _Forecast | None] = {}
         self._threads: dict[tuple[str, int], int] = {}
 
@@ -715,14 +712,6 @@ class _Assessor:
             list[CostRun]: The runs.
         """
         return made_checks(self._ecm, self._setup)
-
-    def sizes(self, step: Step) -> tuple[int, ...]:
-        """Give the sizes a step other than ECM's curves has runs at.
-
-        Returns:
-            tuple[int, ...]: The sizes, in order.
-        """
-        return fit.sizes if isinstance(fit := self._fits.get(step), CostFit) else ()
 
     def job_threads(self, method: str, digits: int) -> int:
         """Give the threads production runs a final method on at a size, capped at tuning's CPUs.
@@ -1296,9 +1285,7 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
     terms: list[Term] = []
 
     for step, label, share, forecast in parts:
-        method = "ecm" if step.method == "ecm" else step.method
-
-        if method not in methods or digits <= assessor.reach(step):
+        if step.method not in methods or digits <= assessor.reach(step):
             continue
 
         weight = 0.0 if forecast is None else share * forecast.cost / total
@@ -1455,7 +1442,7 @@ def _summary(setup: Setup, terms: Sequence[Term], planned: SizeSummary) -> SizeS
             if term.weight * term.half_width <= precision / 10:
                 break
 
-            reasons.append(Unsettled("too_wide", term.label, term.half_width, term.weight, precision / term.weight))
+            reasons.append(Unsettled("too_wide", term.label, term.half_width))
 
     return dataclasses.replace(
         planned,
@@ -1845,9 +1832,7 @@ def _given_up(assessment: Assessment, blocked: Collection[tuple[int, str]]) -> d
                 continue
 
             if term.known and wide and term.weight * term.half_width > precision / 10:
-                given_up[digits].append(
-                    Unsettled("too_noisy", term.label, term.half_width, term.weight, spread=term.noise)
-                )
+                given_up[digits].append(Unsettled("too_noisy", term.label, term.half_width, spread=term.noise))
             elif not term.known and term.matters(precision):
                 effect = _term_effect(term, finals[digits])
                 given_up[digits].append(Unsettled("unmeasurable", term.label, detail="given_up", effect=effect))

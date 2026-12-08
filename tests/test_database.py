@@ -47,7 +47,7 @@ def test_a_new_database_has_the_current_schema(tmp_path: Path) -> None:
     database = StateDatabase(tmp_path / "state" / "factortool.db")
 
     try:
-        assert database.user_version == SCHEMA_VERSION
+        assert database._user_version() == SCHEMA_VERSION
         assert (tmp_path / "state" / "factortool.db").is_file()
     finally:
         database.close()
@@ -244,7 +244,7 @@ def test_a_database_opened_again_keeps_its_schema(database: StateDatabase) -> No
     again = StateDatabase(database.path)
 
     try:
-        assert again.user_version == SCHEMA_VERSION
+        assert again._user_version() == SCHEMA_VERSION
 
         with again.transaction() as db:
             assert db.execute("SELECT COUNT(*) FROM rate_limits").fetchone() == (1,)

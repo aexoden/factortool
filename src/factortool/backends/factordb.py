@@ -211,20 +211,6 @@ def rpc_result(response: RpcResponse) -> object:
     return response.result
 
 
-def parse_rpc_responses(body: object, count: int) -> list[object]:
-    """Extract the results from a batch JSON-RPC response, in request order.
-
-    Returns:
-        list[object]: The result of each call, in the order the calls were made.
-
-    Raises:
-        ValueError: If the response is malformed.
-        PermanentHttpError: If a call failed in a way retrying cannot fix.
-        RpcError: If a call failed for any other reason.
-    """
-    return [rpc_result(response) for response in parse_rpc_batch(body, count)]
-
-
 class FactorDB(BaseBackend):
     """Interface for interacting with FactorDB."""
 

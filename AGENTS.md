@@ -332,10 +332,10 @@ that stopped early. `CostFit` estimates a step at a size only from its runs
 within `NEAR_DIGITS` (tricube weights): weighted least squares of log cost on
 digits, an intercept per parameter set drawn toward a common one
 (`SET_OFFSET_SD`), the slope's Gaussian prior (`slope_prior`) centred on the
-same fit over `SLOPE_WINDOW` × `NEAR_DIGITS` (`slope_centre`, itself drawn
-toward `law_slope` of `COST_FEATURES`, NFS's scaled by `_NFS_EFFECTIVE_SHARE` to
-its recorded slope, and that law with fewer than two sizes), its deviation
-`slope_sd` (the method's share of the larger of the centre and the law, combined
+same fit over `SLOPE_WINDOW` × `NEAR_DIGITS` (itself drawn toward `law_slope`
+of `COST_FEATURES`, NFS's scaled by `_NFS_EFFECTIVE_SHARE` to its recorded
+slope, and that law with fewer than two sizes), its deviation `slope_sd` (the
+method's share of the larger of the centre and the law, combined
 with the centre's own deviation), and a prior on the noise worth
 `NOISE_PRIOR_RUNS` runs. So a run changes estimates only within `SLOPE_WINDOW` ×
 `NEAR_DIGITS` of it, beyond `NEAR_DIGITS` only through the slope prior (a tested
@@ -368,8 +368,8 @@ model passes `planned_work`'s) or of the nearest runs (`engines_near`); curves
 are rounded to what the pair's stage-1 engine runs at once (`ecm_at_once`, a
 per-engine constant). `fit_costs` exposes each schedule level with runs within
 reach in ln B1 as a step (`EcmLevelFit`, a run of the level's curves), so
-`Mapping[Step, StepFit]` serves the planner and model as before; `ecm_estimate`
-gives an `EcmEstimate` (total, S, `startup_dominates`, engines).
+`Mapping[Step, StepFit]` serves the planner and model as before;
+`EcmFit.estimate` gives an `EcmEstimate` (total, S, `startup_dominates`, engines).
 
 **Model** (`model.py`): `FactoringModel` decides each composite's next stage
 (`STAGES`: TF, rho, P-1, each ECM level) or final method from its state, its

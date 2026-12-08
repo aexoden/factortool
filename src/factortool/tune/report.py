@@ -244,15 +244,6 @@ def short_reasons(reason: Unsettled) -> tuple[str, str]:
     return texts[reason.kind]
 
 
-def short_reason(reason: Unsettled) -> str:
-    """Describe a reason in a few words, for the table.
-
-    Returns:
-        str: The description.
-    """
-    return short_reasons(reason)[0]
-
-
 def status(reasons: Iterable[Unsettled], room: int | None = None) -> str:
     """Give a size's status for the table: the reason that matters most, and how many more there are.
 

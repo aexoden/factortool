@@ -11,8 +11,9 @@ import random
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
+    from factortool.costs import StepFit
     from factortool.database import StateDatabase
 
 import pytest
@@ -38,14 +39,13 @@ from factortool.costs import (
     Step,
     Versions,
     ecm_at_once,
-    ecm_estimate,
+    ecm_level_fit,
     ecm_run_curves,
     fit_costs,
     latest_cado_nfs_version,
     latest_versions,
     law_slope,
     load_cost_runs,
-    load_tuning_runs,
     sets_at,
     usable_runs,
 )
@@ -55,6 +55,29 @@ SIQS = Step("siqs")
 CADO = Step("nfs_cado")
 AVX: Engines = ("avx-ecm", "avx-ecm")
 GMP: Engines = ("gmp-ecm", "gmp-ecm")
+
+
+def relative_width(estimate: CostEstimate) -> float:
+    """Give how far above an estimate its interval reaches, as a share of it: 0.05 is within 5%.
+
+    Returns:
+        float: The share.
+    """
+    return math.expm1(estimate.half_width)
+
+
+def ecm_estimate(
+    fits: Mapping[Step, StepFit], b1: int, curves: int, digits: int, *, extrapolate: bool = False
+) -> EcmEstimate | None:
+    """Estimate a run of curves of ECM from the one fit of ECM, projected beyond its runs if asked.
+
+    Returns:
+        EcmEstimate | None: The estimate, or None if no runs of ECM are within reach of the B1 and size.
+    """
+    if (fit := ecm_level_fit(fits, b1)) is None:
+        return None
+
+    return fit.ecm.project(b1, curves, digits) if extrapolate else fit.ecm.estimate(b1, curves, digits)
 
 
 def log_n(digits: int) -> float:
@@ -127,14 +150,14 @@ def test_more_runs_narrow_the_interval_of_the_mean() -> None:
     few = fitted(SIQS, siqs_runs([50, 60, 70], noise=0.1))
     many = fitted(SIQS, siqs_runs([50, 60, 70] * 30, noise=0.1))
 
-    assert estimate_at(many, 60).relative_width < estimate_at(few, 60).relative_width / 3
-    assert estimate_at(many, 60).relative_width < 0.05
+    assert relative_width(estimate_at(many, 60)) < relative_width(estimate_at(few, 60)) / 3
+    assert relative_width(estimate_at(many, 60)) < 0.05
 
 
 def test_one_sizes_runs_give_estimates_there_and_near_it() -> None:
     """Test that runs at a single size are enough for an estimate there, and a wider one at the sizes within reach."""
     fit = fitted(SIQS, siqs_runs([60] * 5, noise=0.1))
-    widths = [estimate_at(fit, d).relative_width for d in range(60, 60 + NEAR_DIGITS + 1)]
+    widths = [relative_width(estimate_at(fit, d)) for d in range(60, 60 + NEAR_DIGITS + 1)]
 
     assert estimate_at(fit, 60).cost == pytest.approx(siqs_cost(60), rel=0.15)
     assert widths == sorted(widths)
@@ -159,8 +182,8 @@ def test_a_slope_without_runs_at_two_sizes_follows_the_methods_law() -> None:
     many = fitted(SIQS, siqs_runs([50, 55, 60, 65, 70] * 4, noise=0.02))
     true_slope = math.log(siqs_cost(61) / siqs_cost(59)) / 2
 
-    assert one.slope_centre(60) == law_slope("siqs", log_n(60))
-    assert many.slope_centre(60) == pytest.approx(true_slope, rel=0.1)
+    assert one.slope_prior(60)[0] == law_slope("siqs", log_n(60))
+    assert many.slope_prior(60)[0] == pytest.approx(true_slope, rel=0.1)
     assert law_slope("siqs", log_n(60)) != pytest.approx(true_slope, rel=0.1)
 
 
@@ -221,7 +244,7 @@ def test_an_estimate_too_large_to_represent_is_infinite() -> None:
     """Test that an estimate whose cost or interval is too large for a float is infinite."""
     estimate = CostEstimate(800.0, 800.0, 1)
 
-    assert estimate.cost == estimate.high == estimate.relative_width == math.inf
+    assert estimate.cost == estimate.high == math.inf
     assert estimate.low == pytest.approx(1.0)
 
 
@@ -262,7 +285,7 @@ def test_a_size_between_two_parameter_sets_could_be_either() -> None:
     fit = fitted(CADO, [run for run in cado_runs() if run.digits != 63])
 
     assert fit.sets_at(64) == ("c60", "c65")
-    assert estimate_at(fit, 64).relative_width > estimate_at(fit, 61).relative_width
+    assert relative_width(estimate_at(fit, 64)) > relative_width(estimate_at(fit, 61))
 
 
 def test_the_set_of_a_size_between_doesnt_depend_on_the_order_runs_came_in() -> None:
@@ -288,8 +311,10 @@ def test_a_projection_follows_the_slope_beyond_the_runs() -> None:
 
     assert fit.project(55) == estimate_at(fit, 55)
     assert near.extrapolated
-    assert near.log_cost == pytest.approx(edge.log_cost + (70 - 60 - NEAR_DIGITS) * fit.slope_centre(60 + NEAR_DIGITS))
-    assert edge.relative_width < near.relative_width < far.relative_width
+    assert near.log_cost == pytest.approx(
+        edge.log_cost + (70 - 60 - NEAR_DIGITS) * fit.slope_prior(60 + NEAR_DIGITS)[0]
+    )
+    assert relative_width(edge) < relative_width(near) < relative_width(far)
     assert far.low < siqs_cost(80) < far.high
 
 
@@ -332,7 +357,7 @@ def test_an_estimate_on_the_threads_every_run_had_doesnt_depend_on_the_serial_sh
     assert estimate_at(other, 82, threads=4).log_cost == pytest.approx(four.log_cost, abs=1e-9)
     assert estimate_at(other, 82, threads=4).half_width == pytest.approx(four.half_width, rel=1e-6)
     assert estimate_at(other, 82).cost < single.cost
-    assert single.relative_width > four.relative_width
+    assert relative_width(single) > relative_width(four)
 
 
 def test_only_runs_of_one_method_scale_with_threads() -> None:
@@ -398,8 +423,8 @@ def add_run(
         )
 
 
-def test_only_finished_tuning_runs_on_this_machine_and_these_tools_are_tuning_costs(database: StateDatabase) -> None:
-    """Test that tuning's costs come from tuning runs alone, made on the same CPU with the same tools, that finished.
+def test_only_finished_runs_on_this_machine_and_these_tools_are_costs(database: StateDatabase) -> None:
+    """Test that the costs come from tuning and production runs alike that finished, on this CPU with these tools.
 
     A run's cost is its wall time times its threads, whatever CPUs its job held. A run of rho, P-1 or ECM that found a
     factor is marked as having stopped early, as it ran only in part, and ECM's runs at ECM_STARTUP_B1 measure YAFU's
@@ -432,19 +457,23 @@ def test_only_finished_tuning_runs_on_this_machine_and_these_tools_are_tuning_co
     add_run(database, unknown, "siqs", 9.0)
     add_run(database, unknown, "nfs_cado", 9.0)
 
-    costs = [(run.step, run.cost, run.units, run.stopped, run.threads) for run in load_tuning_runs(database, versions)]
+    costs = [
+        (run.step, run.cost, run.units, run.stopped, run.threads, run.tuning)
+        for run in load_cost_runs(database, versions)
+    ]
 
     assert costs == [
-        (SIQS, 2.0, 1, False, 1),
-        (SIQS, 1.5, 1, False, 1),
-        (SIQS, 2.5, 1, False, 2),
-        (Step("ecm", 11000), 8.0, 16, False, 1),
-        (Step("ecm", 11000), 2.0, 2, True, 1),
-        (ECM_STARTUP, 0.25, 8, False, 1),
-        (Step("rho"), 0.125, 1, True, 1),
-        (CADO, 6.0, 1, False, 1),
-        (Step("tf"), 0.5, 1, False, 1),
-        (Step("tf"), 0.25, 1, False, 1),
+        (SIQS, 2.0, 1, False, 1, True),
+        (SIQS, 1.5, 1, False, 1, True),
+        (SIQS, 2.5, 1, False, 2, True),
+        (SIQS, 3.0, 1, False, 1, False),
+        (Step("ecm", 11000), 8.0, 16, False, 1, True),
+        (Step("ecm", 11000), 2.0, 2, True, 1, True),
+        (ECM_STARTUP, 0.25, 8, False, 1, True),
+        (Step("rho"), 0.125, 1, True, 1, True),
+        (CADO, 6.0, 1, False, 1, True),
+        (Step("tf"), 0.5, 1, False, 1, True),
+        (Step("tf"), 0.25, 1, False, 1, True),
     ]
 
 
@@ -910,7 +939,7 @@ def test_a_projection_of_ecm_follows_the_slope_beyond_the_runs() -> None:
     assert near.total.extrapolated
     assert near.total.runs == 0
     assert edge.total.cost < near.total.cost < far.total.cost
-    assert edge.total.relative_width < near.total.relative_width < far.total.relative_width
+    assert relative_width(edge.total) < relative_width(near.total) < relative_width(far.total)
     assert far.total.low < ecm_true_cost(b1, curves, 80) < far.total.high
     assert ecm_estimate(fits, b1, curves, 58, extrapolate=True) == ecm_estimate(fits, b1, curves, 58)
 

@@ -45,7 +45,7 @@ from factortool.costs import (
     EcmLevelFit,
     Step,
     Versions,
-    load_tuning_runs,
+    load_cost_runs,
     noise_sd,
 )
 from factortool.database import DatabaseError
@@ -118,7 +118,7 @@ from factortool.tune.report import (
     format_table,
     print_forecast,
     report,
-    short_reason,
+    short_reasons,
 )
 from factortool.util import format_duration
 
@@ -1067,7 +1067,7 @@ def test_a_term_no_run_narrows_counts_for_nothing_in_choosing_runs_but_keeps_its
         assert stuck == {1}
         assert (Planner(Assessment(setup, terms, candidates, (blocked,), stuck=stuck)).next_run() is not None) == chosen
         assert Unsettled("unmeasurable", "SIQS") in blocked.reasons
-        assert "SIQS can't be measured" in {short_reason(x) for x in blocked.reasons}
+        assert "SIQS can't be measured" in {short_reasons(x)[0] for x in blocked.reasons}
 
 
 def test_a_sample_is_chosen_no_more_often_than_its_terms_need_before_a_refit() -> None:
@@ -1444,7 +1444,7 @@ def test_tunes_checks_are_recorded_as_such(database: StateDatabase) -> None:
             entry.ecm_check = check
             entry.finish([n], 10.0, 10.0, EcmWork(b1=b1, curves=40))
 
-    loaded = load_tuning_runs(database, Versions(cpu_model(), "1", None))
+    loaded = [x for x in load_cost_runs(database, Versions(cpu_model(), "1", None)) if x.tuning]
 
     assert [x.ecm_check for x in loaded] == [True, False]
 
@@ -2395,7 +2395,7 @@ def test_tuning_runs_record_where_steps_found_the_factor_and_were_paired(
             entry.finish([3, n // 3], 1.0, float(threads))
 
     result = load_tuning(database, tuner._versions)
-    costs = CostSource.from_runs(load_tuning_runs(database, tuner._versions))
+    costs = CostSource.from_runs([x for x in load_cost_runs(database, tuner._versions) if x.tuning])
 
     assert costs.made == {Step("rho"): {30: 2}}
     assert costs.split == {Step("rho"): {30: 1}}
@@ -2492,7 +2492,7 @@ def test_sizes_no_run_would_settle_are_warned_about(
     monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
     tuner = make_tuner(tmp_path, database, arguments())
     siqs = Term(30, Step("siqs"), "SIQS", 1.0, 0.4, 5.0, known=True, cost=1.0, role="final")
-    summary = SizeSummary(30, (), 0, "siqs", 1, 1, 1.0, 0.5, (Unsettled("too_wide", "SIQS", 0.4, 1.0, 0.1),))
+    summary = SizeSummary(30, (), 0, "siqs", 1, 1, 1.0, 0.5, (Unsettled("too_wide", "SIQS", 0.4),))
     tuner._assessment = Assessment(tuner.setup, (siqs,), (), (summary,), ("nfs_cado",))
     tuner.outcome = PlanOutcome(frozenset({(30, "SIQS")}), more=False)
     tuner._log_outcome()

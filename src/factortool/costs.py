@@ -324,35 +324,6 @@ def load_cost_runs(database: StateDatabase, versions: Versions) -> list[CostRun]
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    return _load_runs(database, versions, tuning=None)
-
-
-def load_tuning_runs(database: StateDatabase, versions: Versions) -> list[CostRun]:
-    """Read the tuning runs that finished uncontended, made on the given CPU with the given tools, as load_cost_runs.
-
-    Returns:
-        list[CostRun]: The costs.
-
-    Raises:
-        DatabaseError: If the database cannot be read.
-    """
-    return _load_runs(database, versions, tuning=True)
-
-
-def _load_runs(database: StateDatabase, versions: Versions, *, tuning: bool | None) -> list[CostRun]:
-    """Read the runs that finished, made on the given CPU with the given tools, as costs to fit.
-
-    Args:
-        database: The state database.
-        versions: The CPU and tools whose runs are read.
-        tuning: Whether to read only tuning runs, or by default every run.
-
-    Returns:
-        list[CostRun]: The costs.
-
-    Raises:
-        DatabaseError: If the database cannot be read.
-    """
     with database.transaction() as db:
         rows = cast(
             "list[_RawRow]",
@@ -361,16 +332,16 @@ def _load_runs(database: StateDatabase, versions: Versions, *, tuning: bool | No
                 "runs.ecm_b1, runs.ecm_curves, runs.ecm_stage1_engine, runs.ecm_stage2_engine, runs.parameter_set, "
                 "sessions.yafu_version, sessions.cado_nfs_version, runs.tuning, runs.ecm_check FROM runs "
                 "JOIN sessions ON sessions.id = runs.session_id "
-                "WHERE (? IS NULL OR runs.tuning = ?) AND runs.outcome IN ('split', 'no_factor') "
+                "WHERE runs.outcome IN ('split', 'no_factor') "
                 "AND runs.wall_time > 0 AND sessions.cpu_model IS ? ORDER BY runs.id",
-                (tuning, tuning, versions.cpu_model),
+                (versions.cpu_model,),
             ).fetchall(),
         )
 
     return [run for row in rows if (run := _cost_run(_RunRow(*row), versions)) is not None]
 
 
-# A run's columns as _load_runs reads them, in the order of _RunRow's fields.
+# A run's columns as load_cost_runs reads them, in the order of _RunRow's fields.
 type _RawRow = tuple[
     str,
     str,
@@ -392,7 +363,7 @@ type _RawRow = tuple[
 
 
 class _RunRow(NamedTuple):
-    """A run as _load_runs reads it."""
+    """A run as load_cost_runs reads it."""
 
     method: str
     n: str
@@ -559,14 +530,6 @@ class CostEstimate:
     def high(self) -> float:
         """The high end of the interval for the mean cost, in seconds of a CPU."""
         return _exp(self.log_cost + self.half_width)
-
-    @property
-    def relative_width(self) -> float:
-        """How far above the estimate the interval reaches, as a share of it: 0.05 is within 5%."""
-        try:
-            return math.expm1(self.half_width)
-        except OverflowError:
-            return math.inf
 
     def combined(self, other: CostEstimate) -> CostEstimate:
         """Combine two estimates of the same cost, as when it isn't known which applies, into one that covers both.
@@ -949,16 +912,8 @@ class CostFit:
         Returns:
             bool: True if it has.
         """
-        return self.runs_near(digits) > 0
-
-    def runs_near(self, digits: int, distance: int = NEAR_DIGITS) -> int:
-        """Count the runs within some distance of a size, by default those its estimate is from.
-
-        Returns:
-            int: The runs.
-        """
-        return bisect.bisect_right(self._digits, digits + distance) - bisect.bisect_left(
-            self._digits, digits - distance
+        return bisect.bisect_right(self._digits, digits + NEAR_DIGITS) > bisect.bisect_left(
+            self._digits, digits - NEAR_DIGITS
         )
 
     def sets_at(self, digits: int) -> tuple[str | None, ...]:
@@ -998,7 +953,7 @@ class CostFit:
     def project(self, digits: int, threads: int = 1) -> CostEstimate:
         """Estimate the step's cost at a size, projected there from the nearest size with runs near it if it has none.
 
-        The projection follows the slope its fit there is drawn toward (slope_centre), its interval widening with the
+        The projection follows the slope its fit there is drawn toward (slope_prior), its interval widening with the
         distance by that slope's own deviation as fitted, or the prior's where it is the asymptotic cost's, and is
         marked as extrapolated. The model never uses one: it is for tuning,
         to decide where its next runs go.
@@ -1040,19 +995,12 @@ class CostFit:
             noise=base.noise,
         )
 
-    def slope_centre(self, digits: int, log_n: float | None = None) -> float:
-        """Give the slope a size's fit is drawn toward: that of the runs within SLOPE_WINDOW times NEAR_DIGITS of it.
-
-        It is fitted as an estimate is, drawn toward the method's asymptotic cost (law_slope), which it is taken as
-        where those runs cover fewer than two sizes.
-
-        Returns:
-            float: The slope, in the log per digit.
-        """
-        return self.slope_prior(digits, log_n)[0]
-
     def slope_prior(self, digits: int, log_n: float | None = None) -> tuple[float, float]:
-        """Give the prior of a size's slope: the slope it is drawn toward (slope_centre), and its deviation (slope_sd).
+        """Give the prior of a size's slope: the slope it is drawn toward, and its deviation (slope_sd).
+
+        The slope is that of the runs within SLOPE_WINDOW times NEAR_DIGITS of the size, fitted as an estimate is, drawn
+        toward the method's asymptotic cost (law_slope), which it is taken as where those runs cover fewer than two
+        sizes.
 
         Returns:
             tuple[float, float]: The slope and its deviation, in the log per digit.
@@ -1949,29 +1897,3 @@ def ecm_level_fit(fits: Mapping[Step, StepFit], b1: int) -> EcmLevelFit | None:
     fit = fits.get(Step("ecm", b1))
 
     return fit if isinstance(fit, EcmLevelFit) else None
-
-
-def ecm_estimate(
-    fits: Mapping[Step, StepFit],
-    b1: int,
-    curves: int,
-    digits: int,
-    *,
-    extrapolate: bool = False,
-) -> EcmEstimate | None:
-    """Estimate the cost of a run of curves of ECM with a B1, YAFU's start-up included (EcmFit).
-
-    Args:
-        fits: The fit of each step that has one.
-        b1: The B1.
-        curves: The curves.
-        digits: The size.
-        extrapolate: Whether to project the estimate to a size with no runs near it (EcmFit.project).
-
-    Returns:
-        EcmEstimate | None: The estimate, or None if no runs of ECM are within reach of the B1 and size.
-    """
-    if (fit := ecm_level_fit(fits, b1)) is None:
-        return None
-
-    return fit.ecm.project(b1, curves, digits) if extrapolate else fit.ecm.estimate(b1, curves, digits)

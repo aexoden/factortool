@@ -143,7 +143,7 @@ def test_costs_are_given_to_three_significant_figures(seconds: float, expected: 
 def test_a_settled_size_has_no_status() -> None:
     """Test that a size with no reasons has an empty status, and one with several gives the one that matters most."""
     reasons = [
-        Unsettled("too_wide", "SIQS", WIDE, 0.6, 0.1),
+        Unsettled("too_wide", "SIQS", WIDE),
         Unsettled("no_runs", "TF", effect="policy"),
         Unsettled("no_runs", "YAFU NFS", effect="unchosen"),
         Unsettled("time_limit", ""),
@@ -157,7 +157,7 @@ def test_a_settled_size_has_no_status() -> None:
 def test_a_status_that_doesnt_fit_is_shortened_never_cut() -> None:
     """Test that a status too long for its room is given more shortly, then without the count, then as "see below"."""
     reasons = [Unsettled("no_runs", "CADO-NFS", effect="policy"), Unsettled("no_runs", "SIQS", effect="unchosen")]
-    wide = [Unsettled("too_wide", "SIQS", math.log1p(2.45), 0.6, 0.1)]
+    wide = [Unsettled("too_wide", "SIQS", math.log1p(2.45))]
 
     assert status(reasons, 30) == "CADO-NFS not measured (+1)"
     assert status(reasons, 21) == "no CADO-NFS runs (+1)"
@@ -202,7 +202,7 @@ def time_limited() -> Assessment:
         Assessment: The assessment.
     """
     stop = Unsettled("time_limit", "")
-    wide = Unsettled("too_wide", "SIQS", math.log1p(2.45), 0.6, 0.1)
+    wide = Unsettled("too_wide", "SIQS", math.log1p(2.45))
     yafu = Unsettled("no_runs", "YAFU NFS", effect="unchosen")
     cado = Unsettled("no_runs", "CADO-NFS", effect="policy")
     siqs = Unsettled("no_runs", "SIQS", effect="unchosen")
@@ -314,11 +314,11 @@ GIVEN_UP = "Running tune again tries again, but may not help"
             ["ECM t30, the next level beyond those planned has no measured cost there, so factortool stops ECM before"],
         ),
         (
-            Unsettled("too_wide", "SIQS", WIDE, 0.6, 0.1),
+            Unsettled("too_wide", "SIQS", WIDE),
             ["the cost of SIQS is known only to ±20%.", "The plan there is from measured costs,", PRECISION],
         ),
         (
-            Unsettled("too_noisy", "SIQS", WIDE, 0.6, spread=math.log1p(0.3)),
+            Unsettled("too_noisy", "SIQS", WIDE, spread=math.log1p(0.3)),
             [
                 (
                     "the runs tuning made for SIQS didn't narrow its cost below ±20%, and tuning stopped making them; "
@@ -383,7 +383,7 @@ def test_each_reason_says_what_is_wrong_what_it_means_and_what_to_do(reason: Uns
 
 def test_runs_variation_is_named_only_where_it_may_be_why() -> None:
     """Test that a cost given up on names its runs' variation only where it is comparable to how closely it is known."""
-    noisy = explained(Unsettled("too_noisy", "SIQS", math.log1p(0.79), 0.6, spread=math.log1p(0.11)))
+    noisy = explained(Unsettled("too_noisy", "SIQS", math.log1p(0.79), spread=math.log1p(0.11)))
 
     assert "didn't narrow its cost below ±79%" in noisy
     assert "vary" not in noisy
@@ -391,7 +391,7 @@ def test_runs_variation_is_named_only_where_it_may_be_why() -> None:
 
 def test_a_plan_by_the_built_in_policy_isnt_said_to_be_from_measured_costs() -> None:
     """Test that a wide cost at a size the built-in policy plans says only how closely it is known."""
-    reasons = (Unsettled("no_runs", "TF", effect="policy"), Unsettled("too_wide", "SIQS", WIDE, 0.6, 0.1))
+    reasons = (Unsettled("no_runs", "TF", effect="policy"), Unsettled("too_wide", "SIQS", WIDE))
     groups = group_reasons({60: reasons})
     text = explain(groups[1], 0.1)
 
@@ -406,7 +406,7 @@ def test_the_time_limit_is_advised_on_once(capsys: pytest.CaptureFixture[str]) -
     assert "Run tune again" not in explained(Unsettled("no_runs", "SIQS", effect="policy"), timed_out=True)
 
     sizes = [
-        summary(60, [Unsettled("too_wide", "SIQS", WIDE, 0.6, 0.1), Unsettled("time_limit", "")]),
+        summary(60, [Unsettled("too_wide", "SIQS", WIDE), Unsettled("time_limit", "")]),
         summary(61, [Unsettled("no_runs", "TF", effect="policy"), Unsettled("time_limit", "")]),
     ]
     report(assessment(sizes), width=200)
@@ -467,7 +467,7 @@ def test_the_next_levels_of_ecm_are_grouped_over_their_sizes() -> None:
 
 def test_reasons_are_grouped_over_their_sizes() -> None:
     """Test that a reason at several sizes is explained once, with the sizes collapsed to ranges and its widths."""
-    reasons = {d: (Unsettled("too_wide", "SIQS", math.log1p(0.1 * (d - 55)), 0.6, 0.1),) for d in (57, 58, 59, 62, 70)}
+    reasons = {d: (Unsettled("too_wide", "SIQS", math.log1p(0.1 * (d - 55))),) for d in (57, 58, 59, 62, 70)}
     (group,) = group_reasons(reasons)
 
     assert explain(group, 0.1).startswith("57\u201359, 62, 70 digits: the cost of SIQS is known only to ±20\u2013150%.")
@@ -537,7 +537,7 @@ def test_a_cost_given_up_on_is_a_reason_only_where_it_keeps_its_size_unsettled()
     term = Term(60, Step("siqs"), "SIQS", 0.8, 0.5, 5.0, known=True, cost=1.0, role="final")
     narrow = dataclasses.replace(term, half_width=0.05)
     blocked = {(60, "SIQS")}
-    unsettled = summary(60, [Unsettled("too_wide", "SIQS", 0.5, 0.8, 0.1)])
+    unsettled = summary(60, [Unsettled("too_wide", "SIQS", 0.5)])
 
     (reason,) = unsettled_reasons(assessment([unsettled], [term]), blocked)[60]
 

@@ -34,20 +34,13 @@ class ThreadScaling:
     # Whether the share was fitted from runs on different numbers of threads, rather than assumed.
     measured: bool = False
 
-    def wall_factor(self, threads: int, *, optimistic: bool = False) -> float:
+    def wall_factor(self, threads: int) -> float:
         """Give the share of a single-threaded run's time that a run on some threads takes.
-
-        Args:
-            threads: The threads.
-            optimistic: Whether to take a share that wasn't measured as scaling perfectly, rather than with the
-                default, so as to give the shortest time a run may plausibly take.
 
         Returns:
             float: The share.
         """
-        serial = 0.0 if optimistic and not self.measured else self.serial
-
-        return serial + (1 - serial) / threads
+        return self.serial + (1 - self.serial) / threads
 
     def overhead(self, threads: int) -> float:
         """Give how many times a single-threaded run's cost, in seconds of a CPU, a run on some threads costs.

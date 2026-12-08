@@ -39,7 +39,8 @@ from factortool.backends.factordb import (
     REJECTED_FACTORS_ERROR,
     FactorDB,
     RpcError,
-    parse_rpc_responses,
+    parse_rpc_batch,
+    rpc_result,
 )
 from factortool.backends.factory import create_backend
 from factortool.backends.mersenne_ca import MersenneCA
@@ -152,6 +153,15 @@ def wait(monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(InterruptState, "wait", wait)
     monkeypatch.setattr(BaseBackend, "_fetch_wait", wait)
     return wait
+
+
+def parse_rpc_responses(body: object, count: int) -> list[object]:
+    """Extract the results of a batch JSON-RPC response in request order, as FactorDB's calls do.
+
+    Returns:
+        list[object]: The result of each call.
+    """
+    return [rpc_result(response) for response in parse_rpc_batch(body, count)]
 
 
 def make_fake_backend(config: Config, responses: Iterable[str | Exception] = ()) -> FakeBackend:

@@ -278,9 +278,7 @@ class StateDatabase:
         Raises:
             UnusableDatabaseError: If it has another schema.
         """
-        (version,) = cast("tuple[int]", self._connection.execute("PRAGMA user_version").fetchone())
-
-        if version != SCHEMA_VERSION:
+        if (version := self._user_version()) != SCHEMA_VERSION:
             newer = version > SCHEMA_VERSION
             msg = (
                 f"The state database {self.path} was written by {'a newer' if newer else 'an older'} version of "
@@ -324,9 +322,7 @@ class StateDatabase:
         _ = self._connection.execute("BEGIN IMMEDIATE")
 
         try:
-            (version,) = cast("tuple[int]", self._connection.execute("PRAGMA user_version").fetchone())
-
-            if version > SCHEMA_VERSION:
+            if (version := self._user_version()) > SCHEMA_VERSION:
                 msg = (
                     f"The state database {self.path} was written by a newer version of factortool (schema "
                     f"{version}, but this version knows up to {SCHEMA_VERSION}). Upgrade factortool to use it"
@@ -339,11 +335,13 @@ class StateDatabase:
         finally:
             self._rollback()
 
-    @property
-    def user_version(self) -> int:
-        """The schema version of the database."""
-        with self._lock:
-            (version,) = cast("tuple[int]", self._connection.execute("PRAGMA user_version").fetchone())
+    def _user_version(self) -> int:
+        """Read the schema version of the database.
+
+        Returns:
+            int: The version.
+        """
+        (version,) = cast("tuple[int]", self._connection.execute("PRAGMA user_version").fetchone())
 
         return version
 
