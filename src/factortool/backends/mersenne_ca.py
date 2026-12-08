@@ -184,15 +184,7 @@ class MersenneCA(BaseBackend):
         Returns:
             SubmitOutcome: The outcome of the submission.
         """
-        # Nothing queues an incomplete factorization anymore, but an earlier version may have left some behind.
-        if submission.composite_factors:
-            logger.warning(
-                "Discarding the partial factorization of {}, as mersenne.ca only accepts complete factorizations",
-                format_number(submission.n, truncate=False),
-            )
-            return SubmitOutcome.REJECTED
-
-        if not check_factorization(submission.n, submission.prime_factors + submission.composite_factors):
+        if not check_factorization(submission.n, submission.prime_factors):
             logger.error(
                 "Refusing to report an inconsistent factorization for {}", format_number(submission.n, truncate=False)
             )
