@@ -112,8 +112,9 @@ returned by `Number.factor_stage` as a `ChunkedLevel`, and its step's job
 returns a `PendingStep` for each chunk (the pool's `work` may return `Several`
 items), one-CPU jobs. The first chunk keeps its step's priority, and its job
 then claims and runs the chunks still to start in turn
-(`Number.claim_ecm_chunk`, checking `_skip` before each), so the level goes on
-at least as on one CPU; the others are the pool's fillers (`filler`): their
+(`Number.claim_ecm_chunk`, checking `_skip` before each and stopping once
+another job of the run has raised, `run_failed`), so the level goes on at least
+as on one CPU; the others are the pool's fillers (`filler`): their
 priority puts them after every other step, final included (`_priority`), and
 they don't count in R, queued or running, so they only take CPUs nothing else
 wants. The job that ends the level's last chunk (`Number.end_ecm_chunk` returns

@@ -19,7 +19,7 @@ from loguru import logger
 
 from factortool.constants import ECM_CURVES
 from factortool.interrupt import Interrupted, InterruptState
-from factortool.jobs import CpuPool, Duration, Several, Successors, job_cpus
+from factortool.jobs import CpuPool, Duration, Several, Successors, job_cpus, run_failed
 from factortool.model import STAGES
 from factortool.number import ChunkedLevel, EcmChunk, Number
 from factortool.tools import ToolDeadlineExceeded, abandon_tools, tool_deadline
@@ -562,8 +562,9 @@ class FactorEngine:
 
         Whether the chunk runs, is abandoned at a deadline, fails or raises, it is counted as ended, so that its level
         never waits for it. The job of a level's first chunk then claims and runs each chunk still to start in turn
-        (Number.claim_ecm_chunk), checking _skip before each as the pool would, so that the level goes on at least on
-        its CPU while the other chunks wait as fillers (_priority).
+        (Number.claim_ecm_chunk), checking _skip before each as the pool would, and stopping once another job has
+        raised (run_failed), so that the level goes on at least on its CPU while the other chunks wait as fillers
+        (_priority).
 
         Returns:
             PendingStep | None: The number's next step, which may be the same one for its stages after the level, if
@@ -582,7 +583,12 @@ class FactorEngine:
             if ended:
                 return self._next_step(number, step)
 
-            if not leads or self._skip(number) or (following := number.claim_ecm_chunk(chunk.level)) is None:
+            if (
+                not leads
+                or self._skip(number)
+                or run_failed()
+                or (following := number.claim_ecm_chunk(chunk.level)) is None
+            ):
                 return None
 
             chunk, claimed = following, True

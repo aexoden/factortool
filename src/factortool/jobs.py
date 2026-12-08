@@ -10,6 +10,7 @@ import contextvars
 import heapq
 import itertools
 import math
+import threading
 import time
 
 from dataclasses import dataclass, field
@@ -26,10 +27,11 @@ from factortool.util import format_count
 
 @dataclass(frozen=True)
 class _Job:
-    """A job: the pool it runs in and the CPUs it holds."""
+    """A job: the pool it runs in, the CPUs it holds, and what is set once another job of its run raises."""
 
     pool: CpuPool
     cpus: int
+    failed: threading.Event | None = None
 
 
 @dataclass(frozen=True, order=True)
@@ -102,6 +104,17 @@ def job_cpus() -> int:
     return job.cpus if limit is None else max(1, min(job.cpus, limit))
 
 
+def run_failed() -> bool:
+    """Whether a job of the run the current thread's job belongs to has raised, so that the run is ending.
+
+    Returns:
+        bool: True if one has, or False outside of a run's job.
+    """
+    job = _current_job.get()
+
+    return job is not None and job.failed is not None and job.failed.is_set()
+
+
 @contextlib.contextmanager
 def limit_threads(threads: int) -> Generator[None]:
     """Limit the tools run inside the block to some threads, while their job goes on holding all its CPUs.
@@ -128,28 +141,35 @@ class CpuPool:
         self.cpus: int = cpus
 
     @contextlib.contextmanager
-    def job(self, cpus: int) -> Generator[None]:
+    def job(self, cpus: int, failed: threading.Event | None = None) -> Generator[None]:
         """Run the block as a job of this pool holding the given number of CPUs, alongside any others running.
 
-        The CPUs aren't taken from those run shares out, so this is for work done while no run is underway.
+        Outside a run, the CPUs aren't taken from those run shares out, so this is for work done while no run is
+        underway.
+
+        Args:
+            cpus: The CPUs the job holds.
+            failed: Where the job is a run's, the event the run sets once a job raises (run_failed).
 
         Yields:
             None: Control, for the duration of the job.
         """
-        token = _current_job.set(_Job(self, cpus))
+        token = _current_job.set(_Job(self, cpus, failed))
 
         try:
             yield
         finally:
             _current_job.reset(token)
 
-    def _run_job[T](self, work: Callable[[T], Successors[T]], item: T, cpus: int) -> Successors[T]:
-        """Run work on an item as a job holding the given number of CPUs.
+    def _run_job[T](
+        self, work: Callable[[T], Successors[T]], item: T, cpus: int, failed: threading.Event
+    ) -> Successors[T]:
+        """Run work on an item as a job holding the given number of CPUs, in a run that sets failed once a job raises.
 
         Returns:
             Successors[T]: The item or items the work returned to follow this one, if any.
         """
-        with self.job(cpus):
+        with self.job(cpus, failed):
             return work(item)
 
     def run[T](  # ruff: ignore[too-many-arguments] (Each of the run's rules is a function of an item, given by name)
@@ -210,7 +230,8 @@ class CpuPool:
         likely. Without duration, or estimates, nothing starts while an item waits.
 
         An exception in any job ends the run: no further items are started, the jobs already running are left to finish,
-        and the exception is then raised here as if it had happened in the calling thread. Any other exception is raised
+        and the exception is then raised here as if it had happened in the calling thread. A running job that does
+        several pieces of work in turn can stop between them once run_failed says so. Any other exception is raised
         in preference to Interrupted, however the two happened to be ordered.
 
         Raises:
@@ -226,7 +247,7 @@ class CpuPool:
                 while True:
                     while (started := state.start_next()) is not None:
                         item, job = started
-                        state.running[executor.submit(self._run_job, work, item, job.cpus)] = job
+                        state.running[executor.submit(self._run_job, work, item, job.cpus, state.failed)] = job
 
                     if not state.running:
                         break
@@ -263,6 +284,9 @@ class _RunState[T]:
         self.free: int = cpus
         self.running: dict[concurrent.futures.Future[Successors[T]], _Running] = {}
         self.errors: list[BaseException] = []
+
+        # Set once a job raises, for the jobs still running to see (run_failed).
+        self.failed: threading.Event = threading.Event()
 
         self._skip: Callable[[T], bool] = skip
         self._priority: Callable[[T], tuple[int, ...]] | None = priority
@@ -554,6 +578,7 @@ class _RunState[T]:
 
         if (error := future.exception()) is not None:
             self.errors.append(error)
+            self.failed.set()
             return
 
         successors = future.result()

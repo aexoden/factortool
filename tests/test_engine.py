@@ -27,7 +27,7 @@ from loguru import logger
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.engine import EngineStatus, FactorEngine, TimeLimits
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
-from factortool.jobs import Duration, job_cpus
+from factortool.jobs import Duration, job_cpus, run_failed
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
 from factortool.number import ChunkedLevel, EcmRun, Number, Outcome
 from factortool.progress import CompositeProgress, EcmWork
@@ -1267,6 +1267,36 @@ def test_one_number_runs_a_level_of_ecm_on_every_cpu(monkeypatch: pytest.MonkeyP
     assert runs.curves(CHUNKED) == ECM_CURVES[CHUNKED_LEVEL][0]
     assert runs.finished == [CHUNKED]
     assert number.factored
+
+
+def test_a_level_stops_claiming_chunks_once_another_job_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the job of a level's first chunk runs no more of its chunks once another job has raised.
+
+    The run is ending, so going on with the level's chunks one after another would only delay its end.
+    """
+    started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        _ = started.wait()
+
+        if part == 1:
+            msg = "bug"
+            raise RuntimeError(msg)
+
+        deadline = time.monotonic() + TOOL_STOP_TIMEOUT
+
+        while not run_failed() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        return finding_nothing(n, curves, part)
+
+    runs = chunked_ecm(monkeypatch, script)
+    number = chunked_number(monkeypatch, CHUNKED, 6)
+
+    with pytest.raises(RuntimeError, match="bug"):
+        _ = FactorEngine(make_config(max_threads=2), InterruptState()).run([number])
+
+    assert runs.parts(CHUNKED) == [0, 1]
 
 
 def test_a_level_of_ecm_of_one_chunk_runs_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
