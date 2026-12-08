@@ -964,14 +964,11 @@ class CostFit:
         if (estimate := self.estimate(digits, threads=threads)) is not None:
             return estimate
 
-        index = bisect.bisect_left(self.sizes, digits)
-        edges = [
-            *([self.sizes[index - 1] + NEAR_DIGITS] if index > 0 else []),
-            *([self.sizes[index] - NEAR_DIGITS] if index < len(self.sizes) else []),
-        ]
-        edge = min(edges, key=lambda x: (abs(x - digits), x))
+        edge = _nearest_edge(self.sizes, digits)
 
-        if (base := self.estimate(edge, threads=threads)) is None:  # pragma: no cover (an edge has runs near it)
+        if (
+            edge is None or (base := self.estimate(edge, threads=threads)) is None
+        ):  # pragma: no cover (a fit has runs, and an edge has runs near it)
             return CostEstimate(0.0, math.inf, 1.0, extrapolated=True)
 
         slope, _, deviation = self._slope(edge)
@@ -1166,6 +1163,25 @@ def _engines_key(engines: Engines) -> tuple[str, str]:
         tuple[str, str]: The sort key.
     """
     return engines[0] or "", engines[1] or ""
+
+
+def _nearest_edge(sizes: Sequence[int], digits: int) -> int | None:
+    """Give the size nearest digits that is just within NEAR_DIGITS of a run's size, the smaller on a tie.
+
+    Args:
+        sizes: The sizes of the runs, in order.
+        digits: The size, beyond NEAR_DIGITS of every run.
+
+    Returns:
+        int | None: The size, or None if there are no runs.
+    """
+    index = bisect.bisect_left(sizes, digits)
+    edges = [
+        *([sizes[index - 1] + NEAR_DIGITS] if index > 0 else []),
+        *([sizes[index] - NEAR_DIGITS] if index < len(sizes) else []),
+    ]
+
+    return min(edges, key=lambda x: (abs(x - digits), x), default=None)
 
 
 def _ecm_variance(cost: FloatArray) -> FloatArray:
@@ -1646,17 +1662,7 @@ class EcmFit:
         if (estimate := self.estimate(b1, curves, digits)) is not None:
             return estimate
 
-        sizes = self.sizes(b1)
-        index = bisect.bisect_left(sizes, digits)
-        edges = [
-            *([sizes[index - 1] + NEAR_DIGITS] if index > 0 else []),
-            *([sizes[index] - NEAR_DIGITS] if index < len(sizes) else []),
-        ]
-
-        if (
-            not edges
-            or (engines := self.engines_near(b1, edge := min(edges, key=lambda x: (abs(x - digits), x)))) is None
-        ):
+        if (edge := _nearest_edge(self.sizes(b1), digits)) is None or (engines := self.engines_near(b1, edge)) is None:
             unknown = CostEstimate(0.0, math.inf, 1.0, extrapolated=True)
             return EcmEstimate(unknown, 0.0, startup_dominates=False, engines=(None, None))
 
