@@ -17,7 +17,7 @@ import pytest
 from loguru import logger
 
 from factortool.interrupt import Interrupted
-from factortool.jobs import CpuPool, Duration, RunLayout, Several, Successors, job_cpus, limit_threads, watch_run
+from factortool.jobs import CpuPool, Duration, Several, Successors, job_cpus, limit_threads
 
 from .helpers import TOOL_STOP_TIMEOUT, fake_time
 
@@ -303,70 +303,9 @@ def test_jobs_running_alongside_a_failed_one_finish() -> None:
     assert finished == [2]
 
 
-def described(layout: RunLayout | None) -> tuple[int, int] | None:
-    """Describe a layout by its values, as layouts are compared by identity.
-
-    Returns:
-        tuple[int, int] | None: The layout's CPUs and concurrent jobs, or None if there is no layout.
-    """
-    return None if layout is None else (layout.cpus, layout.concurrent_jobs)
-
-
-def test_a_run_outside_a_job_has_no_layout() -> None:
-    """Test that the layout of a run made outside of any job isn't known."""
-    with watch_run() as layout:
-        assert layout is None
-
-
-def test_a_run_counts_the_jobs_running_alongside_it() -> None:
-    """Test that a run's layout gives its job's CPUs and every job running at once with it, its own included."""
-    pool = CpuPool(4)
-    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
-    layouts: list[RunLayout | None] = []
-
-    def work(_item: int) -> None:
-        with watch_run() as layout:
-            _ = both_started.wait()
-
-        layouts.append(layout)
-
-    pool.run([1, 2], work, skip=never_skip, last=lambda _item: False)
-
-    assert [described(layout) for layout in layouts] == [(1, 2), (1, 2)]
-
-
-def test_a_run_keeps_the_most_jobs_that_ran_alongside_it() -> None:
-    """Test that a run's count of concurrent jobs keeps its peak after the other jobs end, and counts later ones."""
-    pool = CpuPool(4)
-
-    with pool.job(2), watch_run() as layout:
-        assert described(layout) == (2, 1)
-
-        with pool.job(1), pool.job(1):
-            pass
-
-        with pool.job(1):
-            pass
-
-    assert described(layout) == (2, 3)
-
-
-def test_a_run_started_after_others_ended_counts_only_those_still_running() -> None:
-    """Test that jobs that ended before a run started aren't counted as running alongside it."""
-    pool = CpuPool(4)
-
-    with pool.job(1):
-        pass
-
-    with pool.job(1), watch_run() as layout:
-        pass
-
-    assert described(layout) == (1, 1)
-
-
-def test_work_limited_to_some_threads_keeps_its_jobs_cpus() -> None:
-    """Test that work limited to some threads gets no more, while its job's layout still shows the CPUs it holds."""
-    with CpuPool(4).job(3), limit_threads(2), watch_run() as layout:
+def test_work_limited_to_some_threads_gets_no_more() -> None:
+    """Test that work limited to some threads gets no more than them, nor more than its job's CPUs."""
+    with CpuPool(4).job(3), limit_threads(2):
         assert job_cpus() == 2
 
         with limit_threads(5):
@@ -374,8 +313,6 @@ def test_work_limited_to_some_threads_keeps_its_jobs_cpus() -> None:
 
         with limit_threads(1):
             assert job_cpus() == 1
-
-    assert described(layout) == (3, 1)
 
 
 def test_a_job_needing_more_cpus_than_are_free_waits_for_them_ahead_of_the_rest() -> None:
@@ -807,7 +744,6 @@ class PastWaiting:
         self.big_started: threading.Event = threading.Event()
         self.before_big: dict[str, bool] = {}
         self.held: dict[str, int] = {}
-        self.layouts: dict[str, tuple[int, int] | None] = {}
         self.dropped: list[str] = []
         self.asked: dict[str, threading.Event] = {}
 
@@ -854,19 +790,15 @@ class PastWaiting:
         ranks = order or [*items, *follows.values()]
 
         def work(item: str) -> str | None:
-            with watch_run() as layout:
-                if item == self.waiting:
-                    self.big_started.set()
-
-                with self.lock:
-                    self.before_big[item] = not self.big_started.is_set() or item == self.waiting
-                    self.held[item] = job_cpus()
-
-                if hold is not None:
-                    hold(item)
+            if item == self.waiting:
+                self.big_started.set()
 
             with self.lock:
-                self.layouts[item] = described(layout)
+                self.before_big[item] = not self.big_started.is_set() or item == self.waiting
+                self.held[item] = job_cpus()
+
+            if hold is not None:
+                hold(item)
 
             return follows.get(item)
 
@@ -923,9 +855,6 @@ def test_a_short_item_starts_past_a_waiting_one_which_still_starts_first_once_it
     assert run.started_past() == {"short"}
     assert run.before_big["after"] is False
     assert run.held == {"running": 1, "big": 3, "short": 1, "after": 1}
-    layout = run.layouts["short"]
-    assert layout is not None
-    assert layout[0] == 1
 
 
 def test_nothing_starts_past_a_waiting_item_without_a_duration_rule(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -358,8 +358,8 @@ def test_the_model_is_loaded_from_the_runs_recorded(database: StateDatabase) -> 
             "VALUES (1, 0, 'tune', 'standard', 'CPU', '3')"
         )
         _ = db.executemany(
-            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, outcome) "
-            "VALUES (1, 'siqs', ?, ?, 0, ?, 1, 1, 1, 'split')",
+            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, tuning, outcome) "
+            "VALUES (1, 'siqs', ?, ?, 0, ?, 1, 1, 'split')",
             [(str(10 ** (d - 1) + 1), d, siqs_cost(d)) for d in (50, 55, 60) for _ in range(2)],
         )
 

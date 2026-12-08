@@ -22,7 +22,6 @@ from factortool import runs as runs_module
 from factortool.constants import ECM_CURVES
 from factortool.database import DatabaseError
 from factortool.interrupt import Interrupted
-from factortool.jobs import CpuPool
 from factortool.number import Number
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import RunEntry, RunLog, SessionInfo, format_cpu_set, logged_run, start_session
@@ -156,58 +155,6 @@ def test_a_run_that_splits_its_composite_records_its_factors(database: StateData
 
     assert stored_runs(database) == [("ecm", "9009", 4, 4, 5.5, "split", 11000, 1784474, 16)]
     assert stored_factors(database) == [("1001", 1), ("3", 2)]
-
-
-def stored_layouts(database: StateDatabase) -> list[tuple[object, ...]]:
-    """Read the layout of every recorded run, in the order they were recorded.
-
-    Returns:
-        list[tuple[object, ...]]: The CPUs and concurrent jobs of each run.
-    """
-    with database.transaction() as db:
-        return cast(
-            "list[tuple[object, ...]]", db.execute("SELECT cpus, concurrent_jobs FROM runs ORDER BY id").fetchall()
-        )
-
-
-def test_a_run_outside_a_job_leaves_its_layout_unmeasured(database: StateDatabase, run_log: RunLog) -> None:
-    """Test that a run made outside of any job has no CPUs or concurrent jobs recorded."""
-    with logged_run(run_log, "rho", 1001, 1) as run:
-        run.finish([1001], 0.1, None)
-
-    assert stored_layouts(database) == [(None, None)]
-
-
-def test_a_run_in_a_job_records_its_layout(database: StateDatabase, run_log: RunLog) -> None:
-    """Test that a run records its job's CPUs and the most jobs running at once during it, including a later one."""
-    pool = CpuPool(4)
-
-    with pool.job(3), logged_run(run_log, "ecm", 1001, 3) as run:
-        with pool.job(1):
-            pass
-
-        run.finish([1001], 0.1, None)
-
-    assert stored_layouts(database) == [(3, 2)]
-
-
-def test_a_run_layout_is_taken_as_it_ends(
-    monkeypatch: pytest.MonkeyPatch, database: StateDatabase, run_log: RunLog
-) -> None:
-    """Test that a job starting while a run's record waits to be written isn't counted as running alongside it."""
-    pool = CpuPool(4)
-    record = run_log.record
-
-    def record_late(entry: RunEntry) -> None:
-        with pool.job(1):
-            record(entry)
-
-    monkeypatch.setattr(run_log, "record", record_late, raising=True)
-
-    with pool.job(1), logged_run(run_log, "rho", 1001, 1) as run:
-        run.finish([1001], 0.1, None)
-
-    assert stored_layouts(database) == [(1, 1)]
 
 
 def test_a_run_that_finds_nothing_records_no_factors(database: StateDatabase, run_log: RunLog) -> None:

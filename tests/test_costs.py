@@ -392,7 +392,6 @@ def add_run(
     wall_time: float | None,
     *,
     threads: int = 1,
-    cpus: int | None = 1,
     tuning: bool = True,
     outcome: str = "no_factor",
     b1: int | None = None,
@@ -403,9 +402,9 @@ def add_run(
     """Record a run of a 60-digit composite, single-threaded and of unknown CPU time unless given."""
     with database.transaction() as db:
         _ = db.execute(
-            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, tuning, "
+            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, tuning, "
             "outcome, ecm_b1, ecm_curves, ecm_stage1_engine, ecm_stage2_engine) "
-            "VALUES (?, ?, ?, 60, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, 60, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 session_id,
                 method,
@@ -413,7 +412,6 @@ def add_run(
                 wall_time,
                 cpu_time,
                 threads,
-                cpus,
                 int(tuning),
                 outcome,
                 b1,
@@ -438,8 +436,8 @@ def test_only_finished_runs_on_this_machine_and_these_tools_are_costs(database: 
     unknown = add_session(database, "CPU", None, None)
 
     add_run(database, current, "siqs", 2.0)
-    add_run(database, current, "siqs", 1.5, cpus=2)
-    add_run(database, current, "siqs", 1.25, threads=2, cpus=None)
+    add_run(database, current, "siqs", 1.5)
+    add_run(database, current, "siqs", 1.25, threads=2)
     add_run(database, current, "siqs", 3.0, tuning=False)
     add_run(database, current, "siqs", 4.0, outcome="tool_failure")
     add_run(database, current, "siqs", None)

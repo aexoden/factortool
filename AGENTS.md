@@ -140,15 +140,13 @@ lacks one with no estimate or past its likely end. Backfill is by estimate:
 what a job runs beyond it (a split cofactor's stages in the same job, a
 fallback) isn't predicted, so the waiting item is delayed by however far a
 backfilled job overruns its longest estimate. Candidates are the queue sorted
-once per round, each considered once. A job's tools
-read their thread count from `job_cpus()`, which `limit_threads` caps for a
-method the job wasn't sized for (a fallback, or the method chosen where the
-exploration it was sized for could no longer be made, `Number._sized`), and
-`logged_run` records each run's layout through `watch_run`. Interrupts, time
-limits and assignment expiry are checked before each job starts, and a number
-whose final method is sure to outlast its assignment (`Number.cannot_finish`) is
-skipped as expired and its assignment dropped (`ResultSink.drop`), so no later
-run resumes it.
+once per round, each considered once. A job's tools read their thread count from
+`job_cpus()`, which `limit_threads` caps for a method the job wasn't sized for
+(a fallback, or the method chosen where the exploration it was sized for could
+no longer be made, `Number._sized`). Interrupts, time limits and assignment
+expiry are checked before each job starts, and a number whose final method is
+sure to outlast its assignment (`Number.cannot_finish`) is skipped as expired
+and its assignment dropped (`ResultSink.drop`), so no later run resumes it.
 
 **Number** (`number.py`): holds `prime_factors` and `composite_factors` for one
 input and runs each method over its remaining composites. It reports progress

@@ -10,7 +10,6 @@ import contextvars
 import heapq
 import itertools
 import math
-import threading
 import time
 
 from dataclasses import dataclass, field
@@ -23,17 +22,6 @@ from loguru import logger
 
 from factortool.interrupt import Interrupted
 from factortool.util import format_count
-
-
-@dataclass(eq=False)
-class RunLayout:
-    """How a run was laid out: its job's CPUs and the most jobs running at once while it ran, its own included.
-
-    Layouts compare by identity, as each is followed apart from any other with the same values.
-    """
-
-    cpus: int
-    concurrent_jobs: int
 
 
 @dataclass(frozen=True)
@@ -132,36 +120,12 @@ def limit_threads(threads: int) -> Generator[None]:
         _thread_limit.reset(token)
 
 
-@contextlib.contextmanager
-def watch_run() -> Generator[RunLayout | None]:
-    """Follow the layout of a run made inside the block by the job the current thread is running.
-
-    The layout's count of concurrent jobs keeps growing for as long as the block runs, so it is complete only once the
-    block ends.
-
-    Yields:
-        RunLayout | None: The run's layout, or None outside of a job, where it isn't known.
-    """
-    job = _current_job.get()
-
-    if job is None:
-        yield None
-        return
-
-    with job.pool.watch(job.cpus) as layout:
-        yield layout
-
-
 class CpuPool:
     """A set of CPUs shared among the factoring jobs running at once, each holding at least one of them."""
 
     def __init__(self, cpus: int) -> None:
         """Initialize a pool of the given number of CPUs."""
         self.cpus: int = cpus
-
-        self._lock: threading.Lock = threading.Lock()
-        self._running: int = 0
-        self._watched: list[RunLayout] = []
 
     @contextlib.contextmanager
     def job(self, cpus: int) -> Generator[None]:
@@ -172,38 +136,12 @@ class CpuPool:
         Yields:
             None: Control, for the duration of the job.
         """
-        with self._lock:
-            self._running += 1
-
-            for layout in self._watched:
-                layout.concurrent_jobs = max(layout.concurrent_jobs, self._running)
-
         token = _current_job.set(_Job(self, cpus))
 
         try:
             yield
         finally:
             _current_job.reset(token)
-
-            with self._lock:
-                self._running -= 1
-
-    @contextlib.contextmanager
-    def watch(self, cpus: int) -> Generator[RunLayout]:
-        """Follow the layout of a run made inside the block by a job holding the given number of CPUs.
-
-        Yields:
-            RunLayout: The run's layout.
-        """
-        with self._lock:
-            layout = RunLayout(cpus=cpus, concurrent_jobs=self._running)
-            self._watched.append(layout)
-
-        try:
-            yield layout
-        finally:
-            with self._lock:
-                self._watched.remove(layout)
 
     def _run_job[T](self, work: Callable[[T], Successors[T]], item: T, cpus: int) -> Successors[T]:
         """Run work on an item as a job holding the given number of CPUs.

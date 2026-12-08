@@ -59,9 +59,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   it may point to a problem with the tool or how it is run.
 - Every run of a factoring method is recorded in the state database: the
   composite and whether it came from the backend as it is or as a factor of one
-  factortool split, the method, its threads, the CPUs its job held and the most
-  jobs running at once while it ran, when it started, how long it took and the
-  CPU time it used (including that of its helper processes, among them
+  factortool split, the method, its threads, when it started, how long it took
+  and the CPU time it used (including that of its helper processes, among them
   CADO-NFS's workers, which leave its process tree, though a CADO-NFS run's is
   left unrecorded on systems other than Linux and Windows), how it ended (a
   split, no factor, a tool failure or abandoned) and the factors it found. ECM

@@ -203,6 +203,11 @@ SCHEMA: tuple[str, ...] = (
     -- a few of its curves. Earlier runs are none.
     ALTER TABLE runs ADD COLUMN ecm_check INTEGER NOT NULL DEFAULT 0 CHECK (ecm_check IN (0, 1));
     """,
+    """
+    -- The CPUs a run's job held and the most jobs running at once while it ran, which nothing read.
+    ALTER TABLE runs DROP COLUMN cpus;
+    ALTER TABLE runs DROP COLUMN concurrent_jobs;
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)

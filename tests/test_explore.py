@@ -716,8 +716,8 @@ def test_troubled_runs_are_each_methods_recent_failed_or_contended_production_ru
             "'standard', 'cpu')"
         )
         _ = db.executemany(
-            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, cpus, outcome, "
-            "tuning) VALUES (1, ?, '15', ?, 0, ?, ?, ?, 1, ?, ?)",
+            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, outcome, "
+            "tuning) VALUES (1, ?, '15', ?, 0, ?, ?, ?, ?, ?)",
             runs,
         )
 

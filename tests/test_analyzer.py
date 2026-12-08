@@ -67,8 +67,8 @@ def record_tuning(
                 (cpu_model(),),
             )
             _ = db.executemany(
-                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, "
-                "outcome, ecm_b1, ecm_curves) VALUES (1, ?, ?, ?, 0, ?, 1, 1, 1, 'no_factor', ?, ?)",
+                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, tuning, "
+                "outcome, ecm_b1, ecm_curves) VALUES (1, ?, ?, ?, 0, ?, 1, 1, 'no_factor', ?, ?)",
                 [
                     (
                         "ecm" if run.step == ECM_STARTUP else run.step.method,
@@ -263,8 +263,8 @@ def test_a_cofactor_with_no_final_cost_is_given_as_the_reason_for_the_built_in_p
         with database.transaction() as db:
             _ = db.execute("UPDATE sessions SET cado_nfs_version = 'abc'")
             _ = db.executemany(
-                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, "
-                "outcome) VALUES (1, 'nfs_cado', ?, ?, 0, 30.0, 1, 1, 1, 'split')",
+                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, tuning, "
+                "outcome) VALUES (1, 'nfs_cado', ?, ?, 0, 30.0, 1, 1, 'split')",
                 [("1" + "0" * (d - 2) + "1", d) for d in (58, 60, 62) for _ in range(2)],
             )
     finally:
@@ -379,8 +379,8 @@ def test_yafu_modes_cost_is_shown_alongside(
     try:
         with database.transaction() as db:
             _ = db.executemany(
-                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, cpus, tuning, "
-                "outcome) VALUES (1, 'yafu', ?, ?, 0, 4.0, 1, 1, 0, 'split')",
+                "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, tuning, "
+                "outcome) VALUES (1, 'yafu', ?, ?, 0, 4.0, 1, 0, 'split')",
                 [("1" + "0" * (d - 2) + "1", d) for d in (58, 62) for _ in range(2)],
             )
     finally:

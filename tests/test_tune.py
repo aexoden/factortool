@@ -1961,12 +1961,10 @@ def test_tuning_runs_until_every_size_is_settled(
     assert settled(tuner.assessment)
 
     with database.transaction() as db:
-        rows = cast(
-            "list[tuple[str, int, int, int]]", db.execute("SELECT method, tuning, threads, cpus FROM runs").fetchall()
-        )
+        rows = cast("list[tuple[str, int, int]]", db.execute("SELECT method, tuning, threads FROM runs").fetchall())
 
     assert {method for method, *_ in rows} == {"tf", "siqs"}
-    assert {(tuning, threads, cpus) for _, tuning, threads, cpus in rows} == {(1, 1, 1)}
+    assert {(tuning, threads) for _, tuning, threads in rows} == {(1, 1)}
 
     report(tuner.assessment)
 

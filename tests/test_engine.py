@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from factortool.database import StateDatabase
     from factortool.model import ExploreKind
     from factortool.number import ResultSink
     from factortool.progress import PretestMethod
@@ -32,12 +31,10 @@ from factortool.jobs import Duration, job_cpus
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
 from factortool.number import ChunkedLevel, EcmRun, Number, Outcome
 from factortool.progress import CompositeProgress, EcmWork
-from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import (
     CompletedTool,
     ToolDeadlineExceeded,
     ToolFailure,
-    ToolResult,
     YafuError,
     run_tool,
     tool_failures,
@@ -988,28 +985,6 @@ def test_a_step_no_longer_needed_when_its_job_starts_is_passed_over(monkeypatch:
 
     assert engine.run([first, second]) == EngineStatus.SUCCESS
     assert [x for x in steps if x[0] in {"ecm", "final"}] == [("ecm", first.n), ("final", first.n), ("final", second.n)]
-
-
-def test_runs_record_the_layout_their_jobs_had(monkeypatch: pytest.MonkeyPatch, database: StateDatabase) -> None:
-    """Test that runs made by the engine's jobs record the CPUs each held and the jobs running alongside it."""
-    config = make_config(factoring_mode="yafu", max_threads=4)
-    run_log = RunLog(database, start_session(database, SessionInfo(backend="factordb", factoring_mode="yafu")))
-    numbers = [Number(n, config, make_model(), None, runs=run_log) for n in (104, 102)]
-    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
-    splits = {104: [2, 2, 2, 13], 102: [2, 3, 17]}
-
-    def run_yafu(_name: str, n: int, *_args: object, **_kwargs: object) -> ToolResult:
-        _ = both_started.wait()
-        return ToolResult(splits[n], 1.0, "")
-
-    monkeypatch.setattr("factortool.number.run_yafu", run_yafu, raising=True)
-
-    assert FactorEngine(config, InterruptState()).run(numbers) == EngineStatus.SUCCESS
-
-    with database.transaction() as db:
-        layouts = db.execute("SELECT n, threads, cpus, concurrent_jobs FROM runs ORDER BY n").fetchall()
-
-    assert layouts == [("102", 2, 2, 2), ("104", 2, 2, 2)]
 
 
 def test_a_composite_a_final_method_leaves_goes_through_the_steps_again(monkeypatch: pytest.MonkeyPatch) -> None:
