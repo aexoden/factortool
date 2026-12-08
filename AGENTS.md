@@ -217,7 +217,7 @@ the size. A term with no estimate keeps its size unsettled only if it matters
 is over `NEGLIGIBLE_SHARE` of the precision, or it is `needed`), and otherwise
 counts at `MAX_HALF_WIDTH`. A step whose lack of a cost has the model defer to
 the built-in policy anywhere in the fresh plan (`FreshPlan.lacking`,
-`FactoringModel.lacking`) is a `needed` term (`_needed`), which counts at least
+`FactoringModel._lacking`) is a `needed` term (`_needed`), which counts at least
 the precision until it has an estimate, so a size settles only once the model
 decides every step itself; one tuning has an estimate for but the model lacks
 (as ECM planned with other engines) is `unmeasurable` instead, and a policy
@@ -379,7 +379,7 @@ those curves and that pair. A fit isn't extrapolated below its runs (`_clamp`),
 but a stage out of reach at the size (`reach`, `_found`) is costed there as a
 cofactor's, at the smallest size its runs went in full.
 `fresh_plan` takes a plan's stages together but decides again at a point where
-the built-in policy would (`defers`), recording why (`FreshPlan.lacking`), so
+the built-in policy would (`_lacking`), recording why (`FreshPlan.lacking`), so
 that it matches `report` and production.
 Decisions are cached by state, depth weights included. A step's chance comes
 from `pretesting.FactorPosterior`: prime factors as a Poisson process over digit
@@ -408,7 +408,7 @@ method is costed on the threads the job limit (`Config.job_limit`:
 `scaling.JobSizing`: the fewest on which the local fit's single-threaded cost
 times `ThreadScaling.wall_factor` at the size is within the limit), from the fit
 at those threads, wherever final costs are compared (final order, fallbacks,
-`_decide`, `children_values`, the analyzer); so a job limit
+`_best_plan`, `children_values`, the analyzer); so a job limit
 above every cost decides exactly as none. `job_threads` adds the CPUs on which a
 job's long runs, one after another, end before a deadline (a run with no fit at
 all takes every CPU above `DEFAULT_NFS_DIGITS`; one with no runs near its size

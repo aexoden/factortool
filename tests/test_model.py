@@ -457,6 +457,27 @@ def test_a_fresh_plan_follows_the_built_in_policy_where_it_decides_within_a_plan
     assert any(x.stage == 1 and x.run and x.estimate is None for x in model.report(70).stages)
 
 
+@pytest.mark.parametrize(
+    ("untuned", "position", "lacking"),
+    [({"siqs"}, 0, Step("siqs")), ({"rho"}, 1, Step("rho"))],
+    ids=["final", "stage"],
+)
+def test_a_fresh_plan_says_which_step_lacking_a_cost_has_the_built_in_policy_decide(
+    untuned: set[str], position: int, lacking: Step
+) -> None:
+    """Test that a fresh plan names the step whose lack of a cost has the built-in policy decide, and only that.
+
+    With no final method's cost near the size, the final method is named wherever the policy decides, the stages it
+    runs having costs; with only rho untuned, rho is, as the stage the policy runs after trial factoring.
+    """
+    runs = [run for run in realistic_runs() if run.step.method not in untuned]
+    model = FactoringModel(make_config(), CostSource.from_runs(runs))
+
+    assert model.final_order(70)[0] == "siqs"
+    assert model._lacking(70, position) == lacking
+    assert model.fresh_plan(70).lacking == (lacking,)
+
+
 def test_a_stage_out_of_reach_is_costed_as_at_its_smallest_full_runs_wherever_below() -> None:
     """Test that a stage whose tuning runs mostly found the factor is costed there and below, not by the policy.
 
