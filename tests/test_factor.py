@@ -1236,10 +1236,13 @@ def test_a_final_job_needs_the_cpus_of_its_longest_composite(tmp_path: Path) -> 
     shortest = estimate.run_range[0] / 8
 
     assert number.final_cpus(None) == 5
-    assert number.final_cpus(None, yafu=True) == 1
     assert number.cannot_finish(shortest * 0.99)
     assert not number.cannot_finish(shortest * 1.01)
-    assert not number.cannot_finish(1.0, yafu=True)
+
+    number._config = number._config.model_copy(update={"factoring_mode": "yafu"})
+
+    assert number.final_cpus(None) == 1
+    assert not number.cannot_finish(1.0)
 
 
 def test_a_final_method_with_a_cost_uses_every_cpu_its_job_holds(
@@ -1321,8 +1324,11 @@ def test_a_final_job_is_estimated_as_its_runs_on_the_cpus_it_needs(tmp_path: Pat
 
     assert threads > model.job_threads([("siqs", 90)])
     assert number.final_duration(100.0) == model.job_duration([("siqs", 90)], threads)
-    assert number.final_duration(None, yafu=True) is None
     assert number._sized == {}
+
+    number._config = number._config.model_copy(update={"factoring_mode": "yafu"})
+
+    assert number.final_duration(None) is None
 
 
 def test_a_step_is_estimated_to_last_the_stages_its_composites_choose(

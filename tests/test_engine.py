@@ -153,10 +153,10 @@ def run_interrupted_on(
     Returns:
         tuple[EngineStatus, int]: The status the engine reported and the number of completed factorizations.
     """
-    config = make_config().model_copy(update={"factoring_mode": mode})
+    config = make_config(factoring_mode=mode)
     interrupts = InterruptState()
     engine = FactorEngine(config, interrupts)
-    numbers = [make_number(n) for n in COMPOSITES[:count]]
+    numbers = [make_number(n, config) for n in COMPOSITES[:count]]
     completed = 0
 
     def factor(_label: str, number: Number) -> None:
@@ -212,12 +212,13 @@ def test_a_single_interrupt_finishes_the_batch(
 def test_interrupt_before_the_run_starts_no_yafu_factorization(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a second interrupt arriving before the run, such as during the fetch, starts no YAFU factorization."""
     interrupts = InterruptState()
-    engine = FactorEngine(make_config().model_copy(update={"factoring_mode": "yafu"}), interrupts)
+    config = make_config(factoring_mode="yafu")
+    engine = FactorEngine(config, interrupts)
     factor = Mock()
     monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor, raising=True)
     interrupts._level = STOP_SOON
 
-    assert engine.run([make_number(n) for n in COMPOSITES]) == EngineStatus.INTERRUPTED
+    assert engine.run([make_number(n, config) for n in COMPOSITES]) == EngineStatus.INTERRUPTED
     factor.assert_not_called()
 
 
@@ -226,8 +227,9 @@ def test_abandoned_factorization_leaves_the_number_unfactored(
     monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"]
 ) -> None:
     """Test that a factorization abandoned by an abort keeps its composite, so shutdown carries it over."""
-    engine = FactorEngine(make_config().model_copy(update={"factoring_mode": mode}), InterruptState())
-    number = make_number(COMPOSITES[0])
+    config = make_config(factoring_mode=mode)
+    engine = FactorEngine(config, InterruptState())
+    number = make_number(COMPOSITES[0], config)
 
     def abandon(*_args: object, **_kwargs: object) -> list[int]:
         raise Interrupted
@@ -266,7 +268,8 @@ def test_an_abort_kills_the_running_tool(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: Literal["standard", "yafu"], signum: int
 ) -> None:
     """Test that an abort kills the tool, whether it runs in the main thread (YAFU) or a worker thread (rho)."""
-    number = make_number(COMPOSITES[0])
+    config = make_config(factoring_mode=mode)
+    number = make_number(COMPOSITES[0], config)
     heartbeat = tmp_path / "heartbeat"
     finished = threading.Event()
 
@@ -283,7 +286,7 @@ def test_an_abort_kills_the_running_tool(
     monkeypatch.setattr("factortool.number.factor_yafu_direct", factor, raising=True)
 
     with installed_interrupts() as interrupts:
-        engine = FactorEngine(make_config().model_copy(update={"factoring_mode": mode}), interrupts)
+        engine = FactorEngine(config, interrupts)
         thread = abort_once_started(heartbeat, signum)
         start = time.monotonic()
         status = engine.run([number])
@@ -298,7 +301,8 @@ def test_an_abort_kills_the_running_tool(
 
 def test_an_abort_kills_a_tool_started_after_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a tool is still killed when the abort arrives before the tool has been started."""
-    number = make_number(COMPOSITES[0])
+    config = make_config(factoring_mode="yafu")
+    number = make_number(COMPOSITES[0], config)
     heartbeat = tmp_path / "heartbeat"
 
     def factor(n: int, *_args: object, **_kwargs: object) -> list[int]:
@@ -312,7 +316,7 @@ def test_an_abort_kills_a_tool_started_after_it(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr("factortool.number.factor_yafu_direct", factor, raising=True)
 
     with installed_interrupts() as interrupts:
-        engine = FactorEngine(make_config().model_copy(update={"factoring_mode": "yafu"}), interrupts)
+        engine = FactorEngine(config, interrupts)
         start = time.monotonic()
         status = engine.run([number])
 
@@ -606,8 +610,9 @@ def run_with_clock(
     """
     clock = FakeClock()
     monkeypatch.setattr("factortool.engine.time", clock, raising=True)
-    engine = FactorEngine(make_config().model_copy(update={"factoring_mode": mode}), InterruptState())
-    numbers = [make_number(n) for n in COMPOSITES]
+    config = make_config(factoring_mode=mode)
+    engine = FactorEngine(config, InterruptState())
+    numbers = [make_number(n, config) for n in COMPOSITES]
 
     def factor(self: Number, *_args: object, **_kwargs: object) -> None:
         clock.now += seconds_per_factorization
@@ -694,7 +699,8 @@ def test_each_run_gets_a_fresh_time_limit(monkeypatch: pytest.MonkeyPatch) -> No
     """Test that a second run on the same engine isn't charged for the first run's time."""
     clock = FakeClock()
     monkeypatch.setattr("factortool.engine.time", clock, raising=True)
-    engine = FactorEngine(make_config().model_copy(update={"factoring_mode": "yafu"}), InterruptState())
+    config = make_config(factoring_mode="yafu")
+    engine = FactorEngine(config, InterruptState())
 
     def factor(self: Number) -> None:
         clock.now += 1000.0
@@ -703,8 +709,8 @@ def test_each_run_gets_a_fresh_time_limit(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor, raising=True)
 
-    assert engine.run([make_number(COMPOSITES[0])], TimeLimits(soft=1200.0)) == EngineStatus.SUCCESS
-    assert engine.run([make_number(COMPOSITES[1])], TimeLimits(soft=1200.0)) == EngineStatus.SUCCESS
+    assert engine.run([make_number(COMPOSITES[0], config)], TimeLimits(soft=1200.0)) == EngineStatus.SUCCESS
+    assert engine.run([make_number(COMPOSITES[1], config)], TimeLimits(soft=1200.0)) == EngineStatus.SUCCESS
 
 
 @pytest.mark.parametrize("mode", ["yafu", "standard"])
@@ -712,9 +718,9 @@ def test_numbers_whose_assignment_has_expired_are_skipped(
     monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"]
 ) -> None:
     """Test that no work is started on a number whose assignment has expired, while other numbers are unaffected."""
-    config = make_config().model_copy(update={"factoring_mode": mode})
+    config = make_config(factoring_mode=mode)
     engine = FactorEngine(config, InterruptState())
-    lapsed, assigned, unassigned = (make_number(n) for n in COMPOSITES)
+    lapsed, assigned, unassigned = (make_number(n, config) for n in COMPOSITES)
     lapsed.expires_at = time.time()
     assigned.expires_at = time.time() + 3600.0
     attempted: set[int] = set()
@@ -772,8 +778,8 @@ def test_the_hard_time_limit_kills_the_running_tool(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: Literal["standard", "yafu"]
 ) -> None:
     """Test that a tool still running at the hard time limit is killed, without counting as a tool failure."""
-    numbers = [make_number(n) for n in COMPOSITES[:2]]
     engine = slow_tool_engine(monkeypatch, tmp_path, mode, frozenset())
+    numbers = [make_number(n, engine._config) for n in COMPOSITES[:2]]
     tool_failures.reset()
     start = time.monotonic()
 
@@ -799,10 +805,10 @@ def test_a_tool_is_killed_when_its_assignment_expires(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: Literal["standard", "yafu"]
 ) -> None:
     """Test that an assignment's expiry ends the work on that number alone, leaving the rest of the batch to run."""
-    expiring, other = (make_number(n) for n in COMPOSITES[:2])
+    engine = slow_tool_engine(monkeypatch, tmp_path, mode, frozenset({COMPOSITES[1]}))
+    expiring, other = (make_number(n, engine._config) for n in COMPOSITES[:2])
     expiring.expires_at = time.time() + 1.0
     other.expires_at = time.time() + 3600.0
-    engine = slow_tool_engine(monkeypatch, tmp_path, mode, frozenset({other.n}))
     start = time.monotonic()
 
     assert engine.run([expiring, other]) == EngineStatus.SUCCESS
@@ -837,8 +843,9 @@ def test_a_number_expired_in_one_run_is_not_skipped_with_a_new_assignment_in_the
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Test that a reused engine forgets which numbers had expired, as equal numbers are the same to it."""
-    engine = FactorEngine(make_config(factoring_mode="yafu"), InterruptState())
-    lapsed, reassigned = make_number(COMPOSITES[0]), make_number(COMPOSITES[0])
+    config = make_config(factoring_mode="yafu")
+    engine = FactorEngine(config, InterruptState())
+    lapsed, reassigned = make_number(COMPOSITES[0], config), make_number(COMPOSITES[0], config)
     lapsed.expires_at = time.time()
     reassigned.expires_at = time.time() + 3600.0
     factor = Mock()
@@ -890,8 +897,9 @@ def test_numbers_are_factored_at_once_sharing_the_cpus(
     monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"], steps: list[str]
 ) -> None:
     """Test that ECM, the final methods and yafu mode run every number at once, all but ECM sharing the spare CPUs."""
-    engine = FactorEngine(make_config(factoring_mode=mode, max_threads=6), InterruptState())
-    numbers = [make_number(n) for n in COMPOSITES]
+    config = make_config(factoring_mode=mode, max_threads=6)
+    engine = FactorEngine(config, InterruptState())
+    numbers = [make_number(n, config) for n in COMPOSITES]
     all_started = threading.Barrier(len(numbers), timeout=TOOL_STOP_TIMEOUT)
     held: dict[tuple[str, int], int] = {}
 
@@ -1020,8 +1028,9 @@ def test_a_final_job_holds_the_cpus_its_number_needs(
     monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"], step: str
 ) -> None:
     """Test that a number needing more CPUs than its share is given them, told the time left before its deadline."""
-    engine = FactorEngine(make_config(factoring_mode=mode, max_threads=4), InterruptState())
-    numbers = [make_number(n) for n in COMPOSITES]
+    config = make_config(factoring_mode=mode, max_threads=4)
+    engine = FactorEngine(config, InterruptState())
+    numbers = [make_number(n, config) for n in COMPOSITES]
     big = numbers[1]
     big.expires_at = time.time() + 3600.0
     held: dict[int, int] = {}
@@ -1031,8 +1040,8 @@ def test_a_final_job_holds_the_cpus_its_number_needs(
         if label == step:
             held[number.n] = job_cpus()
 
-    def final_cpus(self: Number, time_left: float | None, *, yafu: bool = False) -> int:
-        assert yafu == (mode == "yafu")
+    def final_cpus(self: Number, time_left: float | None) -> int:
+        assert self._config.factoring_mode == mode
         asked[self.n] = time_left
         return 4 if self is big else 1
 
@@ -1058,8 +1067,9 @@ def test_a_number_sure_to_outlast_its_assignment_is_not_finished(
 
     A number without an assignment is never asked, as it has no expiry to outlast.
     """
-    engine = FactorEngine(make_config(factoring_mode=mode), InterruptState())
-    doomed, assigned, unassigned = (make_number(n) for n in COMPOSITES)
+    config = make_config(factoring_mode=mode)
+    engine = FactorEngine(config, InterruptState())
+    doomed, assigned, unassigned = (make_number(n, config) for n in COMPOSITES)
     doomed.expires_at = assigned.expires_at = time.time() + 3600.0
     finished: list[int] = []
     asked: list[int] = []
@@ -1069,8 +1079,8 @@ def test_a_number_sure_to_outlast_its_assignment_is_not_finished(
         if label == step:
             finished.append(number.n)
 
-    def cannot_finish(self: Number, time_left: float, *, yafu: bool = False) -> bool:
-        assert yafu == (mode == "yafu")
+    def cannot_finish(self: Number, time_left: float) -> bool:
+        assert self._config.factoring_mode == mode
         assert time_left == pytest.approx(3600.0, abs=60.0)
         asked.append(self.n)
         return self is doomed
@@ -1105,8 +1115,8 @@ def test_a_final_job_is_told_the_time_left_before_the_hard_time_limit(monkeypatc
     engine = FactorEngine(make_config(), InterruptState())
     asked: list[float | None] = []
 
-    def final_cpus(_self: Number, time_left: float | None, *, yafu: bool = False) -> int:
-        assert not yafu
+    def final_cpus(self: Number, time_left: float | None) -> int:
+        assert self._config.factoring_mode == "standard"
         asked.append(time_left)
         return 1
 
@@ -1676,8 +1686,8 @@ def test_chunks_of_ecm_fill_the_cpus_a_waiting_final_job_cannot_yet_use(monkeypa
         progress=[CompositeProgress(n=waiting_n, completed=PRETESTED)],
     )
 
-    def final_cpus(self: Number, _time_left: float | None, *, yafu: bool = False) -> int:
-        assert not yafu
+    def final_cpus(self: Number, _time_left: float | None) -> int:
+        assert self._config.factoring_mode == "standard"
         return 4 if self is waiting else 1
 
     monkeypatch.setattr(Number, "final_cpus", final_cpus, raising=True)

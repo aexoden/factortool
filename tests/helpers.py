@@ -242,13 +242,17 @@ class FinishingModel(FactoringModel):
         return Decision(final_method=self.final_order(len(str(progress.n)))[0])
 
 
-def make_number(n: int) -> Number:
+def make_number(n: int, config: Config | None = None) -> Number:
     """Build a Number detached from any backend.
+
+    Args:
+        n: The number.
+        config: Its configuration, by default `make_config()`'s.
 
     Returns:
         Number: The constructed Number instance.
     """
-    return Number(n, make_config(), make_model(), None)
+    return Number(n, config or make_config(), make_model(), None)
 
 
 @contextlib.contextmanager

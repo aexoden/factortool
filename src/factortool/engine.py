@@ -228,7 +228,7 @@ class FactorEngine:
 
         return None if deadline is None else deadline - time.monotonic()
 
-    def _skip_final(self, number: Number, *, yafu: bool = False) -> bool:
+    def _skip_final(self, number: Number) -> bool:
         """Check if a job finishing a number should not be started, as _skip decides, or as it can't finish in time.
 
         A number whose final method is sure to outlast its assignment, even on every CPU (Number.cannot_finish), is
@@ -242,7 +242,7 @@ class FactorEngine:
         if self._skip(number):
             return True
 
-        if number.expires_at is None or not number.cannot_finish(left := number.expires_at - time.time(), yafu=yafu):
+        if number.expires_at is None or not number.cannot_finish(left := number.expires_at - time.time()):
             return False
 
         with self._expired_lock:
@@ -370,10 +370,10 @@ class FactorEngine:
         self._pool.run(
             [number for number in numbers if number.active],
             partial(self._attempt, factor=factor),
-            skip=partial(self._skip_final, yafu=True),
+            skip=self._skip_final,
             priority=lambda number: (-max(number.composite_factors),),
-            needs=lambda number: number.final_cpus(self._time_left(number), yafu=True),
-            duration=lambda number: number.final_duration(self._time_left(number), yafu=True),
+            needs=lambda number: number.final_cpus(self._time_left(number)),
+            duration=lambda number: number.final_duration(self._time_left(number)),
         )
 
         # Check once more for an interrupt that may have occurred during the final factorizations.

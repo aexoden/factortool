@@ -850,20 +850,20 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         if self._backend is not None:
             self._backend.drop(self)
 
-    def _finishing(self, *, yafu: bool, time_left: float | None = None) -> list[tuple[int, str, int]]:
+    def _finishing(self, time_left: float | None) -> list[tuple[int, str, int]]:
         """Give each remaining composite to be finished now, the final method it is to run, and its size.
 
-        A composite that may explore a final method is taken to run it, as it will unless the budget is spent first,
-        when the method it runs instead is limited to the threads it needs (_run_final).
+        In yafu mode, every composite runs YAFU's factor(). Otherwise a composite that may explore a final method is
+        taken to run it, as it will unless the budget is spent first, when the method it runs instead is limited to the
+        threads it needs (_run_final).
 
         Args:
-            yafu: Whether the number is factored in yafu mode, where every composite runs YAFU's factor().
             time_left: The seconds left before the job would be abandoned, if it has a deadline.
 
         Returns:
             list[tuple[int, str, int]]: The composites, each with its method, "yafu" for YAFU's factor(), and digits.
         """
-        if yafu:
+        if self._config.factoring_mode == "yafu":
             return [(n, "yafu", len(str(n))) for n in self.composite_factors]
 
         return [
@@ -873,26 +873,25 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             and decision.final_method is not None
         ]
 
-    def final_cpus(self, time_left: float | None, *, yafu: bool = False) -> int:
+    def final_cpus(self, time_left: float | None) -> int:
         """Give the CPUs a job finishing the number's composites, one after another, needs (FactoringModel.job_threads).
 
         The method each composite is sized for is kept, so that one running another can be told apart (_run_final).
 
         Args:
             time_left: The seconds left before the job would be abandoned, if it has a deadline.
-            yafu: Whether the number is factored in yafu mode.
 
         Returns:
             int: The CPUs.
         """
-        finishing = self._finishing(yafu=yafu, time_left=time_left)
+        finishing = self._finishing(time_left)
 
-        if not yafu:
+        if self._config.factoring_mode != "yafu":
             self._sized = {n: method for n, method, _ in finishing}
 
         return self._model.job_threads([(method, digits) for _, method, digits in finishing], time_left)
 
-    def final_duration(self, time_left: float | None, *, yafu: bool = False) -> Duration | None:
+    def final_duration(self, time_left: float | None) -> Duration | None:
         """Estimate how long a job finishing the number's composites takes on the CPUs it needs.
 
         It is FactoringModel.job_duration's, on the CPUs final_cpus would give, without keeping the methods sized. A
@@ -900,12 +899,11 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         Args:
             time_left: The seconds left before the job would be abandoned, if it has a deadline.
-            yafu: Whether the number is factored in yafu mode.
 
         Returns:
             Duration | None: The duration, or None if a composite's method has nothing to tell it from.
         """
-        runs = [(method, digits) for _, method, digits in self._finishing(yafu=yafu, time_left=time_left)]
+        runs = [(method, digits) for _, method, digits in self._finishing(time_left)]
 
         return self._model.job_duration(runs, self._model.job_threads(runs, time_left))
 
@@ -951,19 +949,14 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         return self._model.ecm_chunks_duration(level.level, len(str(level.n)), [level.curves[x] for x in parts])
 
-    def cannot_finish(self, time_left: float, *, yafu: bool = False) -> bool:
+    def cannot_finish(self, time_left: float) -> bool:
         """Whether a composite's final method is sure to take longer than the time left (FactoringModel.cannot_finish).
-
-        Args:
-            time_left: The seconds left before the job would be abandoned.
-            yafu: Whether the number is factored in yafu mode.
 
         Returns:
             bool: True if one is.
         """
         return any(
-            self._model.cannot_finish(method, digits, time_left)
-            for _, method, digits in self._finishing(yafu=yafu, time_left=time_left)
+            self._model.cannot_finish(method, digits, time_left) for _, method, digits in self._finishing(time_left)
         )
 
     @property
