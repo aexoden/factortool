@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     import contextlib
 
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
     from pathlib import Path
 
     from factortool.config import Config
@@ -45,6 +45,7 @@ from factortool.costs import (
     ECM_STARTUP_B1,
     Versions,
     latest_cado_nfs_version,
+    load_cost_runs,
 )
 from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
 from factortool.exit_status import ExitStatus
@@ -63,6 +64,7 @@ from factortool.tune.planner import (
     TUNE_METHODS,
     Assessment,
     Candidate,
+    CheckResult,
     PlanOutcome,
     PlanSession,
     Sample,
@@ -73,7 +75,7 @@ from factortool.tune.planner import (
     configured_methods,
     unsettled_reasons,
 )
-from factortool.tune.report import print_forecast, report
+from factortool.tune.report import print_checks, print_forecast, report
 from factortool.util import format_count, format_duration, pluralize, remove_stale_work_dirs, setup_logger
 
 # A run expected to take at least this many seconds is logged with its estimate as it starts.
@@ -219,8 +221,7 @@ def refit(path: Path, versions: Versions, production: Config, setup: Setup) -> A
     """Fit the costs from every run made on the given CPU with the given YAFU and the latest CADO-NFS, and assess them.
 
     The model is production's, from tuning's and production's runs alike, and sizes final methods' jobs with the
-    production configuration's CPUs and job limit. The assessment holds the checks of ECM's estimates made, each beside
-    the estimate of the runs but the checks (check_results), for the report.
+    production configuration's CPUs and job limit.
 
     Args:
         path: The state database.
@@ -240,7 +241,7 @@ def refit(path: Path, versions: Versions, production: Config, setup: Setup) -> A
     versions = dataclasses.replace(versions, cado_nfs=latest_cado_nfs_version(database))
     model = FactoringModel.load(production, database, versions, job_limit=production.job_limit)
 
-    return dataclasses.replace(assess(model, setup), checks=check_results(model, setup))
+    return assess(model, setup)
 
 
 @dataclass(frozen=True)
@@ -1092,44 +1093,45 @@ class Tuner:
             logger.debug("Finished {}", sample)
             self._unassessed.append((started, sample, held))
 
-            if choice.kind == "check":
-                log_check(choice, run)
+            # A check that found the factor stopped early, and another is made in its place (planner._checks).
+            if choice.kind == "check" and len(run.factors) > 1:
+                logger.info("{} found the factor, so it checks nothing, and another will be run in its place", sample)
 
 
-def log_check(choice: Candidate, run: MethodRun) -> None:
-    """Log how a check of ECM's estimate ended: its cost beside the estimate from the runs before it.
+def log_checks(checks: Iterable[CheckResult]) -> None:
+    """Log each check of ECM's estimates made at the sizes tuned beside the estimate of every run but the checks.
 
-    A check whose cost lies outside the interval a single run's lies in by the estimate (Candidate.interval) is warned
-    of, as the cost of ECM extrapolated from tuning's batches is then off near its level. One that found the factor
-    stopped early, so it checks nothing, and another is made in its place.
+    A check whose cost lies outside the interval a single run's lies in by the estimate is warned of, as the cost of
+    ECM extrapolated from tuning's batches may then be off near its level; the report says what that may mean.
     """
-    sample = choice.sample
+    for check in checks:
+        name = f"t{check.level}" if check.level is not None else f"B1 = {check.b1}"
+        what = f"ECM {name} ({format_count(check.curves, 'curve')}) at {check.digits} digits"
+        actual = format_duration(check.actual)
 
-    if len(run.factors) > 1:
-        logger.info("{} found the factor, so it checks nothing, and another composite will be run in its place", sample)
-        return
+        if check.estimate is None or check.interval is None:
+            logger.info("Checked {}: it took {}, and no other runs are near it to compare with", what, actual)
+            continue
 
-    if choice.wall is None or choice.interval is None:  # pragma: no cover (a check is made only with an estimate)
-        return
+        args = (what, actual, check.actual / check.estimate, format_duration(check.estimate))
+        low, high = (format_duration(x) for x in check.interval)
 
-    actual = run.execution_time * run.threads
-    low, high = choice.interval
-    args = (sample, format_duration(actual), actual / choice.wall, format_duration(choice.wall))
-    interval = (format_duration(low), format_duration(high))
-
-    if low <= actual <= high:
-        logger.info(
-            "Checked {}: it took {}, {:.2f} times the {} estimated, within the 95% interval of a run, {} to {}",
-            *args,
-            *interval,
-        )
-    else:
-        logger.warning(
-            "Checked {}: it took {}, {:.2f} times the {} estimated, outside the 95% interval of a run, {} to {}, so "
-            "ECM's costs near this level, extrapolated from tuning's batches of a few curves, may be off about as much",
-            *args,
-            *interval,
-        )
+        if check.within:
+            logger.info(
+                "Checked {}: it took {}, {:.2f} times the {} estimated, within the 95% interval of a run, {} to {}",
+                *args,
+                low,
+                high,
+            )
+        else:
+            logger.warning(
+                "Checked {}: it took {}, {:.2f} times the {} estimated, outside the 95% interval of a run, {} to {}, "
+                "so ECM's costs near this level, extrapolated from tuning's batches of a few curves, may be off about "
+                "as much",
+                *args,
+                low,
+                high,
+            )
 
 
 def lock_tuning(config: Config) -> contextlib.ExitStack:
@@ -1211,7 +1213,14 @@ def tune(
         status = ExitStatus.INTERNAL_ERROR
 
     runs.raise_if_failed()
+
     report(tuner.assessment, tuner.blocked, timed_out=tuner.timed_out, failure=tuner.failure)
+
+    # The checks are judged once, as tuning ends, against what the runs but the checks predict of them. They come after
+    # the report, so that if they can't be judged, the report is still printed.
+    checks = () if tuner.assessment is None else check_results(load_cost_runs(database, versions), tuner.setup)
+    log_checks(checks)
+    print_checks(checks)
 
     return status
 

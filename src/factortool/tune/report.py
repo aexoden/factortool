@@ -798,7 +798,6 @@ def report(
     print()
     print(_paragraph(final_summary(assessment.sizes), width))
     _print_unsettled(assessment, reasons, failure, width)
-    _print_checks(assessment.checks, width)
 
 
 def _excluded_only(reasons: Mapping[int, Sequence[Unsettled]]) -> bool:
@@ -856,10 +855,17 @@ def _print_unsettled(
         print(_paragraph(explain_note(note), width))
 
 
-def _print_checks(checks: Sequence[CheckResult], width: int | None) -> None:
-    """Print each check of ECM's estimates beside the estimate of the runs but the checks, and what a miss means."""
+def print_checks(checks: Sequence[CheckResult], width: int | None = None) -> None:
+    """Print each check of ECM's estimates beside the estimate of the runs but the checks, and what a miss means.
+
+    Args:
+        checks: The checks, beside their estimates (planner.check_results).
+        width: The width to wrap the text to, by default the terminal's (MAX_TEXT_WIDTH where it isn't a terminal).
+    """
     if not checks:
         return
+
+    width = width or terminal_width()
 
     print()
     print(
@@ -871,15 +877,10 @@ def _print_checks(checks: Sequence[CheckResult], width: int | None) -> None:
         )
     )
 
-    for line in format_table(fit_check_columns(check_rows(checks), width)):
+    for line in format_table(check_rows(checks)):
         print(line)
 
     print(_paragraph(explain_checks(checks), width))
-
-
-# The columns of the checks' table left out, in turn, where it is wider than the terminal: B1 only where every check's
-# level names it.
-_CHECK_OPTIONAL_COLUMNS = ("B1", "Curves", "Interval")
 
 
 def check_rows(checks: Sequence[CheckResult]) -> list[list[str]]:
@@ -905,30 +906,6 @@ def check_rows(checks: Sequence[CheckResult]) -> list[list[str]]:
                 {None: "-", True: "yes", False: "no"}[check.within],
             ]
         )
-
-    return rows
-
-
-def fit_check_columns(rows: list[list[str]], width: int | None) -> list[list[str]]:
-    """Leave out the checks' optional columns, in turn, until the table fits the width, if any.
-
-    Returns:
-        list[list[str]]: The rows, with the columns kept.
-    """
-    if width is None:
-        return rows
-
-    for heading in _CHECK_OPTIONAL_COLUMNS:
-        if max(len(x) for x in format_table(rows)) <= width:
-            break
-
-        column = rows[0].index(heading)
-
-        # B1 is the only name of a check's level off the schedule.
-        if heading == "B1" and any(row[0] == "-" for row in rows[1:]):
-            continue
-
-        rows = [row[:column] + row[column + 1 :] for row in rows]
 
     return rows
 

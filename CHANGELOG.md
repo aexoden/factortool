@@ -108,9 +108,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   checks what its batches of ECM predict of the whole levels, or minute-long
   parts of them, that `factortool` runs: in each range of B1 its estimates are
   drawn from, one level `factortool` runs as more curves than a batch is run as
-  `factortool` would, at the largest size planned to run it, and logged beside
-  its estimate, with a warning where it lies outside the interval 95% of runs
-  do; the report compares each check with what the other runs alone predict.
+  `factortool` would, at the largest size planned to run it; as it ends, it
+  logs and reports each check beside what the other runs alone predict of it,
+  with a warning where it lies outside the interval 95% of runs do.
   `--plan` lists the runs it would make and their predicted time without making
   any. It ends with a table of each size's plan, expected cost and how closely
   that is known, and a summary of the final method chosen by range of sizes.

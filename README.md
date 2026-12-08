@@ -703,22 +703,22 @@ range of B1 a level's estimate is drawn from (about five levels of the
 schedule), from the highest level the sizes' plans run down, and each at the
 largest size whose plan runs it. Only a level `factortool` runs as more curves
 than a batch, and whose run there is less likely than not to find the factor,
-is checked, and only once the batches give it an estimate at that
-size. Each check is logged as it ends, its cost beside the estimate from the
-runs before it and the interval 95% of runs lie in, and warned of where it lies
-outside that: ECM's costs near that level, extrapolated from the batches, may
-then be off by about as much. The report at the end lists the checks made at
-the sizes tuned: each level, its B1, size and curves, the estimate from every
-run but the checks (tuning's batches and any of `factortool`'s own runs, so
-that a check is judged by what those predict) with the interval 95% of runs lie
-in, the check's own cost, their ratio, and whether it lies within the interval.
-About 1 check in 20 lies outside its interval by chance, so one that does may
-mean nothing, or that `factortool`'s costs of the levels of ECM near it are off
-by about its ratio; several outside on the same side of their estimates more
-likely mean the latter. A check counts among ECM's runs like any other, but
-doesn't settle a size or keep one from settling. One that finds the factor
-checks nothing, and is made again on another composite. `--methods` without
-`ecm` makes none, and `--time-limit` applies to them as to any run.
+is checked, and only once the batches give it an estimate at that size. As
+tuning ends, each check made at the sizes tuned is judged against the estimate
+from every run but the checks (tuning's batches and any of `factortool`'s own
+runs, so that a check is judged by what those predict) and the interval 95% of
+runs lie in. Each is logged, and warned of where it lies outside that interval:
+ECM's costs near that level, extrapolated from the batches, may then be off by
+about as much. The report then lists them: each level, its B1, size and curves,
+the estimate and its interval, the check's own cost, their ratio, and whether it
+lies within the interval. About 1 check in 20 lies outside its interval by
+chance, so one that does may mean nothing, or that `factortool`'s costs of the
+levels of ECM near it are off by about its ratio; several outside on the same
+side of their estimates more likely mean the latter. A check counts among ECM's
+runs like any other, but doesn't settle a size or keep one from settling. One
+that finds the factor checks nothing, and is made again on another composite.
+`--methods` without `ecm` makes none, and `--time-limit` applies to them as to
+any run.
 
 `--plan` lists the runs tuning would make, checks included, in order, with each
 one's predicted time and the total, and makes none. It is a forecast from the

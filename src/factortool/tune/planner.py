@@ -49,6 +49,7 @@ from factortool.costs import (
     noise_sd,
     slope_sd,
     t_quantile,
+    usable_runs,
 )
 from factortool.model import (
     FIRST_ECM_STAGE,
@@ -445,10 +446,6 @@ class Candidate:
     # The chance the run is usable, as it doesn't find the factor and stop early (_Assessor.usable).
     usable: float = 1.0
 
-    # For a check, the interval a single run's cost lies in with 95% confidence, by the estimate it checks, in seconds
-    # of a CPU.
-    interval: tuple[float, float] | None = None
-
     @property
     def cost(self) -> float | None:
         """The seconds of a CPU its job is predicted to hold its CPUs for."""
@@ -543,10 +540,6 @@ class Assessment:
     # runs it may make (_Assessor.usable), and the terms no run it may make narrows, by index.
     usable: Mapping[tuple[Step, int], float] = field(default_factory=dict[tuple[Step, int], float])
     stuck: frozenset[int] = frozenset()
-
-    # The checks of ECM's estimates made at the sizes tuned, each beside the estimate from the runs but the checks, for
-    # tune's report (check_results); production's assessments have none.
-    checks: tuple[CheckResult, ...] = ()
 
     @property
     def settled(self) -> bool:
@@ -1089,17 +1082,18 @@ def made_checks(ecm: EcmFit | None, setup: Setup) -> list[CostRun]:
     return [run for runs in ecm.runs.values() for run in runs if run.ecm_check and run.digits in sizes]
 
 
-def check_results(model: FactoringModel, setup: Setup) -> tuple[CheckResult, ...]:
+def check_results(runs: Iterable[CostRun], setup: Setup) -> tuple[CheckResult, ...]:
     """Compare each check of ECM's estimates made at the sizes tuned with the estimate of every run but the checks.
 
-    The estimate is of the check's own curves, B1, engines and number, from ECM's fit (EcmFit) of the same runs as the
-    model's, the checks left out, so that it is what the other runs (tuning's batches and any of factortool's own)
-    predict.
+    The estimate is of the check's own curves, B1, engines and number, from a fit of ECM (EcmFit) of the runs given,
+    those the model is fitted from, the checks left out, so that it is what the other runs (tuning's batches and any of
+    factortool's own) predict. Tuning makes the comparison once, as it ends.
 
     Returns:
         tuple[CheckResult, ...]: The checks, the highest B1 first, then the smallest size.
     """
-    ecm = next((fit.ecm for fit in model.fits.values() if isinstance(fit, EcmLevelFit)), None)
+    usable = usable_runs(runs)
+    ecm = EcmFit.fit(usable, CostFit.fit(ECM_STARTUP, usable))
 
     if not (made := made_checks(ecm, setup)) or ecm is None:
         return ()
@@ -1517,11 +1511,11 @@ def _checks(assessor: _Assessor, model: FactoringModel, setup: Setup) -> list[Ca
         chosen.append(log_b1)
         forecast = assessor.forecast(step, digits, curves=curves)
 
-        if forecast is None or (estimate := forecast.estimate) is None:
+        if forecast is None or forecast.estimate is None:
             continue
 
         sample = Sample(step, digits, level=level, check_curves=curves)
-        checks.append(Candidate(sample, "check", forecast.cost, forecast.longest, usable, estimate.run_range))
+        checks.append(Candidate(sample, "check", forecast.cost, forecast.longest, usable))
 
     return checks
 

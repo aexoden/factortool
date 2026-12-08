@@ -109,10 +109,9 @@ from factortool.tune.planner import (
     simulate,
 )
 from factortool.tune.report import (
-    check_rows,
     explain_checks,
-    fit_check_columns,
     format_table,
+    print_checks,
     print_forecast,
     report,
     short_reasons,
@@ -1237,7 +1236,7 @@ def test_ecm_is_checked_once_a_b1_window_at_the_largest_size_whose_plan_runs_the
     assert set(planned) - set(larger)
     assert all(x.sample.digits == planned[cast("int", x.sample.level)] for x in due)
     assert all(x.sample.curves == check_curves(model, cast("int", x.sample.level), x.sample.digits) for x in due)
-    assert all(x.interval is not None and x.wall is not None and x.interval[0] < x.wall < x.interval[1] for x in due)
+    assert all(x.wall is not None for x in due)
 
     # --methods without ECM makes none.
     assert not checks(assess(model, realistic_setup(70, 95, ("tf", "rho", "pm1", "siqs"))))
@@ -1290,7 +1289,7 @@ def test_a_check_is_made_once_no_other_run_is_worth_making() -> None:
     """Test that a check is chosen last, once, while it fits the time left, and not again while it is being made."""
     setup = realistic_setup(60, 60, ("siqs", "ecm"))
     sample = Sample(ecm_step(25), 60, level=25, check_curves=43)
-    check = Candidate(sample, "check", 10.0, 12.0, interval=(8.0, 12.0))
+    check = Candidate(sample, "check", 10.0, 12.0)
     siqs = Term(60, Step("siqs"), "SIQS", 1.0, 0.5, 5.0, known=True, cost=1.0, role="final", window=((1.0, 0, 0, 0),))
     run = Candidate(Sample(Step("siqs"), 60), "run", 1.0, 1.2)
     assessment = Assessment(setup, (siqs,), (check, run), ())
@@ -1309,7 +1308,7 @@ def test_no_check_is_made_while_the_runs_in_flight_have_only_used_up_the_assessm
     """
     setup = realistic_setup(60, 60, ("siqs", "ecm"))
     sample = Sample(ecm_step(25), 60, level=25, check_curves=43)
-    check = Candidate(sample, "check", 10.0, 12.0, interval=(8.0, 12.0))
+    check = Candidate(sample, "check", 10.0, 12.0)
     siqs = Term(60, Step("siqs"), "SIQS", 1.0, 0.5, 5.0, known=True, cost=1.0, role="final", window=((1.0, 0, 0, 0),))
     run = Candidate(Sample(Step("siqs"), 60), "run", 1.0, 1.2)
     planner = Planner(Assessment(setup, (siqs,), (check, run), ()))
@@ -1448,14 +1447,13 @@ def test_a_check_is_judged_against_the_estimate_of_the_runs_but_the_checks() -> 
             )
         )
 
-    model = FactoringModel(make_config(max_threads=8), CostSource.from_runs([*runs, *made]))
-    results = check_results(model, realistic_setup(70, 90))
+    results = check_results([*runs, *made], realistic_setup(70, 90))
 
     assert [(x.level, x.digits) for x in results] == [(30, 80), (25, 75)]
     assert [x.within for x in results] == [True, False]
     assert [x.ratio for x in results] == pytest.approx([1.0, 1.5], rel=1e-9)
     assert all(x.curves == ECM_CURVES[cast("int", x.level)][0] for x in results)
-    assert not check_results(realistic_model(), realistic_setup(70, 90))
+    assert not check_results(runs, realistic_setup(70, 90))
 
 
 def test_simulated_tuning_reports_each_check_it_made() -> None:
@@ -1468,7 +1466,7 @@ def test_simulated_tuning_reports_each_check_it_made() -> None:
     runs, _ = sim.tune(setup, refit_every=6)
     made = [x for x in sim.runs if x.ecm_check]
     sim.runs.extend(dataclasses.replace(x, cost=x.cost / 2, stopped=True) for x in made)
-    results = check_results(sim.model(), setup)
+    results = check_results(sim.runs, setup)
 
     assert made
     assert len(made) == len(of(runs, "ecm", "check"))
@@ -1491,10 +1489,7 @@ def check_result(level: int, actual: float, estimate: float | None = 10.0, b1: i
 
 def test_the_report_compares_each_check_with_its_estimate(capsys: pytest.CaptureFixture[str]) -> None:
     """Test that the report lists each check beside its estimate and interval, and says what a miss means."""
-    sim = simulation()
-    _, assessment = sim.tune(sim.setup(60, 60, ["siqs"]))
-    checked = dataclasses.replace(assessment, checks=(check_result(30, 10.5), check_result(25, 15.0)))
-    report(checked, width=200)
+    print_checks((check_result(30, 10.5), check_result(25, 15.0)), width=200)
     output = flat(capsys.readouterr().out)
 
     assert "Checks of ECM" in output
@@ -1504,20 +1499,20 @@ def test_the_report_compares_each_check_with_its_estimate(capsys: pytest.Capture
     assert "1.50 no" in output
     assert "The check of t25 lies outside its interval" in output
 
-    report(dataclasses.replace(assessment, checks=(check_result(30, 10.5),)), width=200)
+    print_checks((check_result(30, 10.5),), width=200)
     output = flat(capsys.readouterr().out)
 
     assert "Every check lies within its interval" in output
 
-    report(dataclasses.replace(assessment, checks=(check_result(30, 10.5, None), check_result(25, 15.0))), width=200)
+    print_checks((check_result(30, 10.5, None), check_result(25, 15.0)), width=200)
     output = flat(capsys.readouterr().out)
 
     assert f"t30 {ECM_CURVES[30][1]} 80 {ECM_CURVES[30][0]} - - 10.5 - -" in output
     assert "A check with no estimate (-)" in output
 
-    report(assessment)
+    print_checks(())
 
-    assert "Checks of ECM" not in capsys.readouterr().out
+    assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1544,81 +1539,26 @@ def test_the_report_says_what_checks_outside_their_intervals_may_mean(
 
 def test_a_check_off_the_schedule_is_named_by_its_b1(capsys: pytest.CaptureFixture[str]) -> None:
     """Test that a check whose B1 is no level of the schedule, as an older schedule's, is named by its B1."""
-    sim = simulation()
-    _, assessment = sim.tune(sim.setup(60, 60, ["siqs"]))
     check = check_result(30, 15.0, b1=12345)
-    report(dataclasses.replace(assessment, checks=(check,)), width=200)
+    print_checks((check,), width=200)
     output = flat(capsys.readouterr().out)
 
     assert check.level is None
     assert f"- 12345 80 {ECM_CURVES[30][0]} 10 8.33\u201312 15 1.50 no" in output
     assert "The check of B1 = 12345 lies outside its interval" in output
 
-    # Narrowed, the table keeps the B1, as nothing else names the check's level.
-    report(dataclasses.replace(assessment, checks=(check,)), width=40)
-
-    assert "12345" in capsys.readouterr().out
-
-
-def test_the_checks_table_fits_the_terminal() -> None:
-    """Test that the checks' table leaves out B1, the curves and the interval, in turn, to fit a narrow terminal."""
-    rows = check_rows([check_result(30, 10.5), check_result(25, 15.0)])
-    widest = max(len(x) for x in format_table(rows))
-
-    assert fit_check_columns(rows, None) == rows
-    assert fit_check_columns(rows, widest) == rows
-    assert fit_check_columns(rows, widest - 1)[0] == [
-        "Level",
-        "Digits",
-        "Curves",
-        "Estimate",
-        "Interval",
-        "Actual",
-        "Ratio",
-        "Within",
-    ]
-    assert fit_check_columns(rows, 40)[0] == ["Level", "Digits", "Estimate", "Actual", "Ratio", "Within"]
-
-
-def test_a_refit_compares_the_checks_recorded_with_their_estimates(database: StateDatabase) -> None:
-    """Test that a refit, as tune makes it from the database, gives the assessment the checks recorded at its sizes."""
-    info = SessionInfo(backend="tune", factoring_mode="standard", yafu_version="1")
-    runs = RunLog(database, start_session(database, info), tuning=True)
-    curves, b1 = ECM_CURVES[30]
-
-    for digits in range(76, 85):
-        n = int(f"1{'0' * (digits - 2)}1")
-
-        for _ in range(3):
-            with logged_run(runs, "ecm", n, 1) as entry:
-                entry.finish([n], 8.0, 8.0, EcmWork(b1=b1, curves=8))
-
-    with logged_run(runs, "ecm", 10**79 + 1, 1) as entry:
-        entry.ecm_check = True
-        entry.finish([10**79 + 1], curves, curves, EcmWork(b1=b1, curves=curves))
-
-    try:
-        assessment = tune_main.refit(
-            database.path, Versions(cpu_model(), "1", None), make_config(max_threads=8), realistic_setup(80, 80)
-        )
-    finally:
-        tune_main.close_refit_database(database.path)
-
-    assert [(x.b1, x.digits, x.curves) for x in assessment.checks] == [(b1, 80, curves)]
-    assert assessment.checks[0].estimate is not None
-
 
 @pytest.mark.parametrize(
-    ("factors", "seconds", "level", "message"),
+    ("actual", "estimate", "level", "message"),
     [
-        ([10**59 + 1], 10.0, "info", "within the 95% interval"),
-        ([10**59 + 1], 13.0, "warning", "outside the 95% interval"),
-        ([3, 10**59 + 1], 1.0, "info", "found the factor"),
+        (10.5, 10.0, "info", "within the 95% interval"),
+        (15.0, 10.0, "warning", "outside the 95% interval"),
+        (10.5, None, "info", "no other runs are near it"),
     ],
-    ids=["within", "outside", "split"],
+    ids=["within", "outside", "no estimate"],
 )
 def test_a_check_is_logged_beside_its_estimate(
-    monkeypatch: pytest.MonkeyPatch, factors: list[int], seconds: float, level: str, message: str
+    monkeypatch: pytest.MonkeyPatch, actual: float, estimate: float | None, level: str, message: str
 ) -> None:
     """Test that a check is logged with its cost beside its estimate, warned of outside its interval."""
     logged = {"info": Mock(), "warning": Mock()}
@@ -1626,15 +1566,14 @@ def test_a_check_is_logged_beside_its_estimate(
     for name, mock in logged.items():
         monkeypatch.setattr(f"factortool.tune.main.logger.{name}", mock, raising=True)
 
-    sample = Sample(ecm_step(25), 60, level=25, check_curves=43)
-    tune_main.log_check(Candidate(sample, "check", 10.0, 12.0, interval=(8.0, 12.0)), MethodRun(factors, seconds, 1))
+    tune_main.log_checks([check_result(25, actual, estimate)])
     call = logged[level].call_args
 
     assert message in cast("str", call.args[0])
-    assert call.args[1] == sample
+    assert call.args[1] == f"ECM t25 ({ECM_CURVES[25][0]} curves) at 80 digits"
 
-    if len(factors) == 1:
-        assert call.args[3] == pytest.approx(seconds / 10.0)
+    if estimate is not None:
+        assert call.args[3] == pytest.approx(actual / estimate)
 
 
 def test_a_forecast_lists_the_runs_it_expects_and_their_time(capsys: pytest.CaptureFixture[str]) -> None:
@@ -2258,16 +2197,61 @@ def test_the_plan_option_forecasts_and_runs_nothing(
 def test_a_tuning_session_is_recorded_run_and_reported(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Test that tune records a session, makes its runs, and reports each size."""
+    """Test that tune records a session, makes its runs, and reports each size, then the checks made at its sizes.
+
+    A check is judged as tuning ends, against the estimate of the other runs of ECM recorded.
+    """
     monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value="1"), raising=True)
     fake_yafu_methods(monkeypatch)
+    log_checks = Mock()
+    monkeypatch.setattr("factortool.tune.main.log_checks", log_checks, raising=True)
     config = make_config(work_path=tmp_path, state_path=database.path.parent, max_threads=2)
+    info = SessionInfo(backend="tune", factoring_mode="standard", yafu_version="1")
+    earlier = RunLog(database, start_session(database, info), tuning=True)
+    curves, b1 = ECM_CURVES[20]
+
+    for digits in range(28, 35):
+        n = int(f"1{'0' * (digits - 2)}1")
+
+        for _ in range(3):
+            with logged_run(earlier, "ecm", n, 1) as entry:
+                entry.finish([n], 8.0, 8.0, EcmWork(b1=b1, curves=8))
+
+    with logged_run(earlier, "ecm", 10**30 + 1, 1) as entry:
+        entry.ecm_check = True
+        entry.finish([10**30 + 1], curves, curves, EcmWork(b1=b1, curves=curves))
 
     assert tune_main.tune(arguments(), config, database, InterruptState()) == ExitStatus.SUCCESS
-    assert "Every size is settled, but for the steps" in flat(capsys.readouterr().out)
+
+    output = flat(capsys.readouterr().out)
+    results = cast("tuple[CheckResult, ...]", log_checks.call_args.args[0])
+
+    assert "Every size is settled, but for the steps" in output
+    assert "Checks of ECM" in output
+    assert [(x.b1, x.digits, x.curves) for x in results] == [(b1, 31, curves)]
+    assert results[0].estimate is not None
 
     with database.transaction() as db:
-        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone() == (2,)
+
+
+def test_checks_that_cant_be_judged_leave_the_report_printed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Test that a database error judging the checks as tuning ends comes after the report, and is reported."""
+    monkeypatch.setattr("factortool.tune.main.yafu_version", Mock(return_value="1"), raising=True)
+    fake_yafu_methods(monkeypatch)
+    load_cost_runs = Mock(side_effect=DatabaseError("disk I/O error"))
+    monkeypatch.setattr("factortool.tune.main.load_cost_runs", load_cost_runs, raising=True)
+    config = make_config(work_path=tmp_path, state_path=database.path.parent, max_threads=2)
+    error = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.error", error, raising=True)
+
+    assert tune_main.run_session(arguments(), config) == ExitStatus.CLEANUP_FAILED
+    load_cost_runs.assert_called_once()
+    assert "Every size is settled" in flat(capsys.readouterr().out)
+    error.assert_called_once()
+    assert "disk I/O error" in str(cast("object", error.call_args.args[-1]))
 
 
 def test_composites_carry_on_from_those_already_run(tmp_path: Path, database: StateDatabase) -> None:
@@ -2419,21 +2403,24 @@ def test_an_interrupted_run_ends_tuning_as_interrupted(tmp_path: Path, database:
     assert tuner._interrupted
 
 
-def test_a_check_that_ends_is_logged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase) -> None:
-    """Test that a check is logged as it ends, beside its estimate, and other runs aren't."""
-    log_check = Mock()
-    monkeypatch.setattr("factortool.tune.main.log_check", log_check, raising=True)
+def test_a_check_that_finds_the_factor_is_logged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a check that found the factor is logged as checking nothing, and a batch that did isn't."""
+    info = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
     tuner = make_tuner(tmp_path, database, arguments())
-    check = Candidate(Sample(ecm_step(25), 60, level=25, check_curves=43), "check", 10.0, 12.0, interval=(8.0, 12.0))
-    result = MethodRun([10**59 + 1], 10.0, 1)
+    check = Candidate(Sample(ecm_step(25), 60, level=25, check_curves=43), "check", 10.0, 12.0)
+    batch = Candidate(Sample(ecm_step(25), 60, level=25), "run", 1.0, 1.2)
 
-    for candidate in (Candidate(Sample(ecm_step(25), 60, level=25), "run", 1.0, 1.2), check):
+    for candidate, factors in ((batch, [3, 10**59 + 1]), (check, [10**60 + 1]), (check, [3, 10**59 + 1])):
         future: concurrent.futures.Future[MethodRun] = concurrent.futures.Future()
-        future.set_result(result)
+        future.set_result(MethodRun(factors, 10.0, 1))
         tuner._running[future] = candidate
         tuner._finish_run(future)
 
-    log_check.assert_called_once_with(check, result)
+    info.assert_called_once()
+    assert "found the factor, so it checks nothing" in cast("str", info.call_args.args[0])
 
 
 def test_sizes_no_run_would_settle_are_warned_about(
