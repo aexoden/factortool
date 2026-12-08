@@ -55,8 +55,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - When the backend has no work to hand out, the fetch is retried with backoff.
 - A YAFU or CADO-NFS run lasting more than half an hour is noted in the log,
   and again every half hour until it ends.
-- A final factoring method that leaves a composite factor is warned about, as
-  it may point to a problem with the tool or how it is run.
+- A final factoring method, or YAFU's `factor()` in `yafu` mode, that leaves a
+  composite factor is warned about, as it may point to a problem with the tool
+  or how it is run.
 - Every run of a factoring method is recorded in the state database: the
   composite and whether it came from the backend as it is or as a factor of one
   factortool split, the method, its threads, when it started, how long it took
@@ -333,6 +334,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- In `yafu` mode, a composite factor that YAFU's `factor()` leaves, which it
+  isn't meant to, is factored further in the same batch, rather than silently
+  left for a later one.
 - ECM amounts are chosen better: each remaining composite of a number does the
   ECM its own size calls for, rather than all of them doing the amount the
   largest calls for, cofactors below the CADO-NFS minimum no longer run ECM

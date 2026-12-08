@@ -10,6 +10,7 @@ import re
 import threading
 import time
 
+from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, override
@@ -1145,19 +1146,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 if len(factors) > 1:
                     progress = self._progress_of(n)
 
-                    for composite in self._replace_composite(
-                        n, FINAL_METHOD_NAMES[method], factors, progress, run="final"
-                    ):
-                        # A final method is expected to split a composite into primes, so a composite factor may
-                        # point to a problem with the tool or how it is run.
-                        parent = "" if n == self.n else f", a factor of {format_number(self.n)}"
-                        logger.warning(
-                            "{} left the composite factor {} of {}{}",
-                            FINAL_METHOD_NAMES[method],
-                            format_number(composite),
-                            format_number(n),
-                            parent,
-                        )
+                    composites = self._replace_composite(n, FINAL_METHOD_NAMES[method], factors, progress, run="final")
+                    self._warn_composites_left(FINAL_METHOD_NAMES[method], n, composites)
 
                     return
 
@@ -1168,6 +1158,25 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 return
 
             logger.warning("{}. Trying another method", failure)
+
+    def _warn_composites_left(self, method: str, n: int, composites: Iterable[int]) -> None:
+        """Warn once about each composite factor a method expected to split a composite into primes left, however often.
+
+        A final method or YAFU's factor() is expected to split a composite into primes, so a composite factor may point
+        to a problem with the tool or how it is run.
+        """
+        parent = "" if n == self.n else f", a factor of {format_number(self.n)}"
+
+        for composite, count in sorted(Counter(composites).items()):
+            times = "" if count == 1 else f" {count} times"
+            logger.warning(
+                "{} left the composite factor {}{} of {}{}",
+                method,
+                format_number(composite),
+                times,
+                format_number(n),
+                parent,
+            )
 
     def _try_final(self, n: int, method: str, *, limit: bool, explored: bool) -> list[int] | ToolFailure:
         """Run a final method on a composite, telling the model how a run exploring it ended.
@@ -1199,13 +1208,16 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         *,
         cofactor_only: bool = False,
         split_run: Callable[[CompositeProgress], SplitRun] | None = None,
-    ) -> None:
+    ) -> list[int]:
         """Run a method on a remaining composite, setting the number aside if its tool fails.
 
         The run function factors the composite given its progress, returning the factors found, the composite's
         progress once the method has run on it, which goes to the cofactor only if cofactor_only is set, and the factors
         the run found apart from the cofactor, if known (as for _replace_composite). split_run gives the run, from the
         progress once it has run, that reweights the depths of a split's factors.
+
+        Returns:
+            list[int]: The factors found that are themselves composite, none if the tool failed.
         """
         self.started = True
 
@@ -1213,16 +1225,17 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             factors, after, found = run(n, self._progress_of(n))
         except ToolFailure as e:
             self._set_aside(e)
-        else:
-            _ = self._replace_composite(
-                n,
-                method,
-                factors,
-                after,
-                cofactor_only=cofactor_only,
-                found=found,
-                run=None if split_run is None else split_run(after),
-            )
+            return []
+
+        return self._replace_composite(
+            n,
+            method,
+            factors,
+            after,
+            cofactor_only=cofactor_only,
+            found=found,
+            run=None if split_run is None else split_run(after),
+        )
 
     def _run_stage(self, n: int, stage: int) -> None:
         """Run a stage on a remaining composite."""
@@ -1230,7 +1243,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         if info.level is None:
             method = cast("PretestMethod", info.method)
-            self._run_method(
+            _ = self._run_method(
                 n,
                 PRETEST_METHOD_NAMES[method],
                 lambda n, progress: (self._pretest(n, method), progress.after(method), None),
@@ -1251,7 +1264,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
             return factors, after, found
 
-        self._run_method(n, "ECM", run, cofactor_only=True, split_run=lambda after: after.ecm_work[-1])
+        _ = self._run_method(n, "ECM", run, cofactor_only=True, split_run=lambda after: after.ecm_work[-1])
 
     def _run_explored_stage(self, n: int, decision: Decision) -> None:
         """Run a level of ECM explored on a composite, telling the model whether it ran, as a measurement."""
@@ -1508,13 +1521,14 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         """Factor using YAFU's automatic method selection.
 
         YAFU does its own pretesting, so the progress recorded by the standard methods is not consulted, but a t-level
-        of ECM the backend reported is passed on as work YAFU need not repeat.
+        of ECM the backend reported is passed on as work YAFU need not repeat. A composite factor YAFU leaves, which
+        factor() isn't expected to, is warned about and factored in turn. Each run splits its composite or sets the
+        number aside, so the runs come to an end, but as a guard, they stop once one leaves the factors as they were.
         """
-        for n in list(self.composite_factors):
-            if not self.active:
-                break
-
-            self._run_method(
+        while self.active:
+            n = self.composite_factors[0]
+            before = sorted(self.composite_factors)
+            composites = self._run_method(
                 n,
                 "YAFU",
                 lambda n, progress: (
@@ -1523,6 +1537,10 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                     None,
                 ),
             )
+            self._warn_composites_left("YAFU", n, composites)
+
+            if sorted(self.composite_factors) == before:
+                break
 
         self._finish()
 

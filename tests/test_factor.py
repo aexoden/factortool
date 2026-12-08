@@ -797,7 +797,12 @@ def test_factors_found_by_yafu_inherit_the_progress(monkeypatch: pytest.MonkeyPa
     number = make_number(a * b)
     progress = CompositeProgress(n=a * b, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(10))
     number._progress = {a * b: progress}
-    monkeypatch.setattr("factortool.number.factor_yafu_direct", Mock(return_value=[a, b]), raising=True)
+
+    def factor_yafu_direct(n: int, *_args: object, **_kwargs: object) -> list[int]:
+        # Each composite factor is handed back whole, which ends the runs.
+        return [a, b] if n == a * b else [n]
+
+    monkeypatch.setattr("factortool.number.factor_yafu_direct", factor_yafu_direct, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
 
     number.factor_yafu_direct()
@@ -923,6 +928,72 @@ def test_yafu_mode_passes_on_the_reported_t_level(monkeypatch: pytest.MonkeyPatc
 
     factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=24.8)
     assert number.factored
+
+
+def yafu_mode_warnings(
+    number: Number, results: dict[int, list[int] | ToolFailure], monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """Factor a number in yafu mode with YAFU's factor() giving the given results, capturing the warnings logged.
+
+    Returns:
+        list[str]: The warnings, without their trailing newlines.
+    """
+
+    def factor_yafu_direct(n: int, *_args: object, **_kwargs: object) -> list[int]:
+        result = results[n]
+
+        if isinstance(result, ToolFailure):
+            raise result
+
+        return result
+
+    monkeypatch.setattr("factortool.number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        number.factor_yafu_direct()
+    finally:
+        logger.remove(sink)
+
+    return [message.rstrip("\n") for message in messages]
+
+
+def test_yafu_mode_finishes_a_composite_yafu_leaves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite factor YAFU's factor() leaves is warned about, and factored in the same job."""
+    number = make_number(3 * 5 * 7 * 11)
+
+    warnings = yafu_mode_warnings(number, {1155: [3, 385], 385: [5, 77], 77: [7, 11]}, monkeypatch)
+
+    assert number.factored
+    assert sorted(number.prime_factors) == [3, 5, 7, 11]
+    assert warnings == [
+        "YAFU left the composite factor 385 <3> of 1155 <4>",
+        "YAFU left the composite factor 77 <2> of 385 <3>, a factor of 1155 <4>",
+    ]
+
+
+def test_yafu_mode_finishes_every_copy_of_a_composite_yafu_leaves_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite YAFU's factor() leaves twice is warned about once, and both copies are factored."""
+    number = make_number(3 * 1001 * 1001)
+
+    warnings = yafu_mode_warnings(number, {3 * 1001 * 1001: [3, 1001, 1001], 1001: [7, 11, 13]}, monkeypatch)
+
+    assert number.factored
+    assert sorted(number.prime_factors) == [3, 7, 7, 11, 11, 13, 13]
+    assert warnings == ["YAFU left the composite factor 1001 <4> 2 times of 3006003 <7>"]
+
+
+def test_yafu_mode_sets_aside_a_number_yafu_fails_on_a_leftover(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that YAFU failing on a composite it left sets the number aside, keeping the factors found."""
+    number = make_number(3 * 5 * 7)
+
+    warnings = yafu_mode_warnings(number, {105: [3, 35], 35: ToolFailure("YAFU failed")}, monkeypatch)
+
+    assert number.tool_failed
+    assert number.prime_factors == [3]
+    assert number.composite_factors == [35]
+    assert warnings == ["YAFU left the composite factor 35 <2> of 105 <3>", "YAFU failed. Leaving 105 <3> unfactored"]
 
 
 def test_yafu_mode_ignores_but_keeps_the_saved_progress(monkeypatch: pytest.MonkeyPatch) -> None:
