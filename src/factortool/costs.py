@@ -1064,7 +1064,7 @@ class CostFit:
         return _Window(
             x=np.array([(run.log_n - log_n) / math.log(10) for run in runs], dtype=np.float64),
             y=np.array([math.log(run.cost) for run in runs], dtype=np.float64),
-            weights=(1 - u**3) ** 3,
+            weights=_tricube(u),
             threads=np.array([run.threads for run in runs], dtype=np.float64),
             sets=sets,
             set_index=tuple(sets.index(run.parameter_set) for run in runs),
