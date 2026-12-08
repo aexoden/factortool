@@ -40,6 +40,15 @@ dropped as findings change the priorities.
   adding.
 - Support mersenne.ca's ECM-only pretest assignments, reusing per-composite
   progress tracking and the revised ECM schedule.
+- Keep the model's load and assessment from growing with the state database,
+  which they still do in part each batch and analyzer call: on one machine's
+  130,800 runs, about 2.4s of the analyzer's 10s. Fit the runs of trial
+  factoring, rho, P-1 and the final methods in groups of one size, parameter set
+  and threads, as ECM's are fitted (`_EcmRuns.grouped` in `costs.py`), which is
+  exact for their fit's linear terms but needs the serial-share observations
+  summed too. Then speed up reading the runs (`load_cost_runs`) and fitting the
+  pretesting weights (`fit_depth_weights`), which go through every run or
+  outcome in Python.
 
 ## Longer-Term Features
 
