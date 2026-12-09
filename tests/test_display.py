@@ -19,24 +19,41 @@ import pytest
 from loguru import logger
 from rich.console import Console
 from rich.segment import Segment
+from rich.style import Style
 from rich.text import Text
 
 from factortool import display as display_module
 from factortool.display import (
     BAR_WIDTH,
+    BEGIN_UPDATE,
+    CLEAR,
+    END_UPDATE,
+    ENTER_SCREEN,
+    ERASE_LINE,
+    HIDE_CURSOR,
+    HOME,
     MIN_NUMBER_WIDTH,
+    NO_WRAP,
+    REPAINT_INTERVAL,
+    RESTORE_SCREEN,
     Display,
     JobLabel,
     JobRow,
     JobsTable,
     LogLine,
+    Screen,
     capturing_stderr,
+    enable_escapes,
+    encode,
     log_line,
     middle_ellipsis,
+    stderr_console,
 )
 
+from .helpers import fake_time
+
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     import loguru
@@ -319,3 +336,141 @@ def test_a_job_past_its_time_has_its_time_and_bar_in_red() -> None:
 
     assert red_parts(late) == ["60s / ~10s", "\u2501" * BAR_WIDTH]
     assert not red_parts(early)
+
+
+def screen_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[io.StringIO, Screen, Callable[[list[str], int, float], str]]:
+    """Make a screen writing to a file, and what draws a frame on it at a time by a clock of the test's own.
+
+    Returns:
+        tuple[io.StringIO, Screen, Callable[[list[str], int, float], str]]: The file, the screen, and what draws a
+            frame, giving what it wrote.
+    """
+    clock = [0.0]
+    monkeypatch.setattr(display_module, "time", fake_time(monotonic=lambda: clock[0]))
+    file = io.StringIO()
+    screen = Screen(file)
+
+    def written(lines: list[str], width: int, at: float) -> str:
+        clock[0] = at
+        start = len(file.getvalue())
+        screen.draw(lines, width)
+        return file.getvalue()[start:]
+
+    return file, screen, written
+
+
+def frame(*lines: str) -> str:
+    """Give what a screen writes to draw the lines given, each on its row from the top, and then park the cursor.
+
+    Returns:
+        str: The frame as written.
+    """
+    rows = "".join(f"\x1b[{row};1H{ERASE_LINE}{line}" for row, line in enumerate(lines, 1) if line)
+    return BEGIN_UPDATE + rows + HOME + END_UPDATE
+
+
+def test_a_screen_writes_its_first_frame_whole_and_then_only_the_lines_that_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a frame like the last writes nothing, one unlike it only its lines that differ, and a resize all.
+
+    The cursor is left at the top left after each frame written.
+    """
+    file, screen, written = screen_frames(monkeypatch)
+
+    with screen.entered():
+        assert file.getvalue() == ENTER_SCREEN + HIDE_CURSOR + NO_WRAP + CLEAR
+
+        first = written(["one", "two", "six"], 3, 0.0)
+        same = written(["one", "two", "six"], 3, 1.0)
+        changed = written(["one", "TWO", "six"], 3, 2.0)
+        wider = written(["one!", "two!", "six!"], 4, 3.0)
+        taller = written(["one!", "two!", "six!", "ten!"], 4, 4.0)
+
+    assert file.getvalue().endswith(RESTORE_SCREEN)
+    assert first == frame("one", "two", "six")
+    assert not same
+    assert changed == frame("", "TWO", "")
+    assert wider == frame("one!", "two!", "six!")
+    assert taller == frame("one!", "two!", "six!", "ten!")
+
+
+def test_a_screen_is_written_whole_once_a_while_has_passed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a frame is written whole once REPAINT_INTERVAL has passed since the last, however little changed.
+
+    Whatever disturbed the terminal, as keys echoed or a stray write, is thus drawn over.
+    """
+    _, _, written = screen_frames(monkeypatch)
+    lines = ["one", "two", "six"]
+
+    _ = written(lines, 3, 0.0)
+    before = written(["one", "TWO", "six"], 3, REPAINT_INTERVAL - 0.1)
+    unchanged = written(["one", "TWO", "six"], 3, REPAINT_INTERVAL - 0.05)
+    repainted = written(["one", "TWO", "six"], 3, REPAINT_INTERVAL)
+    after = written(["one", "TWO", "six"], 3, REPAINT_INTERVAL + 1.0)
+
+    assert before == frame("", "TWO", "")
+    assert not unchanged
+    assert repainted == frame("one", "TWO", "six")
+    assert not after
+    assert written(lines, 3, 2 * REPAINT_INTERVAL) == frame("one", "two", "six")
+
+
+def test_a_screen_is_restored_however_drawing_ends() -> None:
+    """Test that the terminal is restored where drawing on its screen raised.
+
+    Raises:
+        RuntimeError: As drawing does, which the test expects.
+    """
+    file = io.StringIO()
+    message = "drawing failed"
+
+    with pytest.raises(RuntimeError, match=message), Screen(file).entered():
+        raise RuntimeError(message)
+
+    assert file.getvalue().endswith(RESTORE_SCREEN)
+
+
+def test_a_line_is_encoded_in_the_consoles_colors() -> None:
+    """Test that a line's styles are written as ANSI escapes in the console's colors, and none where it has none."""
+    line = [Segment("plain "), Segment("red", Style(color="red", bold=True))]
+    colored = Console(file=io.StringIO(), color_system="standard", force_terminal=True)
+    colorless = Console(file=io.StringIO(), color_system=None)
+
+    assert encode(colored, line) == "plain \x1b[1;31mred\x1b[0m"
+    assert encode(colorless, line) == "plain red"
+
+
+@pytest.mark.parametrize("detected", [True, False])
+@pytest.mark.parametrize("escapes", [True, False, OSError()])
+def test_the_dashboards_console_takes_escapes_where_standard_error_does_and_rich_judges_else(
+    monkeypatch: pytest.MonkeyPatch, escapes: bool | OSError, detected: bool
+) -> None:
+    """Test that the dashboards' console draws with escapes where standard error takes them, and as Rich judges else.
+
+    Rich judges by standard output, which is taken here to be a legacy Windows console or not, as it may be redirected.
+    """
+
+    def enable(_file: object) -> bool:
+        if isinstance(escapes, OSError):
+            raise escapes
+
+        return escapes
+
+    monkeypatch.setattr(display_module, "enable_escapes", enable)
+    monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: detected)
+
+    console = stderr_console()
+
+    assert console.file is sys.stderr
+    assert console.legacy_windows is (detected and escapes is not True)
+
+
+def test_escapes_are_taken_by_a_file_only_where_it_is_no_windows_console(tmp_path: Path) -> None:
+    """Test that a file that writes to no console is told to take escapes only where escapes need no console's mode."""
+    with (tmp_path / "file").open("w") as file:
+        assert enable_escapes(file) is (sys.platform != "win32")
+
+    assert enable_escapes(io.StringIO()) is (sys.platform != "win32")

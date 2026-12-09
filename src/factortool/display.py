@@ -10,17 +10,20 @@ left with the dashboard on it and its cursor hidden.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import io
 import multiprocessing
 import multiprocessing.process
 import sys
 import threading
+import time
 import warnings
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TextIO, override
+from typing import IO, TYPE_CHECKING, TextIO, override
 
 from loguru import logger
+from rich.console import COLOR_SYSTEMS, Console
 from rich.measure import Measurement
 from rich.progress_bar import ProgressBar
 from rich.segment import Segment
@@ -30,11 +33,11 @@ from factortool.processes import leave_signals_to_parent
 from factortool.util import DEFAULT_LOG_LEVEL, LOG_FORMAT, format_cpus, format_duration, setup_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Sequence
 
     import loguru
 
-    from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
+    from rich.console import ConsoleOptions, RenderableType, RenderResult
     from rich.style import Style
 
     from factortool.util import LogLevel
@@ -45,9 +48,28 @@ STOP_TIMEOUT = 5.0
 # The width of a job's progress bar, in columns.
 BAR_WIDTH = 20
 
-# What has a terminal show its cursor, and leave its alternate screen.
+# What has a terminal show or hide its cursor, enter or leave its alternate screen, and wrap long lines or not.
 SHOW_CURSOR = "\x1b[?25h"
+HIDE_CURSOR = "\x1b[?25l"
+ENTER_SCREEN = "\x1b[?1049h"
 LEAVE_SCREEN = "\x1b[?1049l"
+WRAP = "\x1b[?7h"
+NO_WRAP = "\x1b[?7l"
+
+# What restores a terminal a full-screen dashboard (Screen) has drawn on.
+RESTORE_SCREEN = WRAP + LEAVE_SCREEN + SHOW_CURSOR
+
+# What has a terminal clear its screen, erase a line, and hold off showing what is written until it is all written,
+# which a terminal that can't ignores.
+CLEAR = "\x1b[H\x1b[2J"
+ERASE_LINE = "\x1b[2K"
+HOME = "\x1b[H"
+BEGIN_UPDATE = "\x1b[?2026h"
+END_UPDATE = "\x1b[?2026l"
+
+# The seconds after which a full-screen dashboard's frame is written whole, so that whatever disturbed the terminal
+# since, as keys echoed, a line a tool wrote to it, or a resize undone within a frame, is drawn over.
+REPAINT_INTERVAL = 5.0
 
 
 @dataclass(frozen=True)
@@ -588,6 +610,147 @@ class _Row:
     time_style: Style | None
     tail: list[Segment]
     free: bool = False
+
+
+class Screen:
+    """A terminal's alternate screen, drawn a frame at a time, each frame written as only the lines that changed.
+
+    A frame is written whole where it is the first, the terminal's size has changed, or REPAINT_INTERVAL has passed
+    since the last written whole. The lines must each be as wide as the terminal, as they are drawn as they are, without
+    wrapping, and they are as many as its lines. Each is erased as it is written, as a terminal may draw a character
+    wider or narrower than Rich counts it. The cursor is left at the top left, so that keys echoed land there.
+    """
+
+    def __init__(self, file: IO[str]) -> None:
+        """Draw on the terminal a file writes to, once entered (entered)."""
+        self._file: IO[str] = file
+        self._lines: list[str] = []
+        self._width: int = 0
+
+        # When a frame was last written whole, by the monotonic clock.
+        self._painted: float = 0.0
+
+    @contextlib.contextmanager
+    def entered(self) -> Generator[Screen]:
+        """Draw on the alternate screen, its cursor hidden and long lines cut, until the block ends, however it ends.
+
+        Yields:
+            Screen: The screen, to draw on.
+        """
+        self._write(ENTER_SCREEN + HIDE_CURSOR + NO_WRAP + CLEAR)
+
+        try:
+            yield self
+        finally:
+            self._write(RESTORE_SCREEN)
+
+    def draw(self, lines: Sequence[str], width: int) -> None:
+        """Draw a frame, writing only the lines that differ from the last frame's, or all of them, as the class says.
+
+        Args:
+            lines: The lines, from the top, each with its styles as ANSI escapes, as wide as the terminal.
+            width: The terminal's width.
+        """
+        now = time.monotonic()
+        whole = width != self._width or len(lines) != len(self._lines) or now - self._painted >= REPAINT_INTERVAL
+        changed = [
+            f"\x1b[{row};1H{ERASE_LINE}{line}"
+            for row, line in enumerate(lines, 1)
+            if whole or line != self._lines[row - 1]
+        ]
+        self._lines, self._width = list(lines), width
+
+        if whole:
+            self._painted = now
+
+        if changed:
+            self._write(BEGIN_UPDATE + "".join(changed) + HOME + END_UPDATE)
+
+    def _write(self, text: str) -> None:
+        """Write text to the terminal at once."""
+        _ = self._file.write(text)
+        self._file.flush()
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    from ctypes import wintypes
+
+    # The mode of a Windows console in which it acts on ANSI escapes, as a terminal does.
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+
+    def enable_escapes(file: TextIO) -> bool:
+        """Have the Windows console a file writes to act on ANSI escapes, as a terminal does, where it doesn't yet.
+
+        Where the file writes to no console, nothing changes.
+
+        Returns:
+            bool: True if the file writes to a console that now acts on escapes.
+
+        Raises:
+            WinError: If the console's mode couldn't be set.
+        """
+        try:
+            handle = msvcrt.get_osfhandle(file.fileno())
+        except OSError, ValueError:
+            return False
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetConsoleMode.restype = wintypes.BOOL
+        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.SetConsoleMode.restype = wintypes.BOOL
+        mode = wintypes.DWORD()
+
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+
+        if not kernel32.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        return True
+
+else:
+
+    def enable_escapes(file: TextIO) -> bool:  # ruff: ignore[unused-function-argument] (Windows' needs it)
+        """Have a terminal act on ANSI escapes, which it does already where it isn't a Windows console.
+
+        Returns:
+            bool: True, as it does.
+        """
+        return True
+
+
+def stderr_console() -> Console:
+    """Make the Rich console a dashboard draws on, standard error, having it act on ANSI escapes where it can.
+
+    Rich judges whether a Windows console acts on escapes by standard output's, so it is told where standard error's
+    does: otherwise, with standard output redirected, it would draw bars in hyphens, in 16 colors, a column narrower.
+
+    Returns:
+        Console: The console.
+    """
+    escapes = False
+
+    with contextlib.suppress(OSError):
+        escapes = enable_escapes(sys.stderr)
+
+    return Console(stderr=True, legacy_windows=False if escapes else None)
+
+
+def encode(console: Console, line: Iterable[Segment]) -> str:
+    """Give a line of segments as text with its styles as ANSI escapes, in the console's colors.
+
+    Returns:
+        str: The text.
+    """
+    if console.no_color:
+        line = Segment.remove_color(line)
+
+    colors = None if console.color_system is None else COLOR_SYSTEMS[console.color_system]
+
+    return "".join(style.render(text, color_system=colors) if style else text for text, style, _ in line)
 
 
 def available() -> bool:

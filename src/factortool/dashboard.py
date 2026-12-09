@@ -22,28 +22,28 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
-from rich.console import Console
-from rich.live import Live
 from rich.rule import Rule
-from rich.segment import Segment, SegmentLines
+from rich.segment import Segment
 from rich.table import Table
 from rich.text import Text
 
 from factortool.constants import METHOD_NAMES
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.display import (
-    LEAVE_SCREEN,
-    SHOW_CURSOR,
+    RESTORE_SCREEN,
     Display,
     JobLabel,
     JobRow,
     JobsTable,
     LogLine,
     Memo,
+    Screen,
     Stop,
+    encode,
     parent_ended,
     render_lines,
     showing,
+    stderr_console,
 )
 from factortool.util import format_count, format_duration
 
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Iterable, Sequence
     from pathlib import Path
 
-    from rich.console import ConsoleOptions, RenderableType
+    from rich.console import Console, ConsoleOptions, RenderableType
 
     from factortool.display import Lines
     from factortool.util import LogLevel
@@ -438,7 +438,7 @@ class Board:
         self._log.append(message.rstrip("\n"))
         self._logged += 1
 
-    def lines(self, console: Console, now: float) -> Lines:
+    def lines(self, console: Console, now: float, options: ConsoleOptions | None = None) -> Lines:
         """Draw the dashboard to fill the console: the run's jobs, numbers, methods, backlog and splits, and the log.
 
         A heading sums up the run, each job's time is drawn against the time expected, and the latest log lines fill
@@ -450,12 +450,13 @@ class Board:
         Args:
             console: The console drawn on, whose size the dashboard fills.
             now: The time, by the wall clock.
+            options: The console's options, giving its size as read once for the frame, if not to be read here.
 
         Returns:
             Lines: The dashboard's lines, as many as the console's height.
         """
-        width, height = console.size
-        options = console.options
+        options = options or console.options
+        width, height = options.max_width, options.max_height
         title = _heading(self.header, self.snapshot.factoring_started, now)
         heading = self._heading.get(
             (title, width), lambda: render_lines(console, options, Rule(title, align="left"), width)
@@ -842,7 +843,7 @@ def draw(
         database_path: The state database, read only.
         session_id: The run's session.
     """
-    console = Console(stderr=True)
+    console = stderr_console()
     replay = Replay()
     board = Board(header)
     reader = StateReader(session_id, header.backend)
@@ -855,7 +856,7 @@ def draw(
         error = str(e)
 
     try:
-        with Live(console=console, screen=True, auto_refresh=False) as live:
+        with Screen(console.file).entered() as screen:
             deadline = time.monotonic()
 
             while True:
@@ -874,7 +875,8 @@ def draw(
                 if time.monotonic() >= deadline:
                     now = time.time()
                     board.snapshot = _read(database, error, reader, now)
-                    live.update(SegmentLines(board.lines(live.console, now), new_lines=True), refresh=True)
+                    options = console.options
+                    screen.draw([encode(console, x) for x in board.lines(console, now, options)], options.max_width)
                     deadline = time.monotonic() + REFRESH_INTERVAL
     finally:
         if database is not None:
@@ -902,7 +904,7 @@ def dashboard(
     """
     board: Display[LogLine] = Display(
         partial(draw, header=header, database_path=database_path, session_id=session_id),
-        reset=LEAVE_SCREEN + SHOW_CURSOR,
+        reset=RESTORE_SCREEN,
     )
 
     with showing(board, level):
