@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, TextIO, override
 
 from loguru import logger
+from rich.measure import Measurement
 from rich.progress_bar import ProgressBar
 from rich.table import Table
 from rich.text import Text
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
     import loguru
+
+    from rich.console import Console, ConsoleOptions, RenderResult
 
     from factortool.util import LogLevel
 
@@ -290,6 +293,71 @@ class _LogWriter(io.TextIOBase):
             self._logging.active = False
 
 
+# The fewest characters of a number a job's label keeps, its head cut instead, as with fewer the number says little.
+MIN_NUMBER_WIDTH = 9
+
+# The widest the CPUs' column of a table of jobs grows to fit a job's CPUs, those of a job holding more going before its
+# label instead.
+MAX_CPU_WIDTH = 16
+
+
+@dataclass(frozen=True)
+class JobLabel:
+    """A job's label as a head, drawn whole, and a number after it, cut in its middle where the rest doesn't fit.
+
+    The number keeps its first and last digits, which tell it apart. Where the head leaves it fewer than
+    MIN_NUMBER_WIDTH characters, the head's end is cut instead, and the number only once it alone is wider than the
+    label's room.
+    """
+
+    head: Text
+    number: str
+
+    def prefixed(self, prefix: str) -> JobLabel:
+        """Give the label with text before its head.
+
+        Returns:
+            JobLabel: The label.
+        """
+        return JobLabel(Text.assemble(prefix, self.head), self.number)
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:  # ruff: ignore[bad-dunder-method-name] (Rich's protocol for drawing)
+        """Draw the label in the width given, cutting the number to fit.
+
+        Yields:
+            Text: The label.
+        """
+        width = max(options.max_width, 1)
+        number = middle_ellipsis(self.number, min(max(width - self.head.cell_len, MIN_NUMBER_WIDTH), width))
+        head = self.head.copy() if width > len(number) else Text()
+        head.truncate(width - len(number), overflow="ellipsis")
+        yield Text.assemble(head, number, no_wrap=True)
+
+    def __rich_measure__(self, console: Console, options: ConsoleOptions) -> Measurement:  # ruff: ignore[bad-dunder-method-name] (Rich's protocol for measuring)
+        """Measure the label: its head and a number cut to the fewest characters kept, or all of it.
+
+        Returns:
+            Measurement: The narrowest and widest it is drawn.
+        """
+        head = self.head.cell_len
+
+        return Measurement(head + min(len(self.number), MIN_NUMBER_WIDTH), head + len(self.number))
+
+
+def middle_ellipsis(text: str, width: int) -> str:
+    """Cut text to the width given, at least one, if it is wider, by putting an ellipsis in place of its middle.
+
+    Returns:
+        str: The text.
+    """
+    if len(text) <= width:
+        return text
+
+    kept = max(width - 1, 0)
+
+    return f"{text[: (kept + 1) // 2]}\u2026{text[len(text) - kept // 2 :]}"
+
+
 @dataclass(frozen=True)
 class JobRow:
     """A job to draw: its CPUs, from zero, what it is, when it began by the wall clock, and the seconds it is expected.
@@ -298,7 +366,7 @@ class JobRow:
     """
 
     cpus: Sequence[int]
-    label: str | Text
+    label: str | Text | JobLabel
     began: float
     expected: float | None = None
     quiet: bool = False
@@ -306,8 +374,9 @@ class JobRow:
 
 @dataclass
 class JobsLayout:
-    """What a table of jobs keeps between redraws to hold still: the most its times' width and its rows have been."""
+    """What a table of jobs keeps between redraws to hold still: the widest its CPUs and times have been, and rows."""
 
+    cpu_width: int = 0
     time_width: int = 0
     job_rows: int = 0
 
@@ -317,10 +386,11 @@ def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-argument
 ) -> Table:
     """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any.
 
-    The CPUs' column is as wide as a range of the highest two, CPUs that don't fit going before the label instead, and
-    the times never narrower than they have been (JobsLayout). The jobs are drawn in the order of their first CPUs,
-    those holding none last, so that they keep their order as others start and end. Blank rows follow the jobs to make
-    as many rows as there have been, so that the dashboard's height changes seldom as jobs start and end.
+    The CPUs' column is as wide as a range of the highest two, or the widest list of a job's CPUs up to MAX_CPU_WIDTH,
+    CPUs that don't fit going before the label instead, and it and the times are never narrower than they have been
+    (JobsLayout). The jobs are drawn in the order of their first CPUs, those holding none last, so that they keep their
+    order as others start and end. Blank rows follow the jobs to make as many rows as there have been, so that the
+    dashboard's height changes seldom as jobs start and end.
 
     Args:
         jobs: The jobs.
@@ -333,7 +403,7 @@ def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-argument
     Returns:
         Table: The table.
     """
-    rows: list[tuple[str, str | Text, Text, str | Text | ProgressBar]] = []
+    rows: list[tuple[str, str | Text | JobLabel, Text, str | Text | ProgressBar]] = []
 
     for job in sorted(jobs, key=lambda x: min(x.cpus, default=cpus)):
         took = now - job.began
@@ -358,8 +428,9 @@ def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-argument
         reason = "free" if waiting is None else f"free, {waiting}"
         rows.append((_cpu_list(free), Text(reason, style="dim"), Text(), ""))
 
-    width = len(_cpu_list(range(max(cpus - 2, 0), cpus)))
-    rows = [x if len(x[0]) <= width else ("", Text.assemble(f"CPUs {x[0]}: ", x[1]), *x[2:]) for x in rows]
+    fitting = [len(x) for x in map(_cpu_list, (job.cpus for job in jobs)) if len(x) <= MAX_CPU_WIDTH]
+    width = layout.cpu_width = max(layout.cpu_width, len(_cpu_list(range(max(cpus - 2, 0), cpus))), *fitting)
+    rows = [x if len(x[0]) <= width else ("", _prefixed(x[1], f"CPUs {x[0]}: "), *x[2:]) for x in rows]
     layout.time_width = max(layout.time_width, *(x[2].cell_len for x in rows), 0)
     layout.job_rows = max(layout.job_rows, len(rows))
 
@@ -377,6 +448,15 @@ def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-argument
         table.add_row("", "", "", "")
 
     return table
+
+
+def _prefixed(label: str | Text | JobLabel, prefix: str) -> Text | JobLabel:
+    """Give a job's label with text before it.
+
+    Returns:
+        Text | JobLabel: The label.
+    """
+    return label.prefixed(prefix) if isinstance(label, JobLabel) else Text.assemble(prefix, label)
 
 
 def available() -> bool:

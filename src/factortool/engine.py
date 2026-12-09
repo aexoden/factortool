@@ -211,51 +211,51 @@ class _Refills[T]:
 FETCHING_LABEL = "fetching more numbers"
 
 
-def _largest_digits(number: Number) -> int | None:
-    """Give the digits of a number's largest composite.
+def _largest_composite(number: Number) -> int | None:
+    """Give a number's largest composite.
 
     Returns:
-        int | None: The digits, or None if it has no composite left.
+        int | None: The composite, or None if it has none left.
     """
     # Read once, as another thread may replace them.
     composites = number.composite_factors
 
-    return len(str(max(composites))) if composites else None
+    return max(composites) if composites else None
 
 
 def describe_yafu(number: Number) -> tuple[str, int | None]:
-    """Describe a job of yafu mode for the live state: YAFU's factor(), and its number's largest composite's digits.
+    """Describe a job of yafu mode for the live state: YAFU's factor(), and its number's largest composite.
 
     Returns:
-        tuple[str, int | None]: The label and the digits.
+        tuple[str, int | None]: The label and the composite.
     """
-    return "YAFU factor()", _largest_digits(number)
+    return "YAFU factor()", _largest_composite(number)
 
 
 def describe_step(pending: PendingStep) -> tuple[str, int | None]:
-    """Describe a job of standard mode for the live state: its method, and the digits of the composite it works on.
+    """Describe a job of standard mode for the live state: its method, and the composite it works on.
 
     A step names the method of its stage, a chunk its level of ECM and which chunk it is, and the final step the final
     methods its number's composites were sized for (Number.final_methods), the composite being the largest of its
     number's but for a chunk's own.
 
     Returns:
-        tuple[str, int | None]: The label and the digits.
+        tuple[str, int | None]: The label and the composite.
     """
     number, step, chunk = pending
 
     if chunk is not None:
         level = chunk.level
-        return f"ECM t{level.level}, chunk {chunk.part + 1} of {len(level.curves)}", len(str(level.n))
+        return f"ECM t{level.level} ({chunk.part + 1}/{len(level.curves)})", level.n
 
     if (stage := STEPS[step].stage) is None:
         methods = ", ".join(FINAL_METHOD_NAMES.get(x, x) for x in number.final_methods) or "final factoring"
-        return methods, _largest_digits(number)
+        return methods, _largest_composite(number)
 
     info = STAGES[stage]
     label = f"ECM t{info.level}" if info.method == "ecm" else PRETEST_METHOD_NAMES[info.method]
 
-    return label, _largest_digits(number)
+    return label, _largest_composite(number)
 
 
 class _JobWatcher[T]:
@@ -272,9 +272,9 @@ class _JobWatcher[T]:
         Returns:
             int: The key to tell of its end by.
         """
-        label, digits = (FETCHING_LABEL, None) if item is None else self._describe(item)
+        label, composite = (FETCHING_LABEL, None) if item is None else self._describe(item)
 
-        return self._live.job_started(label, digits, cpus, expected)
+        return self._live.job_started(label, composite, cpus, expected)
 
     def ended(self, key: int) -> None:
         """Note that a job ended."""

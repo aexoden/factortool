@@ -20,8 +20,10 @@ from factortool import dashboard as dashboard_module
 from factortool.cli.main import Session, parse_arguments, show_dashboard
 from factortool.dashboard import (
     KEPT_TAIL,
+    ActiveJob,
     Backlog,
     Header,
+    Layout,
     MethodSummary,
     Replay,
     Snapshot,
@@ -32,7 +34,7 @@ from factortool.dashboard import (
     render,
 )
 from factortool.database import DatabaseError
-from factortool.display import JobRow, JobsLayout, LogLine, Stop
+from factortool.display import LogLine, Stop
 from factortool.live import LiveState
 from factortool.runs import RunEntry, RunLog, SessionInfo, start_session
 
@@ -47,17 +49,21 @@ if TYPE_CHECKING:
     from factortool.backends.base import Backend
     from factortool.database import StateDatabase
 
+# The composites the jobs of a busy run work on, of 95 and 110 digits.
+C95 = "1234567890" * 9 + "12345"
+C110 = "9876543210" * 11
+
 HEADER = Header("factordb", "standard", 60, 120, 4, continuous=True, start=1000.0, time_limit=7200.0)
 
 
-def text(snapshot: Snapshot, now: float, log: list[str] | None = None, height: int = 40) -> str:
-    """Draw the dashboard as plain text on a console of the given height.
+def text(snapshot: Snapshot, now: float, log: list[str] | None = None, height: int = 40, width: int = 120) -> str:
+    """Draw the dashboard as plain text on a console of the given size.
 
     Returns:
         str: The dashboard's text.
     """
-    console = Console(record=True, width=120, height=height, color_system=None, file=io.StringIO())
-    console.print(render(snapshot, HEADER, now, log or [], console, JobsLayout()))
+    console = Console(record=True, width=width, height=height, color_system=None, file=io.StringIO())
+    console.print(render(snapshot, HEADER, now, log or [], console, Layout()))
 
     return console.export_text()
 
@@ -71,7 +77,11 @@ def busy() -> Snapshot:
         Snapshot: The state.
     """
     return Snapshot(
-        jobs=(JobRow([0], "C95 SIQS", 1500.0, 245.0), JobRow([1, 2], "C110 CADO-NFS", 1600.0, None)),
+        jobs=(
+            ActiveJob((1, 2), "CADO-NFS", C110, 1600.0, None),
+            ActiveJob((0,), "SIQS", C95, 1500.0, 245.0),
+            ActiveJob((4,), "fetching more numbers", None, 1650.0, None),
+        ),
         numbers={None: 3, "factored": 12, "failed": 1},
         recent_factored=10,
         methods=(MethodSummary("ecm", 40, 3, 0, 1800.0, 30), MethodSummary("siqs", 5, 5, 1, 900.0, 2)),
@@ -88,8 +98,12 @@ def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits
 
     heading = "factortool · factordb · standard · 60\u2013120 digits · 4 CPUs · continuous · 12m · 1h 53m left"
     assert lines[0].startswith(heading)
-    assert any(x.startswith("1 ") and "C95 SIQS" in x and "3m / ~4m" in x for x in lines)
-    assert any(x.startswith("2\u20133") and "C110 CADO-NFS" in x and "time unknown" in x for x in lines)
+    assert lines[2].startswith("1 ")
+    assert lines[2].split()[1:3] == ["SIQS", "C95"]
+    assert "3m / ~4m" in lines[2]
+    assert lines[3].startswith("2\u20133")
+    assert lines[3].split()[1:3] == ["CADO-NFS", "C110"]
+    assert "time unknown" in lines[3]
     assert any(x.startswith("4 ") and "free" in x for x in lines)
     assert "3 in hand · 12 factored (10 in the last hour) · 1 failed" in drawn
     assert "12 factored (48/h, 10 in the last hour)" in text(busy(), 2200.0)
@@ -98,6 +112,20 @@ def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits
     assert "Results to send: 2 · Assignments: 3, the first expiring in 18m · Rate limited for 50s" in drawn
     assert "Tools failing in a row: SIQS 1" in drawn
     assert any("C95 into 31 · 64 digits" in x and x.endswith("ECM") for x in lines)
+
+
+def test_a_jobs_composite_is_shown_whole_where_it_fits_and_cut_in_its_middle_where_not() -> None:
+    """Test that each job's method, size and composite line up, the composite cut in its middle on a narrow console."""
+    wide = [x for x in text(busy(), 1700.0, width=224).splitlines() if C95 in x or C110 in x]
+    narrow = text(busy(), 1700.0).splitlines()[2:4]
+
+    assert len(wide) == 2
+    assert wide[0].index(C95) == wide[1].index(C110)
+    assert wide[0].index("SIQS") == wide[1].index("CADO-NFS")
+    assert all(C95 not in x and C110 not in x for x in narrow)
+    assert narrow[0].index(C95[:10]) == narrow[1].index(C110[:10])
+    assert C95[-10:] + "  " in narrow[0]
+    assert "\u2026" in narrow[0]
 
 
 def test_the_logs_pane_takes_what_the_rest_leaves_of_the_height() -> None:
@@ -149,7 +177,7 @@ def test_a_run_with_no_time_limit_or_maximum_size_has_none_in_its_heading() -> N
     """
     header = Header("mersenne_ca", "yafu", 1, None, 1, continuous=False, start=1000.0)
     console = Console(record=True, width=120, height=30, color_system=None, file=io.StringIO())
-    console.print(render(Snapshot(), header, 1030.0, [], console, JobsLayout()))
+    console.print(render(Snapshot(), header, 1030.0, [], console, Layout()))
 
     drawn = console.export_text()
     assert drawn.splitlines()[0].startswith("factortool · mersenne_ca · yafu · 1+ digits · 1 CPU · 30s ")
@@ -180,7 +208,7 @@ def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabas
     factored, going = make_number(1001), make_number(1003)
     live.take_on([factored, going])
     factored.prime_factors, factored.composite_factors = [7, 11, 13], []
-    _ = live.job_started("SIQS", 4, 2, 30.0)
+    _ = live.job_started("SIQS", 1003, 2, 30.0)
     live._flush()
 
     runs = RunLog(database, session_id)
@@ -206,7 +234,7 @@ def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabas
     live.factoring_started()
     snapshot = StateReader(session_id, "factordb").read(database, 5000.0)
 
-    assert [(list(x.cpus), x.label, x.expected) for x in snapshot.jobs] == [([0, 1], "C4 SIQS", 30.0)]
+    assert snapshot.jobs == (ActiveJob((0, 1), "SIQS", "1003", snapshot.jobs[0].started_at, 30.0),)
     assert snapshot.numbers == {None: 1, "factored": 2}
     assert snapshot.recent_factored == 1
     assert snapshot.methods == (

@@ -33,6 +33,7 @@ from factortool.display import (
     LEAVE_SCREEN,
     SHOW_CURSOR,
     Display,
+    JobLabel,
     JobRow,
     JobsLayout,
     LogLine,
@@ -96,6 +97,32 @@ class Header:
 
 
 @dataclass(frozen=True)
+class ActiveJob:
+    """A job the session is running: its CPUs, from zero, what it is, and the composite it works on, if any.
+
+    It started at a time by the wall clock, and is expected to take the seconds given, if estimated.
+    """
+
+    cpus: tuple[int, ...]
+    label: str
+    composite: str | None
+    started_at: float
+    expected: float | None
+
+
+@dataclass
+class Layout:
+    """What the dashboard keeps between redraws to hold still: its jobs' table's, and the widest of its jobs' labels.
+
+    The widths are of the methods and the composites' sizes of the jobs on a composite, so that these line up.
+    """
+
+    jobs: JobsLayout = field(default_factory=JobsLayout)
+    method_width: int = 0
+    size_width: int = 0
+
+
+@dataclass(frozen=True)
 class MethodSummary:
     """A method's runs in the session: how many, the splits and failures among them, their CPU time and the recent ones.
 
@@ -146,7 +173,7 @@ class Snapshot:
     time limits count from when the session's factoring started, by the wall clock, once it has.
     """
 
-    jobs: tuple[JobRow, ...] = ()
+    jobs: tuple[ActiveJob, ...] = ()
     numbers: dict[str | None, int] = field(default_factory=dict[str | None, int])
     recent_factored: int = 0
     methods: tuple[MethodSummary, ...] = ()
@@ -229,12 +256,12 @@ class StateReader:
 
         with database.transaction() as db:
             jobs = tuple(
-                JobRow(parse_cpu_set(cpus), _job_label(label, digits), started_at, expected)
-                for cpus, label, digits, started_at, expected in cast(
-                    "list[tuple[str, str, int | None, float, float | None]]",
+                ActiveJob(tuple(parse_cpu_set(cpus)), label, composite, started_at, expected)
+                for cpus, label, composite, started_at, expected in cast(
+                    "list[tuple[str, str, str | None, float, float | None]]",
                     db.execute(
-                        "SELECT cpu_set, label, digits, started_at, expected FROM active_jobs WHERE session_id = ? "
-                        "ORDER BY id",
+                        "SELECT cpu_set, label, composite, started_at, expected FROM active_jobs "
+                        "WHERE session_id = ? ORDER BY id",
                         (session_id,),
                     ).fetchall(),
                 )
@@ -339,15 +366,6 @@ def _read_factors(db: sqlite3.Connection, runs: Sequence[int]) -> dict[int, list
     return factors
 
 
-def _job_label(label: str, digits: int | None) -> str:
-    """Give a job's label as the dashboard shows it, after the digits of the composite it works on, if any.
-
-    Returns:
-        str: The label.
-    """
-    return label if digits is None else f"C{digits} {label}"
-
-
 def _read_backlog(db: sqlite3.Connection, backend: str) -> Backlog:
     """Read the backend's backlog.
 
@@ -373,7 +391,7 @@ def _read_backlog(db: sqlite3.Connection, backend: str) -> Backlog:
 
 
 def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The state, the log and how it is laid out)
-    snapshot: Snapshot, header: Header, now: float, log: Sequence[str], console: Console, layout: JobsLayout
+    snapshot: Snapshot, header: Header, now: float, log: Sequence[str], console: Console, layout: Layout
 ) -> RenderableType:
     """Draw the dashboard: each CPU's job, the numbers, the methods, the backlog, the latest splits and the log.
 
@@ -386,7 +404,7 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
         now: The time, by the wall clock.
         log: The latest log messages, the latest last, formatted with ANSI escapes, each of one line or more.
         console: The console drawn on, whose size the log's pane is fitted to.
-        layout: What the jobs' table has kept from earlier redraws, which this one adds to.
+        layout: What the dashboard has kept from earlier redraws, which this one adds to.
 
     Returns:
         RenderableType: The dashboard.
@@ -399,7 +417,7 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
         held = {x for job in snapshot.jobs for x in job.cpus}
         free = [x for x in range(header.cpus) if x not in held]
         parts += [
-            jobs_table(snapshot.jobs, free, None, header.cpus, now, layout),
+            jobs_table(_job_rows(snapshot.jobs, layout), free, None, header.cpus, now, layout.jobs),
             Rule("Numbers", align="left", style="dim"),
             _numbers(snapshot, header, now),
             _methods(snapshot.methods),
@@ -415,6 +433,33 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
     room = (console.height or 0) - len(console.render_lines(top, console.options, pad=False))
 
     return Group(top, *_log_pane(log, max(room, MIN_LOG_LINES)))
+
+
+def _job_rows(jobs: Sequence[ActiveJob], layout: Layout) -> list[JobRow]:
+    """Give the jobs as rows of the jobs' table, each on a composite labelled with its method, its size and itself.
+
+    The methods and sizes are padded to the widest the layout has kept, so that they line up from one redraw to the
+    next, and the composites are cut in their middles where the table is too narrow for them (JobLabel).
+
+    Returns:
+        list[JobRow]: The rows.
+    """
+    sized = [x for x in jobs if x.composite is not None]
+    layout.method_width = max(layout.method_width, *(len(x.label) for x in sized), 0)
+    layout.size_width = max(layout.size_width, *(len(f"C{len(x.composite or '')}") for x in sized), 0)
+    rows: list[JobRow] = []
+
+    for job in jobs:
+        label: str | JobLabel = job.label
+
+        if job.composite is not None:
+            size = f"C{len(job.composite)}".rjust(layout.size_width)
+            head = Text.assemble((job.label.ljust(layout.method_width), "bold"), "  ", (size, "cyan"), "  ")
+            label = JobLabel(head, job.composite)
+
+        rows.append(JobRow(job.cpus, label, job.started_at, job.expected))
+
+    return rows
 
 
 def _log_pane(log: Sequence[str], room: int) -> list[Text]:
@@ -613,7 +658,7 @@ def draw(
     console = Console(stderr=True)
     replay = Replay()
     recent: collections.deque[str] = collections.deque(maxlen=max(console.height, 50))
-    layout = JobsLayout()
+    layout = Layout()
     reader = StateReader(session_id, header.backend)
     database: StateDatabase | None = None
     error: str | None = None

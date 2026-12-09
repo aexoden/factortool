@@ -51,14 +51,14 @@ def numbers_rows(database: StateDatabase) -> list[tuple[str, int, float | None, 
         return db.execute("SELECT n, digits, ended_at, outcome FROM session_numbers ORDER BY id").fetchall()
 
 
-def jobs_rows(database: StateDatabase) -> list[tuple[str, str, int | None, float | None]]:
+def jobs_rows(database: StateDatabase) -> list[tuple[str, str, str | None, float | None]]:
     """Read the jobs written.
 
     Returns:
-        list[tuple[str, str, int | None, float | None]]: Each job's CPUs, label, digits and expected time, in order.
+        list[tuple[str, str, str | None, float | None]]: Each job's CPUs, label, composite and expected time, in order.
     """
     with database.transaction() as db:
-        return db.execute("SELECT cpu_set, label, digits, expected FROM active_jobs ORDER BY id").fetchall()
+        return db.execute("SELECT cpu_set, label, composite, expected FROM active_jobs ORDER BY id").fetchall()
 
 
 def test_numbers_taken_on_are_written_in_hand(live: LiveState, database: StateDatabase) -> None:
@@ -171,18 +171,18 @@ def test_jobs_are_written_on_the_lowest_cpus_free_and_cleared_on_close(
     live: LiveState, database: StateDatabase
 ) -> None:
     """Test that each job holds the lowest CPUs free as it starts, and the jobs written follow those running."""
-    first = live.job_started("SIQS", 95, 2, 120.0)
-    _ = live.job_started("ECM t35", 80, 1, None)
+    first = live.job_started("SIQS", 1001, 2, 120.0)
+    _ = live.job_started("ECM t35", 1003, 1, None)
     live.job_ended(first)
     _ = live.job_started("fetching more numbers", None, 1, None)
-    _ = live.job_started("CADO-NFS", 120, 3, 3600.0)
+    _ = live.job_started("CADO-NFS", 1007, 3, 3600.0)
 
     live._flush()
 
     assert jobs_rows(database) == [
-        ("2", "ECM t35", 80, None),
+        ("2", "ECM t35", "1003", None),
         ("0", "fetching more numbers", None, None),
-        ("1,3", "CADO-NFS", 120, 3600.0),
+        ("1,3", "CADO-NFS", "1007", 3600.0),
     ]
 
     live.close()
@@ -192,7 +192,7 @@ def test_jobs_are_written_on_the_lowest_cpus_free_and_cleared_on_close(
 
 def test_jobs_left_by_an_earlier_session_are_cleared(live: LiveState, database: StateDatabase) -> None:
     """Test that the jobs an earlier session left, as it ended abruptly, are cleared as a session starts."""
-    _ = live.job_started("SIQS", 95, 1, None)
+    _ = live.job_started("SIQS", 1001, 1, None)
     live._flush()
 
     _ = LiveState(database, live.session_id + 1, 4)
@@ -205,7 +205,7 @@ def test_the_thread_writes_until_closed(
 ) -> None:
     """Test that, once started, the jobs are written by a thread of their own, which close ends."""
     monkeypatch.setattr(live_module, "WRITE_INTERVAL", 0.01)
-    _ = live.job_started("SIQS", 95, 1, None)
+    _ = live.job_started("SIQS", 1001, 1, None)
 
     written = False
     live.start()
@@ -239,7 +239,7 @@ def test_a_failed_write_is_logged_once_and_retried(
     monkeypatch.setattr(database, "transaction", failing)
 
     try:
-        _ = live.job_started("SIQS", 95, 1, None)
+        _ = live.job_started("SIQS", 1001, 1, None)
         live._flush()
         live._flush()
     finally:
@@ -251,7 +251,7 @@ def test_a_failed_write_is_logged_once_and_retried(
 
     live._flush()
 
-    assert jobs_rows(database) == [("0", "SIQS", 95, None)]
+    assert jobs_rows(database) == [("0", "SIQS", "1001", None)]
 
 
 def test_an_end_whose_write_failed_is_written_once_writes_succeed(
@@ -292,14 +292,15 @@ def test_an_outcome_written_early_is_corrected_as_the_run_accounts_for_it(
 
 
 def test_jobs_are_described_by_their_method_and_composite() -> None:
-    """Test that each kind of job is described by what it runs and the digits of the composite it works on."""
-    number = make_number(1_000_000_016_000_000_063)
-    level = ChunkedLevel(number.n, 35, (100, 100, 50))
+    """Test that each kind of job is described by what it runs and the composite it works on."""
+    n = 1_000_000_016_000_000_063
+    number = make_number(n)
+    level = ChunkedLevel(n, 35, (100, 100, 50))
 
-    assert describe_step(PendingStep(number, 0)) == ("Rho", 19)
-    assert describe_step(PendingStep(number, FIRST_ECM_STAGE - 1)) == (f"ECM t{ECM_MIN_LEVEL}", 19)
-    assert describe_step(PendingStep(number, 0, EcmChunk(level, 1))) == ("ECM t35, chunk 2 of 3", 19)
-    assert describe_yafu(number) == ("YAFU factor()", 19)
+    assert describe_step(PendingStep(number, 0)) == ("Rho", n)
+    assert describe_step(PendingStep(number, FIRST_ECM_STAGE - 1)) == (f"ECM t{ECM_MIN_LEVEL}", n)
+    assert describe_step(PendingStep(number, 0, EcmChunk(level, 1))) == ("ECM t35 (2/3)", n)
+    assert describe_yafu(number) == ("YAFU factor()", n)
 
 
 def test_a_final_step_is_described_by_the_methods_it_was_sized_for() -> None:
@@ -307,11 +308,11 @@ def test_a_final_step_is_described_by_the_methods_it_was_sized_for() -> None:
     number = make_number(1_000_000_016_000_000_063)
     final = PendingStep(number, FINAL_STEP)
 
-    assert describe_step(final) == ("final factoring", 19)
+    assert describe_step(final) == ("final factoring", number.n)
 
     number._sized = {number.n: "siqs"}
 
-    assert describe_step(final) == ("SIQS", 19)
+    assert describe_step(final) == ("SIQS", number.n)
 
 
 def test_the_engines_jobs_are_kept_while_they_run(monkeypatch: pytest.MonkeyPatch, live: LiveState) -> None:
@@ -320,7 +321,7 @@ def test_the_engines_jobs_are_kept_while_they_run(monkeypatch: pytest.MonkeyPatc
     seen: list[list[tuple[str, int | None]]] = []
 
     def factor_yafu_direct(self: Number) -> None:
-        seen.append([(x.label, x.digits) for x in live.jobs()])
+        seen.append([(x.label, x.composite) for x in live.jobs()])
         self.prime_factors, self.composite_factors = [self.n], []
 
     monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
@@ -328,7 +329,7 @@ def test_the_engines_jobs_are_kept_while_they_run(monkeypatch: pytest.MonkeyPatc
     status = FactorEngine(config, InterruptState(), live).run([make_number(1003, config)])
 
     assert status == EngineStatus.SUCCESS
-    assert seen == [[("YAFU factor()", 4)]]
+    assert seen == [[("YAFU factor()", 1003)]]
     assert not live.jobs()
 
 

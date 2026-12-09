@@ -255,6 +255,22 @@ SCHEMA: tuple[str, ...] = (
     -- When a factoring session's factoring started, from which its time limits count, once it has.
     ALTER TABLE sessions ADD COLUMN factoring_started_at REAL;
     """,
+    """
+    -- The jobs a factoring session is running, each with the composite it works on, if any, in place of its digits.
+    -- What they were is of no use once their session has ended, and a session clears them as it starts.
+    DROP TABLE active_jobs;
+
+    CREATE TABLE active_jobs (
+        session_id INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+        id INTEGER NOT NULL,
+        cpu_set TEXT NOT NULL,
+        label TEXT NOT NULL,
+        composite TEXT,
+        started_at REAL NOT NULL,
+        expected REAL,
+        PRIMARY KEY (session_id, id)
+    ) STRICT;
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)

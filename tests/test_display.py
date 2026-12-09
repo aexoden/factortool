@@ -13,15 +13,28 @@ import warnings
 
 from typing import TYPE_CHECKING, cast
 
+import pytest
+
 from loguru import logger
 from rich.console import Console
+from rich.text import Text
 
 from factortool import display as display_module
-from factortool.display import Display, JobRow, JobsLayout, LogLine, capturing_stderr, jobs_table, log_line
+from factortool.display import (
+    MIN_NUMBER_WIDTH,
+    Display,
+    JobLabel,
+    JobRow,
+    JobsLayout,
+    LogLine,
+    capturing_stderr,
+    jobs_table,
+    log_line,
+    middle_ellipsis,
+)
 
 if TYPE_CHECKING:
     import loguru
-    import pytest
 
     from rich.table import Table
 
@@ -81,7 +94,7 @@ def table_text(table: Table) -> list[str]:
 
 
 def test_the_jobs_table_shows_each_job_and_the_cpus_free() -> None:
-    """Test that each job's CPUs, label and time are drawn, a CPU range too wide going before the label."""
+    """Test that each job's CPUs, label and time are drawn, the CPUs' column fitting a job's but not the free."""
     jobs = [
         JobRow([0, 1], "estimated", began=0.0, expected=120.0),
         JobRow([2, 4, 6], "spread", began=0.0),
@@ -95,12 +108,12 @@ def test_the_jobs_table_shows_each_job_and_the_cpus_free() -> None:
     assert lines[1].startswith("1\u20132")
     assert "estimated" in lines[1]
     assert "60s / ~2m" in lines[1]
-    assert "CPUs 3, 5, 7: spread" in lines[2]
+    assert lines[2].startswith("3, 5, 7  spread")
     assert "time unknown" in lines[2]
     assert "quiet" in lines[3]
     assert "unknown" not in lines[3]
-    assert lines[4].startswith("\u2013    nowhere")
-    assert "CPUs 6, 8: free, waiting for work" in lines[5]
+    assert lines[4].startswith("\u2013        nowhere")
+    assert lines[5].startswith("6, 8     free, waiting for work")
 
 
 def test_the_jobs_table_draws_the_jobs_in_the_order_of_their_cpus() -> None:
@@ -115,6 +128,58 @@ def test_the_jobs_table_draws_the_jobs_in_the_order_of_their_cpus() -> None:
     lines = table_text(jobs_table(jobs, [], None, 4, 60.0, JobsLayout()))
 
     assert [x.split()[1] for x in lines[1:]] == ["first", "second", "fourth", "nowhere"]
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"),
+    [(10, "1234567890"), (20, "1234567890"), (5, "12\u202690"), (6, "123\u202690"), (1, "\u2026")],
+    ids=["fits", "room-to-spare", "odd", "even", "ellipsis-alone"],
+)
+def test_text_too_wide_is_cut_in_its_middle(width: int, expected: str) -> None:
+    """Test that text wider than its room keeps its ends, the first the longer, around an ellipsis."""
+    assert middle_ellipsis("1234567890", width) == expected
+
+
+def test_a_jobs_number_is_cut_to_fit_its_column_and_its_labels_line_up() -> None:
+    """Test that a job's number takes what its column leaves, cut in its middle, the labels lining up.
+
+    A job's CPUs too many for the column go before its head.
+    """
+    number = "1234567890" * 10
+    label = JobLabel(Text("ECM t35  C100  "), number)
+    jobs = [
+        JobRow([0], label, began=0.0, quiet=True),
+        JobRow([1, 3, 5], label, began=0.0, quiet=True),
+        JobRow([7, 9, 11, 13, 15, 17], label, began=0.0, quiet=True),
+    ]
+
+    lines = table_text(jobs_table(jobs, [], None, 32, 60.0, JobsLayout()))
+
+    assert "ECM t35  C100  1234567890" in lines[1]
+    assert "\u2026" in lines[1]
+    assert lines[1].endswith("60s")
+    assert lines[1].index("ECM") == lines[2].index("ECM")
+    assert lines[2].startswith("2, 4, 6")
+    assert "CPUs 8, 10, 12, 14, 16, 18: ECM t" in lines[3]
+
+    measured = Console(width=200).measure(label)
+
+    assert measured.minimum == len("ECM t35  C100  ") + MIN_NUMBER_WIDTH
+    assert measured.maximum == len("ECM t35  C100  ") + len(number)
+
+
+@pytest.mark.parametrize("width", [30, 20, 9, 5], ids=["head-whole", "head-cut", "number-alone", "number-cut"])
+def test_a_label_too_wide_cuts_its_head_before_its_numbers_ends(width: int) -> None:
+    """Test that a label keeps its number's first and last digits, cutting its head first, then the number's middle."""
+    number = "1234567890" * 10
+    console = Console(width=width, record=True, file=io.StringIO())
+    console.print(JobLabel(Text("ECM t35 (2/4)  C100  "), number))
+    drawn = console.export_text().rstrip("\n")
+
+    assert len(drawn) == width
+    assert drawn.endswith(middle_ellipsis(number, min(max(width - 21, MIN_NUMBER_WIDTH), width)))
+    assert drawn.endswith("90")
+    assert drawn[0] == ("E" if width > MIN_NUMBER_WIDTH else "1")
 
 
 def test_the_jobs_table_keeps_its_rows_and_time_width() -> None:

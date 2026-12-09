@@ -37,13 +37,13 @@ WRITE_INTERVAL = 1.0
 
 @dataclass(frozen=True)
 class Job:
-    """A job running: what it is, the digits of the composite it works on, if any, and its CPUs, from zero.
+    """A job running: what it is, the composite it works on, if any, and its CPUs, from zero.
 
     It started at a time by the wall clock, and is expected to take the seconds given, if estimated.
     """
 
     label: str
-    digits: int | None
+    composite: int | None
     cpus: tuple[int, ...]
     started_at: float
     expected: float | None
@@ -191,8 +191,8 @@ class LiveState:
 
         self._flush()
 
-    def job_started(self, label: str, digits: int | None, cpus: int, expected: float | None) -> int:
-        """Note that a job started, holding the lowest CPUs free, or as many as are, if fewer.
+    def job_started(self, label: str, composite: int | None, cpus: int, expected: float | None) -> int:
+        """Note that a job started on a composite, if any, holding the lowest CPUs free, or as many as are, if fewer.
 
         Returns:
             int: The key to tell of its end by (job_ended).
@@ -201,7 +201,7 @@ class LiveState:
             held = {x for job in self._jobs.values() for x in job.cpus}
             free = tuple(itertools.islice((x for x in range(self._cpus) if x not in held), cpus))
             key = next(self._keys)
-            self._jobs[key] = Job(label, digits, free, time.time(), expected)
+            self._jobs[key] = Job(label, composite, free, time.time(), expected)
             self._changed = True
 
         return key
@@ -251,10 +251,18 @@ class LiveState:
             if jobs is not None:
                 _ = db.execute("DELETE FROM active_jobs WHERE session_id = ?", (self._session_id,))
                 _ = db.executemany(
-                    "INSERT INTO active_jobs (session_id, id, cpu_set, label, digits, started_at, expected) "
+                    "INSERT INTO active_jobs (session_id, id, cpu_set, label, composite, started_at, expected) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     [
-                        (self._session_id, key, format_cpu_set(x.cpus), x.label, x.digits, x.started_at, x.expected)
+                        (
+                            self._session_id,
+                            key,
+                            format_cpu_set(x.cpus),
+                            x.label,
+                            None if x.composite is None else str(x.composite),
+                            x.started_at,
+                            x.expected,
+                        )
                         for key, x in jobs
                     ],
                 )
