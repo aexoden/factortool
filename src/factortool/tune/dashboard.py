@@ -25,6 +25,7 @@ from rich.console import Console, Group
 from rich.live import Live
 from rich.progress_bar import ProgressBar
 from rich.rule import Rule
+from rich.segment import Segment
 from rich.table import Table
 from rich.text import Text
 
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
 
     import loguru
 
-    from rich.console import RenderableType
+    from rich.console import ConsoleOptions, RenderableType, RenderResult
 
     from factortool.tune.status import Progress, StatusEvent
     from factortool.util import LogLevel
@@ -77,37 +78,57 @@ class Stop:
 type Message = StatusEvent | LogLine | Stop
 
 
-def render(status: TuneStatus, header: Header, now: float) -> RenderableType:
+@dataclass
+class Layout:
+    """What the panel keeps between redraws so that it holds still: its times never narrow, nor it shortens.
+
+    Each is the most it has been: the width of the jobs' times, the rows of the jobs, and the lines the progress and
+    the sizes below them have taken together at the width they were last drawn at.
+    """
+
+    time_width: int = 0
+    job_rows: int = 0
+    foot_lines: int = 0
+    foot_width: int = 0
+
+
+def render(status: TuneStatus, header: Header, now: float, layout: Layout | None = None) -> RenderableType:
     """Draw the panel: a heading, each CPU's job and its time against the time expected, the progress and the sizes.
 
     Args:
         status: The status.
         header: The session.
         now: The time, by the wall clock.
+        layout: What the panel has kept from its earlier redraws, which this one adds to, if any.
 
     Returns:
         RenderableType: The panel.
     """
+    layout = layout or Layout()
     sizes = format_sizes(range(header.min_digits, header.max_digits + 1))
     heading = (
         f"tune {sizes} · {format_count(header.cpus, 'CPU')} · ±{header.precision:.0%} · "
         f"{format_duration(now - status.start)}"
     )
 
-    return Group(Rule(heading, align="left"), _jobs(status, now), _progress(status, now), _sizes(status.progress))
+    return Group(
+        Rule(heading, align="left"),
+        _jobs(status, now, layout),
+        _Steady(Group(_progress(status, now), _sizes(status.progress)), layout),
+    )
 
 
-def _jobs(status: TuneStatus, now: float) -> Table:
+def _jobs(status: TuneStatus, now: float, layout: Layout) -> Table:
     """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any.
+
+    The CPUs' column is as wide as a range of the highest two, CPUs that don't fit going before the label instead, and
+    the times never narrower than they have been (Layout). Blank rows follow the jobs to make as many rows as there
+    have been, so that the panel's height changes seldom as jobs start and end.
 
     Returns:
         Table: The table.
     """
-    table = Table(box=None, pad_edge=False, show_edge=False)
-    table.add_column("CPU", no_wrap=True)
-    table.add_column("Job", ratio=1)
-    table.add_column("Time", justify="right", no_wrap=True)
-    table.add_column("", no_wrap=True)
+    rows: list[tuple[str, str | Text, Text, str | Text | ProgressBar]] = []
 
     for job in status.held():
         took = now - job.began
@@ -115,7 +136,7 @@ def _jobs(status: TuneStatus, now: float) -> Table:
 
         if job.expected is None:
             unknown = "" if job is status.refit else Text("time unknown", style="dim")
-            table.add_row(cpus, job.label, format_duration(took), unknown)
+            rows.append((cpus, job.label, Text(format_duration(took)), unknown))
             continue
 
         over = took > job.expected
@@ -126,13 +147,63 @@ def _jobs(status: TuneStatus, now: float) -> Table:
             width=BAR_WIDTH,
             complete_style="red" if over else "bar.complete",
         )
-        table.add_row(cpus, job.label, time_text, bar)
+        rows.append((cpus, job.label, time_text, bar))
 
     if free := status.free():
         reason = "free" if status.waiting is None else f"free, {status.waiting}"
-        table.add_row(format_cpus(free).split(" ", 1)[1], Text(reason, style="dim"), "", "")
+        rows.append((format_cpus(free).split(" ", 1)[1], Text(reason, style="dim"), Text(), ""))
+
+    width = len(format_cpus(range(max(status.cpus - 2, 0), status.cpus)).split(" ", 1)[1])
+    rows = [x if len(x[0]) <= width else ("", Text.assemble(f"CPUs {x[0]}: ", x[1]), *x[2:]) for x in rows]
+    layout.time_width = max(layout.time_width, *(x[2].cell_len for x in rows), 0)
+    layout.job_rows = max(layout.job_rows, len(rows))
+
+    # The table spans the width, the jobs' labels taking what the other columns leave, so that they stay put.
+    table = Table(box=None, pad_edge=False, show_edge=False, expand=True)
+    table.add_column("CPU", no_wrap=True, width=width)
+    table.add_column("Job", ratio=1)
+    table.add_column("Time", justify="right", no_wrap=True, min_width=layout.time_width)
+    table.add_column("", no_wrap=True, width=BAR_WIDTH)
+
+    for row in rows:
+        table.add_row(*row)
+
+    for _ in range(layout.job_rows - len(rows)):
+        table.add_row("", "", "", "")
 
     return table
+
+
+class _Steady:
+    """A renderable drawn on never fewer lines than it has taken before at the same width (Layout.foot_lines).
+
+    Blank lines end it where it takes fewer.
+    """
+
+    def __init__(self, renderable: RenderableType, layout: Layout) -> None:
+        """Draw a renderable, keeping the lines it takes in a layout."""
+        self.renderable: RenderableType = renderable
+        self.layout: Layout = layout
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:  # ruff: ignore[bad-dunder-method-name] (Rich's protocol for drawing)
+        """Draw the renderable, followed by as many blank lines as it takes fewer than it has.
+
+        Yields:
+            Segment: The lines.
+        """
+        lines = console.render_lines(self.renderable, options, pad=False)
+
+        if options.max_width != self.layout.foot_width:
+            self.layout.foot_lines, self.layout.foot_width = 0, options.max_width
+
+        self.layout.foot_lines = max(self.layout.foot_lines, len(lines))
+
+        for line in lines:
+            yield from line
+            yield Segment.line()
+
+        for _ in range(self.layout.foot_lines - len(lines)):
+            yield Segment.line()
 
 
 def _progress(status: TuneStatus, now: float) -> Text:
@@ -207,8 +278,9 @@ def display(messages: multiprocessing.Queue[Message], header: Header, start: flo
     status = TuneStatus(header.cpus, start, time_limit)
     console = Console(stderr=True)
     parent = multiprocessing.parent_process()
+    layout = Layout()
 
-    with Live(render(status, header, time.time()), console=console, auto_refresh=False, transient=True) as live:
+    with Live(render(status, header, time.time(), layout), console=console, auto_refresh=False, transient=True) as live:
         deadline = time.monotonic()
 
         while True:
@@ -226,7 +298,7 @@ def display(messages: multiprocessing.Queue[Message], header: Header, start: flo
                 status.apply(message)
 
             if time.monotonic() >= deadline:
-                live.update(render(status, header, time.time()), refresh=True)
+                live.update(render(status, header, time.time(), layout), refresh=True)
                 deadline = time.monotonic() + REFRESH_INTERVAL
 
 

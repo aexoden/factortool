@@ -18,7 +18,7 @@ from rich.console import Console
 
 from factortool.tune import dashboard as tune_dashboard
 from factortool.tune import main as tune_main
-from factortool.tune.dashboard import Dashboard, Header, LogLine, Stop, dashboard, display, render
+from factortool.tune.dashboard import Dashboard, Header, Layout, LogLine, Stop, dashboard, display, render
 from factortool.tune.main import Arguments, Tuner, show_dashboard
 from factortool.tune.status import (
     Forecast,
@@ -48,14 +48,14 @@ if TYPE_CHECKING:
 HEADER = Header(20, 23, 4, 0.1)
 
 
-def text(status: TuneStatus, now: float, width: int = 120) -> str:
-    """Draw the panel as plain text.
+def text(status: TuneStatus, now: float, width: int = 120, layout: Layout | None = None) -> str:
+    """Draw the panel as plain text, with what it kept from earlier redraws, if given.
 
     Returns:
         str: The panel's text.
     """
     console = Console(record=True, width=width, color_system=None, file=io.StringIO())
-    console.print(render(status, HEADER, now))
+    console.print(render(status, HEADER, now, layout))
 
     return console.export_text()
 
@@ -105,6 +105,80 @@ def test_the_panel_gives_the_free_cpus_and_why_they_wait_and_waits_for_the_first
     assert "2\u20134  free, until the refit running ends" in drawn
     assert "Runs: 0 made" in drawn
     assert "Waiting for the first refit" in drawn
+
+
+def test_the_panel_keeps_its_height_and_its_jobs_column_where_it_is_as_jobs_start_and_end() -> None:
+    """Test that the jobs keep the most rows they have had, their labels starting in one column, whatever the CPUs."""
+    layout = Layout()
+    busy = text(busy_status(), 1700.0, layout=layout)
+    quiet = TuneStatus(4, 1000.0)
+    quiet.apply(RefitEnded(busy_status().progress or Progress(())))
+    quiet.apply(RunStarted(0, "SIQS at 30 digits", 1, None, 1000.0))
+    calm = text(quiet, 1001.0, layout=layout)
+
+    assert len(busy.splitlines()) == len(calm.splitlines())
+    assert next(x for x in busy.splitlines() if "SIQS at 92 digits" in x).index("SIQS") == 5
+    assert next(x for x in calm.splitlines() if "SIQS at 30 digits" in x).index("SIQS") == 5
+
+
+def test_the_panels_times_stay_put_whatever_the_jobs_labels() -> None:
+    """Test that the jobs' times end at the same column, however long the labels beside them."""
+    long = TuneStatus(4, 1000.0)
+    long.apply(RunStarted(0, "ECM B1=11000000 (t45) at 88 digits, 512 curves", 1, 60.0, 1000.0))
+    short = TuneStatus(4, 1000.0)
+    short.apply(RunStarted(0, "TF at 20 digits", 1, 60.0, 1000.0))
+    layout = Layout()
+    ends = [
+        next(x for x in text(status, 1010.0, layout=layout).splitlines() if "/ ~60s" in x).index("/ ~60s")
+        for status in (long, short)
+    ]
+
+    assert ends[0] == ends[1]
+
+
+def test_cpus_too_many_for_their_column_go_before_the_label() -> None:
+    """Test that free CPUs scattered among the busy ones are named before the label, leaving the columns as they are."""
+    status = TuneStatus(8, 1000.0)
+
+    for key in range(0, 8, 2):
+        status.apply(RunStarted(key, f"TF at {20 + key} digits", 1, 60.0, 1000.0))
+        status.apply(RunStarted(key + 1, "SIQS at 30 digits", 1, 60.0, 1000.0))
+
+    for key in range(0, 8, 2):
+        status.apply(RunEnded(key, "made"))
+
+    lines = text(status, 1010.0).splitlines()
+
+    assert any(x.startswith("     CPUs 1, 3, 5, 7: free") for x in lines)
+    assert next(x for x in lines if "SIQS at 30 digits" in x).index("SIQS") == 5
+
+
+def test_the_panels_times_never_narrow() -> None:
+    """Test that the jobs' time column keeps the widest it has been, so that the column beside it holds still."""
+    layout = Layout()
+    _ = text(busy_status(), 1700.0, layout=layout)
+    widest = layout.time_width
+    short = TuneStatus(4, 1000.0)
+    short.apply(RunStarted(0, "TF at 20 digits", 1, None, 1000.0))
+    _ = text(short, 1001.0, layout=layout)
+
+    assert widest == len("3m / ~60s")
+    assert layout.time_width == widest
+
+
+def test_the_panels_foot_never_takes_fewer_lines_than_it_has() -> None:
+    """Test that once the sizes have wrapped onto several lines, the panel keeps their height as they shorten."""
+    layout = Layout()
+    status = TuneStatus(4, 1000.0)
+    sizes = tuple(SizeProgress(d, settled=False, uncertainty=0.5) for d in range(20, 60))
+    status.apply(RefitEnded(Progress(sizes)))
+    wrapped = text(status, 1001.0, width=60, layout=layout)
+    status.apply(RefitEnded(Progress(tuple(SizeProgress(d, settled=True, uncertainty=0.0) for d in range(20, 60)))))
+    settled = text(status, 1001.0, width=60, layout=layout)
+
+    assert layout.foot_lines > 2
+    assert len(settled.splitlines()) == len(wrapped.splitlines())
+    assert "20\u201359 \u2713" in settled
 
 
 def test_the_dashboard_shows_the_log_lines_sent_and_ends_when_told(capsys: pytest.CaptureFixture[str]) -> None:
