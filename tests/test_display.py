@@ -103,6 +103,20 @@ def test_the_jobs_table_shows_each_job_and_the_cpus_free() -> None:
     assert "CPUs 6, 8: free, waiting for work" in lines[5]
 
 
+def test_the_jobs_table_draws_the_jobs_in_the_order_of_their_cpus() -> None:
+    """Test that the jobs are drawn by their first CPUs, whatever order they started in, those holding none last."""
+    jobs = [
+        JobRow([], "nowhere", began=0.0, quiet=True),
+        JobRow([3], "fourth", began=0.0, quiet=True),
+        JobRow([1, 2], "second", began=0.0, quiet=True),
+        JobRow([0], "first", began=0.0, quiet=True),
+    ]
+
+    lines = table_text(jobs_table(jobs, [], None, 4, 60.0, JobsLayout()))
+
+    assert [x.split()[1] for x in lines[1:]] == ["first", "second", "fourth", "nowhere"]
+
+
 def test_the_jobs_table_keeps_its_rows_and_time_width() -> None:
     """Test that the table keeps as many rows, and as wide times, as it has had, so that it holds still."""
     layout = JobsLayout()

@@ -318,11 +318,12 @@ def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-argument
     """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any.
 
     The CPUs' column is as wide as a range of the highest two, CPUs that don't fit going before the label instead, and
-    the times never narrower than they have been (JobsLayout). Blank rows follow the jobs to make as many rows as there
-    have been, so that the dashboard's height changes seldom as jobs start and end.
+    the times never narrower than they have been (JobsLayout). The jobs are drawn in the order of their first CPUs,
+    those holding none last, so that they keep their order as others start and end. Blank rows follow the jobs to make
+    as many rows as there have been, so that the dashboard's height changes seldom as jobs start and end.
 
     Args:
-        jobs: The jobs, in the order to draw them.
+        jobs: The jobs.
         free: The CPUs no job holds, from zero.
         waiting: Why the free CPUs wait, if known.
         cpus: The CPUs the command has.
@@ -334,7 +335,7 @@ def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-argument
     """
     rows: list[tuple[str, str | Text, Text, str | Text | ProgressBar]] = []
 
-    for job in jobs:
+    for job in sorted(jobs, key=lambda x: min(x.cpus, default=cpus)):
         took = now - job.began
         held = _cpu_list(job.cpus)
 
