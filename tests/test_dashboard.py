@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import queue
 
@@ -84,6 +85,7 @@ def busy() -> Snapshot:
         ),
         numbers={None: 3, "factored": 12, "failed": 1},
         recent_factored=10,
+        in_hand_digits=(62, 118),
         methods=(MethodSummary("ecm", 40, 3, 0, 1800.0, 30), MethodSummary("siqs", 5, 5, 1, 900.0, 2)),
         splits=(Split(1690.0, "ecm", 95, (31, 64)),),
         backlog=Backlog(2, 3, 2800.0, 1750.0, (("siqs", 1),)),
@@ -98,17 +100,18 @@ def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits
 
     heading = "factortool · factordb · standard · 60\u2013120 digits · 4 CPUs · continuous · 12m · 1h 53m left"
     assert lines[0].startswith(heading)
-    assert lines[2].startswith("1 ")
-    assert lines[2].split()[1:3] == ["SIQS", "C95"]
-    assert "3m / ~4m" in lines[2]
-    assert lines[3].startswith("2\u20133")
-    assert lines[3].split()[1:3] == ["CADO-NFS", "C110"]
-    assert "time unknown" in lines[3]
+    assert lines[1].startswith("Jobs · 4 of 4 CPUs busy")
+    assert lines[3].startswith("1 ")
+    assert lines[3].split()[1:3] == ["SIQS", "C95"]
+    assert "3m / ~4m" in lines[3]
+    assert lines[4].startswith("2\u20133")
+    assert lines[4].split()[1:3] == ["CADO-NFS", "C110"]
+    assert "time unknown" in lines[4]
     assert any(x.startswith("4 ") and "free" in x for x in lines)
-    assert "3 in hand · 12 factored (10 in the last hour) · 1 failed" in drawn
+    assert "3 in hand (62\u2013118 digits) · 12 factored (10 in the last hour) · 1 failed" in drawn
     assert "12 factored (48/h, 10 in the last hour)" in text(busy(), 2200.0)
-    assert any(x.split() == ["ECM", "40", "3", "0", "30m", "30"] for x in lines)
-    assert any(x.split() == ["SIQS", "5", "5", "1", "15m", "2"] for x in lines)
+    assert any(x.split() == ["ECM", "40", "3", "8%", "0", "30m", "45s", "30"] for x in lines)
+    assert any(x.split() == ["SIQS", "5", "5", "100%", "1", "15m", "3m", "2"] for x in lines)
     assert "Results to send: 2 · Assignments: 3, the first expiring in 18m · Rate limited for 50s" in drawn
     assert "Tools failing in a row: SIQS 1" in drawn
     assert any("C95 into 31 · 64 digits" in x and x.endswith("ECM") for x in lines)
@@ -117,7 +120,7 @@ def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits
 def test_a_jobs_composite_is_shown_whole_where_it_fits_and_cut_in_its_middle_where_not() -> None:
     """Test that each job's method, size and composite line up, the composite cut in its middle on a narrow console."""
     wide = [x for x in text(busy(), 1700.0, width=224).splitlines() if C95 in x or C110 in x]
-    narrow = text(busy(), 1700.0).splitlines()[2:4]
+    narrow = text(busy(), 1700.0).splitlines()[3:5]
 
     assert len(wide) == 2
     assert wide[0].index(C95) == wide[1].index(C110)
@@ -126,6 +129,16 @@ def test_a_jobs_composite_is_shown_whole_where_it_fits_and_cut_in_its_middle_whe
     assert narrow[0].index(C95[:10]) == narrow[1].index(C110[:10])
     assert C95[-10:] + "  " in narrow[0]
     assert "\u2026" in narrow[0]
+
+
+@pytest.mark.parametrize(
+    ("digits", "expected"),
+    [((62, 118), "3 in hand (62\u2013118 digits) · "), ((95, 95), "3 in hand (95 digits) · "), (None, "3 in hand · ")],
+    ids=["range", "one-size", "none-read"],
+)
+def test_the_numbers_in_hand_are_given_with_their_sizes(digits: tuple[int, int] | None, expected: str) -> None:
+    """Test that the numbers in hand are given with the range of their digits, a single size alone, if any is read."""
+    assert expected in text(dataclasses.replace(busy(), in_hand_digits=digits), 1700.0)
 
 
 def test_the_logs_pane_takes_what_the_rest_leaves_of_the_height() -> None:
@@ -205,8 +218,8 @@ def session_id(database: StateDatabase) -> int:
 def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabase, session_id: int) -> None:
     """Test that a snapshot reads the session's jobs, numbers, runs and splits, and its backend's backlog."""
     live = LiveState(database, session_id, 4)
-    factored, going = make_number(1001), make_number(1003)
-    live.take_on([factored, going])
+    factored, going, larger = make_number(1001), make_number(1003), make_number(123459)
+    live.take_on([factored, going, larger])
     factored.prime_factors, factored.composite_factors = [7, 11, 13], []
     _ = live.job_started("SIQS", 1003, 2, 30.0)
     live._flush()
@@ -227,7 +240,7 @@ def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabas
         _ = db.execute("INSERT INTO assignments (backend, n, expires_at) VALUES ('factordb', '1001', 6000.0)")
         _ = db.execute(
             "INSERT INTO session_numbers (session_id, n, digits, taken_at, ended_at, outcome) "
-            "VALUES (?, '1007', 4, 0.0, 100.0, 'factored')",
+            "VALUES (?, '100000007', 9, 0.0, 100.0, 'factored')",
             (session_id,),
         )
 
@@ -235,8 +248,9 @@ def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabas
     snapshot = StateReader(session_id, "factordb").read(database, 5000.0)
 
     assert snapshot.jobs == (ActiveJob((0, 1), "SIQS", "1003", snapshot.jobs[0].started_at, 30.0),)
-    assert snapshot.numbers == {None: 1, "factored": 2}
+    assert snapshot.numbers == {None: 2, "factored": 2}
     assert snapshot.recent_factored == 1
+    assert snapshot.in_hand_digits == (4, 6)
     assert snapshot.methods == (
         MethodSummary("ecm", 1, 1, 0, 1.5, 1),
         MethodSummary("siqs", 1, 0, 1, 6.0, 0),

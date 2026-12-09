@@ -169,13 +169,15 @@ class Backlog:
 class Snapshot:
     """The session's state as read at once (StateReader), or why it couldn't be read.
 
-    The numbers are counted by their outcomes, those still in hand under None, and the recent ones factored apart. The
-    time limits count from when the session's factoring started, by the wall clock, once it has.
+    The numbers are counted by their outcomes, those still in hand under None, and the recent ones factored apart, and
+    the sizes of those in hand are given as the fewest and most digits, if there are any. The time limits count from
+    when the session's factoring started, by the wall clock, once it has.
     """
 
     jobs: tuple[ActiveJob, ...] = ()
     numbers: dict[str | None, int] = field(default_factory=dict[str | None, int])
     recent_factored: int = 0
+    in_hand_digits: tuple[int, int] | None = None
     methods: tuple[MethodSummary, ...] = ()
     splits: tuple[Split, ...] = ()
     backlog: Backlog = field(default_factory=Backlog)
@@ -283,6 +285,13 @@ class StateReader:
                     (session_id, since),
                 ).fetchone(),
             )
+            smallest, largest = cast(
+                "tuple[int | None, int | None]",
+                db.execute(
+                    "SELECT MIN(digits), MAX(digits) FROM session_numbers WHERE session_id = ? AND outcome IS NULL",
+                    (session_id,),
+                ).fetchone(),
+            )
             self._read_runs(db, since)
             backlog = _read_backlog(db, self._backend)
             (factoring_started,) = cast(
@@ -299,6 +308,7 @@ class StateReader:
             jobs,
             numbers,
             recent_factored,
+            None if smallest is None or largest is None else (smallest, largest),
             methods,
             tuple(reversed(self._splits)),
             backlog,
@@ -417,6 +427,7 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
         held = {x for job in snapshot.jobs for x in job.cpus}
         free = [x for x in range(header.cpus) if x not in held]
         parts += [
+            Rule(f"Jobs · {len(held)} of {format_count(header.cpus, 'CPU')} busy", align="left", style="dim"),
             jobs_table(_job_rows(snapshot.jobs, layout), free, None, header.cpus, now, layout.jobs),
             Rule("Numbers", align="left", style="dim"),
             _numbers(snapshot, header, now),
@@ -509,7 +520,7 @@ def _heading(header: Header, factoring_started: float | None, now: float) -> str
 
 
 def _numbers(snapshot: Snapshot, header: Header, now: float) -> Text:
-    """Sum up the numbers: those in hand, those factored, how fast, and how the others ended, if any did.
+    """Sum up the numbers: those in hand and their sizes, those factored, how fast, and how any others ended.
 
     How fast is given once factoring has run for RATE_AFTER.
 
@@ -520,8 +531,13 @@ def _numbers(snapshot: Snapshot, header: Header, now: float) -> Text:
     factored = counts.get("factored", 0)
     started = header.start if snapshot.factoring_started is None else snapshot.factoring_started
     rate = f"{factored / (now - started) * 3600:.0f}/h, " if now - started >= RATE_AFTER else ""
+    sizes = ""
+
+    if (digits := snapshot.in_hand_digits) is not None:
+        sizes = f" ({digits[0]} digits)" if digits[0] == digits[1] else f" ({digits[0]}\u2013{digits[1]} digits)"
+
     parts = [
-        f"{counts.get(None, 0)} in hand",
+        f"{counts.get(None, 0)} in hand{sizes}",
         f"{factored} factored ({rate}{snapshot.recent_factored} in the last hour)",
     ]
     parts += [f"{counts[x]} {x}" for x in ("failed", "expired", "unfinished", "not started") if counts.get(x)]
@@ -530,7 +546,9 @@ def _numbers(snapshot: Snapshot, header: Header, now: float) -> Text:
 
 
 def _methods(methods: Sequence[MethodSummary]) -> RenderableType:
-    """Lay out each method's runs in the session: the splits, the failures, the CPU time and the recent runs.
+    """Lay out each method's runs in the session: their splits, failures, CPU time and the recent runs.
+
+    The splits are also given as a share of the runs, and the CPU time as an average for each run.
 
     Returns:
         RenderableType: The table, or a note that no run has ended yet.
@@ -541,13 +559,20 @@ def _methods(methods: Sequence[MethodSummary]) -> RenderableType:
     table = Table(box=None, pad_edge=False, show_edge=False)
     table.add_column("Method")
 
-    for name in ("Runs", "Splits", "Failed", "CPU time", "Last hour"):
+    for name in ("Runs", "Splits", "Split rate", "Failed", "CPU time", "Per run", "Last hour"):
         table.add_column(name, justify="right")
 
     for x in methods:
         failed = Text(f"{x.failures:,}", style="red") if x.failures else Text("0", style="dim")
         table.add_row(
-            method_name(x.method), f"{x.runs:,}", f"{x.splits:,}", failed, format_duration(x.cpu_time), f"{x.recent:,}"
+            method_name(x.method),
+            f"{x.runs:,}",
+            f"{x.splits:,}",
+            f"{x.splits / x.runs:.0%}",
+            failed,
+            format_duration(x.cpu_time),
+            format_duration(x.cpu_time / x.runs),
+            f"{x.recent:,}",
         )
 
     return table
