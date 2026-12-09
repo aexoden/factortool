@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""Tests for factortool's dashboard."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import queue
+
+from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
+
+import pytest
+
+from rich.console import Console
+from rich.text import Text
+
+from factortool import dashboard as dashboard_module
+from factortool.cli.main import Session, parse_arguments, show_dashboard
+from factortool.dashboard import (
+    KEPT_TAIL,
+    Backlog,
+    Header,
+    MethodSummary,
+    Replay,
+    Snapshot,
+    Split,
+    StateReader,
+    draw,
+    parse_cpu_set,
+    render,
+)
+from factortool.database import DatabaseError
+from factortool.display import JobRow, JobsLayout, LogLine, Stop
+from factortool.live import LiveState
+from factortool.runs import RunEntry, RunLog, SessionInfo, start_session
+
+from .helpers import make_config, make_model, make_number
+
+if TYPE_CHECKING:
+    import multiprocessing
+
+    from collections.abc import Generator
+    from pathlib import Path
+
+    from factortool.backends.base import Backend
+    from factortool.database import StateDatabase
+
+HEADER = Header("factordb", "standard", 60, 120, 4, continuous=True, start=1000.0, time_limit=7200.0)
+
+
+def text(snapshot: Snapshot, now: float, log: list[str] | None = None, height: int = 40) -> str:
+    """Draw the dashboard as plain text on a console of the given height.
+
+    Returns:
+        str: The dashboard's text.
+    """
+    console = Console(record=True, width=120, height=height, color_system=None, file=io.StringIO())
+    console.print(render(snapshot, HEADER, now, log or [], console, JobsLayout()))
+
+    return console.export_text()
+
+
+def busy() -> Snapshot:
+    """Build the state of a run with jobs running, numbers ended, runs made, splits found and a backlog.
+
+    Its factoring started five minutes after the run, once it had fetched its numbers.
+
+    Returns:
+        Snapshot: The state.
+    """
+    return Snapshot(
+        jobs=(JobRow([0], "C95 SIQS", 1500.0, 245.0), JobRow([1, 2], "C110 CADO-NFS", 1600.0, None)),
+        numbers={None: 3, "factored": 12, "failed": 1},
+        recent_factored=10,
+        methods=(MethodSummary("ecm", 40, 3, 0, 1800.0, 30), MethodSummary("siqs", 5, 5, 1, 900.0, 2)),
+        splits=(Split(1690.0, "ecm", 95, (31, 64)),),
+        backlog=Backlog(2, 3, 2800.0, 1750.0, (("siqs", 1),)),
+        factoring_started=1300.0,
+    )
+
+
+def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits() -> None:
+    """Test that the dashboard sums up the run, and gives each job, the numbers, the methods, the backlog and splits."""
+    drawn = text(busy(), 1700.0)
+    lines = [x.rstrip() for x in drawn.splitlines()]
+
+    heading = "factortool · factordb · standard · 60\u2013120 digits · 4 CPUs · continuous · 12m · 1h 53m left"
+    assert lines[0].startswith(heading)
+    assert any(x.startswith("1 ") and "C95 SIQS" in x and "3m / ~4m" in x for x in lines)
+    assert any(x.startswith("2\u20133") and "C110 CADO-NFS" in x and "time unknown" in x for x in lines)
+    assert any(x.startswith("4 ") and "free" in x for x in lines)
+    assert "3 in hand · 12 factored (10 in the last hour) · 1 failed" in drawn
+    assert "12 factored (48/h, 10 in the last hour)" in text(busy(), 2200.0)
+    assert any(x.split() == ["ECM", "40", "3", "0", "30m", "30"] for x in lines)
+    assert any(x.split() == ["SIQS", "5", "5", "1", "15m", "2"] for x in lines)
+    assert "Results to send: 2 · Assignments: 3, the first expiring in 18m · Rate limited for 50s" in drawn
+    assert "Tools failing in a row: SIQS 1" in drawn
+    assert any("C95 into 31 · 64 digits" in x and x.endswith("ECM") for x in lines)
+
+
+def test_the_logs_pane_takes_what_the_rest_leaves_of_the_height() -> None:
+    """Test that the latest log lines fill the foot of the dashboard, as many as fit, and no fewer than a few."""
+    log = [f"line {x}" for x in range(100)]
+
+    tall = text(busy(), 1700.0, log, height=60).rstrip().splitlines()
+    short = text(busy(), 1700.0, log, height=10).rstrip().splitlines()
+
+    assert len(tall) == 60
+    assert tall[-1].rstrip() == "line 99"
+    assert [x.rstrip() for x in short[-3:]] == ["line 97", "line 98", "line 99"]
+    assert "line 96" not in "\n".join(short)
+
+
+def test_a_message_of_several_lines_takes_a_row_for_each() -> None:
+    """Test that a message of several lines, such as a traceback, takes a row for each, leaving the latest last."""
+    log = ["earlier\n", "Traceback:\n" + "".join(f"  frame {x}\n" for x in range(20)), "newest\n"]
+
+    drawn = text(busy(), 1700.0, log, height=30).rstrip().splitlines()
+
+    assert len(drawn) == 30
+    assert "earlier" not in "\n".join(drawn)
+    assert drawn[-2].rstrip() == "  frame 19"
+    assert drawn[-1].rstrip() == "newest"
+
+
+def test_the_time_left_is_all_of_it_until_factoring_starts() -> None:
+    """Test that the heading gives all of each time limit as left while the run fetches its first numbers."""
+    drawn = text(Snapshot(), 1700.0)
+
+    assert drawn.splitlines()[0].startswith(
+        "factortool · factordb · standard · 60\u2013120 digits · 4 CPUs · continuous · 12m · 2h 00m left"
+    )
+
+
+def test_a_state_that_cant_be_read_is_said_so() -> None:
+    """Test that a dashboard whose state can't be read says why, and still shows the log."""
+    drawn = text(Snapshot(error="database is locked"), 1700.0, ["a log line"])
+
+    assert "Unable to read the state: database is locked" in drawn
+    assert "a log line" in drawn
+
+
+def test_a_run_with_no_time_limit_or_maximum_size_has_none_in_its_heading() -> None:
+    """Test that the heading leaves out the limits a run hasn't, and gives an unbounded range of sizes as such.
+
+    With no run ended, the methods say so.
+    """
+    header = Header("mersenne_ca", "yafu", 1, None, 1, continuous=False, start=1000.0)
+    console = Console(record=True, width=120, height=30, color_system=None, file=io.StringIO())
+    console.print(render(Snapshot(), header, 1030.0, [], console, JobsLayout()))
+
+    drawn = console.export_text()
+    assert drawn.splitlines()[0].startswith("factortool · mersenne_ca · yafu · 1+ digits · 1 CPU · 30s ")
+    assert "No runs have ended yet" in drawn
+
+
+@pytest.mark.parametrize(
+    ("text_", "expected"), [("0", [0]), ("0-3,6", [0, 1, 2, 3, 6]), ("", [])], ids=["one", "ranges", "none"]
+)
+def test_cpu_sets_are_read_from_their_ranges(text_: str, expected: list[int]) -> None:
+    """Test that a set of CPUs is read back from the ranges it was written as."""
+    assert parse_cpu_set(text_) == expected
+
+
+@pytest.fixture
+def session_id(database: StateDatabase) -> int:
+    """Record a factoring session.
+
+    Returns:
+        int: Its id.
+    """
+    return start_session(database, SessionInfo(backend="factordb", factoring_mode="standard"))
+
+
+def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabase, session_id: int) -> None:
+    """Test that a snapshot reads the session's jobs, numbers, runs and splits, and its backend's backlog."""
+    live = LiveState(database, session_id, 4)
+    factored, going = make_number(1001), make_number(1003)
+    live.take_on([factored, going])
+    factored.prime_factors, factored.composite_factors = [7, 11, 13], []
+    _ = live.job_started("SIQS", 4, 2, 30.0)
+    live._flush()
+
+    runs = RunLog(database, session_id)
+    split = RunEntry(method="ecm", n=1001, threads=1, started_at=2000.0)
+    split.finish([7, 143], 2.0, 1.5)
+    failed = RunEntry(method="siqs", n=1003, threads=2, started_at=100.0, wall_time=3.0, outcome="tool_failure")
+    runs.record(split)
+    runs.record(failed)
+
+    with database.transaction() as db:
+        _ = db.execute("INSERT INTO submissions (backend, n, expires_at) VALUES ('factordb', '1001', 9e9)")
+        _ = db.execute("INSERT INTO submissions (backend, n, expires_at) VALUES ('mersenne_ca', '1003', 9e9)")
+        _ = db.execute("INSERT INTO rate_limits (backend, until) VALUES ('factordb', 2500.0)")
+        _ = db.execute("INSERT INTO tool_failure_streaks (method, streak) VALUES ('siqs', 2)")
+        _ = db.execute("INSERT INTO assignments (backend, n, expires_at) VALUES ('factordb', '1003', 7000.0)")
+        _ = db.execute("INSERT INTO assignments (backend, n, expires_at) VALUES ('factordb', '1001', 6000.0)")
+        _ = db.execute(
+            "INSERT INTO session_numbers (session_id, n, digits, taken_at, ended_at, outcome) "
+            "VALUES (?, '1007', 4, 0.0, 100.0, 'factored')",
+            (session_id,),
+        )
+
+    live.factoring_started()
+    snapshot = StateReader(session_id, "factordb").read(database, 5000.0)
+
+    assert [(list(x.cpus), x.label, x.expected) for x in snapshot.jobs] == [([0, 1], "C4 SIQS", 30.0)]
+    assert snapshot.numbers == {None: 1, "factored": 2}
+    assert snapshot.recent_factored == 1
+    assert snapshot.methods == (
+        MethodSummary("ecm", 1, 1, 0, 1.5, 1),
+        MethodSummary("siqs", 1, 0, 1, 6.0, 0),
+    )
+    assert snapshot.splits == (Split(2002.0, "ecm", 4, (1, 3)),)
+    assert snapshot.backlog == Backlog(1, 2, 6000.0, 2500.0, (("siqs", 2),))
+    assert snapshot.factoring_started is not None
+    assert snapshot.error is None
+
+
+def test_each_read_adds_only_the_runs_recorded_since_the_last(database: StateDatabase, session_id: int) -> None:
+    """Test that the runs are summed up as they are read, the recent ones dropped as they age, and splits kept."""
+    reader = StateReader(session_id, "factordb")
+    runs = RunLog(database, session_id)
+
+    def record(started_at: float, *, split: bool) -> None:
+        entry = RunEntry(method="ecm", n=1001, threads=1, started_at=started_at)
+        entry.finish([7, 143] if split else [1001], 2.0, 1.5)
+        runs.record(entry)
+
+    record(1000.0, split=True)
+    first = reader.read(database, 2000.0)
+    record(4000.0, split=False)
+    second = reader.read(database, 5000.0)
+
+    assert first.methods == (MethodSummary("ecm", 1, 1, 0, 1.5, 1),)
+    assert second.methods == (MethodSummary("ecm", 2, 1, 0, 3.0, 1),)
+    assert second.splits == first.splits == (Split(1002.0, "ecm", 4, (1, 3)),)
+
+
+def test_a_read_starts_past_the_runs_of_other_sessions(database: StateDatabase, session_id: int) -> None:
+    """Test that the runs of other sessions are passed over once, rather than read through on each read."""
+    other = start_session(database, SessionInfo(backend="factordb", factoring_mode="standard"))
+    entry = RunEntry(method="ecm", n=1001, threads=1, started_at=1000.0)
+    entry.finish([1001], 2.0, 1.5)
+    RunLog(database, other).record(entry)
+    reader = StateReader(session_id, "factordb")
+
+    snapshot = reader.read(database, 2000.0)
+
+    assert snapshot.methods == ()
+    assert reader._last_run > 0
+
+
+def test_the_log_kept_is_every_warning_and_the_end_in_order() -> None:
+    """Test that what the dashboard prints as it ends is every warning and error and the last lines, as logged."""
+    replay = Replay()
+    replay.add(LogLine("first warning\n", 30))
+
+    for x in range(KEPT_TAIL + 5):
+        replay.add(LogLine(f"info {x}\n", 20))
+
+    replay.add(LogLine("an error\n", 40))
+    replay.add(LogLine("the summary\n", 20))
+
+    lines = replay.lines()
+
+    assert lines[0] == "first warning"
+    assert "info 0" not in lines
+    assert lines[-2:] == ["an error", "the summary"]
+    assert len(lines) == KEPT_TAIL + 1
+
+
+def test_warnings_beyond_those_kept_are_noted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the warnings left out once too many were logged are counted in a note before the rest."""
+    monkeypatch.setattr(dashboard_module, "KEPT_WARNINGS", 2)
+    monkeypatch.setattr(dashboard_module, "KEPT_TAIL", 1)
+    replay = Replay()
+
+    for x in range(5):
+        replay.add(LogLine(f"warning {x}", 30))
+
+    assert replay.lines() == ["(3 earlier warnings and errors not shown)", "warning 3", "warning 4"]
+
+
+def recording(monkeypatch: pytest.MonkeyPatch) -> list[Snapshot]:
+    """Have the dashboard record each state it draws in place of drawing it.
+
+    Returns:
+        list[Snapshot]: The states drawn, filled in as they are.
+    """
+    drawn: list[Snapshot] = []
+
+    def render(snapshot: Snapshot, *_: object) -> Text:
+        drawn.append(snapshot)
+        return Text()
+
+    monkeypatch.setattr(dashboard_module, "render", render)
+
+    return drawn
+
+
+def test_the_dashboard_prints_the_log_kept_as_it_ends(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], database: StateDatabase, session_id: int
+) -> None:
+    """Test that the dashboard draws the state it reads, and once told to stop, prints the warnings and the log end."""
+    drawn = recording(monkeypatch)
+    messages: queue.Queue[LogLine | Stop] = queue.Queue()
+
+    for message in (LogLine("\x1b[33mwatch out\x1b[0m\n", 30), LogLine("all done\n", 20), Stop()):
+        messages.put(message)
+
+    draw(
+        cast("multiprocessing.Queue[LogLine | Stop]", cast("object", messages)),
+        header=HEADER,
+        database_path=database.path,
+        session_id=session_id,
+    )
+
+    err = capsys.readouterr().err
+    assert err.index("watch out") < err.index("all done")
+    assert drawn
+    assert drawn[0].error is None
+
+
+def test_the_log_kept_is_printed_even_if_drawing_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], database: StateDatabase, session_id: int
+) -> None:
+    """Test that the warnings kept are printed as the dashboard ends, even where drawing it raised."""
+
+    def fail(*_: object) -> Text:
+        message = "drawing failed"
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(dashboard_module, "render", fail)
+    messages: queue.Queue[LogLine | Stop] = queue.Queue()
+    messages.put(LogLine("watch out\n", 30))
+
+    with pytest.raises(RuntimeError, match="drawing failed"):
+        draw(
+            cast("multiprocessing.Queue[LogLine | Stop]", cast("object", messages)),
+            header=HEADER,
+            database_path=database.path,
+            session_id=session_id,
+        )
+
+    assert "watch out" in capsys.readouterr().err
+
+
+def test_the_dashboard_draws_why_the_state_cant_be_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that the dashboard draws why the state can't be read, where its database can't be opened."""
+    drawn = recording(monkeypatch)
+    messages: queue.Queue[LogLine | Stop] = queue.Queue()
+    messages.put(LogLine("a line\n", 20))
+    messages.put(Stop())
+
+    draw(
+        cast("multiprocessing.Queue[LogLine | Stop]", cast("object", messages)),
+        header=HEADER,
+        database_path=tmp_path / "missing.db",
+        session_id=1,
+    )
+
+    assert drawn
+    assert drawn[0].error is not None
+
+
+def test_a_read_that_fails_is_drawn_as_its_error(monkeypatch: pytest.MonkeyPatch, database: StateDatabase) -> None:
+    """Test that a failure to read the state is given as the snapshot's error, rather than ending the dashboard."""
+
+    def fail(*_: object) -> Snapshot:
+        message = "database is locked"
+        raise DatabaseError(message)
+
+    monkeypatch.setattr(StateReader, "read", fail)
+    reader = StateReader(1, "factordb")
+
+    assert dashboard_module._read(database, None, reader, 0.0) == Snapshot(error="database is locked")
+
+
+def test_the_dashboard_ends_once_the_process_that_started_it_has(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that the dashboard ends by itself once the run has ended without telling it to, even with no state."""
+    monkeypatch.setattr(dashboard_module, "parent_ended", lambda: True, raising=True)
+    messages: queue.Queue[LogLine | Stop] = queue.Queue()
+
+    draw(
+        cast("multiprocessing.Queue[LogLine | Stop]", cast("object", messages)),
+        header=HEADER,
+        database_path=tmp_path / "missing.db",
+        session_id=1,
+    )
+
+
+def make_session(database: StateDatabase, session_id: int | None) -> Session:
+    """Build a session of a factordb run on the database.
+
+    Returns:
+        Session: The session.
+    """
+    backend = cast("Backend", cast("object", Mock(assigns_work=False)))
+
+    return Session(make_config(), make_model(), database, backend, Mock(), session_id=session_id)
+
+
+def test_the_dashboard_is_shown_only_if_asked_for_and_standard_error_is_a_terminal(
+    monkeypatch: pytest.MonkeyPatch, database: StateDatabase, session_id: int
+) -> None:
+    """Test that the dashboard is shown only where asked for and it can be, with the run's header, or warned of."""
+    shown: list[tuple[Header, int]] = []
+
+    @contextlib.contextmanager
+    def fake(header: Header, _path: Path, session: int, _level: object) -> Generator[None]:
+        shown.append((header, session))
+        yield
+
+    warning = Mock()
+    monkeypatch.setattr("factortool.cli.main.dashboard", fake, raising=True)
+    monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
+    monkeypatch.setattr("factortool.cli.main.dashboard_available", lambda: False, raising=True)
+    session = make_session(database, session_id)
+
+    with show_dashboard(parse_arguments([]), session):
+        pass
+
+    with show_dashboard(parse_arguments(["--dashboard"]), session):
+        pass
+
+    warning.assert_called_once()
+    assert not shown
+
+    monkeypatch.setattr("factortool.cli.main.dashboard_available", lambda: True, raising=True)
+
+    with show_dashboard(parse_arguments(["--dashboard", "--continuous", "--max-digits", "90"]), session):
+        pass
+
+    assert len(shown) == 1
+    header, shown_session = shown[0]
+    assert (header.backend, header.max_digits, header.continuous, header.cpus) == ("factordb", 90, True, 1)
+    assert shown_session == session_id
+
+
+def test_the_run_carries_on_with_the_log_alone_if_the_dashboards_process_cant_start(
+    monkeypatch: pytest.MonkeyPatch, database: StateDatabase, session_id: int
+) -> None:
+    """Test that a dashboard whose process can't be started is warned of, and the run goes on."""
+
+    def failing(*_args: object) -> contextlib.AbstractContextManager[None]:
+        message = "no processes left"
+        raise OSError(message)
+
+    warning = Mock()
+    monkeypatch.setattr("factortool.cli.main.dashboard", failing, raising=True)
+    monkeypatch.setattr("factortool.cli.main.dashboard_available", lambda: True, raising=True)
+    monkeypatch.setattr("factortool.cli.main.logger.warning", warning, raising=True)
+
+    with show_dashboard(parse_arguments(["--dashboard"]), make_session(database, session_id)):
+        pass
+
+    warning.assert_called_once()
+
+
+def test_the_dashboards_process_starts_and_ends(database: StateDatabase, session_id: int) -> None:
+    """Test that the dashboard's process starts, and ends once closed."""
+    with dashboard_module.dashboard(HEADER, database.path, session_id, "WARNING") as board:
+        started = board.alive
+
+    assert started
+    assert not board.alive

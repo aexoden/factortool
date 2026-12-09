@@ -82,6 +82,11 @@ Options (`--help` lists them too):
   avoid other users' work. Implies `--sequential`.
 - `--no-new-work`: On `mersenne_ca`, finish the retained assignments without
   fetching more.
+- `--dashboard`: Fill the terminal with what each CPU is running, the numbers
+  in hand and factored, each method's runs, the results waiting to be sent and
+  the latest factors found, with the latest log lines below. As it ends, the
+  warnings and errors logged and the last lines of the log are printed again.
+  It needs standard error to be a terminal.
 
 Log messages go to standard error. `DEBUG` adds every tool invocation, HTTP
 request and submitted factorization to `INFO`'s summary.

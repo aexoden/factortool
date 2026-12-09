@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
 import multiprocessing
 import multiprocessing.process
@@ -119,13 +120,67 @@ def lower_priority(*, idle: bool = True) -> None:
         logger.debug("Unable to lower the priority of the helper process {}: {}", os.getpid(), e)
 
 
-def start_worker() -> None:
+def start_worker(log: multiprocessing.Queue[tuple[str, str]] | None = None) -> None:
     """Prepare a process that works for a command beside its timed runs, as a ProcessPoolExecutor's initializer.
 
     It leaves the signals that end the command to the command, ends with it, and takes the lowest priority, as a second
     line of defence: the command keeps a CPU free for it while it works (tune.main.Tuner, and a continuous run's
-    refills).
+    refills). It writes none of its log itself, which could tear a dashboard drawn over the terminal: it sends it to
+    the command to log as its own, if given where to (helper_pool), and otherwise drops it.
+
+    Args:
+        log: Where to send each message of its log, by its level's name, to the command.
     """
+    logger.remove()
+
+    if log is not None:
+        _ = logger.add(
+            lambda message: log.put((message.record["level"].name, str(message).rstrip("\n"))),
+            format="{message}",
+            level=0,
+        )
+
     leave_signals_to_parent()
     end_with_parent()
     lower_priority()
+
+
+def helper_pool() -> concurrent.futures.ProcessPoolExecutor:
+    """Start a pool of one helper process (start_worker), whose log the command logs as its own.
+
+    Returns:
+        concurrent.futures.ProcessPoolExecutor: The pool.
+    """
+    return concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker, initargs=(_helper_log.queue(),))
+
+
+class _HelperLog:
+    """Where the command's helper processes send their log, which a thread of the command's logs as its own."""
+
+    def __init__(self) -> None:
+        """Start with nowhere, made once a helper process first needs it."""
+        self._lock: threading.Lock = threading.Lock()
+        self._queue: multiprocessing.Queue[tuple[str, str]] | None = None
+
+    def queue(self) -> multiprocessing.Queue[tuple[str, str]]:
+        """Give where to send the log, starting the thread that logs it, if need be.
+
+        Returns:
+            multiprocessing.Queue[tuple[str, str]]: The queue, of each message's level's name and text.
+        """
+        with self._lock:
+            if self._queue is None:
+                self._queue = multiprocessing.get_context().Queue()
+                threading.Thread(target=self._relog, args=(self._queue,), name="helper-log", daemon=True).start()
+
+            return self._queue
+
+    @staticmethod
+    def _relog(log: multiprocessing.Queue[tuple[str, str]]) -> None:
+        """Log each message the helper processes send, for as long as the command runs."""
+        while True:
+            level, text = log.get()
+            logger.log(level, "{}", text)
+
+
+_helper_log = _HelperLog()

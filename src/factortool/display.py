@@ -10,12 +10,15 @@ left with the dashboard on it and its cursor hidden.
 from __future__ import annotations
 
 import contextlib
+import io
 import multiprocessing
 import multiprocessing.process
 import sys
+import threading
+import warnings
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TextIO, override
 
 from loguru import logger
 from rich.progress_bar import ProgressBar
@@ -37,6 +40,10 @@ STOP_TIMEOUT = 5.0
 
 # The width of a job's progress bar, in columns.
 BAR_WIDTH = 20
+
+# What has a terminal show its cursor, and leave its alternate screen.
+SHOW_CURSOR = "\x1b[?25h"
+LEAVE_SCREEN = "\x1b[?1049l"
 
 
 @dataclass(frozen=True)
@@ -102,6 +109,7 @@ class Display[E]:
         self,
         draw: Callable[[multiprocessing.Queue[E | LogLine | Stop]], None],
         initializer: Callable[[], None] = start_display,
+        reset: str = SHOW_CURSOR,
     ) -> None:
         """Start the dashboard's process.
 
@@ -109,7 +117,12 @@ class Display[E]:
             draw: What draws the dashboard in the process from the messages sent, until told to stop (Stop) or the
                 command ends (parent_ended). It must pickle, as a function of a module, or a partial of one.
             initializer: What prepares the process, as its signals and priority, run in it first.
+            reset: What restores the terminal, as the dashboard left it, if its process had to be killed.
         """
+        self._reset: str = reset
+
+        # Where the log goes once the process has ended, as standard error was when it started (showing).
+        self._stderr: TextIO = sys.stderr
         context = multiprocessing.get_context()
         self._messages: multiprocessing.Queue[E | LogLine | Stop] = context.Queue()
         self._process: multiprocessing.process.BaseProcess = context.Process(
@@ -132,17 +145,27 @@ class Display[E]:
         if self.alive:
             self.send(log_line(message))
         else:
-            _ = sys.stderr.write(str(message))
+            _ = self._stderr.write(str(message))
 
     def close(self) -> None:
-        """Have the dashboard end, waiting for it to, and end its process if it doesn't."""
+        """Have the dashboard end, waiting for it to, and kill its process if it doesn't.
+
+        It is killed, as it ignores the signals that ask it to end, which are the command's (start_display). Where its
+        process didn't end by itself, as it was killed, here or otherwise, or failed, the terminal is restored.
+        """
         if self.alive:
             self.send(Stop())
             self._process.join(STOP_TIMEOUT)
 
-        if self._process.is_alive():  # pragma: no cover (Only if drawing hangs)
-            self._process.terminate()
-            self._process.join()
+        if self._process.is_alive():
+            self._process.kill()
+
+        self._process.join()
+
+        if self._process.exitcode != 0:
+            with contextlib.suppress(OSError, ValueError):
+                _ = self._stderr.write(self._reset)
+                self._stderr.flush()
 
         # What wasn't read by the time the process ended never will be, and waiting to flush it would wait for ever.
         self._messages.close()
@@ -166,10 +189,105 @@ def showing[E](display: Display[E], level: LogLevel | None) -> Generator[Display
                 {"sink": display.write, "format": LOG_FORMAT, "level": level or DEFAULT_LOG_LEVEL, "colorize": True}
             ]
         )
-        yield display
+
+        with capturing_stderr():
+            yield display
     finally:
         display.close()
         setup_logger(level)
+
+
+@contextlib.contextmanager
+def capturing_stderr() -> Generator[None]:
+    """Log what would be written to standard error while the block runs, as it would tear a dashboard drawn there.
+
+    A thread's uncaught exception is logged as an error, a Python warning as a warning, and each other line written to
+    sys.stderr as a warning. What a library or process writes to the file descriptor itself isn't caught.
+
+    Yields:
+        None: Control, for the duration of the block.
+    """
+    writer = _LogWriter(sys.stderr)
+    excepthook, showwarning = threading.excepthook, warnings.showwarning
+    threading.excepthook, warnings.showwarning = _log_thread_exception, _log_warning
+
+    try:
+        with contextlib.redirect_stderr(writer):
+            yield
+    finally:
+        threading.excepthook, warnings.showwarning = excepthook, showwarning
+        writer.close()
+
+
+def _log_thread_exception(args: threading.ExceptHookArgs) -> None:
+    """Log a thread's uncaught exception as an error, as threading.excepthook, unless it is the thread's exit."""
+    if args.exc_type is SystemExit:
+        return
+
+    name = "?" if args.thread is None else args.thread.name
+    logger.opt(exception=(args.exc_type, args.exc_value, args.exc_traceback)).error("Uncaught exception in {}", name)
+
+
+def _log_warning(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (As warnings.showwarning)
+    message: Warning | str,
+    category: type[Warning],
+    filename: str,
+    lineno: int,
+    file: TextIO | None = None,  # ruff: ignore[unused-function-argument] (Logged rather than written to it)
+    line: str | None = None,
+) -> None:
+    """Log a Python warning as a warning, as warnings.showwarning."""
+    logger.warning("{}", warnings.formatwarning(message, category, filename, lineno, line).rstrip())
+
+
+class _LogWriter(io.TextIOBase):
+    """Standard error, logging each line written as a warning, and passing on what is written as it logs one."""
+
+    def __init__(self, stderr: TextIO) -> None:
+        """Log what is written in place of writing it to the stream given."""
+        self._stderr: TextIO = stderr
+        self._lock: threading.Lock = threading.Lock()
+        self._buffer: str = ""
+
+        # Whether the thread is logging a line, so that what logging writes here goes to the stream instead.
+        self._logging: threading.local = threading.local()
+
+    @override
+    def writable(self) -> bool:
+        return True
+
+    @override
+    def write(self, s: str) -> int:
+        if getattr(self._logging, "active", False):
+            return self._stderr.write(s)
+
+        with self._lock:
+            *lines, self._buffer = (self._buffer + s).split("\n")
+
+        for line in lines:
+            self._log(line)
+
+        return len(s)
+
+    @override
+    def close(self) -> None:
+        with self._lock:
+            rest, self._buffer = self._buffer, ""
+
+        self._log(rest)
+        super().close()
+
+    def _log(self, line: str) -> None:
+        """Log a line written, unless it is blank."""
+        if not line.strip():
+            return
+
+        self._logging.active = True
+
+        try:
+            logger.warning("{}", line)
+        finally:
+            self._logging.active = False
 
 
 @dataclass(frozen=True)
@@ -218,7 +336,7 @@ def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-argument
 
     for job in jobs:
         took = now - job.began
-        held = format_cpus(job.cpus).split(" ", 1)[1]
+        held = _cpu_list(job.cpus)
 
         if job.expected is None:
             unknown = "" if job.quiet else Text("time unknown", style="dim")
@@ -237,9 +355,9 @@ def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-argument
 
     if free:
         reason = "free" if waiting is None else f"free, {waiting}"
-        rows.append((format_cpus(free).split(" ", 1)[1], Text(reason, style="dim"), Text(), ""))
+        rows.append((_cpu_list(free), Text(reason, style="dim"), Text(), ""))
 
-    width = len(format_cpus(range(max(cpus - 2, 0), cpus)).split(" ", 1)[1])
+    width = len(_cpu_list(range(max(cpus - 2, 0), cpus)))
     rows = [x if len(x[0]) <= width else ("", Text.assemble(f"CPUs {x[0]}: ", x[1]), *x[2:]) for x in rows]
     layout.time_width = max(layout.time_width, *(x[2].cell_len for x in rows), 0)
     layout.job_rows = max(layout.job_rows, len(rows))
@@ -267,3 +385,12 @@ def available() -> bool:
         bool: True if it can be.
     """
     return sys.stderr.isatty()
+
+
+def _cpu_list(cpus: Sequence[int]) -> str:
+    """Give CPUs, from zero, as a list from one, such as "1\u20134, 7", or a dash where there are none.
+
+    Returns:
+        str: The list.
+    """
+    return format_cpus(cpus).split(" ", 1)[1] if cpus else "\u2013"

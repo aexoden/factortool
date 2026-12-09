@@ -21,7 +21,5 @@ dropped as findings change the priorities.
 
 ## Longer-Term Features
 
-- Add an alternate-screen terminal dashboard, preferably alongside continuous
-  operation, using SQLite to read state while factoring continues.
 - Add a utility to calculate and verify aliquot or other sequences, reusing the
   factoring infrastructure.

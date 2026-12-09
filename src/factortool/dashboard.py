@@ -1,0 +1,678 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+"""factortool's dashboard: what each CPU is doing and how the run is going, filling the terminal's alternate screen.
+
+It is drawn in a process of its own (display.Display), which reads the session's state from the state database every
+REFRESH_INTERVAL (live.LiveState keeps its numbers and jobs there) and is sent the run's log lines, the latest of which
+fill the foot of the screen. As it ends and the terminal's own screen comes back, it prints the warnings and errors
+logged and the lines that ended the log (Replay), which would otherwise go with the alternate screen.
+"""
+
+from __future__ import annotations
+
+import collections
+import contextlib
+import heapq
+import itertools
+import queue
+import time
+
+from dataclasses import dataclass, field
+from functools import partial
+from typing import TYPE_CHECKING, cast
+
+from rich.console import Console, Group
+from rich.live import Live
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+
+from factortool.constants import METHOD_NAMES
+from factortool.database import StateDatabase, UnusableDatabaseError
+from factortool.display import (
+    LEAVE_SCREEN,
+    SHOW_CURSOR,
+    Display,
+    JobRow,
+    JobsLayout,
+    LogLine,
+    Stop,
+    jobs_table,
+    parent_ended,
+    showing,
+)
+from factortool.util import format_count, format_duration
+
+if TYPE_CHECKING:
+    import multiprocessing
+    import sqlite3
+
+    from collections.abc import Generator, Iterable, Sequence
+    from pathlib import Path
+
+    from rich.console import RenderableType
+
+    from factortool.util import LogLevel
+
+# The seconds between redraws, each reading the state afresh, which also bound how late a log line is shown.
+REFRESH_INTERVAL = 1.0
+
+# The seconds the recent figures cover.
+RECENT = 3600.0
+
+# The most splits shown.
+SPLITS_SHOWN = 6
+
+# The seconds factoring runs before the rate it factors at is shown, as one taken from a few numbers would mislead.
+RATE_AFTER = 600.0
+
+# The level from which a log line is kept to print as the dashboard ends: warnings and above.
+KEPT_LEVEL = 30
+
+# The most warnings and errors kept to print as the dashboard ends, the latest kept, and the latest lines of any level.
+KEPT_WARNINGS = 5000
+KEPT_TAIL = 20
+
+# The fewest lines the log's pane keeps, however little room the rest leaves it.
+MIN_LOG_LINES = 3
+
+
+@dataclass(frozen=True)
+class Header:
+    """What the dashboard's heading gives of the run: what it fetches, how, on how many CPUs, and its limits.
+
+    The limits are in seconds from its start, by the wall clock, if it has them.
+    """
+
+    backend: str
+    factoring_mode: str
+    min_digits: int
+    max_digits: int | None
+    cpus: int
+    continuous: bool
+    start: float
+    time_limit: float | None = None
+    hard_time_limit: float | None = None
+
+
+@dataclass(frozen=True)
+class MethodSummary:
+    """A method's runs in the session: how many, the splits and failures among them, their CPU time and the recent ones.
+
+    The recent runs are those started in the last RECENT seconds.
+    """
+
+    method: str
+    runs: int
+    splits: int
+    failures: int
+    cpu_time: float
+    recent: int
+
+
+@dataclass(frozen=True)
+class Split:
+    """A run that split a composite: when it ended, by the wall clock, its method, and the digits of the composite.
+
+    The factors are the digits of each it found, smallest first.
+    """
+
+    ended_at: float
+    method: str
+    digits: int
+    factors: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Backlog:
+    """A backend's backlog: its results waiting to be sent, its assignments, its rate limit and the tools failing.
+
+    The times are by the wall clock: when its first assignment expires and when the rate limit it imposed ends. Each
+    method whose tool has failed in a row is given with how many times.
+    """
+
+    submissions: int = 0
+    assignments: int = 0
+    first_expiry: float | None = None
+    rate_limited_until: float | None = None
+    failure_streaks: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """The session's state as read at once (StateReader), or why it couldn't be read.
+
+    The numbers are counted by their outcomes, those still in hand under None, and the recent ones factored apart. The
+    time limits count from when the session's factoring started, by the wall clock, once it has.
+    """
+
+    jobs: tuple[JobRow, ...] = ()
+    numbers: dict[str | None, int] = field(default_factory=dict[str | None, int])
+    recent_factored: int = 0
+    methods: tuple[MethodSummary, ...] = ()
+    splits: tuple[Split, ...] = ()
+    backlog: Backlog = field(default_factory=Backlog)
+    error: str | None = None
+    factoring_started: float | None = None
+
+
+def parse_cpu_set(text: str) -> list[int]:
+    """Read a set of CPUs written as ranges, such as "0-3,6" (runs.format_cpu_set).
+
+    Returns:
+        list[int]: The CPUs.
+    """
+    cpus: list[int] = []
+
+    for part in filter(None, text.split(",")):
+        first, _, last = part.partition("-")
+        cpus.extend(range(int(first), int(last or first) + 1))
+
+    return cpus
+
+
+def method_name(method: str) -> str:
+    """Name a run's method as the dashboard shows it.
+
+    Returns:
+        str: The name.
+    """
+    return "YAFU factor()" if method == "yafu" else METHOD_NAMES.get(method, method)
+
+
+@dataclass
+class _Totals:
+    """A method's runs read so far: how many, the splits and failures among them, and their CPU time."""
+
+    runs: int = 0
+    splits: int = 0
+    failures: int = 0
+    cpu_time: float = 0.0
+
+
+class StateReader:
+    """What reads a session's state, and its backend's backlog, each time at once (read).
+
+    Its runs are summed up as they are read, so that each read reads only those recorded since the last: a run is
+    recorded once, as it ends, and later runs have higher ids. The cost of a read thus stays the same however long the
+    session runs.
+    """
+
+    def __init__(self, session_id: int, backend: str) -> None:
+        """Read the state of a session on its backend, none of its runs read yet."""
+        self._session_id: int = session_id
+        self._backend: str = backend
+        self._last_run: int = 0
+        self._totals: dict[str, _Totals] = {}
+
+        # The recent runs, by when they started, as a heap, and how many there are of each method.
+        self._recent: list[tuple[float, str]] = []
+        self._recent_counts: collections.Counter[str] = collections.Counter()
+
+        self._splits: collections.deque[Split] = collections.deque(maxlen=SPLITS_SHOWN)
+
+    def read(self, database: StateDatabase, now: float) -> Snapshot:
+        """Read the state.
+
+        Args:
+            database: The state database.
+            now: The time, by the wall clock, which the recent figures are counted back from.
+
+        Returns:
+            Snapshot: The state.
+
+        Raises:
+            DatabaseError: If the state can't be read.
+        """
+        session_id = self._session_id
+        since = now - RECENT
+
+        with database.transaction() as db:
+            jobs = tuple(
+                JobRow(parse_cpu_set(cpus), _job_label(label, digits), started_at, expected)
+                for cpus, label, digits, started_at, expected in cast(
+                    "list[tuple[str, str, int | None, float, float | None]]",
+                    db.execute(
+                        "SELECT cpu_set, label, digits, started_at, expected FROM active_jobs WHERE session_id = ? "
+                        "ORDER BY id",
+                        (session_id,),
+                    ).fetchall(),
+                )
+            )
+            numbers = dict(
+                cast(
+                    "list[tuple[str | None, int]]",
+                    db.execute(
+                        "SELECT outcome, COUNT(*) FROM session_numbers WHERE session_id = ? GROUP BY outcome",
+                        (session_id,),
+                    ).fetchall(),
+                )
+            )
+            (recent_factored,) = cast(
+                "tuple[int]",
+                db.execute(
+                    "SELECT COUNT(*) FROM session_numbers "
+                    "WHERE session_id = ? AND outcome = 'factored' AND ended_at >= ?",
+                    (session_id, since),
+                ).fetchone(),
+            )
+            self._read_runs(db, since)
+            backlog = _read_backlog(db, self._backend)
+            (factoring_started,) = cast(
+                "tuple[float | None]",
+                db.execute("SELECT factoring_started_at FROM sessions WHERE id = ?", (session_id,)).fetchone(),
+            )
+
+        methods = tuple(
+            MethodSummary(method, x.runs, x.splits, x.failures, x.cpu_time, self._recent_counts[method])
+            for method, x in self._totals.items()
+        )
+
+        return Snapshot(
+            jobs,
+            numbers,
+            recent_factored,
+            methods,
+            tuple(reversed(self._splits)),
+            backlog,
+            factoring_started=factoring_started,
+        )
+
+    def _read_runs(self, db: sqlite3.Connection, since: float) -> None:
+        """Add the runs recorded since the last read to the totals, the recent runs and the latest splits.
+
+        The recent runs are those started since the time given, which the older are dropped from. The next read starts
+        past every run recorded so far, the other sessions' too, so that it never reads through them again.
+        """
+        (last,) = cast("tuple[int | None]", db.execute("SELECT MAX(id) FROM runs").fetchone())
+        rows = cast(
+            "list[tuple[int, str, str, float, float, int, float]]",
+            db.execute(
+                "SELECT id, method, outcome, COALESCE(cpu_time, wall_time * threads, 0.0), started_at, digits, "
+                "started_at + COALESCE(wall_time, 0) FROM runs WHERE id > ? AND session_id = ? ORDER BY id",
+                (self._last_run, self._session_id),
+            ).fetchall(),
+        )
+        splits = [x for x in rows if x[2] == "split"][-SPLITS_SHOWN:]
+        factors = _read_factors(db, [x[0] for x in splits])
+
+        for _, method, outcome, cpu_time, started_at, _, _ in rows:
+            totals = self._totals.setdefault(method, _Totals())
+            totals.runs += 1
+            totals.splits += outcome == "split"
+            totals.failures += outcome == "tool_failure"
+            totals.cpu_time += cpu_time
+
+            if started_at >= since:
+                heapq.heappush(self._recent, (started_at, method))
+                self._recent_counts[method] += 1
+
+        self._last_run = max(self._last_run, last or 0, *(x[0] for x in rows))
+
+        while self._recent and self._recent[0][0] < since:
+            self._recent_counts[heapq.heappop(self._recent)[1]] -= 1
+
+        self._splits.extend(
+            Split(ended_at, method, digits, tuple(sorted(factors[run_id])))
+            for run_id, method, _, _, _, digits, ended_at in splits
+        )
+
+
+def _read_factors(db: sqlite3.Connection, runs: Sequence[int]) -> dict[int, list[int]]:
+    """Read the digits of the factors each run found, as many times as each was found.
+
+    Returns:
+        dict[int, list[int]]: The factors' digits, by run.
+    """
+    factors: dict[int, list[int]] = collections.defaultdict(list)
+
+    for run_id, factor, multiplicity in cast(
+        "list[tuple[int, str, int]]",
+        db.execute(
+            # Only placeholders are joined into the statement.
+            f"SELECT run_id, factor, multiplicity FROM run_factors WHERE run_id IN ({','.join('?' * len(runs))})",  # ruff: ignore[hardcoded-sql-expression] (Only placeholders are joined into it)
+            list(runs),
+        ).fetchall(),
+    ):
+        factors[run_id].extend([len(factor)] * multiplicity)
+
+    return factors
+
+
+def _job_label(label: str, digits: int | None) -> str:
+    """Give a job's label as the dashboard shows it, after the digits of the composite it works on, if any.
+
+    Returns:
+        str: The label.
+    """
+    return label if digits is None else f"C{digits} {label}"
+
+
+def _read_backlog(db: sqlite3.Connection, backend: str) -> Backlog:
+    """Read the backend's backlog.
+
+    Returns:
+        Backlog: The backlog.
+    """
+    (submissions,) = cast(
+        "tuple[int]", db.execute("SELECT COUNT(*) FROM submissions WHERE backend = ?", (backend,)).fetchone()
+    )
+    assignments, first_expiry = cast(
+        "tuple[int, float | None]",
+        db.execute("SELECT COUNT(*), MIN(expires_at) FROM assignments WHERE backend = ?", (backend,)).fetchone(),
+    )
+    limit = cast(
+        "tuple[float] | None", db.execute("SELECT until FROM rate_limits WHERE backend = ?", (backend,)).fetchone()
+    )
+    streaks = cast(
+        "list[tuple[str, int]]",
+        db.execute("SELECT method, streak FROM tool_failure_streaks ORDER BY method").fetchall(),
+    )
+
+    return Backlog(submissions, assignments, first_expiry, None if limit is None else limit[0], tuple(streaks))
+
+
+def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The state, the log and how it is laid out)
+    snapshot: Snapshot, header: Header, now: float, log: Sequence[str], console: Console, layout: JobsLayout
+) -> RenderableType:
+    """Draw the dashboard: each CPU's job, the numbers, the methods, the backlog, the latest splits and the log.
+
+    A heading sums up the run, each job's time is drawn against the time expected, and the latest log lines fill what
+    the rest leaves of the console's height.
+
+    Args:
+        snapshot: The session's state.
+        header: The run.
+        now: The time, by the wall clock.
+        log: The latest log messages, the latest last, formatted with ANSI escapes, each of one line or more.
+        console: The console drawn on, whose size the log's pane is fitted to.
+        layout: What the jobs' table has kept from earlier redraws, which this one adds to.
+
+    Returns:
+        RenderableType: The dashboard.
+    """
+    parts: list[RenderableType] = [Rule(_heading(header, snapshot.factoring_started, now), align="left")]
+
+    if snapshot.error is not None:
+        parts.append(Text(f"Unable to read the state: {snapshot.error}", style="red"))
+    else:
+        held = {x for job in snapshot.jobs for x in job.cpus}
+        free = [x for x in range(header.cpus) if x not in held]
+        parts += [
+            jobs_table(snapshot.jobs, free, None, header.cpus, now, layout),
+            Rule("Numbers", align="left", style="dim"),
+            _numbers(snapshot, header, now),
+            _methods(snapshot.methods),
+            Rule("Backlog", align="left", style="dim"),
+            _backlog(snapshot.backlog, now),
+        ]
+
+        if snapshot.splits:
+            parts += [Rule("Latest splits", align="left", style="dim"), _splits(snapshot.splits)]
+
+    parts.append(Rule("Log", align="left", style="dim"))
+    top = Group(*parts)
+    room = (console.height or 0) - len(console.render_lines(top, console.options, pad=False))
+
+    return Group(top, *_log_pane(log, max(room, MIN_LOG_LINES)))
+
+
+def _log_pane(log: Sequence[str], room: int) -> list[Text]:
+    """Give the latest lines of the log that fit in the room given, a message of several lines taking a row for each.
+
+    Returns:
+        list[Text]: The lines, the latest last.
+    """
+    lines: list[Text] = []
+
+    for message in reversed(log):
+        if len(lines) >= room:
+            break
+
+        lines[:0] = Text.from_ansi(message.rstrip("\n"), no_wrap=True, overflow="ellipsis").split("\n")
+
+    return lines[-room:]
+
+
+def _heading(header: Header, factoring_started: float | None, now: float) -> str:
+    """Sum up the run for the heading: what it fetches and how, its CPUs, how long it has run and the time it has left.
+
+    The time left is to its time limit, and to its hard time limit, if it has them, counted from when its factoring
+    started, all of it left until then.
+
+    Returns:
+        str: The heading.
+    """
+    sizes = f"{header.min_digits}+" if header.max_digits is None else f"{header.min_digits}\u2013{header.max_digits}"
+    parts = [
+        "factortool",
+        header.backend,
+        header.factoring_mode,
+        f"{sizes} digits",
+        format_count(header.cpus, "CPU"),
+        *(["continuous"] if header.continuous else []),
+        format_duration(now - header.start),
+    ]
+
+    started = now if factoring_started is None else factoring_started
+
+    for limit, name in ((header.time_limit, "left"), (header.hard_time_limit, "to the hard limit")):
+        if limit is not None:
+            parts.append(f"{format_duration(max(started + limit - now, 0.0))} {name}")
+
+    return " · ".join(parts)
+
+
+def _numbers(snapshot: Snapshot, header: Header, now: float) -> Text:
+    """Sum up the numbers: those in hand, those factored, how fast, and how the others ended, if any did.
+
+    How fast is given once factoring has run for RATE_AFTER.
+
+    Returns:
+        Text: The summary.
+    """
+    counts = snapshot.numbers
+    factored = counts.get("factored", 0)
+    started = header.start if snapshot.factoring_started is None else snapshot.factoring_started
+    rate = f"{factored / (now - started) * 3600:.0f}/h, " if now - started >= RATE_AFTER else ""
+    parts = [
+        f"{counts.get(None, 0)} in hand",
+        f"{factored} factored ({rate}{snapshot.recent_factored} in the last hour)",
+    ]
+    parts += [f"{counts[x]} {x}" for x in ("failed", "expired", "unfinished", "not started") if counts.get(x)]
+
+    return Text(" · ".join(parts), style="bold")
+
+
+def _methods(methods: Sequence[MethodSummary]) -> RenderableType:
+    """Lay out each method's runs in the session: the splits, the failures, the CPU time and the recent runs.
+
+    Returns:
+        RenderableType: The table, or a note that no run has ended yet.
+    """
+    if not methods:
+        return Text("No runs have ended yet", style="dim")
+
+    table = Table(box=None, pad_edge=False, show_edge=False)
+    table.add_column("Method")
+
+    for name in ("Runs", "Splits", "Failed", "CPU time", "Last hour"):
+        table.add_column(name, justify="right")
+
+    for x in methods:
+        failed = Text(f"{x.failures:,}", style="red") if x.failures else Text("0", style="dim")
+        table.add_row(
+            method_name(x.method), f"{x.runs:,}", f"{x.splits:,}", failed, format_duration(x.cpu_time), f"{x.recent:,}"
+        )
+
+    return table
+
+
+def _backlog(backlog: Backlog, now: float) -> Text:
+    """Sum up the backend's backlog: the results to send, its assignments, its rate limit and the tools failing.
+
+    Returns:
+        Text: The summary.
+    """
+    text = Text(f"Results to send: {backlog.submissions}")
+
+    if backlog.assignments and backlog.first_expiry is not None:
+        expiry = format_duration(max(backlog.first_expiry - now, 0.0))
+        _ = text.append(f" · Assignments: {backlog.assignments}, the first expiring in {expiry}")
+
+    if backlog.rate_limited_until is not None and backlog.rate_limited_until > now:
+        _ = text.append(f" · Rate limited for {format_duration(backlog.rate_limited_until - now)}", style="yellow")
+
+    if backlog.failure_streaks:
+        streaks = ", ".join(f"{method_name(m)} {n}" for m, n in backlog.failure_streaks)
+        _ = text.append(f" · Tools failing in a row: {streaks}", style="red")
+
+    return text
+
+
+def _splits(splits: Iterable[Split]) -> Table:
+    """Lay out the latest splits: when, the digits of the composite and of its factors, and the method.
+
+    Returns:
+        Table: The table.
+    """
+    table = Table(box=None, pad_edge=False, show_edge=False, show_header=False)
+
+    for x in splits:
+        factors = f" into {' · '.join(str(d) for d in x.factors)} digits" if x.factors else ""
+        at = time.strftime("%H:%M:%S", time.localtime(x.ended_at))
+        table.add_row(at, f"C{x.digits}{factors}", method_name(x.method))
+
+    return table
+
+
+class Replay:
+    """The log lines to print as the dashboard ends: every warning and error, and the lines that ended the log.
+
+    At most KEPT_WARNINGS warnings and errors are kept, the latest, and KEPT_TAIL lines of the end, printed in the order
+    they were logged.
+    """
+
+    def __init__(self) -> None:
+        """Start with no lines."""
+        self._order: itertools.count[int] = itertools.count()
+        self._warnings: collections.deque[tuple[int, str]] = collections.deque(maxlen=KEPT_WARNINGS)
+        self._tail: collections.deque[tuple[int, str]] = collections.deque(maxlen=KEPT_TAIL)
+        self._dropped: int = 0
+
+    def add(self, line: LogLine) -> None:
+        """Keep a line as it is logged, if it is to be printed."""
+        entry = (next(self._order), line.text.rstrip("\n"))
+
+        if line.level >= KEPT_LEVEL:
+            self._dropped += len(self._warnings) == self._warnings.maxlen
+            self._warnings.append(entry)
+
+        self._tail.append(entry)
+
+    def lines(self) -> list[str]:
+        """Give the lines to print, in the order logged, after a note of the warnings and errors left out, if any.
+
+        Returns:
+            list[str]: The lines.
+        """
+        kept = dict(itertools.chain(self._warnings, self._tail))
+        note = [f"({format_count(self._dropped, 'earlier warning or error', 'earlier warnings and errors')} not shown)"]
+
+        return (note if self._dropped else []) + [kept[x] for x in sorted(kept)]
+
+
+def _read(database: StateDatabase | None, error: str | None, reader: StateReader, now: float) -> Snapshot:
+    """Read the session's state, or give why it can't be read.
+
+    Returns:
+        Snapshot: The state.
+    """
+    if database is None:
+        return Snapshot(error=error)
+
+    try:
+        return reader.read(database, now)
+    except OSError as e:
+        return Snapshot(error=str(e))
+
+
+def draw(
+    messages: multiprocessing.Queue[LogLine | Stop], *, header: Header, database_path: Path, session_id: int
+) -> None:
+    """Fill the alternate screen with the dashboard until told to stop or the run ends, then print the log kept.
+
+    What is printed of the log is what Replay keeps.
+
+    Args:
+        messages: The log lines, in order.
+        header: The run.
+        database_path: The state database, read only.
+        session_id: The run's session.
+    """
+    console = Console(stderr=True)
+    replay = Replay()
+    recent: collections.deque[str] = collections.deque(maxlen=max(console.height, 50))
+    layout = JobsLayout()
+    reader = StateReader(session_id, header.backend)
+    database: StateDatabase | None = None
+    error: str | None = None
+
+    try:
+        database = StateDatabase(database_path, read_only=True)
+    except UnusableDatabaseError as e:
+        error = str(e)
+
+    try:
+        with Live(console=console, screen=True, auto_refresh=False) as live:
+            deadline = time.monotonic()
+
+            while True:
+                try:
+                    message = messages.get(timeout=max(deadline - time.monotonic(), 0.0))
+                except queue.Empty:
+                    message = None
+
+                if isinstance(message, Stop) or parent_ended():
+                    break
+
+                if isinstance(message, LogLine):
+                    replay.add(message)
+                    recent.append(message.text.rstrip("\n"))
+
+                if time.monotonic() >= deadline:
+                    now = time.time()
+                    snapshot = _read(database, error, reader, now)
+                    live.update(render(snapshot, header, now, recent, live.console, layout), refresh=True)
+                    deadline = time.monotonic() + REFRESH_INTERVAL
+    finally:
+        if database is not None:
+            database.close()
+
+        # Printed however drawing ended, as the log kept is nowhere else.
+        for line in replay.lines():
+            console.print(Text.from_ansi(line), soft_wrap=True)
+
+
+@contextlib.contextmanager
+def dashboard(
+    header: Header, database_path: Path, session_id: int, level: LogLevel | None
+) -> Generator[Display[LogLine]]:
+    """Show the dashboard while the block runs, sending the run's log lines to it, and restore the log once it ends.
+
+    Args:
+        header: The run.
+        database_path: The state database.
+        session_id: The run's session.
+        level: The level of log messages to show.
+
+    Yields:
+        Display[LogLine]: The dashboard.
+    """
+    board: Display[LogLine] = Display(
+        partial(draw, header=header, database_path=database_path, session_id=session_id),
+        reset=LEAVE_SCREEN + SHOW_CURSOR,
+    )
+
+    with showing(board, level):
+        yield board

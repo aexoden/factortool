@@ -139,6 +139,12 @@ piece together from them.
   `--dashboard` sends with the log to a process of its own that draws them
   (`tune/dashboard.py`), nice but not idle, as an idle one would freeze while
   runs hold every CPU.
+- **Dashboards** (`display.py`): both commands' `--dashboard` run in such a
+  process (`Display`). factortool's (`dashboard.py`) is sent only the log: it
+  reads the session's state from the database each second, read-only, so what
+  it shows must be in the database. `live.py` writes the session's numbers and
+  running jobs there once a second, the jobs as the engine's `CpuPool` tells
+  its `Watcher` of them.
 - **External tools** (`tools.py`): every YAFU and CADO-NFS run goes through
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive

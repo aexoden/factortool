@@ -29,7 +29,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast, get_args, override
 
-from factortool.constants import DEFAULT_TARGET_DURATION, ECM_CURVES, ECM_MIN_LEVEL, FINAL_METHOD_NAMES
+from factortool.constants import DEFAULT_TARGET_DURATION, ECM_CURVES, ECM_MIN_LEVEL, FINAL_METHOD_NAMES, METHOD_NAMES
 from factortool.costs import (
     ECM_B1_EXPONENT_SD,
     ECM_B1_WINDOW,
@@ -87,14 +87,6 @@ TUNE_METHODS: tuple[TuneMethod, ...] = get_args(TuneMethod)
 PRETESTS: tuple[TuneMethod, ...] = ("tf", "rho", "pm1")
 
 FINAL_METHODS: tuple[str, ...] = tuple(FINAL_METHOD_NAMES)
-
-METHOD_NAMES: dict[str, str] = {
-    "tf": "TF",
-    "rho": "Rho",
-    "pm1": "P-1",
-    "ecm": "ECM",
-    **FINAL_METHOD_NAMES,
-}
 
 # The ECM level each B1 of the schedule belongs to.
 ECM_LEVELS: dict[int, int] = {b1: level for level, (_, b1) in ECM_CURVES.items()}

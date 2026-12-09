@@ -34,6 +34,7 @@ from loguru import logger
 from factortool.arguments import CONTEXT_SETTINGS, CommaSeparated, ConfigArguments, config_options, parse_command
 from factortool.cli.main import validate_tools
 from factortool.config import load_config
+from factortool.constants import METHOD_NAMES
 from factortool.costs import (
     CONTENDED_MIN_TIME,
     CONTENDED_SERIAL_SHARE,
@@ -51,14 +52,13 @@ from factortool.jobs import CpuPool
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel, stops_on_factor
 from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
-from factortool.processes import start_worker
+from factortool.processes import helper_pool
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
 from factortool.tools import ToolError, ToolFailure, abandon_tools, probe_yafu
 from factortool.tune.composites import balanced_semiprime
 from factortool.tune.dashboard import Header, dashboard
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
-    METHOD_NAMES,
     MIN_TUNE_DIGITS,
     TUNE_METHODS,
     Assessment,
@@ -359,7 +359,8 @@ class Tuner:
     measured in the thread that waits for its tool, and the work of either in this process would hold the interpreter's
     lock, delaying the thread, and so add to short runs' times. They are separate so that choosing a run as a CPU comes
     free needn't wait for a refit. Neither shares a CPU with a run: a refit holds a CPU of its own while it works, and a
-    run is chosen only on a CPU that is free, before it starts there. Both also take the lowest priority (start_worker).
+    run is chosen only on a CPU that is free, before it starts there. Both also take the lowest priority
+    (processes.start_worker).
     """
 
     def __init__(  # ruff: ignore[too-many-arguments] (What a tuning session works with)
@@ -496,7 +497,7 @@ class Tuner:
 
         try:
             if self._fitter is None:
-                self._fitter = concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker)
+                self._fitter = helper_pool()
 
             future = self._fitter.submit(
                 functools.partial(refit_pickled, forecasting=request),
@@ -652,7 +653,7 @@ class Tuner:
         """
         try:
             if self._chooser is None:
-                self._chooser = concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker)
+                self._chooser = helper_pool()
 
             return self._chooser.submit(function, *args).result(timeout=PLAN_TIMEOUT)
         except Exception as e:

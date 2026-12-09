@@ -23,6 +23,15 @@ FINAL_METHOD_NAMES: dict[str, str] = {
     "nfs_yafu": "YAFU NFS",
 }
 
+# What the log and the dashboards call each method of factoring a run may run.
+METHOD_NAMES: dict[str, str] = {
+    "tf": "TF",
+    "rho": "Rho",
+    "pm1": "P-1",
+    "ecm": "ECM",
+    **FINAL_METHOD_NAMES,
+}
+
 # The parameters of the pretests run through YAFU, passed explicitly so that they are known whatever yafu.ini says:
 # rho's limit on the gcds it takes on each polynomial, YAFU's default, and P-1's bounds, whose B1 is YAFU's default.
 # YAFU calls rho's limit (-rhomax) its iterations, but it counts gcds, each taken after up to 256 iterations. P-1's B2

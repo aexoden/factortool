@@ -62,6 +62,29 @@ def test_a_process_is_made_as_nice_as_it_can_be(monkeypatch: pytest.MonkeyPatch)
         setscheduler.assert_not_called()
 
 
+def test_a_helper_process_log_is_logged_by_its_command(tmp_path: Path) -> None:
+    """Test that a helper process's log is logged by its command, once, rather than written by the helper itself."""
+    script = tmp_path / "logged.py"
+    _ = script.write_text(
+        "import sys, threading\n"
+        "from loguru import logger\n"
+        "from factortool.processes import helper_pool\n"
+        "if __name__ == '__main__':\n"
+        "    seen = threading.Event()\n"
+        "    logger.remove()\n"
+        "    logger.add(sys.stderr, format='command: {level} {message}')\n"
+        "    logger.add(lambda _: seen.set(), filter=lambda r: r['message'] == 'from the helper')\n"
+        "    with helper_pool() as pool:\n"
+        "        pool.submit(exec, 'from loguru import logger; logger.warning(\"from the helper\")').result()\n"
+        "    seen.wait(30)\n"
+    )
+
+    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True, timeout=60)
+
+    assert result.stderr.count("from the helper") == 1
+    assert "command: WARNING from the helper" in result.stderr
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="The test kills its stand-in for the command with SIGKILL")
 def test_a_helper_process_ends_when_its_command_is_killed(tmp_path: Path) -> None:
     """Test that a helper process ends once the command it works for is killed, leaving nothing running."""

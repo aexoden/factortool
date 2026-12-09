@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import time
 
@@ -13,8 +14,6 @@ from functools import partial
 from typing import TYPE_CHECKING, get_args
 
 if TYPE_CHECKING:
-    import contextlib
-
     from collections.abc import Callable, Collection, Sequence
 
 import click
@@ -30,7 +29,9 @@ from factortool.chances import SERIAL_PRETESTS
 from factortool.config import BackendName, FactoringMode, load_config
 from factortool.constants import DEFAULT_TARGET_DURATION
 from factortool.costs import Versions, session_versions
+from factortool.dashboard import Header, dashboard
 from factortool.database import StateDatabase, UnusableDatabaseError
+from factortool.display import available as dashboard_available
 from factortool.engine import EngineStatus, FactorEngine, Refill, TimeLimits
 from factortool.exit_status import ExitStatus
 from factortool.explore import Explorer, explorer_for, explorer_from, load_troubled, notice
@@ -74,6 +75,7 @@ class Arguments(ConfigArguments):
     sequential: bool
     no_new_work: bool
     continuous: bool
+    dashboard: bool
 
     @property
     def fetch_sequentially(self) -> bool:
@@ -165,6 +167,11 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
                 ["--continuous"],
                 is_flag=True,
                 help="Keep fetching more numbers as the CPUs come free, until interrupted or the time limit passes",
+            ),
+            click.Option(
+                ["--dashboard"],
+                is_flag=True,
+                help="Show what each CPU is doing and how the run is going in place of the log, which goes below it",
             ),
         ],
     )
@@ -1138,6 +1145,43 @@ def run_session(args: Arguments, config: Config) -> ExitStatus:
         database.close()
 
 
+def show_dashboard(args: Arguments, session: Session) -> contextlib.AbstractContextManager[object]:
+    """Show the dashboard while the session runs, if asked for and standard error is a terminal, with the log below it.
+
+    Returns:
+        AbstractContextManager[object]: Shows the dashboard while open, if it is to be shown.
+    """
+    if not args.dashboard or session.session_id is None:
+        return contextlib.nullcontext()
+
+    if not dashboard_available():
+        logger.warning("The dashboard is shown only where standard error is a terminal, so the log is shown alone")
+        return contextlib.nullcontext()
+
+    config = session.config
+    limits = get_time_limits(args, session.backend)
+    header = Header(
+        backend=config.backend,
+        factoring_mode=config.factoring_mode,
+        min_digits=args.min_digits,
+        max_digits=args.max_digits or None,
+        cpus=config.max_threads,
+        continuous=args.continuous,
+        start=time.time(),
+        time_limit=limits.soft,
+        hard_time_limit=limits.hard,
+    )
+    stack = contextlib.ExitStack()
+
+    try:
+        _ = stack.enter_context(dashboard(header, config.database_path, session.session_id, config.log_level))
+    except OSError as e:
+        logger.warning("Unable to start the dashboard's process, so the log is shown alone: {}", e)
+        return contextlib.nullcontext()
+
+    return stack
+
+
 def run_session_with_state(
     args: Arguments, config: Config, database: StateDatabase, interrupts: InterruptState
 ) -> ExitStatus:
@@ -1153,17 +1197,18 @@ def run_session_with_state(
     live = LiveState(database, session_id, config.max_threads)
     session = Session(config, model, database, backend, interrupts, runs, session_id, live=live)
 
-    logger.info("Using backend: {}", config.backend)
-    logger.info("Using factoring mode: {}", config.factoring_mode)
-    logger.info("Using up to {}", format_count(config.max_threads, "CPU"))
+    with show_dashboard(args, session):
+        logger.info("Using backend: {}", config.backend)
+        logger.info("Using factoring mode: {}", config.factoring_mode)
+        logger.info("Using up to {}", format_count(config.max_threads, "CPU"))
 
-    # The backend is closed last, as flushing its pending submissions can take some time.
-    try:
-        live.start()
-        status = run_batch(args, session)
-    finally:
-        session.cleanup.run("stop recording the numbers and jobs", live.close)
-        session.cleanup.run("close the backend", session.backend.close)
+        # The backend is closed last, as flushing its pending submissions can take some time.
+        try:
+            live.start()
+            status = run_batch(args, session)
+        finally:
+            session.cleanup.run("stop recording the numbers and jobs", live.close)
+            session.cleanup.run("close the backend", session.backend.close)
 
     # The refused results are kept for the next run, but whatever caused the refusal needs attention first.
     if session.backend.submissions_refused and status in NON_ERROR_EXIT_STATUSES:

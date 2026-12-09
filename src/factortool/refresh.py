@@ -32,7 +32,7 @@ from factortool.database import StateDatabase
 from factortool.explore import assess_sizes
 from factortool.interrupt import POLL_INTERVAL, Interrupted
 from factortool.model import FactoringModel
-from factortool.processes import start_worker
+from factortool.processes import helper_pool
 
 # How long, in seconds, a continuous run keeps a model before refitting it at its next refill.
 REFIT_INTERVAL = 3600.0
@@ -216,7 +216,7 @@ class ModelRefresher:
         """
         try:
             if self._executor is None:
-                self._executor = concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker)
+                self._executor = helper_pool()
 
             return self._wait(self._executor.submit(function, *args, **kwargs), give_up)
         except BrokenProcessPool, Interrupted:

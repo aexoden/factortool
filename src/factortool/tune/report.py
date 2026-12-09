@@ -23,9 +23,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping, Sequence
 
+from factortool.constants import METHOD_NAMES
 from factortool.tune.planner import (
     FINAL_METHODS,
-    METHOD_NAMES,
     Assessment,
     CheckResult,
     PlanNote,
