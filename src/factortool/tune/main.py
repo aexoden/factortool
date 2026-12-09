@@ -7,6 +7,7 @@ from __future__ import annotations
 import concurrent.futures
 import ctypes
 import dataclasses
+import functools
 import itertools
 import multiprocessing
 import multiprocessing.process
@@ -75,7 +76,8 @@ from factortool.tune.planner import (
     configured_methods,
     unsettled_reasons,
 )
-from factortool.tune.report import print_checks, print_forecast, report
+from factortool.tune.report import format_sizes, print_checks, print_forecast, report
+from factortool.tune.status import Forecast, Progress, forecast, forecast_left, progress
 from factortool.util import format_count, format_duration, pluralize, remove_stale_work_dirs, setup_logger
 
 # A run expected to take at least this many seconds is logged with its estimate as it starts.
@@ -89,6 +91,9 @@ LONG_RUN_TIME = 180.0
 REFIT_SPACING = 4.0
 REFIT_RUNS_PER_CPU = 4
 REFIT_MIN_RUNS = 16
+
+# The seconds between forecasts of the time tuning's runs take still, each made by a refit (status.forecast).
+FORECAST_INTERVAL = 600.0
 
 # The seconds a call to the process choosing the runs may take before tuning gives up on it, generous, as a choice
 # takes well under a second and an assessment taken in a few.
@@ -246,28 +251,36 @@ def refit(path: Path, versions: Versions, production: Config, setup: Setup) -> A
 
 @dataclass(frozen=True)
 class Refit:
-    """An assessment a refit made, pickled, and the CPU time the refit took."""
+    """An assessment a refit made, pickled, the CPU time the refit took, and how far tuning has come by it."""
 
     assessment: bytes
     cpu_time: float
+    progress: Progress
 
 
-def refit_pickled(path: Path, versions: Versions, production: Config, setup: Setup) -> Refit:
-    """Refit and assess the costs (refit), giving the assessment pickled.
+def refit_pickled(
+    path: Path, versions: Versions, production: Config, setup: Setup, *, forecasting: bool = False
+) -> Refit:
+    """Refit and assess the costs (refit), giving the assessment pickled, and how far tuning has come by it.
 
-    The tuner only passes it on to the process choosing the runs, so it needn't unpickle it, which would hold the
-    interpreter's lock, delaying the threads timing the runs.
+    The tuner only passes the assessment on to the process choosing the runs, so it needn't unpickle it, which would
+    hold the interpreter's lock, delaying the threads timing the runs; the progress is small. A forecast asked for is
+    made here, on the CPU the refit holds, its CPU time kept apart from the refit's, which spaces the refits. It is of
+    the time until every size is settled, whatever the time limit, which the status gives apart.
 
     Returns:
-        Refit: The pickled assessment, and the CPU time taken.
+        Refit: The pickled assessment, the CPU time taken, and the progress.
 
     Raises:
         DatabaseError: If the runs cannot be read.
     """
     start = time.process_time()
-    data = pickle.dumps(refit(path, versions, production, setup))
+    assessment = refit(path, versions, production, setup)
+    data = pickle.dumps(assessment)
+    cpu_time = time.process_time() - start
+    made = forecast(assessment) if forecasting else None
 
-    return Refit(data, time.process_time() - start)
+    return Refit(data, cpu_time, progress(assessment, made))
 
 
 def close_refit_database(path: Path) -> None:
@@ -511,6 +524,15 @@ class Tuner:
         # would still be chosen.
         self.outcome: PlanOutcome | None = None
 
+        # How far tuning has come by the latest assessment, and the latest forecast with when its refit began, by the
+        # clock. A refit begun once FORECAST_INTERVAL has passed since the last forecast was asked for makes another,
+        # unless the other CPUs wait for it (_start_refit), and _forecast_asked is when the refit running asked for one,
+        # if it did.
+        self.progress: Progress | None = None
+        self.forecast: tuple[Forecast, float] | None = None
+        self._next_forecast: float = self._start
+        self._forecast_asked: float | None = None
+
     @property
     def assessment(self) -> Assessment | None:
         """The latest assessment, if any has been made."""
@@ -531,10 +553,10 @@ class Tuner:
             DatabaseError: If the runs cannot be read.
             RefitError: If the process can't be started or fails.
         """
-        self._take_refit(self._submit_refit())
+        self._take_refit(self._submit_refit(forecasting=False))
 
-    def _submit_refit(self) -> concurrent.futures.Future[Refit]:
-        """Start fitting and assessing the costs in a process of their own.
+    def _submit_refit(self, *, forecasting: bool) -> concurrent.futures.Future[Refit]:
+        """Start fitting and assessing the costs in a process of their own, and forecasting if allowed and due.
 
         Returns:
             Future[Refit]: The assessment, pickled, once made.
@@ -542,13 +564,29 @@ class Tuner:
         Raises:
             RefitError: If the process can't be started.
         """
+        now = time.monotonic()
+        request = forecasting and now >= self._next_forecast
+
         try:
             if self._fitter is None:
                 self._fitter = concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker)
 
-            return self._fitter.submit(refit_pickled, self._database.path, self._versions, self._production, self.setup)
+            future = self._fitter.submit(
+                functools.partial(refit_pickled, forecasting=request),
+                self._database.path,
+                self._versions,
+                self._production,
+                self.setup,
+            )
         except (BrokenProcessPool, OSError) as e:
             raise self._refit_error(e) from e
+
+        if request:
+            self._next_forecast = now + FORECAST_INTERVAL
+
+        self._forecast_asked = now if request else None
+
+        return future
 
     def _held(self) -> int:
         """Give the CPUs held: those of the runs being made, and one for the refit running, if any.
@@ -588,12 +626,16 @@ class Tuner:
     def _start_refit(self) -> None:
         """Start a refit if one is due and a CPU is free for it, unless a run chosen waits for CPUs to come free.
 
+        It forecasts only while the planner has runs to start, as the free CPUs would otherwise wait for the forecast
+        too, as they do for every refit at the start, when nothing is running or the planner has nothing to run.
+
         Raises:
             RefitError: If the process can't be started.
         """
         if (reason := self._refit_due()) is not None and not self._waiting and self._held() < self._config.max_threads:
             logger.debug("Refitting after {} ended, as {}", format_count(len(self._unassessed), "run"), reason)
-            self._pending, self._submitted = self._submit_refit(), len(self._unassessed)
+            forecasting = bool(self._running) and not self._exhausted
+            self._pending, self._submitted = self._submit_refit(forecasting=forecasting), len(self._unassessed)
 
     def _take_refit(self, future: concurrent.futures.Future[Refit]) -> None:
         """Take the assessment a refit made, and choose the runs from it.
@@ -614,7 +656,48 @@ class Tuner:
 
         self._refit_time, self._exhausted = result.cpu_time, False
         self._assessment_data, self._assessment = result.assessment, None
+        self._note_progress(result.progress)
         self._plan(plan_adopt, self._token, result.assessment, [x[1] for x in self._unassessed[: self._submitted]])
+
+    def _note_progress(self, progress: Progress) -> None:
+        """Keep how far tuning has come by a refit, logging the sizes it settled or unsettled, and its forecast, if any.
+
+        The first refit's is logged as where tuning starts from.
+        """
+        before, self.progress = self.progress, progress
+        total = len(progress.sizes)
+        made = progress.forecast
+
+        if made is not None and self._forecast_asked is not None:
+            # The first forecast is worth seeing at once; the status gives the later ones.
+            log = logger.info if self.forecast is None else logger.debug
+            self.forecast = (made, self._forecast_asked)
+            log(
+                "Forecast the time left until every size is settled as {} ({}, rough), taking {} of a CPU to forecast",
+                forecast_left(made, 0.0),
+                format_count(made.runs, "run"),
+                format_duration(made.cpu_time),
+            )
+
+        if before is None:
+            logger.info("Starting with {} of {} settled", len(progress.settled), format_count(total, "size"))
+            return
+
+        if settled := progress.settled - before.settled:
+            logger.info(
+                "Settled {}, so {} of {} are settled",
+                format_sizes(settled),
+                len(progress.settled),
+                format_count(total, "size"),
+            )
+
+        if unsettled := before.settled - progress.settled:
+            logger.info(
+                "{} no longer settled, so {} of {} are settled",
+                format_sizes(unsettled),
+                len(progress.settled),
+                format_count(total, "size"),
+            )
 
     def _plan[T](self, function: Callable[..., T], /, *args: object) -> T:
         """Call a function in the process choosing the runs, and wait for it.

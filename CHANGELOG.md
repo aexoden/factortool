@@ -105,7 +105,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   the threads `factortool` would give it. Every run's time is predicted (a
   step's first run from a rough guess), a long run is logged with its estimate,
   each run is logged as it ends with its time beside the estimate, and none is
-  started that is expected to end after `--time-limit`. A cost runs
+  started that is expected to end after `--time-limit`. Tuning logs as it
+  starts how many sizes are settled, once its runs are under way a rough
+  forecast of the time it takes to settle them all, and then the sizes each
+  refit settles. A cost runs
   don't narrow is given up on rather than run for ever. A size is settled only
   once `factortool` chooses each of its steps from measured costs, and a step
   with no runs near that couldn't move its expected cost by a tenth of the

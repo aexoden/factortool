@@ -122,6 +122,7 @@ from factortool.tune.report import (
     report,
     short_reasons,
 )
+from factortool.tune.status import Progress, SizeProgress
 from factortool.util import format_duration
 
 from .helpers import fake_time, flat, make_config
@@ -1676,9 +1677,8 @@ def test_a_finished_run_is_logged_with_its_time_beside_the_time_expected(
     monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
 
     tune_main.log_finished(Candidate(Sample(step, 80), "run", wall, None), MethodRun(factors, 41.0, 1))
-    template, *values = cast("tuple[str, ...]", info.call_args.args)
 
-    assert template.format(*values) == message
+    assert logged(info) == [message]
 
 
 def test_a_forecast_lists_the_runs_it_expects_and_their_time(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1846,6 +1846,17 @@ def test_a_range_of_one_size_is_accepted(tmp_path: Path) -> None:
     validate_arguments(arguments(min_digits=40, max_digits=40), make_config(work_path=tmp_path))
 
 
+def logged(log: Mock) -> list[str]:
+    """Give the messages a stand-in for a logging function was called with, formatted as the logger formats them.
+
+    Returns:
+        list[str]: The messages.
+    """
+    calls = cast("list[tuple[str, ...]]", [x.args for x in log.call_args_list])
+
+    return [template.format(*values) for template, *values in calls]
+
+
 def fake_method(method: str, failures: list[Exception] | None = None) -> Callable[..., MethodRun]:
     """Build a stand-in for a run function that records a run of the method taking its true cost in wall time.
 
@@ -1981,6 +1992,114 @@ def test_tuning_runs_until_every_size_is_settled(
     report(tuner.assessment)
 
     assert "Every size is settled, but for the steps --methods leaves out" in flat(capsys.readouterr().out)
+
+
+def test_tuning_logs_where_it_starts_and_the_sizes_each_refit_settles(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that tuning logs the sizes settled and the forecast as it starts, and then the sizes each refit settles."""
+    fake_yafu_methods(monkeypatch)
+    info = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+
+    assert tuner.run() == ExitStatus.SUCCESS
+
+    lines = logged(info)
+    settled = [x for x in lines if x.startswith("Settled ")]
+
+    assert lines[0] == "Starting with 0 of 3 sizes settled"
+    assert settled
+    assert settled[-1].endswith("so 3 of 3 sizes are settled")
+
+
+def test_the_sizes_a_refit_settles_or_unsettles_are_logged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that each refit's progress is compared with the last, the sizes settled and unsettled since logged."""
+    info = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+
+    def at(*settled: int) -> Progress:
+        return Progress(tuple(SizeProgress(d, d in settled, 0.05 if d in settled else 0.5) for d in (30, 31, 32)))
+
+    for progress in (at(), at(30, 31), at(30, 31), at(32)):
+        tuner._note_progress(progress)
+
+    assert logged(info) == [
+        "Starting with 0 of 3 sizes settled",
+        "Settled 30\u201331 digits, so 2 of 3 sizes are settled",
+        "Settled 32 digits, so 1 of 3 sizes are settled",
+        "30\u201331 digits no longer settled, so 1 of 3 sizes are settled",
+    ]
+    assert tuner.progress == at(32)
+
+
+def test_tunings_first_refit_forecasts_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that the refit made before any run, which every CPU waits for, makes no forecast."""
+    fake_yafu_methods(monkeypatch)
+    tuner = make_tuner(tmp_path, database, arguments())
+    tuner.refresh()
+    tuner.close()
+
+    assert tuner.progress is not None
+    assert tuner.progress.forecast is None
+    assert tuner.forecast is None
+
+
+@pytest.mark.parametrize(
+    ("runs", "exhausted", "forecasts"),
+    [((1,), False, True), ((), False, False), ((1,), True, False)],
+    ids=["runs-go-on", "nothing-running", "nothing-to-run"],
+)
+def test_a_refit_forecasts_only_while_runs_go_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    database: StateDatabase,
+    runs: tuple[int, ...],
+    exhausted: bool,
+    forecasts: bool,
+) -> None:
+    """Test that a refit due forecasts only while the planner has runs going, which the forecast then doesn't hold up.
+
+    A refit made as nothing is running or the planner has nothing to run is waited for by the free CPUs.
+    """
+    tuner = make_tuner(tmp_path, database, arguments())
+    asked: list[bool] = []
+
+    def submit(*, forecasting: bool) -> concurrent.futures.Future[tune_main.Refit]:
+        asked.append(forecasting)
+        return concurrent.futures.Future()
+
+    monkeypatch.setattr(tuner, "_submit_refit", submit, raising=True)
+    running(tuner, *runs)
+    tuner._exhausted = exhausted
+    tuner._unassessed = [(0, Sample(Step("tf"), 30), 0.001)] * tune_main.REFIT_MIN_RUNS
+    tuner._start_refit()
+
+    assert asked == [forecasts]
+
+
+def test_a_refit_forecasts_once_the_interval_since_the_last_forecast_has_passed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a refit allowed to forecast does once FORECAST_INTERVAL has passed since the last, and not before."""
+    now = [1000.0]
+    monkeypatch.setattr("factortool.tune.main.time", fake_time(monotonic=lambda: now[0]), raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+    asked: list[bool] = []
+
+    for elapsed in (0.0, 1.0, tune_main.FORECAST_INTERVAL + 1):
+        now[0] = 1000.0 + elapsed
+        _ = tuner._submit_refit(forecasting=True)
+        asked.append(tuner._forecast_asked is not None)
+
+    tuner.close()
+
+    assert asked == [True, False, True]
 
 
 def test_tuning_counts_each_run_once_until_the_next_refit(
@@ -2744,7 +2863,7 @@ def test_a_refit_holds_a_cpu_that_no_run_is_chosen_for(
     tuner._assessment_data = pickle.dumps(Assessment(tuner.setup, (), (), ()))
     submitted: list[concurrent.futures.Future[tune_main.Refit]] = []
 
-    def submit() -> concurrent.futures.Future[tune_main.Refit]:
+    def submit(*, forecasting: bool) -> concurrent.futures.Future[tune_main.Refit]:  # ruff: ignore[unused-function-argument] (Only the call counts)
         submitted.append(concurrent.futures.Future())
         return submitted[-1]
 
