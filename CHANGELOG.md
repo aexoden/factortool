@@ -107,8 +107,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   each run is logged as it ends with its time beside the estimate, and none is
   started that is expected to end after `--time-limit`. Tuning logs as it
   starts how many sizes are settled, once its runs are under way a rough
-  forecast of the time it takes to settle them all, and then the sizes each
-  refit settles. A cost runs
+  forecast of the time it takes to settle them all, then the sizes each refit
+  settles, and every five minutes its status: what each CPU is running and for
+  how long, the sizes settled, the runs made and the time left. A cost runs
   don't narrow is given up on rather than run for ever. A size is settled only
   once `factortool` chooses each of its steps from measured costs, and a step
   with no runs near that couldn't move its expected cost by a tenth of the

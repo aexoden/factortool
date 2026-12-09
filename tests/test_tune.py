@@ -122,7 +122,7 @@ from factortool.tune.report import (
     report,
     short_reasons,
 )
-from factortool.tune.status import Progress, SizeProgress
+from factortool.tune.status import Progress, RunStarted, SizeProgress, StatusEvent
 from factortool.util import format_duration
 
 from .helpers import fake_time, flat, make_config
@@ -2033,7 +2033,65 @@ def test_the_sizes_a_refit_settles_or_unsettles_are_logged(
         "Settled 32 digits, so 1 of 3 sizes are settled",
         "30\u201331 digits no longer settled, so 1 of 3 sizes are settled",
     ]
-    assert tuner.progress == at(32)
+    assert tuner.status.progress == at(32)
+
+
+def test_tuning_logs_its_status_every_interval_and_keeps_it_from_its_events(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that tuning logs its status once STATUS_INTERVAL passes, which it keeps from the events it gives.
+
+    With the interval zero, it logs it as each wait for a run or refit ends, and at its end, every run has ended.
+    """
+    fake_yafu_methods(monkeypatch)
+    monkeypatch.setattr(tune_main, "STATUS_INTERVAL", 0.0, raising=True)
+    info = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+    events: list[StatusEvent] = []
+    tuner.listen(events.append)
+
+    assert tuner.run() == ExitStatus.SUCCESS
+
+    statuses = [x for x in logged(info) if x.startswith("Tuning for ")]
+
+    with database.transaction() as db:
+        (runs,) = cast("tuple[int]", db.execute("SELECT COUNT(*) FROM runs").fetchone())
+
+    assert statuses
+    assert all("\n  CPU" in x for x in statuses)
+    assert (tuner.status.made, tuner.status.failed, tuner.status.jobs) == (runs, 0, {})
+    assert sum(isinstance(x, RunStarted) for x in events) == runs
+    assert tuner.status.refit is None
+    assert tuner.status.progress is not None
+
+
+def test_tuning_logs_its_status_while_a_long_run_goes_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that the status is logged every STATUS_INTERVAL even as no run or refit ends, giving the run going on."""
+    fake_yafu_methods(monkeypatch)
+    run_tf = fake_method("tf")
+    statuses: list[str] = []
+
+    def slow(n: int, *args: object) -> MethodRun:
+        if not statuses:
+            time.sleep(0.5)
+
+        return run_tf(n, *args)
+
+    def info(template: str, *values: object) -> None:
+        if (message := template.format(*values)).startswith("Tuning for "):
+            statuses.append(message)
+
+    monkeypatch.setattr("factortool.tune.main.run_tf", slow, raising=True)
+    monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
+    monkeypatch.setattr(tune_main, "STATUS_INTERVAL", 0.2, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments(min_digits=30, max_digits=30, methods=("tf",)))
+
+    assert tuner.run() == ExitStatus.SUCCESS
+    assert statuses
+    assert "TF at 30 digits" in statuses[0]
 
 
 def test_tunings_first_refit_forecasts_nothing(
@@ -2045,9 +2103,9 @@ def test_tunings_first_refit_forecasts_nothing(
     tuner.refresh()
     tuner.close()
 
-    assert tuner.progress is not None
-    assert tuner.progress.forecast is None
-    assert tuner.forecast is None
+    assert tuner.status.progress is not None
+    assert tuner.status.progress.forecast is None
+    assert tuner.status.forecast is None
 
 
 @pytest.mark.parametrize(

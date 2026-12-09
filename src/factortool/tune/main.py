@@ -77,7 +77,19 @@ from factortool.tune.planner import (
     unsettled_reasons,
 )
 from factortool.tune.report import format_sizes, print_checks, print_forecast, report
-from factortool.tune.status import Forecast, Progress, forecast, forecast_left, progress
+from factortool.tune.status import (
+    Progress,
+    RefitEnded,
+    RefitStarted,
+    RunEnded,
+    RunStarted,
+    StatusEvent,
+    TuneStatus,
+    Waiting,
+    forecast,
+    forecast_left,
+    progress,
+)
 from factortool.util import format_count, format_duration, pluralize, remove_stale_work_dirs, setup_logger
 
 # A run expected to take at least this many seconds is logged with its estimate as it starts.
@@ -94,6 +106,9 @@ REFIT_MIN_RUNS = 16
 
 # The seconds between forecasts of the time tuning's runs take still, each made by a refit (status.forecast).
 FORECAST_INTERVAL = 600.0
+
+# The seconds between the status lines logged (TuneStatus).
+STATUS_INTERVAL = 300.0
 
 # The seconds a call to the process choosing the runs may take before tuning gives up on it, generous, as a choice
 # takes well under a second and an assessment taken in a few.
@@ -524,14 +539,15 @@ class Tuner:
         # would still be chosen.
         self.outcome: PlanOutcome | None = None
 
-        # How far tuning has come by the latest assessment, and the latest forecast with when its refit began, by the
-        # clock. A refit begun once FORECAST_INTERVAL has passed since the last forecast was asked for makes another,
+        # What tuning is doing and how far it has come, kept from the events it gives, as is anything else listening
+        # for them. A refit begun once FORECAST_INTERVAL has passed since the last forecast was asked for makes another,
         # unless the other CPUs wait for it (_start_refit), and _forecast_asked is when the refit running asked for one,
-        # if it did.
-        self.progress: Progress | None = None
-        self.forecast: tuple[Forecast, float] | None = None
-        self._next_forecast: float = self._start
+        # if it did. The status is logged every STATUS_INTERVAL.
+        self.status: TuneStatus = TuneStatus(config.max_threads, time.time(), args.time_limit)
+        self._listeners: list[Callable[[StatusEvent], object]] = [self.status.apply]
         self._forecast_asked: float | None = None
+        self._next_forecast: float = self._start
+        self._next_status: float = self._start + STATUS_INTERVAL
 
     @property
     def assessment(self) -> Assessment | None:
@@ -585,8 +601,18 @@ class Tuner:
             self._next_forecast = now + FORECAST_INTERVAL
 
         self._forecast_asked = now if request else None
+        self._emit(RefitStarted(time.time()))
 
         return future
+
+    def listen(self, listener: Callable[[StatusEvent], object]) -> None:
+        """Give a listener the events tuning gives from now on, as the status (TuneStatus) is kept from them."""
+        self._listeners.append(listener)
+
+    def _emit(self, event: StatusEvent) -> None:
+        """Give an event to the status and anything else listening."""
+        for listener in self._listeners:
+            _ = listener(event)
 
     def _held(self) -> int:
         """Give the CPUs held: those of the runs being made, and one for the refit running, if any.
@@ -664,14 +690,14 @@ class Tuner:
 
         The first refit's is logged as where tuning starts from.
         """
-        before, self.progress = self.progress, progress
+        before, first = self.status.progress, self.status.forecast is None
         total = len(progress.sizes)
         made = progress.forecast
+        self._emit(RefitEnded(progress))
 
-        if made is not None and self._forecast_asked is not None:
+        if made is not None:
             # The first forecast is worth seeing at once; the status gives the later ones.
-            log = logger.info if self.forecast is None else logger.debug
-            self.forecast = (made, self._forecast_asked)
+            log = logger.info if first else logger.debug
             log(
                 "Forecast the time left until every size is settled as {} ({}, rough), taking {} of a CPU to forecast",
                 forecast_left(made, 0.0),
@@ -1000,7 +1026,8 @@ class Tuner:
             if self._pending is not None:
                 waiting.add(cast("concurrent.futures.Future[object]", self._pending))
 
-            done, _ = concurrent.futures.wait(waiting, return_when=concurrent.futures.FIRST_COMPLETED)
+            timeout = max(self._next_status - time.monotonic(), 0.0)
+            done, _ = concurrent.futures.wait(waiting, timeout, return_when=concurrent.futures.FIRST_COMPLETED)
             ended = False
 
             for future in done:
@@ -1015,6 +1042,16 @@ class Tuner:
 
             if ended:
                 self._check_runs()
+
+            if time.monotonic() >= self._next_status:
+                self._log_status()
+
+    def _log_status(self) -> None:
+        """Log what tuning is doing and how far it has come, and when to next."""
+        now = time.time()
+        lines = [self.status.summary(now), *(f"  {x}" for x in self.status.job_lines(now))]
+        logger.info("{}", "\n".join(lines))
+        self._next_status = time.monotonic() + STATUS_INTERVAL
 
     def _check_runs(self) -> None:
         """Check the runs that have finished, stopping new runs if their costs can't be used.
@@ -1087,6 +1124,7 @@ class Tuner:
         while True:
             if self._stopping():
                 self._waiting = False
+                self._wait("as no more runs are started")
                 return
 
             self._start_refit()
@@ -1101,6 +1139,8 @@ class Tuner:
 
             if choice is None:
                 self._log_idle(free, len(in_flight))
+            elif self._waiting:
+                self._wait(f"kept for {choice.sample} until {choice.sample.threads} CPUs are free")
 
             if choice is None or self._waiting:
                 return
@@ -1119,15 +1159,21 @@ class Tuner:
             self._running[future] = choice
             self._started_at[future] = self._started
             self._began[future] = time.monotonic()
+            self._emit(RunStarted(self._started, str(sample), sample.threads, choice.wall, time.time()))
             self._started += 1
 
     def _log_idle(self, free: int, in_flight: int) -> None:
         """Log why free CPUs wait, as the planner chose no run, once for each change of what they wait for.
 
         They wait either for the refit running, or for the runs being made, which are expected to narrow what runs can
-        until the next refit.
+        until the next refit. The status is told why as it changes (_wait).
         """
         state = (free, in_flight, self._pending is not None)
+        self._wait(
+            "until the refit running ends"
+            if self._pending is not None
+            else "as the runs being made are expected to do what runs can until the next refit"
+        )
 
         if state == self._idle:
             return
@@ -1142,6 +1188,11 @@ class Tuner:
                 format_count(free, "free CPU"),
                 format_count(in_flight, "run"),
             )
+
+    def _wait(self, reason: str) -> None:
+        """Note why the free CPUs wait, if it changed."""
+        if reason != self.status.waiting:
+            self._emit(Waiting(reason))
 
     def _counted(self) -> list[Sample]:
         """Give the runs counted as being made, those running and those ended since the refit began, as they started.
@@ -1167,12 +1218,16 @@ class Tuner:
         try:
             run = future.result()
         except ToolFailure as e:
+            self._emit(RunEnded(started, "failed"))
             logger.error("{}. Another composite will be run in its place", e)
         except ToolError as e:
+            self._emit(RunEnded(started, "failed"))
             self._tool_error = self._tool_error or e
         except Interrupted:
+            self._emit(RunEnded(started, "abandoned"))
             self._interrupted = True
         else:
+            self._emit(RunEnded(started, "made"))
             self._unassessed.append((started, sample, held))
 
             # A check's own line gives its time, beside the estimate it checks.
