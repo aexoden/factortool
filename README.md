@@ -145,8 +145,11 @@ says what to use instead. Relative paths are taken from the directory
 - `work_path`: The directory the tools run in, each run in a temporary
   directory of its own. Default `work`. Keep nothing else in it.
 
-Up to `max_threads` NFS jobs may run at once, each needing its own memory, so
-make sure the machine has enough for that many.
+Up to `max_threads` NFS jobs may run at once, in either mode and in `tune`,
+each needing its own memory: at 110 digits about 0.4 GiB for YAFU's and 0.7 GiB
+for CADO-NFS's, and at 120 about 0.5 and 1 GiB, a little more with more
+threads. Up to 120 digits, allow 1 GiB for each CPU, and more above that, or
+jobs that run out may fail often enough to end the run with status 4.
 
 ## Backends
 

@@ -322,9 +322,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   a level cut short, or a cofactor's left partway through one, runs and is
   costed for only the curves left, and the failures of a level's chunks count as
   one toward a tool's failures in a row. Up to `max_threads` NFS jobs may now
-  run at once, so make sure there is memory enough for them. A tool that fails
-  three times in a row ends the run once the other numbers being factored have
-  finished.
+  run at once, so allow memory for them: about 1 GiB for each CPU up to 120
+  digits. A tool that fails three times in a row ends the run once the other
+  numbers being factored have finished.
 - Rho takes at most 1,000 gcds on each polynomial, YAFU's `rhomax`, which
   YAFU calls iterations though each gcd follows up to 256 of them, and P-1 runs
   with B1 = 100,000 and B2 = 10^7, given to YAFU explicitly so that `yafu.ini`

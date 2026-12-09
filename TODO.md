@@ -5,13 +5,6 @@ dropped as findings change the priorities.
 
 ## Factoring Changes After the Migration
 
-- Measure the memory YAFU NFS and CADO-NFS need at the sizes factortool runs
-  them, alone and alongside each other, and decide how to keep concurrent NFS
-  jobs within the machine's memory: a setting capping them, a cap worked out
-  from the free memory, or none, covering YAFU's own NFS in `yafu` mode too. Up
-  to `max_threads` of them can run at once, which `README.md` warns about, and
-  jobs that run out of memory would fail three times in a row quickly enough to
-  end the run with status 4, as if the tool were broken.
 - Review ECM curve counts and B1 bounds with the tuning data, including the
   value of the lowest levels and differences with AVX-ECM, and apply the revised
   schedule. Map retained work to YAFU's `-work` option, as the t-level the work
