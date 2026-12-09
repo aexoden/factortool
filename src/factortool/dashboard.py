@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
 """factortool's dashboard: what each CPU is doing and how the run is going, filling the terminal's alternate screen.
 
-It is drawn in a process of its own (display.Display), which reads the session's state from the state database every
-REFRESH_INTERVAL (live.LiveState keeps its numbers and jobs there) and is sent the run's log lines, the latest of which
-fill the foot of the screen. As it ends and the terminal's own screen comes back, it prints the warnings and errors
-logged and the lines that ended the log (Replay), which would otherwise go with the alternate screen.
+It is drawn in a process of its own (display.Display), which is sent the run's log lines, the latest of which fill the
+foot of the screen, and reads the session's state from the state database once a tick (live.LiveState keeps its numbers
+and jobs there). It is drawn as these change and once a tick (display.watch). As it ends and the terminal's own screen
+comes back, it prints the warnings and errors logged and the lines that ended the log (Replay), which would otherwise go
+with the alternate screen.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ import collections
 import contextlib
 import heapq
 import itertools
-import queue
 import sys
 import time
 
@@ -40,10 +40,10 @@ from factortool.display import (
     Screen,
     Stop,
     encode,
-    parent_ended,
     render_lines,
     showing,
     stderr_console,
+    watch,
 )
 from factortool.util import format_count, format_duration
 
@@ -51,16 +51,13 @@ if TYPE_CHECKING:
     import multiprocessing
     import sqlite3
 
-    from collections.abc import Generator, Iterable, Sequence
+    from collections.abc import Callable, Generator, Iterable, Sequence
     from pathlib import Path
 
     from rich.console import Console, ConsoleOptions, RenderableType
 
     from factortool.display import Lines
     from factortool.util import LogLevel
-
-# The seconds between redraws, each reading the state afresh, which also bound how late a log line is shown.
-REFRESH_INTERVAL = 1.0
 
 # The seconds the recent figures cover.
 RECENT = 3600.0
@@ -406,7 +403,7 @@ class Board:
     """The dashboard as drawn: the state, the jobs and the log it shows, and what it keeps between redraws.
 
     It keeps what it renders of each part, rendering a part again only once what it shows, or the width, changes, so
-    that a redraw once a second renders little more than the heading and the jobs' times. Its jobs' table holds still
+    that a redraw renders little more than the heading and the jobs' times. Its jobs' table holds still
     (JobsTable), as do the widths of the methods and composites' sizes that begin their labels, so that these line up.
     """
 
@@ -830,6 +827,36 @@ def _read(database: StateDatabase | None, error: str | None, reader: StateReader
         return Snapshot(error=str(e))
 
 
+class _View:
+    """The dashboard as drawn on the alternate screen from the run's log lines and the state read once a tick (View)."""
+
+    def __init__(
+        self, board: Board, console: Console, screen: Screen, replay: Replay, read: Callable[[float], Snapshot]
+    ) -> None:
+        """Draw a board on a console's screen, keeping the log in a replay, and reading the state as given."""
+        self._board: Board = board
+        self._console: Console = console
+        self._screen: Screen = screen
+        self._replay: Replay = replay
+        self._read: Callable[[float], Snapshot] = read
+
+    def take(self, message: LogLine | Stop) -> None:
+        """Add a log line to the log's pane, and keep it to print as the dashboard ends, if it is to be."""
+        if isinstance(message, LogLine):
+            self._replay.add(message)
+            self._board.log(message.text)
+
+    def tick(self) -> None:
+        """Read the session's state."""
+        self._board.snapshot = self._read(time.time())
+
+    def draw(self) -> None:
+        """Draw the board on the screen, filling it."""
+        options = self._console.options
+        lines = self._board.lines(self._console, time.time(), options)
+        self._screen.draw([encode(self._console, x) for x in lines], options.max_width)
+
+
 def draw(
     messages: multiprocessing.Queue[LogLine | Stop], *, header: Header, database_path: Path, session_id: int
 ) -> None:
@@ -857,27 +884,7 @@ def draw(
 
     try:
         with Screen(console.file).entered() as screen:
-            deadline = time.monotonic()
-
-            while True:
-                try:
-                    message = messages.get(timeout=max(deadline - time.monotonic(), 0.0))
-                except queue.Empty:
-                    message = None
-
-                if isinstance(message, Stop) or parent_ended():
-                    break
-
-                if isinstance(message, LogLine):
-                    replay.add(message)
-                    board.log(message.text)
-
-                if time.monotonic() >= deadline:
-                    now = time.time()
-                    board.snapshot = _read(database, error, reader, now)
-                    options = console.options
-                    screen.draw([encode(console, x) for x in board.lines(console, now, options)], options.max_width)
-                    deadline = time.monotonic() + REFRESH_INTERVAL
+            watch(messages, _View(board, console, screen, replay, partial(_read, database, error, reader)))
     finally:
         if database is not None:
             database.close()

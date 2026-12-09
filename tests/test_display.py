@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import io
 import os
+import queue
 import sys
 import threading
 import time
 import warnings
 
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
 import pytest
 
@@ -29,6 +30,7 @@ from factortool.display import (
     CLEAR,
     END_UPDATE,
     ENTER_SCREEN,
+    ERASE_DOWN,
     ERASE_LINE,
     HIDE_CURSOR,
     HOME,
@@ -36,12 +38,15 @@ from factortool.display import (
     NO_WRAP,
     REPAINT_INTERVAL,
     RESTORE_SCREEN,
+    SHOW_CURSOR,
     Display,
+    Foot,
     JobLabel,
     JobRow,
     JobsTable,
     LogLine,
     Screen,
+    Stop,
     capturing_stderr,
     enable_escapes,
     encode,
@@ -338,6 +343,22 @@ def test_a_job_past_its_time_has_its_time_and_bar_in_red() -> None:
     assert not red_parts(early)
 
 
+def own_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Have the dashboards keep time by a clock of the test's own, starting at zero, which sleeping moves on.
+
+    Returns:
+        list[float]: The clock, as its one item, to move on as time passes.
+    """
+    clock = [0.0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(display_module, "time", fake_time(monotonic=lambda: clock[0], sleep=sleep))
+
+    return clock
+
+
 def screen_frames(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[io.StringIO, Screen, Callable[[list[str], int, float], str]]:
@@ -347,8 +368,7 @@ def screen_frames(
         tuple[io.StringIO, Screen, Callable[[list[str], int, float], str]]: The file, the screen, and what draws a
             frame, giving what it wrote.
     """
-    clock = [0.0]
-    monkeypatch.setattr(display_module, "time", fake_time(monotonic=lambda: clock[0]))
+    clock = own_clock(monkeypatch)
     file = io.StringIO()
     screen = Screen(file)
 
@@ -418,6 +438,47 @@ def test_a_screen_is_written_whole_once_a_while_has_passed(monkeypatch: pytest.M
     assert written(lines, 3, 2 * REPAINT_INTERVAL) == frame("one", "two", "six")
 
 
+def test_a_foot_writes_only_the_lines_that_changed_and_lines_printed_above_it_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a foot's frame writes only its lines that changed, moving up from its last line, and parks there.
+
+    A frame with lines printed above it, of another height, or after REPAINT_INTERVAL, is written whole, and the foot
+    is taken away as it ends, the lines printed above it kept.
+    """
+    clock = own_clock(monkeypatch)
+    file = io.StringIO()
+
+    def written(lines: list[str], at: float, above: Sequence[str] = ()) -> str:
+        clock[0] = at
+        start = len(file.getvalue())
+        foot.draw(lines, 9, above)
+        return file.getvalue()[start:]
+
+    with Foot(file).entered() as foot:
+        assert file.getvalue() == HIDE_CURSOR
+
+        first = written(["one", "two", "six"], 0.0)
+        same = written(["one", "two", "six"], 1.0)
+        changed = written(["one", "TWO", "six"], 2.0)
+        printed = written(["one", "TWO", "six"], 3.0, ["log 1", "log 2"])
+        shorter = written(["one", "TWO"], 4.0)
+        repainted = written(["one", "TWO"], 4.0 + REPAINT_INTERVAL)
+        cleared = written([], 10.0, ["log 3"])
+        start = len(file.getvalue())
+
+    up = f"{BEGIN_UPDATE}\r\x1b[2A"
+
+    assert first == f"{BEGIN_UPDATE}\r{ERASE_DOWN}one\ntwo\nsix\r{END_UPDATE}"
+    assert not same
+    assert changed == f"{up}\x1b[1B\r{ERASE_LINE}TWO\x1b[1B\r{END_UPDATE}"
+    assert printed == f"{up}{ERASE_DOWN}log 1\nlog 2\none\nTWO\nsix\r{END_UPDATE}"
+    assert shorter == f"{up}{ERASE_DOWN}one\nTWO\r{END_UPDATE}"
+    assert repainted == f"{BEGIN_UPDATE}\r\x1b[1A{ERASE_DOWN}one\nTWO\r{END_UPDATE}"
+    assert cleared == f"{BEGIN_UPDATE}\r\x1b[1A{ERASE_DOWN}log 3\n\r{END_UPDATE}"
+    assert file.getvalue()[start:] == f"\r{ERASE_DOWN}{SHOW_CURSOR}"
+
+
 def test_a_screen_is_restored_however_drawing_ends() -> None:
     """Test that the terminal is restored where drawing on its screen raised.
 
@@ -441,6 +502,227 @@ def test_a_line_is_encoded_in_the_consoles_colors() -> None:
 
     assert encode(colored, line) == "plain \x1b[1;31mred\x1b[0m"
     assert encode(colorless, line) == "plain red"
+
+
+class ScriptedInbox:
+    """A dashboard's messages, each arriving at a time on a clock of the test's own, which waiting for them moves on.
+
+    Once the script runs out, the dashboard is told to stop. A wait may be made to end late, as in a starved process.
+    """
+
+    def __init__(
+        self, clock: list[float], script: list[tuple[float, object]], late: dict[float, float] | None = None
+    ) -> None:
+        """Deliver each message of the script at its time, ending waits that end at the given times late by as much."""
+        self.clock: list[float] = clock
+        self.script: list[tuple[float, object]] = [*script, (max((x[0] for x in script), default=0.0) + 10, Stop())]
+        self.late: dict[float, float] = late or {}
+
+    def get(self, block: bool = True, timeout: float | None = None) -> object:  # ruff: ignore[boolean-default-value-positional-argument] (As a queue's)
+        """Wait for the next message until the timeout, moving the clock on to it, or to the timeout.
+
+        Returns:
+            object: The message.
+
+        Raises:
+            queue.Empty: If none arrives in time.
+        """
+        assert block
+        assert timeout is not None
+        at, message = self.script[0]
+        end = self.clock[0] + timeout
+
+        if at <= end:
+            self.clock[0] = max(self.clock[0], at)
+            del self.script[0]
+            return message
+
+        self.clock[0] = end + self.late.pop(round(end, 6), 0.0)
+        raise queue.Empty
+
+    def get_nowait(self) -> object:
+        """Take the next message, if it has arrived.
+
+        Returns:
+            object: The message.
+
+        Raises:
+            queue.Empty: If it hasn't.
+        """
+        if self.script[0][0] > self.clock[0]:
+            raise queue.Empty
+
+        return self.script.pop(0)[1]
+
+
+class RecordingView:
+    """A view recording, by the clock, each message it takes, each tick and each draw (View)."""
+
+    def __init__(self, clock: list[float]) -> None:
+        """Record by a clock."""
+        self.clock: list[float] = clock
+        self.seen: list[tuple[str, float]] = []
+
+    def take(self, message: object) -> None:
+        """Record a message taken."""
+        self.seen.append((f"take {message}", round(self.clock[0], 6)))
+
+    def tick(self) -> None:
+        """Record a tick."""
+        self.seen.append(("tick", round(self.clock[0], 6)))
+
+    def draw(self) -> None:
+        """Record a draw."""
+        self.seen.append(("draw", round(self.clock[0], 6)))
+
+    def draws(self) -> list[float]:
+        """Give the times drawn at.
+
+        Returns:
+            list[float]: The times.
+        """
+        return [at for what, at in self.seen if what == "draw"]
+
+
+def watched(
+    monkeypatch: pytest.MonkeyPatch, script: list[tuple[float, object]], late: dict[float, float] | None = None
+) -> RecordingView:
+    """Watch messages arriving as scripted, by a clock of the test's own starting at zero, until the script runs out.
+
+    Returns:
+        RecordingView: What the view saw.
+    """
+    clock = own_clock(monkeypatch)
+    view = RecordingView(clock)
+    display_module.watch(ScriptedInbox(clock, script, late), view)
+
+    return view
+
+
+def test_a_quiet_dashboard_is_drawn_once_a_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that with no messages, the dashboard ticks and draws once a second, and nothing between."""
+    view = watched(monkeypatch, [(3.5, "line")])
+
+    assert [x for x in view.seen if x[1] < 3.5] == [(x, float(t)) for t in range(4) for x in ("tick", "draw")]
+
+
+def test_a_burst_of_messages_is_drawn_once_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the messages waiting are all taken in before the dashboard is drawn, once, as they come."""
+    view = watched(monkeypatch, [(0.5, x) for x in range(10)])
+
+    assert view.seen[:3] == [("tick", 0.0), ("draw", 0.0), ("take 0", 0.5)]
+    assert view.seen[11:13] == [("take 9", 0.5), ("draw", 0.5)]
+    assert view.draws()[:3] == [0.0, 0.5, 1.0]
+
+
+def test_messages_soon_after_a_draw_are_drawn_together_once_the_interval_has_passed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that the dashboard draws at most every FRAME_INTERVAL, the changes between taken in and drawn together."""
+    view = watched(monkeypatch, [(1.05, "a"), (1.1, "b"), (1.15, "c"), (1.5, "d")])
+    then = 1.0 + display_module.FRAME_INTERVAL
+
+    assert view.draws()[:5] == [0.0, 1.0, then, 1.5, 2.0]
+    assert view.seen[4:8] == [("take a", 1.05), ("take b", then), ("take c", then), ("draw", then)]
+
+
+def test_the_messages_before_a_stop_are_taken_and_then_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a message to stop ends the dashboard once the messages before it are taken, drawing no more."""
+    clock = own_clock(monkeypatch)
+    view = RecordingView(clock)
+    inbox = ScriptedInbox(clock, [(0.5, "a"), (0.5, Stop()), (0.5, "b")])
+
+    display_module.watch(inbox, view)
+
+    assert view.seen == [("tick", 0.0), ("draw", 0.0), ("take a", 0.5)]
+
+
+def test_ticks_missed_while_starved_are_not_made_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a tick that comes late is made once, and the next follows it a tick later, not at once."""
+    view = watched(monkeypatch, [(6.5, "line")], late={1.0: 3.0})
+    ticks = [at for what, at in view.seen if what == "tick"]
+
+    assert ticks[:4] == [0.0, 4.0, 5.0, 6.0]
+
+
+class SlowView(RecordingView):
+    """A view whose ticks and draws take the times given, by the clock it records by."""
+
+    def __init__(self, clock: list[float], ticking: float, drawing: float) -> None:
+        """Record by a clock, each tick and draw moving it on by as much as it takes."""
+        super().__init__(clock)
+        self.ticking: float = ticking
+        self.drawing: float = drawing
+
+    @override
+    def tick(self) -> None:
+        super().tick()
+        self.clock[0] += self.ticking
+
+    @override
+    def draw(self) -> None:
+        super().draw()
+        self.clock[0] += self.drawing
+
+
+def test_frames_are_spaced_from_the_end_of_the_last_however_long_one_takes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a frame starts no sooner than FRAME_INTERVAL after the last frame or tick ended, as messages flow.
+
+    The frame a tick draws follows it at once.
+    """
+    clock = own_clock(monkeypatch)
+    view = SlowView(clock, ticking=0.1, drawing=0.15)
+    display_module.watch(ScriptedInbox(clock, [(x / 100, x) for x in range(300)]), view)
+    ended, last = 0.0, ""
+
+    for what, at in view.seen:
+        if what == "draw" and last != "tick":
+            assert at >= ended + display_module.FRAME_INTERVAL - 1e-9
+
+        if what in {"tick", "draw"}:
+            ended, last = at + (view.ticking if what == "tick" else view.drawing), what
+
+    assert len(view.draws()) > 5
+
+
+class FloodInbox:
+    """Messages that never stop coming, each moving a clock of the test's own on by a millisecond."""
+
+    def __init__(self, clock: list[float]) -> None:
+        """Deliver messages by a clock."""
+        self.clock: list[float] = clock
+
+    def get(self, block: bool = True, timeout: float | None = None) -> object:  # ruff: ignore[boolean-default-value-positional-argument, unused-method-argument] (As a queue's)
+        """Take the next message, which is always there.
+
+        Returns:
+            object: The message.
+        """
+        return self.get_nowait()
+
+    def get_nowait(self) -> object:
+        """Take the next message, which is always there.
+
+        Returns:
+            object: The message.
+        """
+        self.clock[0] += 0.001
+        return "line"
+
+
+def test_a_flood_of_messages_holds_off_neither_ticks_nor_frames_nor_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that messages coming faster than they are taken in leave the ticks and frames on time, and it still ends."""
+    clock = own_clock(monkeypatch)
+    monkeypatch.setattr(display_module, "parent_ended", lambda: clock[0] >= 3.5)
+    view = RecordingView(clock)
+
+    display_module.watch(FloodInbox(clock), view)
+    ticks = [at for what, at in view.seen if what == "tick"]
+
+    assert [round(x) for x in ticks] == [0, 1, 2, 3]
+    assert all(abs(x - round(x)) <= display_module.FRAME_INTERVAL + 0.01 for x in ticks)
+    assert len(view.draws()) >= 3.5 / (display_module.FRAME_INTERVAL + 0.01)
+    assert clock[0] < 3.5 + display_module.FRAME_INTERVAL + 0.01
 
 
 @pytest.mark.parametrize("detected", [True, False])

@@ -62,13 +62,18 @@ def tune_display() -> Display[StatusEvent]:
 def text(status: TuneStatus, now: float, width: int = 120, layout: Layout | None = None) -> str:
     """Draw the panel as plain text, with what it kept from earlier redraws, if given.
 
+    The console is never a legacy Windows one, which Rich makes a column narrower than asked, so that the panel is drawn
+    alike everywhere.
+
     Returns:
         str: The panel's text.
     """
-    console = Console(record=True, width=width, color_system=None, file=io.StringIO())
-    console.print(render(status, HEADER, now, layout))
+    console = Console(width=width, height=40, color_system=None, file=io.StringIO(), legacy_windows=False)
+    lines = render(console, console.options, status, HEADER, now, layout)
 
-    return console.export_text()
+    assert all(sum(x.cell_length for x in line) == width for line in lines)
+
+    return "".join("".join(x.text for x in line).rstrip() + "\n" for line in lines)
 
 
 def busy_status() -> TuneStatus:

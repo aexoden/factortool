@@ -436,8 +436,8 @@ def test_warnings_beyond_those_kept_are_noted(monkeypatch: pytest.MonkeyPatch) -
     assert replay.lines() == ["(3 earlier warnings and errors not shown)", "warning 3", "warning 4"]
 
 
-def recording(monkeypatch: pytest.MonkeyPatch) -> list[Snapshot]:
-    """Have the dashboard record each state it draws in place of drawing it.
+def recording(monkeypatch: pytest.MonkeyPatch, messages: queue.Queue[LogLine | Stop]) -> list[Snapshot]:
+    """Have the dashboard record each state it draws in place of drawing it, and then be told to stop.
 
     Returns:
         list[Snapshot]: The states drawn, filled in as they are.
@@ -446,6 +446,7 @@ def recording(monkeypatch: pytest.MonkeyPatch) -> list[Snapshot]:
 
     def lines(board: Board, *_: object) -> Lines:
         drawn.append(board.snapshot)
+        messages.put(Stop())
         return []
 
     monkeypatch.setattr(Board, "lines", lines)
@@ -457,10 +458,10 @@ def test_the_dashboard_prints_the_log_kept_as_it_ends(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], database: StateDatabase, session_id: int
 ) -> None:
     """Test that the dashboard draws the state it reads, and once told to stop, prints the warnings and the log end."""
-    drawn = recording(monkeypatch)
     messages: queue.Queue[LogLine | Stop] = queue.Queue()
+    drawn = recording(monkeypatch, messages)
 
-    for message in (LogLine("\x1b[33mwatch out\x1b[0m\n", 30), LogLine("all done\n", 20), Stop()):
+    for message in (LogLine("\x1b[33mwatch out\x1b[0m\n", 30), LogLine("all done\n", 20)):
         messages.put(message)
 
     draw(
@@ -502,10 +503,9 @@ def test_the_log_kept_is_printed_even_if_drawing_fails(
 
 def test_the_dashboard_draws_why_the_state_cant_be_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that the dashboard draws why the state can't be read, where its database can't be opened."""
-    drawn = recording(monkeypatch)
     messages: queue.Queue[LogLine | Stop] = queue.Queue()
+    drawn = recording(monkeypatch, messages)
     messages.put(LogLine("a line\n", 20))
-    messages.put(Stop())
 
     draw(
         cast("multiprocessing.Queue[LogLine | Stop]", cast("object", messages)),
@@ -535,7 +535,7 @@ def test_the_dashboard_ends_once_the_process_that_started_it_has(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Test that the dashboard ends by itself once the run has ended without telling it to, even with no state."""
-    monkeypatch.setattr(dashboard_module, "parent_ended", lambda: True, raising=True)
+    monkeypatch.setattr("factortool.display.parent_ended", lambda: True, raising=True)
     messages: queue.Queue[LogLine | Stop] = queue.Queue()
 
     draw(

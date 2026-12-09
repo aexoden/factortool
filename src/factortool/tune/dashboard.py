@@ -11,20 +11,31 @@ from __future__ import annotations
 
 import contextlib
 import math
-import queue
 import time
 
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
 
-from rich.console import Console, Group
-from rich.live import Live
 from rich.rule import Rule
 from rich.segment import Segment
 from rich.text import Text
 
-from factortool.display import Display, JobRow, JobsTable, LogLine, Stop, parent_ended, showing
+from factortool.display import (
+    Display,
+    Foot,
+    JobRow,
+    JobsTable,
+    Lines,
+    LogLine,
+    Memo,
+    Stop,
+    encode,
+    render_lines,
+    showing,
+    stderr_console,
+    watch,
+)
 from factortool.tune.report import format_sizes
 from factortool.tune.status import TuneStatus
 from factortool.util import format_count, format_duration
@@ -34,13 +45,10 @@ if TYPE_CHECKING:
 
     from collections.abc import Generator
 
-    from rich.console import ConsoleOptions, RenderableType, RenderResult
+    from rich.console import Console, ConsoleOptions
 
     from factortool.tune.status import Progress, StatusEvent
     from factortool.util import LogLevel
-
-# The seconds between redraws of the panel, which also bound how late an event is shown.
-REFRESH_INTERVAL = 1.0
 
 
 @dataclass(frozen=True)
@@ -58,84 +66,70 @@ type Message = StatusEvent | LogLine | Stop
 
 @dataclass
 class Layout:
-    """What the panel keeps between redraws so that it holds still: its times never narrow, nor it shortens.
+    """What the panel keeps between redraws: what it holds still, and its parts as last rendered.
 
-    Besides its jobs' table, it is the most lines the progress and the sizes below them have taken together at the
-    width they were last drawn at.
+    It holds still as its times never narrow, nor it shortens: besides its jobs' table, it keeps the most lines the
+    progress and the sizes below them have taken together at the width they were last drawn at. A part is rendered
+    again only once what it shows, or the width, changes.
     """
 
     jobs: JobsTable = field(default_factory=JobsTable)
     foot_lines: int = 0
     foot_width: int = 0
+    heading: Memo[Lines] = field(default_factory=Memo[Lines])
+    progress: Memo[Lines] = field(default_factory=Memo[Lines])
+    sizes: Memo[Lines] = field(default_factory=Memo[Lines])
 
 
-def render(status: TuneStatus, header: Header, now: float, layout: Layout | None = None) -> RenderableType:
+def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The console, the status and what is kept)
+    console: Console,
+    options: ConsoleOptions,
+    status: TuneStatus,
+    header: Header,
+    now: float,
+    layout: Layout | None = None,
+) -> Lines:
     """Draw the panel: a heading, each CPU's job and its time against the time expected, the progress and the sizes.
 
     Args:
+        console: The console drawn on.
+        options: Its options, giving the width the panel spans and the most lines it takes, its height.
         status: The status.
         header: The session.
         now: The time, by the wall clock.
         layout: What the panel has kept from its earlier redraws, which this one adds to, if any.
 
     Returns:
-        RenderableType: The panel.
+        Lines: The panel's lines, each as wide as the console, cut short where they are more than its lines.
     """
     layout = layout or Layout()
+    width = options.max_width
     sizes = format_sizes(range(header.min_digits, header.max_digits + 1))
-    heading = (
+    title = (
         f"tune {sizes} · {format_count(header.cpus, 'CPU')} · ±{header.precision:.0%} · "
         f"{format_duration(now - status.start)}"
     )
-
-    return Group(
-        Rule(heading, align="left"),
-        _jobs(status, now, layout),
-        _Steady(Group(_progress(status, now), _sizes(status.progress)), layout),
+    heading = layout.heading.get(
+        (title, width), lambda: render_lines(console, options, Rule(title, align="left"), width)
     )
-
-
-def _jobs(status: TuneStatus, now: float, layout: Layout) -> RenderableType:
-    """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any (JobsTable).
-
-    Returns:
-        RenderableType: The table.
-    """
     rows = [JobRow(x.cpus, x.label, x.began, x.expected, quiet=x is status.refit) for x in status.held()]
+    jobs = layout.jobs.lines(console, options, rows, status.free(), status.waiting, status.cpus, now)
+    text = _progress(status, now)
+    foot = [
+        *layout.progress.get((text, width), lambda: render_lines(console, options, text, width)),
+        *layout.sizes.get(
+            (status.progress, width), lambda: render_lines(console, options, _sizes(status.progress), width)
+        ),
+    ]
 
-    return layout.jobs.renderable(rows, status.free(), status.waiting, status.cpus, now)
+    # The foot never takes fewer lines than it has at this width, blank lines ending it where it takes fewer.
+    if width != layout.foot_width:
+        layout.foot_lines, layout.foot_width = 0, width
 
+    layout.foot_lines = max(layout.foot_lines, len(foot))
+    blank = [Segment(" " * width)]
 
-class _Steady:
-    """A renderable drawn on never fewer lines than it has taken before at the same width (Layout.foot_lines).
-
-    Blank lines end it where it takes fewer.
-    """
-
-    def __init__(self, renderable: RenderableType, layout: Layout) -> None:
-        """Draw a renderable, keeping the lines it takes in a layout."""
-        self.renderable: RenderableType = renderable
-        self.layout: Layout = layout
-
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:  # ruff: ignore[bad-dunder-method-name] (Rich's protocol for drawing)
-        """Draw the renderable, followed by as many blank lines as it takes fewer than it has.
-
-        Yields:
-            Segment: The lines.
-        """
-        lines = console.render_lines(self.renderable, options, pad=False)
-
-        if options.max_width != self.layout.foot_width:
-            self.layout.foot_lines, self.layout.foot_width = 0, options.max_width
-
-        self.layout.foot_lines = max(self.layout.foot_lines, len(lines))
-
-        for line in lines:
-            yield from line
-            yield Segment.line()
-
-        for _ in range(self.layout.foot_lines - len(lines)):
-            yield Segment.line()
+    return [*heading, *jobs, *foot, *([blank] * (layout.foot_lines - len(foot)))][: options.max_height]
 
 
 def _progress(status: TuneStatus, now: float) -> Text:
@@ -195,6 +189,44 @@ def _sizes(progress: Progress | None) -> Text:
     return text
 
 
+class _Panel:
+    """The panel as drawn at the foot of the terminal, with the log lines sent printed above it (View).
+
+    It is drawn afresh from tuning's status each time, only the lines that changed written (display.Foot).
+    """
+
+    def __init__(self, status: TuneStatus, header: Header, console: Console, foot: Foot) -> None:
+        """Draw a status on a console's foot, under a heading of the session."""
+        self._status: TuneStatus = status
+        self._header: Header = header
+        self._console: Console = console
+        self._foot: Foot = foot
+        self._layout: Layout = Layout()
+        self._log: list[str] = []
+
+    def take(self, message: Message) -> None:
+        """Apply an event to the status, or keep a log line to print above the panel as it is next drawn."""
+        if isinstance(message, LogLine):
+            self._log.append(encode(self._console, Text.from_ansi(message.text.rstrip("\n")).render(self._console)))
+        elif not isinstance(message, Stop):
+            self._status.apply(message)
+
+    def tick(self) -> None:
+        """Do nothing, as the clocks and bars are drawn afresh as the panel is."""
+
+    def draw(self) -> None:
+        """Draw the panel, printing the log lines kept since it was last drawn, if any, above it."""
+        options = self._console.options
+        lines = render(self._console, options, self._status, self._header, time.time(), self._layout)
+        self._foot.draw([encode(self._console, x) for x in lines], options.max_width, self._log)
+        self._log = []
+
+    def clear(self) -> None:
+        """Take the panel away, printing the log lines kept since it was last drawn, if any, in its place."""
+        self._foot.draw([], self._console.width, self._log)
+        self._log = []
+
+
 def draw(messages: multiprocessing.Queue[Message], header: Header, start: float, time_limit: float | None) -> None:
     """Draw the panel at the foot of standard error until told to stop, with the log lines sent printed above it.
 
@@ -207,30 +239,16 @@ def draw(messages: multiprocessing.Queue[Message], header: Header, start: float,
         start: When tuning started, by the wall clock.
         time_limit: Tuning's time limit, if any.
     """
-    status = TuneStatus(header.cpus, start, time_limit)
-    console = Console(stderr=True)
-    layout = Layout()
+    console = stderr_console()
 
-    with Live(render(status, header, time.time(), layout), console=console, auto_refresh=False, transient=True) as live:
-        deadline = time.monotonic()
+    with Foot(console.file).entered() as foot:
+        panel = _Panel(TuneStatus(header.cpus, start, time_limit), header, console, foot)
 
-        while True:
-            try:
-                message = messages.get(timeout=max(deadline - time.monotonic(), 0.0))
-            except queue.Empty:
-                message = None
-
-            if isinstance(message, Stop) or parent_ended():
-                return
-
-            if isinstance(message, LogLine):
-                live.console.print(Text.from_ansi(message.text.rstrip("\n")), soft_wrap=True)
-            elif message is not None:
-                status.apply(message)
-
-            if time.monotonic() >= deadline:
-                live.update(render(status, header, time.time(), layout), refresh=True)
-                deadline = time.monotonic() + REFRESH_INTERVAL
+        try:
+            watch(messages, panel)
+        finally:
+            # The lines taken with the message to stop are printed still.
+            panel.clear()
 
 
 @contextlib.contextmanager

@@ -141,11 +141,15 @@ piece together from them.
 - **Dashboards** (`display.py`): both commands' `--dashboard` run in such a
   process (`Display`), at the tools' normal priority, as a lower one starves it
   while they hold every CPU. It thus takes its CPU time from the runs, timed
-  ones included, so keep its drawing cheap. factortool's (`dashboard.py`) is
-  sent only the log: it reads the session's state from the database each
-  second, read-only, so what it shows must be in the database. `live.py` writes
-  the session's numbers and running jobs there once a second, the jobs as the
-  engine's `CpuPool` tells its `Watcher` of them.
+  ones included, which is acceptable only as it is little: a frame costs about
+  0.3 ms of CPU with 32 jobs at 200x60, and at most five a second (`watch`) a
+  dashboard takes well under 1% of a CPU (0.2-0.6% measured for tune's, from
+  idle to 50 runs ending a second). Keep a frame from rendering or writing what
+  hasn't changed (`Memo`, `JobsTable`, `Screen`, `Foot`). factortool's
+  (`dashboard.py`) is sent only the log: it reads the session's state from the
+  database each second, read-only, so what it shows must be in the database.
+  `live.py` writes the session's numbers and running jobs there once a second,
+  the jobs as the engine's `CpuPool` tells its `Watcher` of them.
 - **External tools** (`tools.py`): every YAFU and CADO-NFS run goes through
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive

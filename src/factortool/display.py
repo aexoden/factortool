@@ -3,8 +3,9 @@
 """A dashboard drawn in a process of its own, sent a command's log lines, and any events it gives, in order.
 
 Drawing in the command's own process would hold the interpreter's lock, delaying the threads that run and time the
-command's jobs. The process ends once told to, or once the command has, however that ended, so that the terminal isn't
-left with the dashboard on it and its cursor hidden.
+command's jobs. The dashboard is drawn as the messages sent change it, at most every FRAME_INTERVAL, and once a tick for
+its clocks (watch). The process ends once told to, or once the command has, however that ended, so that the terminal
+isn't left with the dashboard on it and its cursor hidden.
 """
 
 from __future__ import annotations
@@ -14,13 +15,14 @@ import ctypes
 import io
 import multiprocessing
 import multiprocessing.process
+import queue
 import sys
 import threading
 import time
 import warnings
 
 from dataclasses import dataclass
-from typing import IO, TYPE_CHECKING, TextIO, override
+from typing import IO, TYPE_CHECKING, Protocol, TextIO, override
 
 from loguru import logger
 from rich.console import COLOR_SYSTEMS, Console
@@ -45,6 +47,10 @@ if TYPE_CHECKING:
 # The seconds the command waits for the dashboard's process to end once told to, before ending it.
 STOP_TIMEOUT = 5.0
 
+# The fewest seconds between a dashboard's frames, and the seconds between its ticks, which redraw its clocks and bars.
+FRAME_INTERVAL = 0.2
+TICK_INTERVAL = 1.0
+
 # The width of a job's progress bar, in columns.
 BAR_WIDTH = 20
 
@@ -59,15 +65,16 @@ NO_WRAP = "\x1b[?7l"
 # What restores a terminal a full-screen dashboard (Screen) has drawn on.
 RESTORE_SCREEN = WRAP + LEAVE_SCREEN + SHOW_CURSOR
 
-# What has a terminal clear its screen, erase a line, and hold off showing what is written until it is all written,
-# which a terminal that can't ignores.
+# What has a terminal clear its screen, erase a line, or all from the cursor down, move its cursor to the top left, and
+# hold off showing what is written until it is all written, which a terminal that can't ignores.
 CLEAR = "\x1b[H\x1b[2J"
 ERASE_LINE = "\x1b[2K"
+ERASE_DOWN = "\x1b[J"
 HOME = "\x1b[H"
 BEGIN_UPDATE = "\x1b[?2026h"
 END_UPDATE = "\x1b[?2026l"
 
-# The seconds after which a full-screen dashboard's frame is written whole, so that whatever disturbed the terminal
+# The seconds after which a dashboard's frame is written whole (Screen, Foot), so that whatever disturbed the terminal
 # since, as keys echoed, a line a tool wrote to it, or a resize undone within a frame, is drawn over.
 REPAINT_INTERVAL = 5.0
 
@@ -103,6 +110,124 @@ def parent_ended() -> bool:
     parent = multiprocessing.parent_process()
 
     return parent is not None and not parent.is_alive()
+
+
+class Inbox[T](Protocol):
+    """Where a dashboard's messages, of type T, come from, as the queue its process is given (Display)."""
+
+    def get(self, block: bool = True, timeout: float | None = None) -> T:  # ruff: ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument] (As a queue's)
+        """Take the next message, waiting for one at most the seconds given, if any.
+
+        Raises:
+            queue.Empty: If none came in time.
+        """
+        ...
+
+    def get_nowait(self) -> T:
+        """Take the next message, if one is waiting.
+
+        Raises:
+            queue.Empty: If none is.
+        """
+        ...
+
+
+class View[M](Protocol):
+    """What a dashboard shows, kept from the messages of type M sent to it, drawn as they come and each tick (watch)."""
+
+    def take(self, message: M) -> None:
+        """Take in a message sent, as an event or a line of the log, but never one telling it to stop (Stop)."""
+        ...
+
+    def tick(self) -> None:
+        """Bring what is shown up to date as a tick does, a second after the last, as by reading state anew."""
+        ...
+
+    def draw(self) -> None:
+        """Draw what is shown."""
+        ...
+
+
+def watch[M](messages: Inbox[M], view: View[M]) -> None:
+    """Draw a view as messages change it, and once a tick, until told to stop or the command ends.
+
+    It draws at once whatever changes it, unless it finished drawing or ticking less than FRAME_INTERVAL ago, when it
+    draws once that has passed, taking in the messages that came meanwhile together, so that its cost is bounded however
+    fast messages come and however long a frame or a tick takes. The messages waiting are taken in before it draws, for
+    at most FRAME_INTERVAL, so that a flood of them never holds off its ticks and frames (_take). It ticks every
+    TICK_INTERVAL, drawing then too, and between ticks draws only as messages change the view.
+
+    Args:
+        messages: The messages, in order.
+        view: The view.
+    """
+    tick = time.monotonic()
+    rested = tick - FRAME_INTERVAL
+    changed = False
+
+    while True:
+        due = min(tick, rested + FRAME_INTERVAL) if changed else tick
+        wait = max(due - time.monotonic(), 0.0)
+
+        try:
+            if changed:
+                # The messages coming before the frame due are taken in together, rather than each as it comes.
+                time.sleep(wait)
+                message = messages.get_nowait()
+            else:
+                message = messages.get(timeout=wait)
+        except queue.Empty:
+            pass
+        else:
+            if not _take(messages, message, view):
+                return
+
+            changed = True
+
+        if parent_ended():
+            return
+
+        now = time.monotonic()
+        worked = now >= tick
+
+        if worked:
+            view.tick()
+            # A tick that came late, as where the process was starved, is the last of those missed.
+            tick = tick + TICK_INTERVAL if tick + TICK_INTERVAL > now else now + TICK_INTERVAL
+            changed = True
+
+        if changed and now >= rested + FRAME_INTERVAL:
+            view.draw()
+            worked, changed = True, False
+
+        if worked:
+            rested = time.monotonic()
+
+
+def _take[M](messages: Inbox[M], first: M, view: View[M]) -> bool:
+    """Have a view take in a message and the others waiting after it, up to one telling it to stop, if any.
+
+    It takes them for at most FRAME_INTERVAL, leaving the rest for later, so that a flood of messages never holds off
+    the view's ticks and frames.
+
+    Returns:
+        bool: False if one told it to stop.
+    """
+    message = first
+    until = time.monotonic() + FRAME_INTERVAL
+
+    while not isinstance(message, Stop):
+        view.take(message)
+
+        if time.monotonic() >= until:
+            return True
+
+        try:
+            message = messages.get_nowait()
+        except queue.Empty:
+            return True
+
+    return False
 
 
 def _run[E](
@@ -440,24 +565,6 @@ class Memo[T]:
 _UNMADE = object()
 
 
-class Drawn:
-    """A renderable drawing the lines a function renders at the width it is given, as for a Group or Rich's Live."""
-
-    def __init__(self, draw: Callable[[Console, ConsoleOptions], Lines]) -> None:
-        """Draw the lines a function renders on a console with the options given."""
-        self._draw: Callable[[Console, ConsoleOptions], Lines] = draw
-
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:  # ruff: ignore[bad-dunder-method-name] (Rich's protocol for drawing)
-        """Draw the lines.
-
-        Yields:
-            Segment: The lines' segments, each line ended.
-        """
-        for line in self._draw(console, options):
-            yield from line
-            yield Segment.line()
-
-
 class JobsTable:
     """A table of jobs: each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any.
 
@@ -473,16 +580,6 @@ class JobsTable:
         self.job_rows: int = 0
         self._labels: dict[tuple[str | JobLabel, str, bool, int], list[Segment]] = {}
         self._bars: dict[tuple[int, bool], list[Segment]] = {}
-
-    def renderable(
-        self, jobs: Sequence[JobRow], free: Sequence[int], waiting: str | None, cpus: int, now: float
-    ) -> Drawn:
-        """Give the table as a renderable, spanning the width it is drawn in (lines).
-
-        Returns:
-            Drawn: The table.
-        """
-        return Drawn(lambda console, options: self.lines(console, options, jobs, free, waiting, cpus, now))
 
     def lines(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The console, the jobs and the CPUs)
         self,
@@ -665,6 +762,103 @@ class Screen:
 
         if changed:
             self._write(BEGIN_UPDATE + "".join(changed) + HOME + END_UPDATE)
+
+    def _write(self, text: str) -> None:
+        """Write text to the terminal at once."""
+        _ = self._file.write(text)
+        self._file.flush()
+
+
+class Foot:
+    """The foot of a terminal, below what is printed on it, drawn a frame at a time as only the lines that changed.
+
+    Lines printed above it go with a frame (draw). A frame is written whole where it is the first, it is a different
+    height, the terminal's width has changed, lines are printed above it, or REPAINT_INTERVAL has passed since the last
+    written whole. Its lines must each be at most as wide as the terminal, and no more than its lines, as each frame
+    moves up from the last line of the one before to its first. The cursor is hidden, and left at the start of the last
+    line, so that keys echoed land there.
+    """
+
+    def __init__(self, file: IO[str]) -> None:
+        """Draw at the foot of the terminal a file writes to, once entered (entered)."""
+        self._file: IO[str] = file
+        self._lines: list[str] = []
+        self._width: int = 0
+
+        # When a frame was last written whole, by the monotonic clock.
+        self._painted: float = 0.0
+
+    @contextlib.contextmanager
+    def entered(self) -> Generator[Foot]:
+        """Draw with the cursor hidden until the block ends, then take what is drawn away, however the block ends.
+
+        Yields:
+            Foot: The foot, to draw on.
+        """
+        self._write(HIDE_CURSOR)
+
+        try:
+            yield self
+        finally:
+            self._write(self._to_top() + ERASE_DOWN + SHOW_CURSOR)
+            self._lines = []
+
+    def draw(self, lines: Sequence[str], width: int, above: Sequence[str] = ()) -> None:
+        """Draw a frame, and print lines above it, writing only what differs from the last, or all of it.
+
+        Args:
+            lines: The lines, from the top, each with its styles as ANSI escapes.
+            width: The terminal's width.
+            above: The lines to print above it, each with its styles as ANSI escapes, wrapped as the terminal does.
+        """
+        now = time.monotonic()
+        whole = (
+            bool(above)
+            or width != self._width
+            or len(lines) != len(self._lines)
+            or now - self._painted >= REPAINT_INTERVAL
+        )
+
+        if whole:
+            text = "".join(f"{x}\n" for x in above) + "\n".join(lines)
+            frame = self._to_top() + ERASE_DOWN + text + "\r"
+            self._painted = now
+        else:
+            frame = self._changed(lines)
+
+        self._lines, self._width = list(lines), width
+
+        if frame:
+            self._write(BEGIN_UPDATE + frame + END_UPDATE)
+
+    def _to_top(self) -> str:
+        """Give what moves the cursor from where a frame left it to the start of the frame's first line.
+
+        Returns:
+            str: The escapes.
+        """
+        return "\r" + (f"\x1b[{len(self._lines) - 1}A" if len(self._lines) > 1 else "")
+
+    def _changed(self, lines: Sequence[str]) -> str:
+        """Give what writes the lines that differ from the last frame's, as many, leaving the cursor as a frame does.
+
+        Returns:
+            str: The escapes and lines, or nothing if none differ.
+        """
+        changed = [row for row, (old, new) in enumerate(zip(self._lines, lines, strict=True)) if old != new]
+
+        if not changed:
+            return ""
+
+        text, at = self._to_top(), 0
+
+        for row in changed:
+            text += (f"\x1b[{row - at}B" if row > at else "") + "\r" + ERASE_LINE + lines[row]
+            at = row
+
+        last = len(lines) - 1
+
+        return text + (f"\x1b[{last - at}B" if last > at else "") + "\r"
 
     def _write(self, text: str) -> None:
         """Write text to the terminal at once."""
