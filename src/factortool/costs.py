@@ -326,7 +326,8 @@ def load_cost_runs(database: StateDatabase, versions: Versions) -> list[CostRun]
     A run's cost is its wall time times its threads. Failed and abandoned runs are left out, as their time says nothing
     of the method's cost, and so are runs that were contended (contended). A run of a method that stops once it finds
     a factor is marked as stopped if it found one, as its cost is then only part of the step's. A run of ECM is of its
-    B1, however many curves it ran, tuning's and production's alike, but for those at LEGACY_ECM_STARTUP_B1.
+    B1, however many curves it ran, tuning's and production's alike, but for those at LEGACY_ECM_STARTUP_B1. Runs made
+    with a tool whose version is unknown can't be told apart by it, so they are left out too.
 
     Returns:
         list[CostRun]: The costs.
@@ -338,18 +339,48 @@ def load_cost_runs(database: StateDatabase, versions: Versions) -> list[CostRun]
         rows = cast(
             "list[_RawRow]",
             db.execute(
-                "SELECT runs.method, runs.n, runs.digits, runs.wall_time, runs.cpu_time, runs.threads, runs.outcome, "
-                "runs.ecm_b1, runs.ecm_curves, runs.ecm_stage1_engine, runs.ecm_stage2_engine, runs.parameter_set, "
-                "sessions.yafu_version, sessions.cado_nfs_version, runs.tuning, runs.ecm_check FROM runs "
-                "JOIN sessions ON sessions.id = runs.session_id "
-                "WHERE runs.outcome IN ('split', 'no_factor') "
-                "AND runs.wall_time > 0 AND sessions.cpu_model IS ? ORDER BY runs.id",
-                (versions.cpu_model,),
+                _COST_RUNS_QUERY,
+                (
+                    versions.cpu_model,
+                    *COST_FEATURES,
+                    *YAFU_METHODS,
+                    versions.yafu,
+                    versions.cado_nfs,
+                    LEGACY_ECM_STARTUP_B1,
+                ),
             ).fetchall(),
         )
 
-    return [run for row in rows if (run := _cost_run(_RunRow(*row), versions)) is not None]
+    steps: dict[tuple[str, int | None], Step] = {}
+    runs: list[CostRun] = []
 
+    for raw in rows:
+        row = _RunRow(*raw)
+
+        if (step := steps.get((row.method, row.b1))) is None:
+            step = steps[row.method, row.b1] = Step(row.method, row.b1)
+
+        if (run := _cost_run(row, step)) is not None:
+            runs.append(run)
+
+    return runs
+
+
+# The runs load_cost_runs reads: those that finished, of a method with a cost, on the CPU and with the tools whose
+# versions are given, and of ECM, those of a B1 with curves or a factor found, but for LEGACY_ECM_STARTUP_B1.
+_COST_RUNS_QUERY = (
+    "SELECT runs.method, runs.n, runs.digits, runs.wall_time, runs.cpu_time, runs.threads, runs.outcome, "  # ruff: ignore[hardcoded-sql-expression] (Only placeholders are interpolated)
+    "CASE runs.method WHEN 'ecm' THEN runs.ecm_b1 END, runs.ecm_curves, runs.ecm_stage1_engine, "
+    "runs.ecm_stage2_engine, runs.parameter_set, runs.tuning, runs.ecm_check FROM runs "
+    "JOIN sessions ON sessions.id = runs.session_id "
+    "WHERE runs.outcome IN ('split', 'no_factor') AND runs.wall_time > 0 AND sessions.cpu_model IS ? "
+    f"AND +runs.method IN ({', '.join('?' * len(COST_FEATURES))}) "
+    f"AND (runs.method NOT IN ({', '.join('?' * len(YAFU_METHODS))}) OR sessions.yafu_version = ?) "
+    "AND (runs.method != 'nfs_cado' OR sessions.cado_nfs_version = ?) "
+    "AND (runs.method != 'ecm' OR (runs.ecm_b1 IS NOT NULL AND runs.ecm_b1 != ? "
+    "AND (runs.ecm_curves > 0 OR runs.outcome = 'split'))) "
+    "ORDER BY runs.id"
+)
 
 # A run's columns as load_cost_runs reads them, in the order of _RunRow's fields.
 type _RawRow = tuple[
@@ -362,8 +393,6 @@ type _RawRow = tuple[
     str,
     int | None,
     int | None,
-    str | None,
-    str | None,
     str | None,
     str | None,
     str | None,
@@ -382,30 +411,26 @@ class _RunRow(NamedTuple):
     cpu_time: float | None
     threads: int
     outcome: str
+
+    # ECM's B1, None for any other method.
     b1: int | None
     curves: int | None
     stage1_engine: str | None
     stage2_engine: str | None
     parameter_set: str | None
-    yafu: str | None
-    cado_nfs: str | None
     tuning: int
     ecm_check: int
 
 
-def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
-    """Give a run's cost, if it is to be fitted, as load_cost_runs describes.
+def _cost_run(row: _RunRow, step: Step) -> CostRun | None:
+    """Give the cost of a run load_cost_runs read of a step, unless it was contended.
 
     Returns:
         CostRun | None: The cost, or None if the run is left out.
     """
     method = row.method
 
-    if (
-        method not in COST_FEATURES
-        or contended(method, row.wall_time, row.cpu_time, row.threads)
-        or not _same_versions(row, versions)
-    ):
+    if contended(method, row.wall_time, row.cpu_time, row.threads):
         return None
 
     stopped = method in STOPS_ON_FACTOR and row.outcome == "split"
@@ -414,7 +439,7 @@ def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
 
     if method != "ecm":
         return CostRun(
-            Step(method),
+            step,
             row.digits,
             log_n,
             row.parameter_set,
@@ -426,24 +451,16 @@ def _cost_run(row: _RunRow, versions: Versions) -> CostRun | None:
             cpu_use=_cpu_use(row),
         )
 
-    b1, curves = row.b1, row.curves or 0
-
-    if b1 is None or b1 == LEGACY_ECM_STARTUP_B1 or not (curves or stopped):
-        return None
-
-    step = Step("ecm", b1)
-    engines = (row.stage1_engine, row.stage2_engine)
-
     return CostRun(
         step,
         row.digits,
         log_n,
         row.parameter_set,
         cost,
-        curves,
+        row.curves or 0,
         stopped,
         row.threads,
-        engines,
+        (row.stage1_engine, row.stage2_engine),
         bool(row.tuning),
         bool(row.ecm_check),
     )
@@ -464,20 +481,6 @@ def _cpu_use(row: _RunRow) -> float | None:
         return None
 
     return row.cpu_time / (row.wall_time * row.threads)
-
-
-def _same_versions(row: _RunRow, versions: Versions) -> bool:
-    """Whether a run was made with the given versions of the tools its method runs.
-
-    Runs made with a tool whose version is unknown can't be told apart by it, so they never are.
-
-    Returns:
-        bool: True if it was.
-    """
-    if row.method in YAFU_METHODS and (row.yafu is None or row.yafu != versions.yafu):
-        return False
-
-    return row.method != "nfs_cado" or (row.cado_nfs is not None and row.cado_nfs == versions.cado_nfs)
 
 
 def contended(method: str, wall_time: float, cpu_time: float | None, threads: int) -> bool:
@@ -2244,14 +2247,18 @@ def fit_costs(runs: Iterable[CostRun]) -> dict[Step, StepFit]:
     Returns:
         dict[Step, StepFit]: The fits, by step.
     """
-    runs = usable_runs(runs)
+    by_step: dict[Step, list[CostRun]] = {}
+
+    for run in usable_runs(runs):
+        by_step.setdefault(Step("ecm") if run.step.method == "ecm" else run.step, []).append(run)
+
     fits: dict[Step, StepFit] = {}
 
-    for step in dict.fromkeys(run.step for run in runs if run.step.method != "ecm"):
-        if (fit := CostFit.fit(step, runs)) is not None:  # pragma: no branch (each step here has runs)
+    for step, mine in by_step.items():
+        if step.method != "ecm" and (fit := CostFit.fit(step, mine)) is not None:
             fits[step] = fit
 
-    ecm = EcmFit.fit(runs)
+    ecm = EcmFit.fit(by_step.get(Step("ecm"), []))
 
     if ecm is not None:
         for curves, b1 in ECM_CURVES.values():

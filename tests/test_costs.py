@@ -592,7 +592,8 @@ def test_only_finished_runs_on_this_machine_and_these_tools_are_costs(database: 
 
     A run's cost is its wall time times its threads, whatever CPUs its job held. A run of rho, P-1 or ECM that found a
     factor is marked as having stopped early, as it ran only in part, and ECM's runs at LEGACY_ECM_STARTUP_B1, earlier
-    versions' runs of YAFU's start-up, are left out.
+    versions' runs of YAFU's start-up, are left out, as are its runs of no curves that found nothing, and runs of a
+    method that has no cost. A B1 recorded on another method's run plays no part in its step.
     """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs="abc")
     current = add_session(database, "CPU", "3.1.9", None)
@@ -611,7 +612,10 @@ def test_only_finished_runs_on_this_machine_and_these_tools_are_costs(database: 
     add_run(database, current, "ecm", 2.0, outcome="split", b1=11000, curves=2)
     add_run(database, current, "ecm", 0.25, b1=LEGACY_ECM_STARTUP_B1, curves=8)
     add_run(database, current, "ecm", 0.5, curves=8)
-    add_run(database, current, "rho", 0.125, outcome="split")
+    add_run(database, current, "ecm", 0.5, b1=11000, curves=0)
+    add_run(database, current, "ecm", 1.0, outcome="split", b1=11000)
+    add_run(database, current, "rho", 0.125, outcome="split", b1=11000)
+    add_run(database, current, "prp", 0.5)
     add_run(database, current, "nfs_cado", 5.0)
     add_run(database, earlier_cado, "nfs_cado", 6.0)
     add_run(database, earlier_cado, "tf", 0.5)
@@ -633,6 +637,7 @@ def test_only_finished_runs_on_this_machine_and_these_tools_are_costs(database: 
         (SIQS, 3.0, 1, False, 1, False),
         (Step("ecm", 11000), 8.0, 16, False, 1, True),
         (Step("ecm", 11000), 2.0, 2, True, 1, True),
+        (Step("ecm", 11000), 1.0, 0, True, 1, True),
         (Step("rho"), 0.125, 1, True, 1, True),
         (CADO, 6.0, 1, False, 1, True),
         (Step("tf"), 0.5, 1, False, 1, True),
