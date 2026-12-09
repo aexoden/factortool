@@ -323,6 +323,7 @@ def test_a_job_needing_more_cpus_than_are_free_waits_for_them_ahead_of_the_rest(
     started: list[str] = []
     held: dict[str, int] = {}
     lock = threading.Lock()
+    smalls_started = threading.Barrier(3, timeout=TOOL_STOP_TIMEOUT)
     big_started = threading.Event()
     follower_queued = threading.Event()
     order = {"small": 0, "follower": 0, "big": 1, "after": 2}
@@ -338,6 +339,10 @@ def test_a_job_needing_more_cpus_than_are_free_waits_for_them_ahead_of_the_rest(
         with lock:
             started.append(item)
             held[item] = job_cpus()
+
+        if item.startswith("small"):
+            # A thread may run its job well after the pool starts it, so none ends before all have been recorded.
+            _ = smalls_started.wait()
 
         if item == "big":
             big_started.set()
