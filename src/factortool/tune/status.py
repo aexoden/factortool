@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from factortool.tune.planner import simulate
+from factortool.tune.planner import forecast_time, simulate
 from factortool.util import format_count, format_duration
 
 if TYPE_CHECKING:
@@ -41,8 +41,9 @@ class Forecast:
     """The runs tuning is forecast to make still, from an assessment, and the time they take on tuning's CPUs.
 
     Where the forecast stopped at FORECAST_MAX_RUNS, or has probes, the first runs of steps with no runs, after which
-    it can't see how the step's other runs will go, the time is at least the time left. It is the forecast --plan
-    prints, so as rough: each run changes the costs, and with them the runs that follow.
+    it can't see how the step's other runs will go, or projected runs, at sizes a step has no runs near, whose time it
+    leaves out (forecast_time), the time is at least the time left. It is the forecast --plan prints, so as rough: each
+    run changes the costs, and with them the runs that follow.
     """
 
     runs: int
@@ -51,6 +52,9 @@ class Forecast:
 
     # The probes among the runs.
     probes: int
+
+    # The projected runs among the runs.
+    projected: int
 
     # The seconds of a CPU the forecast took.
     cpu_time: float
@@ -82,16 +86,12 @@ def forecast(assessment: Assessment, max_runs: int = FORECAST_MAX_RUNS) -> Forec
         Forecast: The forecast.
     """
     start = time.process_time()
-    runs = simulate(
-        assessment,
-        cpus=assessment.setup.cpus,
-        duration=lambda candidate: candidate.wall or 0.0,
-        max_runs=max_runs,
-    )
+    runs = simulate(assessment, cpus=assessment.setup.cpus, duration=forecast_time, max_runs=max_runs)
     wall = max((x.end for x in runs), default=0.0)
     probes = sum(x.candidate.kind == "probe" for x in runs)
+    projected = sum(x.candidate.projected for x in runs)
 
-    return Forecast(len(runs), wall, len(runs) >= max_runs, probes, time.process_time() - start)
+    return Forecast(len(runs), wall, len(runs) >= max_runs, probes, projected, time.process_time() - start)
 
 
 def progress(assessment: Assessment, forecast: Forecast | None = None) -> Progress:
@@ -118,12 +118,13 @@ def forecast_left(forecast: Forecast, elapsed: float) -> str:
         elapsed: The seconds since it was made.
 
     Returns:
-        str: The time: "about 2h 40m"; "at least 5h 10m" where the forecast stopped at its most runs or has probes;
-            "unknown" where it has probes and gives under a second; or "little" once the time it gave has passed.
+        str: The time: "about 2h 40m"; "at least 5h 10m" where the forecast stopped at its most runs or has probes or
+            projected runs; "unknown" where it has probes or projected runs and gives under a second; or "little" once
+            the time it gave has passed.
     """
     left = max(forecast.wall - elapsed, 0.0)
 
-    if forecast.capped or forecast.probes:
+    if forecast.capped or forecast.probes or forecast.projected:
         return f"at least {format_duration(left)}" if left >= 1 or forecast.capped else "unknown"
 
     return f"about {format_duration(left)}" if left >= 1 else "little"

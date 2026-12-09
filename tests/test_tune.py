@@ -115,6 +115,7 @@ from factortool.tune.planner import (
     check_results,
     collapse_levels,
     ecm_step,
+    forecast_time,
     simulate,
 )
 from factortool.tune.report import (
@@ -1718,6 +1719,24 @@ def test_a_forecast_lists_the_runs_it_expects_and_their_time(capsys: pytest.Capt
     assert "forecast" in output
     assert "SIQS at 70 digits" in output
     assert "of CPU time" in output
+
+
+def test_a_forecast_leaves_out_the_time_of_runs_at_sizes_with_none_near(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that the forecast marks runs whose time is projected from other sizes, giving its total as at least."""
+    sim = simulation()
+    _ = sim.tune(sim.setup(60, 60, ["siqs"]))
+    assessment = sim.assessment(sim.setup(60, 80, ["siqs"]))
+    print_forecast(assessment, 2, None, width=200)
+    output = flat(capsys.readouterr().out)
+    runs = simulate(assessment, cpus=2, duration=forecast_time)
+    seen = [x for x in runs if not x.candidate.projected]
+    cpu_time = sum(x.wall * x.candidate.sample.threads for x in seen)
+
+    assert all(x.wall == 0 for x in runs if x.candidate.projected)
+    assert f"at least {format_duration(max(x.end for x in runs))} on 2 CPUs ({format_duration(cpu_time)}" in output
+    assert " ? SIQS at 80 digits" in output
+    assert ", at least " in output
+    assert "?: a run at a size its step has no runs near" in output
 
 
 def test_a_forecast_with_nothing_to_run_says_so(capsys: pytest.CaptureFixture[str]) -> None:

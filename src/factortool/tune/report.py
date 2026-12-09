@@ -33,6 +33,7 @@ from factortool.tune.planner import (
     UnsettledEffect,
     UnsettledKind,
     collapse_levels,
+    forecast_time,
     simulate,
     unsettled_reasons,
 )
@@ -990,7 +991,7 @@ def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None, 
         width: The width to wrap the text to, by default the terminal's (MAX_TEXT_WIDTH where it isn't a terminal).
     """
     width = width or terminal_width()
-    runs = simulate(assessment, cpus=cpus, time_limit=time_limit, duration=lambda candidate: candidate.wall or 0.0)
+    runs = simulate(assessment, cpus=cpus, time_limit=time_limit, duration=forecast_time)
     print(
         _paragraph(
             "A forecast of the runs tuning would make, from the costs measured so far. Each run changes the costs, "
@@ -1008,18 +1009,18 @@ def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None, 
 
         for i, run in enumerate(runs, 1):
             rough = "~" if run.candidate.kind == "probe" else ""
-            rows.append(
-                [str(i), format_duration(run.start), rough + format_duration(run.wall), str(run.candidate.sample)]
-            )
+            took = "?" if run.candidate.projected else rough + format_duration(run.wall)
+            rows.append([str(i), format_duration(run.start), took, str(run.candidate.sample)])
 
         for line in format_table(rows):
             print(line)
 
         cpu_time = sum(x.wall * x.candidate.sample.threads for x in runs)
         end = max(x.end for x in runs)
+        projected = any(x.candidate.projected for x in runs)
         print(
-            f"{format_count(len(runs), 'run')}, about {format_duration(end)} on {format_count(cpus, 'CPU')} "
-            f"({format_duration(cpu_time)} of CPU time)."
+            f"{format_count(len(runs), 'run')}, {'at least' if projected else 'about'} {format_duration(end)} on "
+            f"{format_count(cpus, 'CPU')} ({format_duration(cpu_time)} of CPU time)."
         )
 
         if any(x.candidate.kind == "probe" for x in runs):
@@ -1027,6 +1028,15 @@ def print_forecast(assessment: Assessment, cpus: int, time_limit: float | None, 
                 _paragraph(
                     "~: the first run of a step with no runs, whose time is only a rough guess, and after which the "
                     "forecast can't see how the step's other runs will go.",
+                    width,
+                )
+            )
+
+        if projected:
+            print(
+                _paragraph(
+                    "?: a run at a size its step has no runs near, whose time, projected from other sizes, may be "
+                    "far off, and is left out of the times.",
                     width,
                 )
             )

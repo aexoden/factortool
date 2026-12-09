@@ -8,7 +8,8 @@ import math
 
 import pytest
 
-from factortool.tune.planner import simulate
+from factortool.costs import NEAR_DIGITS
+from factortool.tune.planner import forecast_time, simulate
 from factortool.tune.status import (
     Forecast,
     Progress,
@@ -32,7 +33,7 @@ def test_a_forecast_gives_the_runs_and_time_the_forecast_of_plan_gives() -> None
     """Test that a forecast counts the runs --plan would list, and the time until the last ends."""
     sim = simulation()
     assessment = sim.assessment(sim.setup(60, 62, ["siqs"]))
-    runs = simulate(assessment, cpus=sim.cpus, duration=lambda x: x.wall or 0.0)
+    runs = simulate(assessment, cpus=sim.cpus, duration=forecast_time)
     made = forecast(assessment)
 
     assert runs
@@ -51,6 +52,22 @@ def test_a_forecast_stopped_at_its_most_runs_gives_the_time_as_at_least_theirs()
     assert forecast_left(made, 0.0).startswith("at least ")
 
 
+def test_a_forecast_leaves_out_the_time_of_runs_projected_to_sizes_with_none_near() -> None:
+    """Test that runs at sizes a step has no runs near are counted, but their projected time isn't."""
+    sim = simulation()
+    _ = sim.tune(sim.setup(40, 40, ["siqs"]))
+    assessment = sim.assessment(sim.setup(40, 60, ["siqs"]))
+    runs = simulate(assessment, cpus=sim.cpus, duration=lambda x: x.wall or 0.0)
+    projected = [x for x in runs if x.candidate.projected]
+    made = forecast(assessment)
+
+    assert projected
+    assert all(x.candidate.sample.digits > 40 + NEAR_DIGITS for x in projected)
+    assert made.projected == len(projected)
+    assert made.wall < max(x.end for x in runs)
+    assert forecast_left(made, 0.0).startswith(("at least ", "unknown"))
+
+
 def test_a_forecast_with_nothing_to_run_takes_no_time() -> None:
     """Test that a forecast from an assessment needing no runs gives none."""
     sim = simulation()
@@ -64,14 +81,16 @@ def test_a_forecast_with_nothing_to_run_takes_no_time() -> None:
 @pytest.mark.parametrize(
     ("made", "elapsed", "expected"),
     [
-        (Forecast(10, 9600.0, capped=False, probes=0, cpu_time=1.0), 0.0, "about 2h 40m"),
-        (Forecast(10, 9600.0, capped=False, probes=0, cpu_time=1.0), 600.0, "about 2h 30m"),
-        (Forecast(10, 9600.0, capped=False, probes=0, cpu_time=1.0), 9600.0, "little"),
-        (Forecast(300, 9600.0, capped=True, probes=0, cpu_time=1.0), 0.0, "at least 2h 40m"),
-        (Forecast(10, 9600.0, capped=False, probes=1, cpu_time=1.0), 0.0, "at least 2h 40m"),
-        (Forecast(2, 0.01, capped=False, probes=2, cpu_time=1.0), 0.0, "unknown"),
+        (Forecast(10, 9600.0, capped=False, probes=0, projected=0, cpu_time=1.0), 0.0, "about 2h 40m"),
+        (Forecast(10, 9600.0, capped=False, probes=0, projected=0, cpu_time=1.0), 600.0, "about 2h 30m"),
+        (Forecast(10, 9600.0, capped=False, probes=0, projected=0, cpu_time=1.0), 9600.0, "little"),
+        (Forecast(300, 9600.0, capped=True, probes=0, projected=0, cpu_time=1.0), 0.0, "at least 2h 40m"),
+        (Forecast(10, 9600.0, capped=False, probes=1, projected=0, cpu_time=1.0), 0.0, "at least 2h 40m"),
+        (Forecast(2, 0.01, capped=False, probes=2, projected=0, cpu_time=1.0), 0.0, "unknown"),
+        (Forecast(10, 9600.0, capped=False, probes=0, projected=3, cpu_time=1.0), 0.0, "at least 2h 40m"),
+        (Forecast(3, 0.0, capped=False, probes=0, projected=3, cpu_time=1.0), 0.0, "unknown"),
     ],
-    ids=["new", "aged", "passed", "capped", "probes", "only-probes"],
+    ids=["new", "aged", "passed", "capped", "probes", "only-probes", "projected", "only-projected"],
 )
 def test_the_time_left_counts_down_from_the_forecast(made: Forecast, elapsed: float, expected: str) -> None:
     """Test that the time left is the forecast's less the time since, never below none."""
@@ -135,7 +154,7 @@ def test_the_status_says_what_each_cpu_is_doing_and_how_far_tuning_has_come() ->
     status.apply(RunEnded(2, "made"))
     status.apply(Waiting("until the refit running ends"))
     status.apply(RefitStarted(1100.0))
-    made = Forecast(40, 9600.0, capped=False, probes=0, cpu_time=1.0)
+    made = Forecast(40, 9600.0, capped=False, probes=0, projected=0, cpu_time=1.0)
     sizes = (SizeProgress(30, settled=True, uncertainty=0.05), SizeProgress(31, settled=False, uncertainty=0.2))
     status.apply(RefitEnded(Progress(sizes, made)))
 

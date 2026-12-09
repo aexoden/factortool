@@ -481,6 +481,10 @@ class Candidate:
     # For a check, what every run but the checks predicts of it (held_out_estimate), to judge it by as it ends.
     held_out: HeldOutEstimate | None = None
 
+    # Whether its time is projected from runs at other sizes, none being near its own, and so may be far off: from a
+    # step's smallest sizes, where its startup dominates, by orders of magnitude.
+    projected: bool = False
+
     @property
     def cost(self) -> float | None:
         """The seconds of a CPU its job is predicted to hold its CPUs for."""
@@ -607,6 +611,9 @@ class _Forecast:
     # The interval of the mean cost, of the estimate or of the projection, in seconds of a CPU.
     low: float = 0.0
     high: float = math.inf
+
+    # Whether it is projected from the runs at other sizes, none being near (Candidate.projected).
+    projected: bool = False
 
 
 def configured_methods(config: Config) -> tuple[TuneMethod, ...]:
@@ -864,7 +871,7 @@ class _Assessor:
 
         projected = fit.project(digits, threads=threads)
 
-        return _Forecast(projected.cost, projected.cost, None, projected.low, projected.high)
+        return _Forecast(projected.cost, projected.cost, None, projected.low, projected.high, projected=True)
 
     def _ecm_forecast(self, b1: int, digits: int, curves: int) -> _Forecast | None:
         """Predict the cost of a run of some curves of ECM with a B1 at a size, its fixed cost included (forecast).
@@ -889,7 +896,7 @@ class _Assessor:
 
             total = projected.total
 
-            return _Forecast(total.cost, total.cost, None, total.low, total.high)
+            return _Forecast(total.cost, total.cost, None, total.low, total.high, projected=True)
 
         # The nearest B1 with runs, by its log, of the schedule's.
         nearest = min(
@@ -1694,7 +1701,16 @@ def _runs(assessor: _Assessor, terms: Sequence[Term]) -> list[Candidate]:
             if (forecast := assessor.forecast(step, digits, sample.threads, sample.curves)) is not None:
                 threads = sample.threads
                 usable = model.usable(step, digits)
-                candidates.append(Candidate(sample, "run", forecast.cost / threads, forecast.longest / threads, usable))
+                candidates.append(
+                    Candidate(
+                        sample,
+                        "run",
+                        forecast.cost / threads,
+                        forecast.longest / threads,
+                        usable,
+                        projected=forecast.projected,
+                    )
+                )
 
     return candidates
 
@@ -2677,6 +2693,19 @@ class Scheduled:
     def end(self) -> float:
         """When the run ends."""
         return self.start + self.wall
+
+
+def forecast_time(candidate: Candidate) -> float:
+    """Give the time a forecast counts a run as taking: its time predicted, or none where that is projected.
+
+    A projected time (Candidate.projected) can be off by orders of magnitude, and as a forecast doesn't learn from the
+    runs it makes, it would count every such run at its size so, so a forecast leaves them out, giving the time of
+    the rest, a time tuning takes at least.
+
+    Returns:
+        float: The seconds.
+    """
+    return 0.0 if candidate.projected else candidate.wall or 0.0
 
 
 def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what it learns as runs end)

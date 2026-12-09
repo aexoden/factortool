@@ -108,8 +108,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   each run is logged as it ends with its time beside the estimate, and none is
   started that is expected to end after `--time-limit`. Tuning logs as it
   starts how many sizes are settled, once its runs are under way a rough
-  forecast of the time it takes to settle them all, then the sizes each refit
-  settles, and every five minutes its status: what each CPU is running and for
+  forecast of the time it takes to settle them all (at least, while it forecasts
+  runs at sizes a step has no runs near, whose time it can't tell and leaves
+  out), then the sizes each refit settles, and every five minutes its status:
+  what each CPU is running and for
   how long, the sizes settled, the runs made and the time left. `--dashboard`
   shows these instead in a panel at the foot of the terminal, kept up to date,
   with each size's progress. A cost runs

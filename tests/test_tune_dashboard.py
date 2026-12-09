@@ -70,7 +70,7 @@ def busy_status() -> TuneStatus:
     status.apply(RefitStarted(1000.0))
     known = {20: 0.05, 21: 0.05, 22: 0.2, 23: float("inf")}
     sizes = tuple(SizeProgress(d, settled=d < 22, uncertainty=x) for d, x in known.items())
-    status.apply(RefitEnded(Progress(sizes, Forecast(40, 9600.0, capped=False, probes=0, cpu_time=1.0))))
+    status.apply(RefitEnded(Progress(sizes, Forecast(40, 9600.0, capped=False, probes=0, projected=0, cpu_time=1.0))))
     status.apply(RunStarted(0, "SIQS at 92 digits", 1, 245.0, 1500.0))
     status.apply(RunStarted(1, "NFS at 99 digits on 2 threads", 2, 60.0, 1500.0))
     status.apply(RunStarted(2, "TF at 20 digits", 1, 0.01, 1690.0))
