@@ -14,7 +14,7 @@ import threading
 import time
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple, cast, final
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast, final
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
@@ -78,6 +78,30 @@ class Several[T](tuple[T, ...]):
 
 # What a job returns to follow it: nothing, an item, or several.
 type Successors[T] = T | Several[T] | None
+
+
+class Supply[T](Protocol):
+    """Where a run (CpuPool.run) gets more items while it runs, so that its CPUs needn't idle as its chains end."""
+
+    @property
+    def live(self) -> bool:
+        """Whether more items may still come, so that the run isn't ending as its chains do."""
+        ...
+
+    def request(self, chains: int) -> concurrent.futures.Future[Iterable[T]] | None:
+        """Start getting more items in the background, if more are wanted now.
+
+        Args:
+            chains: The chains of the run not yet at their last job (CpuPool.run's R), fillers left out.
+
+        Returns:
+            Future[Iterable[T]] | None: The items, once got, or None if none are wanted now.
+        """
+        ...
+
+    def abandon(self) -> None:
+        """Have the request underway end as soon as it can, as a job of the run has failed, its items being dropped."""
+        ...
 
 
 # The job the current thread is running, if any.
@@ -184,6 +208,7 @@ class CpuPool:
         dropped: Callable[[T], None] | None = None,
         filler: Callable[[T], bool] | None = None,
         duration: Callable[[T], Duration | None] | None = None,
+        supply: Supply[T] | None = None,
     ) -> None:
         """Run work on each item as a job, as many at once as the CPUs allow, along with the items the jobs add.
 
@@ -229,6 +254,16 @@ class CpuPool:
         delayed only where a job started past it overruns its estimate, or where the running jobs end sooner than
         likely. Without duration, or estimates, nothing starts while an item waits.
 
+        A supply, if given, adds items as the run goes (Supply). Whenever a CPU is free once the items that may start
+        have, no item waits for CPUs and no request is underway, it is asked for more (though, while jobs run, not
+        again after a request got none until one of them ends), given the chains left (R, less the item about to
+        start), and a request it starts holds a CPU until its items are got, which are then queued as the items given
+        are. So the work of getting them, which a supply may do in a process of its own, has a CPU nothing else runs
+        on. While it is live, a last job holds just the CPUs it needs, as the spare CPUs are kept for the items to come
+        rather than shared out (a last job started then keeps only those CPUs, even once the supply is no longer live),
+        and the run ends only once no job is running and no request is underway, so that, after a job fails, it asks the
+        supply to abandon a request already underway (Supply.abandon) and waits for it.
+
         An exception in any job ends the run: no further items are started, the jobs already running are left to finish,
         and the exception is then raised here as if it had happened in the calling thread. A running job that does
         several pieces of work in turn can stop between them once run_failed says so. Any other exception is raised
@@ -237,7 +272,8 @@ class CpuPool:
         Raises:
             Interrupted: If a job was abandoned, and no other job failed.
         """
-        state = _RunState(self.cpus, skip, priority, last, needs, dropped, filler, duration)
+        state = _RunState(self.cpus, skip, priority, last, needs, dropped, filler, duration, supply)
+        requested: concurrent.futures.Future[Iterable[T]] | None = None
 
         try:
             for item in items:
@@ -249,15 +285,29 @@ class CpuPool:
                         item, job = started
                         state.running[executor.submit(self._run_job, work, item, job.cpus, state.failed)] = job
 
-                    if not state.running:
+                    if requested is None:
+                        requested = state.request()
+
+                    if not state.running and requested is None:
                         break
 
-                    done, _ = concurrent.futures.wait(state.running, return_when=concurrent.futures.FIRST_COMPLETED)
+                    pending = cast("set[concurrent.futures.Future[object]]", set(state.running))
+
+                    if requested is not None:
+                        pending.add(cast("concurrent.futures.Future[object]", requested))
+
+                    done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
 
                     for future in done:
-                        state.finish(future)
+                        if requested is not None and future is requested:
+                            state.supplied(requested)
+                            requested = None
+                        else:
+                            state.finish(cast("concurrent.futures.Future[Successors[T]]", future))
         finally:
-            # Even if one of the run's rules raised here, the items that won't start are told of.
+            # Even if one of the run's rules raised here, the items that won't start are told of, and a request underway
+            # is abandoned, so that the supply can end it rather than leave it running.
+            state.abandon_request()
             state.drop_queued()
 
         if state.errors:
@@ -278,6 +328,7 @@ class _RunState[T]:
         dropped: Callable[[T], None] | None = None,
         filler: Callable[[T], bool] | None = None,
         duration: Callable[[T], Duration | None] | None = None,
+        supply: Supply[T] | None = None,
     ) -> None:
         """Initialize the state of a run with the given CPUs free, nothing queued, and the run's rules."""
         self.cpus: int = cpus
@@ -295,6 +346,7 @@ class _RunState[T]:
         self._dropped: Callable[[T], None] | None = dropped
         self._filler: Callable[[T], bool] | None = filler
         self._duration: Callable[[T], Duration | None] | None = duration
+        self._supply: Supply[T] | None = supply
         self._queue: list[_Queued[T]] = []
 
         # The duration estimated for each queued item asked whether it may start past a waiting one, by the order it
@@ -322,6 +374,11 @@ class _RunState[T]:
 
         # The jobs running that aren't the last of their chains, but for fillers.
         self._chains_running: int = 0
+
+        # Whether the supply's last request got no items, so that it isn't asked again until a job ends, and whether a
+        # request is underway that hasn't been abandoned.
+        self._starved: bool = False
+        self._requesting: bool = False
 
     def _is_filler(self, item: T) -> bool:
         """Whether filler marks an item.
@@ -358,6 +415,12 @@ class _RunState[T]:
             self._dropped(item)
 
         return True
+
+    def abandon_request(self) -> None:
+        """Ask the supply to end a request underway soon, if there is one, as the run is ending."""
+        if self._requesting and self._supply is not None:
+            self._supply.abandon()
+            self._requesting = False
 
     def drop_queued(self) -> None:
         """Tell dropped of each item still queued or waiting, as none of them will start, and forget them."""
@@ -453,9 +516,11 @@ class _RunState[T]:
                     self._durations = {k: v for k, v in self._durations.items() if k in queued}
 
                 # With no more CPUs free than chains to share them, each share is one, and nothing is held back, so
-                # what the queued items need isn't asked, which would take time for every item queued.
+                # what the queued items need isn't asked, which would take time for every item queued. While more
+                # items may come, the spare CPUs are kept for them.
                 chains = self._chains() + 1
-                cpus = needed if self.free <= chains else max(needed, math.ceil(self._shared() / chains))
+                supplied = self._supply is not None and self._supply.live
+                cpus = needed if supplied or self.free <= chains else max(needed, math.ceil(self._shared() / chains))
             else:
                 cpus = needed
                 self._chains_running += not is_filler
@@ -492,7 +557,8 @@ class _RunState[T]:
         )
         freed = itertools.accumulate(cpus for _, cpus in jobs)
 
-        # The running jobs hold every CPU not free, so enough of them end to free what it needs.
+        # The running jobs hold every CPU not free, but for one a request of the supply may hold, so enough of them
+        # likely end to free what it needs, unless that one is among them.
         return next((ends for (ends, _), cpus in zip(jobs, freed, strict=True) if cpus >= needed - self.free), math.inf)
 
     def _backfill(self) -> tuple[T, _Running] | None:
@@ -567,11 +633,50 @@ class _RunState[T]:
 
         return max(1, self.free - extra)
 
+    def request(self) -> concurrent.futures.Future[Iterable[T]] | None:
+        """Ask the supply for more items, if there is one, a CPU is free and no job has failed, holding a CPU for it.
+
+        No request is made while an item waits for CPUs, as its CPU would delay that item, nor, while jobs run, after a
+        request got no items until one of them ends, as the supply had nothing to give.
+
+        Returns:
+            Future[Iterable[T]] | None: The items, once got, or None if none were asked for, or none are wanted now.
+        """
+        if self._supply is None or self.free <= 0 or self.errors or self._waiting is not None:
+            return None
+
+        if self._starved and self.running:
+            return None
+
+        if (requested := self._supply.request(self._chains())) is not None:
+            self.free -= 1
+            self._requesting = True
+
+        return requested
+
+    def supplied(self, future: concurrent.futures.Future[Iterable[T]]) -> None:
+        """Count a request of the supply as ended, freeing its CPU and queueing its items, or keeping its exception."""
+        self.free += 1
+        self._settled = False
+        self._requesting = False
+
+        if (error := future.exception()) is not None:
+            self.errors.append(error)
+            self.failed.set()
+            return
+
+        items = list(future.result())
+        self._starved = not items
+
+        for item in items:
+            self.enqueue(item)
+
     def finish(self, future: concurrent.futures.Future[Successors[T]]) -> None:
         """Count a job as ended, freeing its CPUs and queueing the items it returned, or keeping its exception."""
         job = self.running.pop(future)
         self.free += job.cpus
         self._settled = False
+        self._starved = False
 
         if job.chain:
             self._chains_running -= 1
@@ -579,6 +684,9 @@ class _RunState[T]:
         if (error := future.exception()) is not None:
             self.errors.append(error)
             self.failed.set()
+
+            # The run waits for a request underway, which is asked to end soon, as its items will be dropped.
+            self.abandon_request()
             return
 
         successors = future.result()

@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import threading
 import time
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 import pytest
 
@@ -1179,3 +1180,256 @@ def test_an_item_that_no_longer_fits_once_skip_is_asked_is_left_queued(monkeypat
     assert run.started_past() == set()
     assert run.before_big["short"] is False
     assert run.dropped == []
+
+
+class ListSupply:
+    """A supply giving its batches of items in turn, one each request, then none, recording what it was told."""
+
+    def __init__(self, batches: list[list[int]], *, wanted_below: int = 1_000_000) -> None:
+        """Give the batches in turn, whenever fewer chains than wanted_below are left."""
+        self.batches: list[list[int]] = batches
+        self.wanted_below: int = wanted_below
+        self.chains: list[int] = []
+        self.asked: list[int] = []
+        self.release: threading.Event = threading.Event()
+        self.release.set()
+        self.abandoned: bool = False
+        self._executor: concurrent.futures.ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor(1)
+
+    @property
+    def live(self) -> bool:
+        """Whether a batch is left to give."""
+        return bool(self.batches)
+
+    def request(self, chains: int) -> concurrent.futures.Future[Iterable[int]] | None:
+        """Give the next batch once released, if any is left and few enough chains are.
+
+        Returns:
+            Future[Iterable[int]] | None: The batch, or None.
+        """
+        self.asked.append(chains)
+
+        if not self.batches or chains >= self.wanted_below:
+            return None
+
+        self.chains.append(chains)
+        batch = self.batches.pop(0)
+
+        def get() -> list[int]:
+            _ = self.release.wait(TOOL_STOP_TIMEOUT)
+            return batch
+
+        return self._executor.submit(get)
+
+    def abandon(self) -> None:
+        """Record that the request underway was abandoned, releasing it."""
+        self.abandoned = True
+        self.release.set()
+
+
+def test_a_supply_adds_items_until_it_gives_no_more() -> None:
+    """Test that the items a supply gives run with those given, and the run ends once it has nothing more to give."""
+    supply = ListSupply([[3, 4], [5]])
+    ran: list[int] = []
+    lock = threading.Lock()
+
+    def work(item: int) -> None:
+        with lock:
+            ran.append(item)
+
+    CpuPool(2).run([1, 2], work, skip=never_skip, supply=supply)
+
+    assert sorted(ran) == [1, 2, 3, 4, 5]
+    assert not supply.live
+
+
+def test_a_supply_is_told_the_chains_left() -> None:
+    """Test that a supply is told the chains not yet at their last job, and so can decline while many are left."""
+    supply = ListSupply([[10]], wanted_below=1)
+
+    def work(item: int) -> Successors[int]:
+        return item + 100 if item < 3 else None
+
+    CpuPool(3).run([1], work, skip=never_skip, last=lambda item: item >= 100, supply=supply)
+
+    # Asked first as the chain given starts, then given its items only once that chain is at its last job.
+    assert supply.asked[0] == 1
+    assert supply.chains == [0]
+    assert not supply.live
+
+
+def test_a_supply_that_gives_nothing_is_asked_again_only_once_a_job_ends() -> None:
+    """Test that a request that got no items isn't repeated while the jobs running are as they were."""
+    running = threading.Event()
+    asked_while_running: list[int] = []
+
+    class WatchingSupply(ListSupply):
+        @override
+        def request(self, chains: int) -> concurrent.futures.Future[Iterable[int]] | None:
+            if running.is_set():
+                asked_while_running.append(chains)
+
+            return super().request(chains)
+
+    empty: list[list[int]] = [[] for _ in range(100)]
+    supply = WatchingSupply([*empty, [2]])
+
+    def work(item: int) -> None:
+        if item == 1:
+            running.set()
+            time.sleep(0.1)
+            running.clear()
+
+    CpuPool(2).run([1], work, skip=never_skip, supply=supply)
+
+    # Asked at most once while the one job ran (as it started), then in turn as nothing ran, until none were left.
+    assert len(asked_while_running) <= 1
+    assert not supply.live
+
+
+def test_a_supply_is_not_asked_while_an_item_waits_for_cpus() -> None:
+    """Test that a request doesn't take the CPUs an item is waiting for."""
+    started: list[int] = []
+    waited: list[bool] = []
+
+    class WatchingSupply(ListSupply):
+        @override
+        def request(self, chains: int) -> concurrent.futures.Future[Iterable[int]] | None:
+            waited.append(1 in started and 2 not in started)
+            return super().request(chains)
+
+    def work(item: int) -> None:
+        started.append(item)
+
+        if item == 1:
+            time.sleep(0.05)
+
+    CpuPool(2).run(
+        [1, 2], work, skip=never_skip, needs=lambda item: 2 if item == 2 else 1, supply=WatchingSupply([[3]])
+    )
+
+    assert not any(waited)
+    assert sorted(started) == [1, 2, 3]
+
+
+def test_a_request_of_a_supply_holds_a_cpu() -> None:
+    """Test that a request underway holds a CPU, which no job runs on until its items are got."""
+    supply = ListSupply([[10]])
+    supply.release.clear()
+    running = 0
+    most = 0
+    lock = threading.Lock()
+
+    def work(item: int) -> Successors[int]:
+        nonlocal running, most
+
+        with lock:
+            running += 1
+            most = max(most, running)
+
+        time.sleep(0.05)
+
+        with lock:
+            running -= 1
+
+        if item == 3:
+            supply.release.set()
+
+        return Several([2, 3]) if item == 1 else None
+
+    CpuPool(2).run([1], work, skip=never_skip, supply=supply)
+
+    assert most == 1
+
+
+def test_last_jobs_hold_just_what_they_need_while_a_supply_is_live() -> None:
+    """Test that the spare CPUs are kept for the items to come rather than shared among the last jobs."""
+    supply = ListSupply([[2]], wanted_below=0)
+    held: dict[int, int] = {}
+
+    def work(item: int) -> None:
+        held[item] = job_cpus()
+
+    CpuPool(4).run([1], work, skip=never_skip, supply=supply)
+
+    assert held == {1: 1}
+
+    held.clear()
+    CpuPool(4).run([1], work, skip=never_skip, supply=ListSupply([]))
+
+    assert held == {1: 4}
+
+
+def test_a_failed_request_ends_the_run() -> None:
+    """Test that a supply's request that raises ends the run, the jobs running finishing, and is raised."""
+
+    class FailingSupply(ListSupply):
+        @override
+        def request(self, chains: int) -> concurrent.futures.Future[Iterable[int]] | None:
+            future: concurrent.futures.Future[Iterable[int]] = concurrent.futures.Future()
+            future.set_exception(RuntimeError("fetch failed"))
+            self.batches.clear()
+            return future
+
+    ran: list[int] = []
+    dropped: list[int] = []
+
+    def work(item: int) -> None:
+        ran.append(item)
+
+    def work_branching(item: int) -> Successors[int]:
+        work(item)
+        return Several([2, 3]) if item == 1 else None
+
+    with pytest.raises(RuntimeError, match="fetch failed"):
+        CpuPool(2).run([1], work_branching, skip=never_skip, dropped=dropped.append, supply=FailingSupply([[4]]))
+
+    assert ran == [1]
+    assert dropped == [2, 3]
+
+
+def test_items_supplied_after_a_job_fails_are_dropped() -> None:
+    """Test that the items of a request underway as a job fails are dropped rather than started."""
+    supply = ListSupply([[3, 4]])
+    supply.release.clear()
+    dropped: list[int] = []
+
+    def work(item: int) -> None:
+        if item == 1:
+            # The request is underway, held until abandoned.
+            while not supply.chains:
+                time.sleep(0.01)
+
+            message = "tool failed"
+            raise RuntimeError(message)
+
+    with pytest.raises(RuntimeError, match="tool failed"):
+        CpuPool(2).run([1], work, skip=never_skip, dropped=dropped.append, supply=supply)
+
+    assert supply.abandoned
+    assert sorted(dropped) == [3, 4]
+
+
+def test_a_request_underway_is_abandoned_when_a_rule_raises() -> None:
+    """Test that a run ended by one of its rules raising abandons the supply's request underway."""
+    supply = ListSupply([[3]])
+    supply.release.clear()
+
+    def priority(item: int) -> tuple[int]:
+        if item == 2:
+            # The request was made as the first item started, and is held until abandoned.
+            message = "rule failed"
+            raise RuntimeError(message)
+
+        return (item,)
+
+    def work(item: int) -> Successors[int]:
+        while not supply.chains:
+            time.sleep(0.01)
+
+        return 2 if item == 1 else None
+
+    with pytest.raises(RuntimeError, match="rule failed"):
+        CpuPool(2).run([1], work, skip=never_skip, priority=priority, supply=supply)
+
+    assert supply.abandoned
