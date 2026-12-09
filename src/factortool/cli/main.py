@@ -36,6 +36,7 @@ from factortool.exit_status import ExitStatus
 from factortool.explore import Explorer, explorer_for, explorer_from, load_troubled, notice
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
+from factortool.live import LiveState
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel, latest_pretests
 from factortool.number import Number, Outcome
@@ -214,6 +215,9 @@ class Session:
     runs: RunLog | None = None
     session_id: int | None = None
     cleanup: Cleanup = field(default_factory=Cleanup)
+
+    # The numbers and running jobs kept for the dashboard, if kept.
+    live: LiveState | None = None
 
 
 def validate_arguments(args: Arguments, backend_name: str) -> None:
@@ -620,6 +624,9 @@ def report(session: Session, numbers: Collection[Number]) -> None:
     """
     cleanup = session.cleanup
 
+    if numbers and session.live is not None:
+        cleanup.run("record the numbers ended", session.live.end, numbers)
+
     if numbers:
         cleanup.run("report unfinished work", report_unfinished, session.backend, numbers)
         cleanup.run("report summary", report_summary, numbers)
@@ -742,6 +749,10 @@ class Refills:
 
         # The backend leaves out the numbers held, but the engine leaves out any that come back all the same.
         fresh = numbers - refill.held
+
+        if session.live is not None:
+            session.live.take_on(fresh)
+
         self._refills += 1
         self._fetched = len(numbers)
         self.in_hand |= fresh
@@ -917,6 +928,9 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
         logger.warning("No numbers to factor")
         return ExitStatus.SUCCESS
 
+    if session.live is not None:
+        session.live.take_on(numbers)
+
     explorer = start_exploring(session, numbers)
     refills = None
 
@@ -965,7 +979,7 @@ def factor_numbers(
     # Each number retains its own state, so we can safely process them independently, regardless of what happens in the
     # engine.
     try:
-        engine = FactorEngine(session.config, session.interrupts)
+        engine = FactorEngine(session.config, session.interrupts, session.live)
         limits = get_time_limits(args, session.backend)
         status = (
             engine.run(sorted(numbers), limits) if refills is None else engine.run(sorted(numbers), limits, refills)
@@ -1136,7 +1150,8 @@ def run_session_with_state(
     runs = RunLog(database, session_id)
     model = load_model(config, database, session_id)
     backend = start_backend(config, model, database, interrupts, runs)
-    session = Session(config, model, database, backend, interrupts, runs, session_id)
+    live = LiveState(database, session_id, config.max_threads)
+    session = Session(config, model, database, backend, interrupts, runs, session_id, live=live)
 
     logger.info("Using backend: {}", config.backend)
     logger.info("Using factoring mode: {}", config.factoring_mode)
@@ -1144,8 +1159,10 @@ def run_session_with_state(
 
     # The backend is closed last, as flushing its pending submissions can take some time.
     try:
+        live.start()
         status = run_batch(args, session)
     finally:
+        session.cleanup.run("stop recording the numbers and jobs", live.close)
         session.cleanup.run("close the backend", session.backend.close)
 
     # The refused results are kept for the next run, but whatever caused the refusal needs attention first.

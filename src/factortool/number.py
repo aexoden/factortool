@@ -934,6 +934,11 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         return self._model.job_threads([(method, digits) for _, method, digits in finishing], time_left)
 
+    @property
+    def final_methods(self) -> tuple[str, ...]:
+        """The final methods the number's composites were last sized for (final_cpus), each once, in standard mode."""
+        return tuple(dict.fromkeys(self._sized.values()))
+
     def final_duration(self, time_left: float | None) -> Duration | None:
         """Estimate how long a job finishing the number's composites takes on the CPUs it needs.
 

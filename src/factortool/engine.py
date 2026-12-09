@@ -19,16 +19,17 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
-from factortool.constants import ECM_CURVES
+from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool, Duration, Several, Successors, job_cpus, run_failed
 from factortool.model import STAGES
-from factortool.number import ChunkedLevel, EcmChunk, Number
+from factortool.number import PRETEST_METHOD_NAMES, ChunkedLevel, EcmChunk, Number
 from factortool.tools import ToolDeadlineExceeded, abandon_tools, tool_deadline
 from factortool.util import format_count, format_number
 
 if TYPE_CHECKING:
     from factortool.config import Config
+    from factortool.live import LiveState
 
 
 class EngineStatus(Enum):
@@ -206,12 +207,87 @@ class _Refills[T]:
         self._executor.shutdown()
 
 
+# What the live state calls a request of a continuous run's source, which holds a CPU while underway.
+FETCHING_LABEL = "fetching more numbers"
+
+
+def _largest_digits(number: Number) -> int | None:
+    """Give the digits of a number's largest composite.
+
+    Returns:
+        int | None: The digits, or None if it has no composite left.
+    """
+    # Read once, as another thread may replace them.
+    composites = number.composite_factors
+
+    return len(str(max(composites))) if composites else None
+
+
+def describe_yafu(number: Number) -> tuple[str, int | None]:
+    """Describe a job of yafu mode for the live state: YAFU's factor(), and its number's largest composite's digits.
+
+    Returns:
+        tuple[str, int | None]: The label and the digits.
+    """
+    return "YAFU factor()", _largest_digits(number)
+
+
+def describe_step(pending: PendingStep) -> tuple[str, int | None]:
+    """Describe a job of standard mode for the live state: its method, and the digits of the composite it works on.
+
+    A step names the method of its stage, a chunk its level of ECM and which chunk it is, and the final step the final
+    methods its number's composites were sized for (Number.final_methods), the composite being the largest of its
+    number's but for a chunk's own.
+
+    Returns:
+        tuple[str, int | None]: The label and the digits.
+    """
+    number, step, chunk = pending
+
+    if chunk is not None:
+        level = chunk.level
+        return f"ECM t{level.level}, chunk {chunk.part + 1} of {len(level.curves)}", len(str(level.n))
+
+    if (stage := STEPS[step].stage) is None:
+        methods = ", ".join(FINAL_METHOD_NAMES.get(x, x) for x in number.final_methods) or "final factoring"
+        return methods, _largest_digits(number)
+
+    info = STAGES[stage]
+    label = f"ECM t{info.level}" if info.method == "ecm" else PRETEST_METHOD_NAMES[info.method]
+
+    return label, _largest_digits(number)
+
+
+class _JobWatcher[T]:
+    """Keeps the jobs of a run of the engine's pool in a session's live state, each described by its item (Watcher)."""
+
+    def __init__(self, live: LiveState, describe: Callable[[T], tuple[str, int | None]]) -> None:
+        """Keep the jobs in the live state, describing each by its item."""
+        self._live: LiveState = live
+        self._describe: Callable[[T], tuple[str, int | None]] = describe
+
+    def started(self, item: T | None, cpus: int, expected: float | None) -> int:
+        """Note that a job, or a request of the run's source, started.
+
+        Returns:
+            int: The key to tell of its end by.
+        """
+        label, digits = (FETCHING_LABEL, None) if item is None else self._describe(item)
+
+        return self._live.job_started(label, digits, cpus, expected)
+
+    def ended(self, key: int) -> None:
+        """Note that a job ended."""
+        self._live.job_ended(key)
+
+
 class FactorEngine:
     """Engine for managing factorization tasks."""
 
-    def __init__(self, config: Config, interrupts: InterruptState) -> None:
-        """Initialize the factorization engine."""
+    def __init__(self, config: Config, interrupts: InterruptState, live: LiveState | None = None) -> None:
+        """Initialize the factorization engine, keeping the jobs it runs in a session's live state, if given."""
         self._config: Config = config
+        self._live: LiveState | None = live
 
         self._limits: TimeLimits = TimeLimits()
         self._start_time: float = time.monotonic()
@@ -498,6 +574,9 @@ class FactorEngine:
         self._limits = limits if limits is not None else TimeLimits()
         self._start_time = time.monotonic()
 
+        if self._live is not None:
+            self._live.factoring_started()
+
         with self._numbers_lock:
             self._numbers = tuple(numbers)
             self._generations = {}
@@ -558,6 +637,7 @@ class FactorEngine:
                 needs=lambda number: number.final_cpus(self._time_left(number)),
                 duration=lambda number: number.final_duration(self._time_left(number)),
                 supply=refills,
+                watcher=None if self._live is None else _JobWatcher(self._live, describe_yafu),
             )
         finally:
             if refills is not None:
@@ -622,6 +702,7 @@ class FactorEngine:
                 filler=self._is_filler,
                 duration=self._pending_duration,
                 supply=refills,
+                watcher=None if self._live is None else _JobWatcher(self._live, describe_step),
             )
         finally:
             if refills is not None:

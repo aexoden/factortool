@@ -152,9 +152,10 @@ says what to use instead. Relative paths are taken from the directory
 - `log_level`: `TRACE`, `DEBUG`, `INFO` (default), `SUCCESS`, `WARNING`,
   `ERROR` or `CRITICAL`.
 - `state_path`: The directory holding the state database `factortool.db`
-  (results not yet submitted, assignments, measured costs and batch sizes) and
-  the lock that keeps a second instance out. Default `state`. A `stats.json`
-  there from earlier versions is unused and can be deleted.
+  (results not yet submitted, assignments, measured costs and batch sizes, and
+  each session's numbers) and the lock that keeps a second instance out.
+  Default `state`. A `stats.json` there from earlier versions is unused and can
+  be deleted.
 - `work_path`: The directory the tools run in, each run in a temporary
   directory of its own. Default `work`. Keep nothing else in it.
 

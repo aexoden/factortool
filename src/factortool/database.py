@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
-# How long a statement waits for another connection's lock before failing, in seconds. Only a reader such as a future
+# How long a statement waits for another connection's lock before failing, in seconds. Only a reader such as the
 # dashboard shares the database with the instance that holds the state directory, and WAL mode keeps readers from
 # blocking it, so this only covers checkpoints.
 BUSY_TIMEOUT = 30.0
@@ -221,6 +221,39 @@ SCHEMA: tuple[str, ...] = (
     ALTER TABLE sessions ADD COLUMN pm1_vector_bases INTEGER CHECK (pm1_vector_bases >= 0);
     ALTER TABLE sessions ADD COLUMN pm1_stage2_bases INTEGER CHECK (pm1_stage2_bases BETWEEN 0 AND pm1_vector_bases);
     ALTER TABLE sessions ADD COLUMN pm1_b2 INTEGER CHECK (pm1_b2 > 0);
+    """,
+    """
+    -- The numbers a factoring session took on, when, and when and how each ended, both NULL while it is in hand. A
+    -- number may be taken on again in a session once its assignment has expired.
+    CREATE TABLE session_numbers (
+        id INTEGER PRIMARY KEY,
+        session_id INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+        n TEXT NOT NULL,
+        digits INTEGER NOT NULL,
+        taken_at REAL NOT NULL,
+        ended_at REAL,
+        outcome TEXT CHECK (outcome IN ('factored', 'failed', 'expired', 'unfinished', 'not started'))
+    ) STRICT;
+
+    -- Counting a session's numbers by outcome, and those factored lately, reads this index alone.
+    CREATE INDEX session_numbers_session ON session_numbers (session_id, outcome, ended_at);
+
+    -- The jobs a factoring session is running, as it last wrote them, each with the CPUs it holds, numbered from zero
+    -- among the session's, as ranges such as "0-3,6", the digits of the composite it works on, if any, and the seconds
+    -- it was expected to take, if estimated.
+    CREATE TABLE active_jobs (
+        session_id INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+        id INTEGER NOT NULL,
+        cpu_set TEXT NOT NULL,
+        label TEXT NOT NULL,
+        digits INTEGER,
+        started_at REAL NOT NULL,
+        expected REAL,
+        PRIMARY KEY (session_id, id)
+    ) STRICT;
+
+    -- When a factoring session's factoring started, from which its time limits count, once it has.
+    ALTER TABLE sessions ADD COLUMN factoring_started_at REAL;
     """,
 )
 

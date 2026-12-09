@@ -56,11 +56,12 @@ from factortool.exit_status import ExitStatus
 from factortool.explore import Explorer, assess_sizes
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
+from factortool.live import LiveState
 from factortool.lock import lock_directories
 from factortool.model import Decision, FactoringModel
 from factortool.number import Number
 from factortool.progress import CompositeProgress
-from factortool.runs import RunLog
+from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuBuild, YafuError, tool_failures
 from factortool.util import WORK_DIR_MARKER
 
@@ -1497,6 +1498,26 @@ def test_the_session_records_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_
     assert versions == [("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)", 8, 8, 2, 19_460_920, None)]
 
 
+def test_the_session_records_its_numbers_and_how_they_ended(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that the numbers a session takes on are recorded with how each ended, and no job is left running."""
+    write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["factortool", "--batch-size", "2"])
+    monkeypatch.setattr("factortool.cli.main.setup_logger", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.InterruptState.install", Mock(), raising=True)
+    monkeypatch.setattr("factortool.cli.main.create_backend", Mock(return_value=FakeBackend(assigns_work=False)))
+    monkeypatch.setattr("factortool.cli.main.FactorEngine.run", factoring(), raising=True)
+
+    main()
+
+    with state_database(make_config(state_path=tmp_path / "state")).transaction() as db:
+        numbers = db.execute("SELECT n, ended_at IS NOT NULL, outcome FROM session_numbers ORDER BY n").fetchall()
+        jobs = cast("tuple[int]", db.execute("SELECT COUNT(*) FROM active_jobs").fetchone())
+
+    assert numbers == [(str(n), 1, "factored") for n in FETCHED[:2]]
+    assert jobs == (0,)
+
+
 def test_a_session_that_cannot_be_recorded_ends_the_run_as_a_configuration_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1620,8 +1641,11 @@ def make_refills(
     refresher: StubRefresher | None = None,
     interrupts: InterruptState | None = None,
     batch_size: int = 0,
+    recorded: bool = False,
 ) -> Refills:
     """Build the refills of a continuous run on a fake backend, from the numbers given.
+
+    Where the session is recorded, its numbers are recorded too (LiveState), those given taken on.
 
     Returns:
         Refills: The refills.
@@ -1629,7 +1653,22 @@ def make_refills(
     config = make_config(state_path=str(tmp_path / "state"))
     config.state_path.mkdir(exist_ok=True)
     database = state_database(config)
-    session = Session(config, make_model(), database, cast("Backend", backend), interrupts or InterruptState())
+    session_id = (
+        start_session(database, SessionInfo(backend="factordb", factoring_mode="standard")) if recorded else None
+    )
+    live = None if session_id is None else LiveState(database, session_id, 1)
+    session = Session(
+        config,
+        make_model(),
+        database,
+        cast("Backend", backend),
+        interrupts or InterruptState(),
+        session_id=session_id,
+        live=live,
+    )
+
+    if live is not None:
+        live.take_on(numbers)
     key = BatchKey(factoring_mode="standard", max_threads=1, min_digits=1)
     controller = BatchController(600.0, key, database)
     stub = cast("ModelRefresher", cast("object", refresher or StubRefresher()))
@@ -1665,6 +1704,23 @@ def test_a_refill_accounts_for_the_numbers_ended_and_fetches_more(tmp_path: Path
     assert backend.retried == 1
     assert backend.criteria[0].until == pytest.approx(123.0)
     assert backend.criteria[0].stop is refill.abandoned
+
+
+def test_a_refill_records_the_numbers_it_accounted_for_and_fetched(tmp_path: Path) -> None:
+    """Test that a refill records the numbers that ended with their outcomes, and those fetched as in hand."""
+    backend = FakeBackend(assigns_work=False)
+    done, going = make_number(4), make_number(102)
+    done.prime_factors = [2, 2]
+    done.composite_factors = []
+    refills = make_refills(tmp_path, backend, [done, going], recorded=True)
+
+    fetched = refills.more(holding(going)) or set()
+
+    with refills._session.database.transaction() as db:
+        rows = cast("list[tuple[str, str | None]]", db.execute("SELECT n, outcome FROM session_numbers").fetchall())
+
+    assert fetched
+    assert sorted(rows) == sorted([("4", "factored"), ("102", None), *((str(x.n), None) for x in fetched)])
 
 
 def test_a_refill_leaves_out_the_numbers_held_but_not_one_given_up_on(tmp_path: Path) -> None:

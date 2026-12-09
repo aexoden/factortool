@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, NoReturn, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    import sqlite3
+
+    from collections.abc import Callable, Generator, Mapping
 
 from loguru import logger
 
@@ -166,18 +168,25 @@ class ToolFailures:
         with self._lock:
             self._streaks = dict(rows)
 
+    def streaks(self) -> dict[str, int]:
+        """Give the methods whose tools are failing, each with the failures in a row it has had.
+
+        Returns:
+            dict[str, int]: The failures in a row, by method.
+        """
+        with self._lock:
+            return {method: streak for method, streak in self._streaks.items() if streak > 0}
+
     def save(self, database: StateDatabase) -> None:
         """Save the record for the next run.
 
         Raises:
             DatabaseError: If the record cannot be written.
         """
-        with self._lock:
-            streaks = [(method, streak) for method, streak in self._streaks.items() if streak > 0]
+        streaks = self.streaks()
 
         with database.transaction() as db:
-            _ = db.execute("DELETE FROM tool_failure_streaks")
-            _ = db.executemany("INSERT INTO tool_failure_streaks (method, streak) VALUES (?, ?)", streaks)
+            write_streaks(db, streaks)
 
     def succeeded(self, method: str) -> None:
         """Record a run of a tool that returned a usable result for the given factoring method."""
@@ -214,6 +223,12 @@ class ToolFailures:
 
 
 tool_failures = ToolFailures()
+
+
+def write_streaks(db: sqlite3.Connection, streaks: Mapping[str, int]) -> None:
+    """Write the failures in a row of the methods whose tools are failing, in place of those written before."""
+    _ = db.execute("DELETE FROM tool_failure_streaks")
+    _ = db.executemany("INSERT INTO tool_failure_streaks (method, streak) VALUES (?, ?)", streaks.items())
 
 
 def _describe_tool_failure(error: OSError | subprocess.CalledProcessError) -> str:
