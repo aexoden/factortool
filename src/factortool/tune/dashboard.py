@@ -14,7 +14,7 @@ import math
 import queue
 import time
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -24,7 +24,7 @@ from rich.rule import Rule
 from rich.segment import Segment
 from rich.text import Text
 
-from factortool.display import Display, JobRow, JobsLayout, LogLine, Stop, jobs_table, parent_ended, showing
+from factortool.display import Display, JobRow, JobsTable, LogLine, Stop, parent_ended, showing
 from factortool.tune.report import format_sizes
 from factortool.tune.status import TuneStatus
 from factortool.util import format_count, format_duration
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from rich.console import ConsoleOptions, RenderableType, RenderResult
-    from rich.table import Table
 
     from factortool.tune.status import Progress, StatusEvent
     from factortool.util import LogLevel
@@ -58,13 +57,14 @@ type Message = StatusEvent | LogLine | Stop
 
 
 @dataclass
-class Layout(JobsLayout):
+class Layout:
     """What the panel keeps between redraws so that it holds still: its times never narrow, nor it shortens.
 
-    Besides the jobs' (JobsLayout), it is the most lines the progress and the sizes below them have taken together at
-    the width they were last drawn at.
+    Besides its jobs' table, it is the most lines the progress and the sizes below them have taken together at the
+    width they were last drawn at.
     """
 
+    jobs: JobsTable = field(default_factory=JobsTable)
     foot_lines: int = 0
     foot_width: int = 0
 
@@ -95,15 +95,15 @@ def render(status: TuneStatus, header: Header, now: float, layout: Layout | None
     )
 
 
-def _jobs(status: TuneStatus, now: float, layout: Layout) -> Table:
-    """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any (jobs_table).
+def _jobs(status: TuneStatus, now: float, layout: Layout) -> RenderableType:
+    """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any (JobsTable).
 
     Returns:
-        Table: The table.
+        RenderableType: The table.
     """
     rows = [JobRow(x.cpus, x.label, x.began, x.expected, quiet=x is status.refit) for x in status.held()]
 
-    return jobs_table(rows, status.free(), status.waiting, status.cpus, now, layout)
+    return layout.jobs.renderable(rows, status.free(), status.waiting, status.cpus, now)
 
 
 class _Steady:

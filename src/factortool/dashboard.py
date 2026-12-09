@@ -15,15 +15,17 @@ import contextlib
 import heapq
 import itertools
 import queue
+import sys
 import time
 
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
-from rich.console import Console, Group
+from rich.console import Console
 from rich.live import Live
 from rich.rule import Rule
+from rich.segment import Segment, SegmentLines
 from rich.table import Table
 from rich.text import Text
 
@@ -35,11 +37,12 @@ from factortool.display import (
     Display,
     JobLabel,
     JobRow,
-    JobsLayout,
+    JobsTable,
     LogLine,
+    Memo,
     Stop,
-    jobs_table,
     parent_ended,
+    render_lines,
     showing,
 )
 from factortool.util import format_count, format_duration
@@ -51,8 +54,9 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Iterable, Sequence
     from pathlib import Path
 
-    from rich.console import RenderableType
+    from rich.console import ConsoleOptions, RenderableType
 
+    from factortool.display import Lines
     from factortool.util import LogLevel
 
 # The seconds between redraws, each reading the state afresh, which also bound how late a log line is shown.
@@ -83,8 +87,9 @@ KEPT_LEVEL = 30
 KEPT_WARNINGS = 5000
 KEPT_TAIL = 20
 
-# The fewest lines the log's pane keeps, however little room the rest leaves it.
+# The fewest lines the log's pane keeps, however little room the rest leaves it, and the most messages it keeps.
 MIN_LOG_LINES = 3
+KEPT_LOG = 200
 
 
 @dataclass(frozen=True)
@@ -117,18 +122,6 @@ class ActiveJob:
     composite: str | None
     started_at: float
     expected: float | None
-
-
-@dataclass
-class Layout:
-    """What the dashboard keeps between redraws to hold still: its jobs' table's, and the widest of its jobs' labels.
-
-    The widths are of the methods and the composites' sizes of the jobs on a composite, so that these line up.
-    """
-
-    jobs: JobsLayout = field(default_factory=JobsLayout)
-    method_width: int = 0
-    size_width: int = 0
 
 
 @dataclass(frozen=True)
@@ -409,109 +402,233 @@ def _read_backlog(db: sqlite3.Connection, backend: str) -> Backlog:
     return Backlog(submissions, assignments, first_expiry, None if limit is None else limit[0], tuple(streaks))
 
 
-def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The state, the log and how it is laid out)
-    snapshot: Snapshot, header: Header, now: float, log: Sequence[str], console: Console, layout: Layout
-) -> RenderableType:
-    """Draw the dashboard: each CPU's job, the numbers, the methods, the backlog, the latest splits and the log.
+class Board:
+    """The dashboard as drawn: the state, the jobs and the log it shows, and what it keeps between redraws.
 
-    A heading sums up the run, each job's time is drawn against the time expected, and the latest log lines fill what
-    the rest leaves of the console's height. On a console of WIDE_COLUMNS or more, where half of it holds the methods'
-    table, the numbers and methods go beside the backlog and splits rather than above them. SPLITS_SHOWN splits are
-    shown, and more of those kept where they take no more lines or leave the log ROOMY_LOG_LINES.
+    It keeps what it renders of each part, rendering a part again only once what it shows, or the width, changes, so
+    that a redraw once a second renders little more than the heading and the jobs' times. Its jobs' table holds still
+    (JobsTable), as do the widths of the methods and composites' sizes that begin their labels, so that these line up.
+    """
+
+    def __init__(self, header: Header) -> None:
+        """Draw a run, from no state and an empty log."""
+        self.header: Header = header
+        self.snapshot: Snapshot = Snapshot()
+        self.jobs: JobsTable = JobsTable()
+        self.method_width: int = 0
+        self.size_width: int = 0
+
+        # The latest messages of the log, and how many have been added, which tells the log's pane it has changed.
+        self._log: collections.deque[str] = collections.deque(maxlen=KEPT_LOG)
+        self._logged: int = 0
+
+        self._job_rows: Memo[list[JobRow]] = Memo()
+        self._rules: dict[str, tuple[int, list[Segment]]] = {}
+        self._heading: Memo[Lines] = Memo()
+        self._error: Memo[Lines] = Memo()
+        self._numbers: Memo[Lines] = Memo()
+        self._methods: Memo[Lines] = Memo()
+        self._methods_width: Memo[int] = Memo()
+        self._backlog: Memo[Lines] = Memo()
+        self._splits: Memo[Lines] = Memo()
+        self._log_pane: Memo[Lines] = Memo()
+
+    def log(self, message: str) -> None:
+        """Add a message to the log's pane, formatted with ANSI escapes, of one line or more."""
+        self._log.append(message.rstrip("\n"))
+        self._logged += 1
+
+    def lines(self, console: Console, now: float) -> Lines:
+        """Draw the dashboard to fill the console: the run's jobs, numbers, methods, backlog and splits, and the log.
+
+        A heading sums up the run, each job's time is drawn against the time expected, and the latest log lines fill
+        what the rest leaves of the console's height, at least MIN_LOG_LINES, the rest cut short where it leaves fewer.
+        On a console of WIDE_COLUMNS or more, where half of it holds the methods' table, the numbers and methods go
+        beside the backlog and splits rather than above them. SPLITS_SHOWN splits are shown, and more of those kept
+        where they take no more lines or leave the log ROOMY_LOG_LINES.
+
+        Args:
+            console: The console drawn on, whose size the dashboard fills.
+            now: The time, by the wall clock.
+
+        Returns:
+            Lines: The dashboard's lines, as many as the console's height.
+        """
+        width, height = console.size
+        options = console.options
+        title = _heading(self.header, self.snapshot.factoring_started, now)
+        heading = self._heading.get(
+            (title, width), lambda: render_lines(console, options, Rule(title, align="left"), width)
+        )
+
+        if (error := self.snapshot.error) is not None:
+            body = self._error.get(
+                (error, width),
+                lambda: render_lines(console, options, Text(f"Unable to read the state: {error}", style="red"), width),
+            )
+        else:
+            body = self._body(console, options, now, height - len(heading) - 1)
+
+        log_rule = self._rule(console, options, "Log", width)
+        top = [*heading, *body][: max(height - MIN_LOG_LINES - 1, 0)]
+        room = height - len(top) - 1
+        log = self._log_pane.get(
+            (self._logged, room, width),
+            lambda: [render_lines(console, options, x, width)[0] for x in _log_pane(self._log, room)],
+        )
+        blank = [Segment(" " * width)]
+
+        return [*top, log_rule, *log, *([blank] * (room - len(log)))][:height]
+
+    def _body(self, console: Console, options: ConsoleOptions, now: float, room: int) -> Lines:
+        """Draw what goes between the heading and the log: the jobs, the numbers, the methods, the backlog and splits.
+
+        As many splits are shown as lines allows (lines), given the room between the heading and the log's rule.
+
+        Returns:
+            Lines: The lines.
+        """
+        width = options.max_width
+        jobs = self._jobs(console, options, now)
+        methods = self.snapshot.methods
+        # Measured however wide it is, not only up to the width now, which may grow.
+        methods_width = self._methods_width.get(
+            methods, lambda: console.measure(_methods(methods), options=options.update_width(sys.maxsize)).maximum
+        )
+        wide = width >= WIDE_COLUMNS and methods_width <= (width - BESIDE_GAP) // 2
+        left = (width - BESIDE_GAP + 1) // 2 if wide else width
+        right = width - BESIDE_GAP - left if wide else width
+        numbers, backlog, splits = self._summaries(console, options, now, left, right)
+
+        def lines(shown: int) -> int:
+            latest = shown + 1 if shown else 0
+            beside = max(len(numbers), len(backlog) + latest) if wide else len(numbers) + len(backlog) + latest
+
+            return len(jobs) + beside
+
+        shown = min(SPLITS_SHOWN, len(splits))
+
+        while shown < len(splits) and (lines(shown + 1) == lines(shown) or room - lines(shown + 1) >= ROOMY_LOG_LINES):
+            shown += 1
+
+        latest = [self._rule(console, options, "Latest splits", right), *splits[:shown]] if shown else []
+
+        if not wide:
+            return [*jobs, *numbers, *backlog, *latest]
+
+        return [*jobs, *_beside(numbers, [*backlog, *latest], left, width)]
+
+    def _jobs(self, console: Console, options: ConsoleOptions, now: float) -> Lines:
+        """Draw the jobs under a rule counting the CPUs busy, those free after them.
+
+        Returns:
+            Lines: The lines.
+        """
+        jobs, cpus = self.snapshot.jobs, self.header.cpus
+        held = {x for job in jobs for x in job.cpus}
+        free = [x for x in range(cpus) if x not in held]
+        rows = self._job_rows.get(jobs, lambda: self._rows(jobs))
+        busy = f"Jobs · {len(held)} of {format_count(cpus, 'CPU')} busy"
+
+        return [
+            self._rule(console, options, busy, options.max_width),
+            *self.jobs.lines(console, options, rows, free, None, cpus, now),
+        ]
+
+    def _summaries(
+        self, console: Console, options: ConsoleOptions, now: float, left: int, right: int
+    ) -> tuple[Lines, Lines, Lines]:
+        """Draw the numbers and methods under their rule, and the backlog under its own, and each split kept.
+
+        Returns:
+            tuple[Lines, Lines, Lines]: The numbers' lines, the width on the left, the backlog's and the splits', on the
+                right, the splits' without their rule.
+        """
+        snapshot = self.snapshot
+        summary = _numbers(snapshot, self.header, now)
+        numbers = [
+            self._rule(console, options, "Numbers", left),
+            *self._numbers.get((summary, left), lambda: render_lines(console, options, summary, left)),
+            *self._methods.get(
+                (snapshot.methods, left), lambda: render_lines(console, options, _methods(snapshot.methods), left)
+            ),
+        ]
+        text = _backlog(snapshot.backlog, now)
+        backlog = [
+            self._rule(console, options, "Backlog", right),
+            *self._backlog.get((text, right), lambda: render_lines(console, options, text, right)),
+        ]
+        splits = self._splits.get(
+            (snapshot.splits, right),
+            lambda: render_lines(console, options, _splits(snapshot.splits), right) if snapshot.splits else [],
+        )
+
+        return numbers, backlog, splits
+
+    def _rule(self, console: Console, options: ConsoleOptions, title: str, width: int) -> list[Segment]:
+        """Draw a section's rule, dimmed, with its title at its left, as rendered last at that width, if it was.
+
+        Returns:
+            list[Segment]: The rule's line.
+        """
+        drawn = self._rules.get(title)
+
+        if drawn is None or drawn[0] != width:
+            drawn = self._rules[title] = (
+                width,
+                render_lines(console, options, Rule(title, align="left", style="dim"), width)[0],
+            )
+
+        return drawn[1]
+
+    def _rows(self, jobs: Sequence[ActiveJob]) -> list[JobRow]:
+        """Give the jobs as rows of the jobs' table, each on a composite labelled with its method, its size and itself.
+
+        The methods and sizes are padded to the widest drawn yet, so that they line up from one redraw to the next, and
+        the composites are cut in their middles where the table is too narrow for them (JobLabel).
+
+        Returns:
+            list[JobRow]: The rows.
+        """
+        sized = [x for x in jobs if x.composite is not None]
+        self.method_width = max(self.method_width, *(len(x.label) for x in sized), 0)
+        self.size_width = max(self.size_width, *(len(f"C{len(x.composite or '')}") for x in sized), 0)
+        rows: list[JobRow] = []
+
+        for job in jobs:
+            label: str | JobLabel = job.label
+
+            if job.composite is not None:
+                size = f"C{len(job.composite)}".rjust(self.size_width)
+                head = Text.assemble((job.label.ljust(self.method_width), "bold"), "  ", (size, "cyan"), "  ")
+                label = JobLabel(head, job.composite)
+
+            rows.append(JobRow(job.cpus, label, job.started_at, job.expected))
+
+        return rows
+
+
+def _beside(left: Lines, right: Lines, width: int, total: int) -> Lines:
+    """Lay lines out beside others, BESIDE_GAP columns apart, those on the left the width given.
 
     Args:
-        snapshot: The session's state.
-        header: The run.
-        now: The time, by the wall clock.
-        log: The latest log messages, the latest last, formatted with ANSI escapes, each of one line or more.
-        console: The console drawn on, whose size the log's pane is fitted to.
-        layout: What the dashboard has kept from earlier redraws, which this one adds to.
+        left: The lines on the left.
+        right: The lines on the right.
+        width: The width of those on the left.
+        total: The width of the lines laid out.
 
     Returns:
-        RenderableType: The dashboard.
+        Lines: The lines, as many as the longer of the two, each the total width.
     """
-    height = console.height or 0
-    heading = Rule(_heading(header, snapshot.factoring_started, now), align="left")
-    log_rule = Rule("Log", align="left", style="dim")
+    gap = Segment(" " * BESIDE_GAP)
+    blank = [Segment(" " * width)]
 
-    if snapshot.error is not None:
-        top = Group(heading, Text(f"Unable to read the state: {snapshot.error}", style="red"), log_rule)
-        lines = _lines(top, console)
-    else:
-        held = {x for job in snapshot.jobs for x in job.cpus}
-        free = [x for x in range(header.cpus) if x not in held]
-        jobs = (
-            Rule(f"Jobs · {len(held)} of {format_count(header.cpus, 'CPU')} busy", align="left", style="dim"),
-            jobs_table(_job_rows(snapshot.jobs, layout), free, None, header.cpus, now, layout.jobs),
+    return [
+        Segment.adjust_line_length(
+            [*(left[x] if x < len(left) else blank), gap, *(right[x] if x < len(right) else [])], total
         )
-        methods = _methods(snapshot.methods)
-        numbers = (Rule("Numbers", align="left", style="dim"), _numbers(snapshot, header, now), methods)
-        backlog = (Rule("Backlog", align="left", style="dim"), _backlog(snapshot.backlog, now))
-        wide = console.width >= WIDE_COLUMNS and console.measure(methods).maximum <= (console.width - BESIDE_GAP) // 2
-
-        def arrange(shown: int) -> Group:
-            splits = snapshot.splits[:shown]
-            latest = (Rule("Latest splits", align="left", style="dim"), _splits(splits)) if splits else ()
-
-            if not wide:
-                return Group(heading, *jobs, *numbers, *backlog, *latest, log_rule)
-
-            beside = Table.grid(expand=True, padding=(0, 0, 0, BESIDE_GAP))
-            beside.add_column(ratio=1)
-            beside.add_column(ratio=1)
-            beside.add_row(Group(*numbers), Group(*backlog, *latest))
-
-            return Group(heading, *jobs, beside, log_rule)
-
-        shown = SPLITS_SHOWN
-        top = arrange(shown)
-        lines = _lines(top, console)
-
-        while shown < len(snapshot.splits):
-            more = arrange(shown + 1)
-
-            if (more_lines := _lines(more, console)) > lines and height - more_lines < ROOMY_LOG_LINES:
-                break
-
-            shown, top, lines = shown + 1, more, more_lines
-
-    return Group(top, *_log_pane(log, max(height - lines, MIN_LOG_LINES)))
-
-
-def _lines(renderable: RenderableType, console: Console) -> int:
-    """Count the lines a renderable takes on a console.
-
-    Returns:
-        int: The lines.
-    """
-    return len(console.render_lines(renderable, console.options, pad=False))
-
-
-def _job_rows(jobs: Sequence[ActiveJob], layout: Layout) -> list[JobRow]:
-    """Give the jobs as rows of the jobs' table, each on a composite labelled with its method, its size and itself.
-
-    The methods and sizes are padded to the widest the layout has kept, so that they line up from one redraw to the
-    next, and the composites are cut in their middles where the table is too narrow for them (JobLabel).
-
-    Returns:
-        list[JobRow]: The rows.
-    """
-    sized = [x for x in jobs if x.composite is not None]
-    layout.method_width = max(layout.method_width, *(len(x.label) for x in sized), 0)
-    layout.size_width = max(layout.size_width, *(len(f"C{len(x.composite or '')}") for x in sized), 0)
-    rows: list[JobRow] = []
-
-    for job in jobs:
-        label: str | JobLabel = job.label
-
-        if job.composite is not None:
-            size = f"C{len(job.composite)}".rjust(layout.size_width)
-            head = Text.assemble((job.label.ljust(layout.method_width), "bold"), "  ", (size, "cyan"), "  ")
-            label = JobLabel(head, job.composite)
-
-        rows.append(JobRow(job.cpus, label, job.started_at, job.expected))
-
-    return rows
+        for x in range(max(len(left), len(right)))
+    ]
 
 
 def _log_pane(log: Sequence[str], room: int) -> list[Text]:
@@ -526,9 +643,9 @@ def _log_pane(log: Sequence[str], room: int) -> list[Text]:
         if len(lines) >= room:
             break
 
-        lines[:0] = Text.from_ansi(message.rstrip("\n"), no_wrap=True, overflow="ellipsis").split("\n")
+        lines[:0] = Text.from_ansi(message, no_wrap=True, overflow="ellipsis").split("\n")
 
-    return lines[-room:]
+    return lines[-room:] if room > 0 else []
 
 
 def _heading(header: Header, factoring_started: float | None, now: float) -> str:
@@ -649,6 +766,10 @@ def _splits(splits: Iterable[Split]) -> Table:
     """
     table = Table(box=None, pad_edge=False, show_edge=False, show_header=False)
 
+    # Each split takes a line, as the dashboard counts them.
+    for _ in range(3):
+        table.add_column(no_wrap=True, overflow="ellipsis")
+
     for x in splits:
         factors = f" into {' · '.join(str(d) for d in x.factors)} digits" if x.factors else ""
         at = time.strftime("%H:%M:%S", time.localtime(x.ended_at))
@@ -723,8 +844,7 @@ def draw(
     """
     console = Console(stderr=True)
     replay = Replay()
-    recent: collections.deque[str] = collections.deque(maxlen=max(console.height, 50))
-    layout = Layout()
+    board = Board(header)
     reader = StateReader(session_id, header.backend)
     database: StateDatabase | None = None
     error: str | None = None
@@ -749,12 +869,12 @@ def draw(
 
                 if isinstance(message, LogLine):
                     replay.add(message)
-                    recent.append(message.text.rstrip("\n"))
+                    board.log(message.text)
 
                 if time.monotonic() >= deadline:
                     now = time.time()
-                    snapshot = _read(database, error, reader, now)
-                    live.update(render(snapshot, header, now, recent, live.console, layout), refresh=True)
+                    board.snapshot = _read(database, error, reader, now)
+                    live.update(SegmentLines(board.lines(live.console, now), new_lines=True), refresh=True)
                     deadline = time.monotonic() + REFRESH_INTERVAL
     finally:
         if database is not None:

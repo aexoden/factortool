@@ -18,28 +18,28 @@ import pytest
 
 from loguru import logger
 from rich.console import Console
+from rich.segment import Segment
 from rich.text import Text
 
 from factortool import display as display_module
 from factortool.display import (
+    BAR_WIDTH,
     MIN_NUMBER_WIDTH,
     Display,
     JobLabel,
     JobRow,
-    JobsLayout,
+    JobsTable,
     LogLine,
     capturing_stderr,
-    jobs_table,
     log_line,
     middle_ellipsis,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     import loguru
-
-    from rich.table import Table
 
 
 def test_log_lines_keep_their_levels() -> None:
@@ -84,16 +84,25 @@ def test_a_log_line_is_sent_with_its_level_while_the_dashboard_runs(monkeypatch:
     assert sent == [LogLine("warned\n", 30)]
 
 
-def table_text(table: Table) -> list[str]:
-    """Give a table's lines as drawn 80 columns wide, without their trailing spaces.
+def table_text(
+    jobs: Sequence[JobRow],
+    free: Sequence[int],
+    waiting: str | None,
+    cpus: int,
+    now: float,
+    table: JobsTable | None = None,
+) -> list[str]:
+    """Give a table of jobs' lines as drawn 80 columns wide, without their trailing spaces.
 
     Returns:
         list[str]: The lines.
     """
-    console = Console(width=80, record=True, file=io.StringIO())
-    console.print(table)
+    console = Console(width=80, file=io.StringIO())
+    lines = (table or JobsTable()).lines(console, console.options, jobs, free, waiting, cpus, now)
 
-    return [x.rstrip() for x in console.export_text().splitlines()]
+    assert all(sum(x.cell_length for x in line) == 80 for line in lines)
+
+    return ["".join(x.text for x in line).rstrip() for line in lines]
 
 
 def test_the_jobs_table_shows_each_job_and_the_cpus_free() -> None:
@@ -105,7 +114,7 @@ def test_the_jobs_table_shows_each_job_and_the_cpus_free() -> None:
         JobRow([], "nowhere", began=0.0, quiet=True),
     ]
 
-    lines = table_text(jobs_table(jobs, [5, 7], "waiting for work", 8, 60.0, JobsLayout()))
+    lines = table_text(jobs, [5, 7], "waiting for work", 8, 60.0)
 
     assert lines[0].split() == ["CPU", "Job", "Time"]
     assert lines[1].startswith("1\u20132")
@@ -128,7 +137,7 @@ def test_the_jobs_table_draws_the_jobs_in_the_order_of_their_cpus() -> None:
         JobRow([0], "first", began=0.0, quiet=True),
     ]
 
-    lines = table_text(jobs_table(jobs, [], None, 4, 60.0, JobsLayout()))
+    lines = table_text(jobs, [], None, 4, 60.0)
 
     assert [x.split()[1] for x in lines[1:]] == ["first", "second", "fourth", "nowhere"]
 
@@ -156,7 +165,7 @@ def test_a_jobs_number_is_cut_to_fit_its_column_and_its_labels_line_up() -> None
         JobRow([7, 9, 11, 13, 15, 17], label, began=0.0, quiet=True),
     ]
 
-    lines = table_text(jobs_table(jobs, [], None, 32, 60.0, JobsLayout()))
+    lines = table_text(jobs, [], None, 32, 60.0)
 
     assert "ECM t35  C100  1234567890" in lines[1]
     assert "\u2026" in lines[1]
@@ -187,15 +196,36 @@ def test_a_label_too_wide_cuts_its_head_before_its_numbers_ends(width: int) -> N
 
 def test_the_jobs_table_keeps_its_rows_and_time_width() -> None:
     """Test that the table keeps as many rows, and as wide times, as it has had, so that it holds still."""
-    layout = JobsLayout()
-    _ = jobs_table([JobRow([0], "a", 0.0, 7200.0), JobRow([1], "b", 0.0)], [], None, 2, 3600.0, layout)
-    rows, width = layout.job_rows, layout.time_width
+    table = JobsTable()
+    _ = table_text([JobRow([0], "a", 0.0, 7200.0), JobRow([1], "b", 0.0)], [], None, 2, 3600.0, table)
+    rows, width = table.job_rows, table.time_width
 
-    table = jobs_table([JobRow([0], "a", 0.0, 10.0)], [1], None, 2, 5.0, layout)
+    lines = table_text([JobRow([0], "a", 0.0, 10.0)], [1], None, 2, 5.0, table)
 
-    assert table.row_count == rows == 2
-    assert layout.time_width == width
-    assert "free" in table_text(table)[2]
+    assert len(lines) - 1 == rows == 2
+    assert table.time_width == width
+    assert "free" in lines[2]
+
+
+def test_a_job_just_started_has_an_empty_bar_however_it_is_drawn() -> None:
+    """Test that a job with nothing of its time yet taken, or that seems to start later, has an empty bar.
+
+    Without colors, the bar is blank, and with them, all of it is drawn as what is left to do.
+    """
+    jobs = [JobRow([0], "starting", 60.0, 120.0), JobRow([1], "ahead", 61.0, 120.0)]
+    # Not a legacy Windows console, on which Rich draws its bars with hyphens.
+    console = Console(width=80, file=io.StringIO(), color_system="truecolor", legacy_windows=False)
+    back = console.get_style("bar.back")
+
+    lines = table_text(jobs, [], None, 2, 60.0)
+    colored = JobsTable().lines(console, console.options, jobs, [], None, 2, 60.0)[1:]
+
+    assert lines[1].endswith("0s / ~2m")
+    assert lines[2].endswith("-1s / ~2m")
+
+    for line in colored:
+        bar = Segment.divide(line, [80 - BAR_WIDTH, 80])
+        assert [(x.text, x.style) for x in Segment.simplify(list(bar)[1])] == [("\u2501" * BAR_WIDTH, back)]
 
 
 def hang(_messages: object) -> None:
@@ -274,3 +304,18 @@ def test_what_would_be_written_to_standard_error_is_logged() -> None:
     assert ("ERROR", "Uncaught exception in failing") in logged
     assert any(level == "WARNING" and "UserWarning: careful" in text for level, text in logged)
     assert threading.excepthook is excepthook
+
+
+def test_a_job_past_its_time_has_its_time_and_bar_in_red() -> None:
+    """Test that a job that has run past the time expected is drawn with its time and its full bar in red."""
+    # Not a legacy Windows console, on which Rich draws its bars with hyphens.
+    console = Console(width=80, file=io.StringIO(), color_system="truecolor", legacy_windows=False)
+    jobs = [JobRow([0], "late", 0.0, 10.0), JobRow([1], "early", 0.0, 120.0)]
+    late, early = JobsTable().lines(console, console.options, jobs, [], None, 2, 60.0)[1:]
+    red = console.get_style("red").color
+
+    def red_parts(line: list[Segment]) -> list[str]:
+        return [x.text.strip() for x in line if x.text.strip() and x.style is not None and x.style.color == red]
+
+    assert red_parts(late) == ["60s / ~10s", "\u2501" * BAR_WIDTH]
+    assert not red_parts(early)

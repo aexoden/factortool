@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, TextIO, override
 from loguru import logger
 from rich.measure import Measurement
 from rich.progress_bar import ProgressBar
-from rich.table import Table
+from rich.segment import Segment
 from rich.text import Text
 
 from factortool.processes import leave_signals_to_parent
@@ -34,7 +34,8 @@ if TYPE_CHECKING:
 
     import loguru
 
-    from rich.console import Console, ConsoleOptions, RenderResult
+    from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
+    from rich.style import Style
 
     from factortool.util import LogLevel
 
@@ -313,6 +314,15 @@ class JobLabel:
         """
         return JobLabel(Text.assemble(prefix, self.head), self.number)
 
+    @override
+    def __hash__(self) -> int:
+        """Hash the label by its text, so that its rendering can be kept (JobsTable).
+
+        Returns:
+            int: The hash.
+        """
+        return hash((self.head.plain, self.number))
+
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:  # ruff: ignore[bad-dunder-method-name] (Rich's protocol for drawing)
         """Draw the label in the width given, cutting the number to fit.
 
@@ -358,97 +368,226 @@ class JobRow:
     """
 
     cpus: Sequence[int]
-    label: str | Text | JobLabel
+    label: str | JobLabel
     began: float
     expected: float | None = None
     quiet: bool = False
 
 
-@dataclass
-class JobsLayout:
-    """What a table of jobs keeps between redraws to hold still: the widest its CPUs and times have been, and rows."""
+# What the lines of a dashboard are rendered as: each a line of segments.
+type Lines = list[list[Segment]]
 
-    cpu_width: int = 0
-    time_width: int = 0
-    job_rows: int = 0
+# The columns between those of a table of jobs.
+JOBS_GAP = 2
 
 
-def jobs_table(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The jobs, the CPUs and the layout)
-    jobs: Sequence[JobRow], free: Sequence[int], waiting: str | None, cpus: int, now: float, layout: JobsLayout
-) -> Table:
-    """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any.
-
-    The CPUs' column is as wide as a range of the highest two, or the widest list of a job's CPUs up to MAX_CPU_WIDTH,
-    CPUs that don't fit going before the label instead, and it and the times are never narrower than they have been
-    (JobsLayout). The jobs are drawn in the order of their first CPUs, those holding none last, so that they keep their
-    order as others start and end. Blank rows follow the jobs to make as many rows as there have been, so that the
-    dashboard's height changes seldom as jobs start and end.
-
-    Args:
-        jobs: The jobs.
-        free: The CPUs no job holds, from zero.
-        waiting: Why the free CPUs wait, if known.
-        cpus: The CPUs the command has.
-        now: The time, by the wall clock.
-        layout: What the table has kept from its earlier redraws, which this one adds to.
+def render_lines(console: Console, options: ConsoleOptions, renderable: RenderableType, width: int) -> Lines:
+    """Render a renderable as lines each exactly the width given.
 
     Returns:
-        Table: The table.
+        Lines: The lines.
     """
-    rows: list[tuple[str, str | Text | JobLabel, Text, str | Text | ProgressBar]] = []
+    return console.render_lines(renderable, options.update_width(max(width, 1)), pad=True)
 
-    for job in sorted(jobs, key=lambda x: min(x.cpus, default=cpus)):
+
+class Memo[T]:
+    """What a part of a dashboard was last made into, made again only once what it is made from changes (get)."""
+
+    def __init__(self) -> None:
+        """Start with nothing made."""
+        self._key: object = _UNMADE
+        self._value: T | None = None
+
+    def get(self, key: object, make: Callable[[], T]) -> T:
+        """Give what was made from a key, made afresh unless it equals the key last made from.
+
+        Args:
+            key: All that what is made depends on, compared by equality, such as the width and the data shown.
+            make: What makes it.
+
+        Returns:
+            T: What was made.
+        """
+        if self._value is None or key != self._key:
+            self._value, self._key = make(), key
+
+        return self._value
+
+
+# What no key equals, so that a Memo makes its value on first use.
+_UNMADE = object()
+
+
+class Drawn:
+    """A renderable drawing the lines a function renders at the width it is given, as for a Group or Rich's Live."""
+
+    def __init__(self, draw: Callable[[Console, ConsoleOptions], Lines]) -> None:
+        """Draw the lines a function renders on a console with the options given."""
+        self._draw: Callable[[Console, ConsoleOptions], Lines] = draw
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:  # ruff: ignore[bad-dunder-method-name] (Rich's protocol for drawing)
+        """Draw the lines.
+
+        Yields:
+            Segment: The lines' segments, each line ended.
+        """
+        for line in self._draw(console, options):
+            yield from line
+            yield Segment.line()
+
+
+class JobsTable:
+    """A table of jobs: each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any.
+
+    It holds still between redraws: its CPUs' and times' columns are never narrower, nor it shorter, than they have
+    been. Only the jobs' times and bars are drawn afresh each time: each label is rendered once at its width, and each
+    bar once for each length it is drawn at.
+    """
+
+    def __init__(self) -> None:
+        """Start a table that has drawn nothing."""
+        self.cpu_width: int = 0
+        self.time_width: int = 0
+        self.job_rows: int = 0
+        self._labels: dict[tuple[str | JobLabel, str, bool, int], list[Segment]] = {}
+        self._bars: dict[tuple[int, bool], list[Segment]] = {}
+
+    def renderable(
+        self, jobs: Sequence[JobRow], free: Sequence[int], waiting: str | None, cpus: int, now: float
+    ) -> Drawn:
+        """Give the table as a renderable, spanning the width it is drawn in (lines).
+
+        Returns:
+            Drawn: The table.
+        """
+        return Drawn(lambda console, options: self.lines(console, options, jobs, free, waiting, cpus, now))
+
+    def lines(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The console, the jobs and the CPUs)
+        self,
+        console: Console,
+        options: ConsoleOptions,
+        jobs: Sequence[JobRow],
+        free: Sequence[int],
+        waiting: str | None,
+        cpus: int,
+        now: float,
+    ) -> Lines:
+        """Draw the table across the width of the options given, the jobs' labels taking what the rest leaves.
+
+        The CPUs' column is as wide as a range of the highest two, or the widest list of a job's CPUs up to
+        MAX_CPU_WIDTH, CPUs that don't fit going before the label instead. The jobs are drawn in the order of their
+        first CPUs, those holding none last, so that they keep their order as others start and end. Blank rows follow
+        the jobs to make as many rows as there have been, so that the dashboard's height changes seldom.
+
+        Args:
+            console: The console drawn on.
+            options: Its options, giving the width.
+            jobs: The jobs.
+            free: The CPUs no job holds, from zero.
+            waiting: Why the free CPUs wait, if known.
+            cpus: The CPUs the command has.
+            now: The time, by the wall clock.
+
+        Returns:
+            Lines: The table's lines, a heading first.
+        """
+        width = options.max_width
+        rows = [self._row(console, options, job, now) for job in sorted(jobs, key=lambda x: min(x.cpus, default=cpus))]
+
+        if free:
+            reason = "free" if waiting is None else f"free, {waiting}"
+            rows.append(_Row(_cpu_list(free), reason, "", None, [], free=True))
+
+        fitting = [len(x.cpus) for x in rows if not x.free and len(x.cpus) <= MAX_CPU_WIDTH]
+        self.cpu_width = max(self.cpu_width, len(_cpu_list(range(max(cpus - 2, 0), cpus))), *fitting)
+        self.time_width = max(self.time_width, *(len(x.time) for x in rows), 0)
+        self.job_rows = max(self.job_rows, len(rows))
+        time_width = max(self.time_width, len("Time"))
+        label_width = max(width - self.cpu_width - time_width - BAR_WIDTH - 3 * JOBS_GAP, 1)
+        gap = Segment(" " * JOBS_GAP)
+        heading = console.get_style("table.header")
+        lines = [
+            [
+                Segment("CPU".ljust(self.cpu_width), heading),
+                gap,
+                Segment("Job".ljust(label_width), heading),
+                gap,
+                Segment("Time".rjust(time_width), heading),
+                Segment(" " * (JOBS_GAP + BAR_WIDTH)),
+            ]
+        ]
+        labels: dict[tuple[str | JobLabel, str, bool, int], list[Segment]] = {}
+
+        for row in rows:
+            held, prefix = (row.cpus, "") if len(row.cpus) <= self.cpu_width else ("", f"CPUs {row.cpus}: ")
+            key = (row.label, prefix, row.free, label_width)
+            label = labels[key] = self._labels.get(key) or self._label(console, options, key)
+            time = Segment(row.time.rjust(time_width), row.time_style)
+            lines.append([Segment(held.ljust(self.cpu_width)), gap, *label, gap, time, gap, *row.tail])
+
+        # Only the labels drawn are kept, so that those of jobs long ended are let go.
+        self._labels = labels
+        lines.extend([Segment(" " * width)] for _ in range(self.job_rows - len(rows)))
+
+        return [Segment.adjust_line_length(x, width) for x in lines]
+
+    def _row(self, console: Console, options: ConsoleOptions, job: JobRow, now: float) -> _Row:
+        """Give a job's row: its CPUs, its label, its time, and its bar, or that its time is unknown, unless quiet.
+
+        Returns:
+            _Row: The row.
+        """
         took = now - job.began
         held = _cpu_list(job.cpus)
 
         if job.expected is None:
-            unknown = "" if job.quiet else Text("time unknown", style="dim")
-            rows.append((held, job.label, Text(format_duration(took)), unknown))
-            continue
+            unknown = [] if job.quiet else [Segment("time unknown", console.get_style("dim"))]
+            return _Row(held, job.label, format_duration(took), None, unknown)
 
         over = took > job.expected
-        time_text = Text(f"{format_duration(took)} / ~{format_duration(job.expected)}", style="red" if over else "")
-        bar = ProgressBar(
-            total=max(job.expected, 1e-9),
-            completed=min(took, job.expected),
-            width=BAR_WIDTH,
-            complete_style="red" if over else "bar.complete",
-        )
-        rows.append((held, job.label, time_text, bar))
+        time = f"{format_duration(took)} / ~{format_duration(job.expected)}"
+        halves = int(2 * BAR_WIDTH * min(max(took / max(job.expected, 1e-9), 0.0), 1.0))
 
-    if free:
-        reason = "free" if waiting is None else f"free, {waiting}"
-        rows.append((_cpu_list(free), Text(reason, style="dim"), Text(), ""))
+        if (bar := self._bars.get((halves, over))) is None:
+            style = "red" if over else "bar.complete"
+            drawn = ProgressBar(2 * BAR_WIDTH, halves, BAR_WIDTH, complete_style=style, finished_style=style)
+            # A bar with nothing done draws nothing without colors, so it is padded rather than taken as a line.
+            segments = list(console.render(drawn, options.update_width(BAR_WIDTH)))
+            bar = self._bars[halves, over] = Segment.adjust_line_length(segments, BAR_WIDTH)
 
-    fitting = [len(x) for x in map(_cpu_list, (job.cpus for job in jobs)) if len(x) <= MAX_CPU_WIDTH]
-    width = layout.cpu_width = max(layout.cpu_width, len(_cpu_list(range(max(cpus - 2, 0), cpus))), *fitting)
-    rows = [x if len(x[0]) <= width else ("", _prefixed(x[1], f"CPUs {x[0]}: "), *x[2:]) for x in rows]
-    layout.time_width = max(layout.time_width, *(x[2].cell_len for x in rows), 0)
-    layout.job_rows = max(layout.job_rows, len(rows))
+        return _Row(held, job.label, time, console.get_style("red") if over else None, bar)
 
-    # The table spans the width, the jobs' labels taking what the other columns leave, so that they stay put.
-    table = Table(box=None, pad_edge=False, show_edge=False, expand=True)
-    table.add_column("CPU", no_wrap=True, width=width)
-    table.add_column("Job", ratio=1)
-    table.add_column("Time", justify="right", no_wrap=True, min_width=layout.time_width)
-    table.add_column("", no_wrap=True, width=BAR_WIDTH)
+    @staticmethod
+    def _label(console: Console, options: ConsoleOptions, key: tuple[str | JobLabel, str, bool, int]) -> list[Segment]:
+        """Render a row's label at its width: its label, after its CPUs where they don't fit their column.
 
-    for row in rows:
-        table.add_row(*row)
+        Returns:
+            list[Segment]: The label's line.
+        """
+        label, prefix, free, width = key
+        renderable: RenderableType
 
-    for _ in range(layout.job_rows - len(rows)):
-        table.add_row("", "", "", "")
+        if isinstance(label, JobLabel):
+            renderable = label.prefixed(prefix) if prefix else label
+        else:
+            renderable = Text.assemble(prefix, (label, "dim" if free else ""), no_wrap=True, overflow="ellipsis")
 
-    return table
+        return render_lines(console, options, renderable, width)[0]
 
 
-def _prefixed(label: str | Text | JobLabel, prefix: str) -> Text | JobLabel:
-    """Give a job's label with text before it.
+@dataclass(frozen=True)
+class _Row:
+    """A row of a table of jobs: its CPUs as listed, its label, its time and that time's style, and what follows it.
 
-    Returns:
-        Text | JobLabel: The label.
+    What follows is its bar, or that its time is unknown, or nothing. A row of CPUs free has its label dimmed.
     """
-    return label.prefixed(prefix) if isinstance(label, JobLabel) else Text.assemble(prefix, label)
+
+    cpus: str
+    label: str | JobLabel
+    time: str
+    time_style: Style | None
+    tail: list[Segment]
+    free: bool = False
 
 
 def available() -> bool:

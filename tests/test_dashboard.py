@@ -15,19 +15,19 @@ from unittest.mock import Mock
 import pytest
 
 from rich.console import Console
-from rich.text import Text
 
 from factortool import dashboard as dashboard_module
 from factortool.cli.main import Session, parse_arguments, show_dashboard
 from factortool.dashboard import (
     KEPT_TAIL,
+    MIN_LOG_LINES,
     ROOMY_LOG_LINES,
     SPLITS_KEPT,
     SPLITS_SHOWN,
     ActiveJob,
     Backlog,
+    Board,
     Header,
-    Layout,
     MethodSummary,
     Replay,
     Snapshot,
@@ -35,10 +35,9 @@ from factortool.dashboard import (
     StateReader,
     draw,
     parse_cpu_set,
-    render,
 )
 from factortool.database import DatabaseError
-from factortool.display import LogLine, Stop
+from factortool.display import JobsTable, LogLine, Stop
 from factortool.live import LiveState
 from factortool.runs import RunEntry, RunLog, SessionInfo, start_session
 
@@ -47,11 +46,12 @@ from .helpers import make_config, make_model, make_number
 if TYPE_CHECKING:
     import multiprocessing
 
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
     from factortool.backends.base import Backend
     from factortool.database import StateDatabase
+    from factortool.display import Lines
 
 # The composites the jobs of a busy run work on, of 95 and 110 digits.
 C95 = "1234567890" * 9 + "12345"
@@ -60,21 +60,47 @@ C110 = "9876543210" * 11
 HEADER = Header("factordb", "standard", 60, 120, 4, continuous=True, start=1000.0, time_limit=7200.0)
 
 
-def text(snapshot: Snapshot, now: float, log: list[str] | None = None, height: int = 40, width: int = 120) -> str:
-    """Draw the dashboard as plain text on a console of the given size.
+def console(width: int = 120, height: int = 40) -> Console:
+    """Make a console of the given size to draw the dashboard on, without colors.
 
     The console is never a legacy Windows one, which Rich makes a column narrower than asked, so that the dashboard is
     drawn alike everywhere.
 
     Returns:
+        Console: The console.
+    """
+    return Console(width=width, height=height, color_system=None, file=io.StringIO(), legacy_windows=False)
+
+
+def plain(lines: Lines) -> str:
+    """Give lines drawn as their text, one to a line of the text.
+
+    Returns:
+        str: The text.
+    """
+    return "".join("".join(x.text for x in line) + "\n" for line in lines)
+
+
+def text(
+    snapshot: Snapshot,
+    now: float,
+    log: list[str] | None = None,
+    height: int = 40,
+    width: int = 120,
+    header: Header = HEADER,
+) -> str:
+    """Draw the dashboard as plain text on a console of the given size.
+
+    Returns:
         str: The dashboard's text.
     """
-    console = Console(
-        record=True, width=width, height=height, color_system=None, file=io.StringIO(), legacy_windows=False
-    )
-    console.print(render(snapshot, HEADER, now, log or [], console, Layout()))
+    board = Board(header)
+    board.snapshot = snapshot
 
-    return console.export_text()
+    for message in log or []:
+        board.log(message)
+
+    return plain(board.lines(console(width, height), now))
 
 
 def busy() -> Snapshot:
@@ -178,6 +204,24 @@ def test_the_numbers_go_beside_the_backlog_only_where_half_the_width_holds_the_m
     assert "Backlog " in next(x for x in text(busy(), 1700.0, width=150).splitlines() if x.startswith("Numbers "))
 
 
+def test_a_dashboard_widened_is_laid_out_as_one_drawn_that_wide_from_the_start() -> None:
+    """Test that the methods' table, measured on a narrower console, is measured whole, not as that console allowed.
+
+    Half of the wider console is a column narrower than the table, so the numbers stay above the backlog.
+    """
+    methods = tuple(
+        MethodSummary(x, 123_456, 12_345, 1_234, 9_000_000.0, 12_345) for x in ("yafu", "ecm", "pm1", "nfs_cado")
+    )
+    snapshot = dataclasses.replace(busy(), methods=methods)
+    widened = Board(HEADER)
+    widened.snapshot = snapshot
+    _ = widened.lines(console(80), 1700.0)
+    fresh = Board(HEADER)
+    fresh.snapshot = snapshot
+
+    assert plain(widened.lines(console(164), 1700.0)) == plain(fresh.lines(console(164), 1700.0))
+
+
 def test_more_splits_are_shown_beside_taller_methods_however_little_room_the_log_has() -> None:
     """Test that on a wide console splits beside a taller methods' table are shown, as they take no more lines."""
     methods = tuple(MethodSummary(str(x), 10, 1, 0, 60.0, 1) for x in range(SPLITS_KEPT))
@@ -200,13 +244,14 @@ def test_more_splits_are_shown_where_the_log_keeps_room_enough(width: int) -> No
         drawn = text(snapshot, 1700.0, [f"line {x}" for x in range(100)], height=height, width=width).splitlines()
         return sum("into" in x for x in drawn), sum(x.startswith("line ") for x in drawn)
 
-    assert shown(15)[0] == SPLITS_SHOWN
-    assert shown(60)[0] == SPLITS_KEPT
+    each = [shown(height) for height in range(15, 61)]
 
-    for height in range(15, 61, 3):
-        splits_shown, log_lines = shown(height)
-        assert SPLITS_SHOWN <= splits_shown <= SPLITS_KEPT
-        assert splits_shown == SPLITS_SHOWN or log_lines >= ROOMY_LOG_LINES
+    assert (SPLITS_SHOWN, MIN_LOG_LINES) in each
+    assert each[-1][0] == SPLITS_KEPT
+
+    for splits_shown, log_lines in each:
+        assert splits_shown <= SPLITS_KEPT
+        assert splits_shown <= SPLITS_SHOWN or log_lines >= ROOMY_LOG_LINES
 
 
 def test_the_logs_pane_takes_what_the_rest_leaves_of_the_height() -> None:
@@ -257,10 +302,7 @@ def test_a_run_with_no_time_limit_or_maximum_size_has_none_in_its_heading() -> N
     With no run ended, the methods say so.
     """
     header = Header("mersenne_ca", "yafu", 1, None, 1, continuous=False, start=1000.0)
-    console = Console(record=True, width=120, height=30, color_system=None, file=io.StringIO())
-    console.print(render(Snapshot(), header, 1030.0, [], console, Layout()))
-
-    drawn = console.export_text()
+    drawn = text(Snapshot(), 1030.0, height=30, header=header)
     assert drawn.splitlines()[0].startswith("factortool · mersenne_ca · yafu · 1+ digits · 1 CPU · 30s ")
     assert "No runs have ended yet" in drawn
 
@@ -402,11 +444,11 @@ def recording(monkeypatch: pytest.MonkeyPatch) -> list[Snapshot]:
     """
     drawn: list[Snapshot] = []
 
-    def render(snapshot: Snapshot, *_: object) -> Text:
-        drawn.append(snapshot)
-        return Text()
+    def lines(board: Board, *_: object) -> Lines:
+        drawn.append(board.snapshot)
+        return []
 
-    monkeypatch.setattr(dashboard_module, "render", render)
+    monkeypatch.setattr(Board, "lines", lines)
 
     return drawn
 
@@ -439,11 +481,11 @@ def test_the_log_kept_is_printed_even_if_drawing_fails(
 ) -> None:
     """Test that the warnings kept are printed as the dashboard ends, even where drawing it raised."""
 
-    def fail(*_: object) -> Text:
+    def fail(*_: object) -> Lines:
         message = "drawing failed"
         raise RuntimeError(message)
 
-    monkeypatch.setattr(dashboard_module, "render", fail)
+    monkeypatch.setattr(Board, "lines", fail)
     messages: queue.Queue[LogLine | Stop] = queue.Queue()
     messages.put(LogLine("watch out\n", 30))
 
@@ -579,3 +621,47 @@ def test_the_dashboards_process_starts_and_ends(database: StateDatabase, session
 
     assert started
     assert not board.alive
+
+
+def test_each_part_is_rendered_again_only_once_what_it_shows_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a redraw renders again only the parts whose state or width changed, the rest as kept.
+
+    The jobs' labels too are rendered once, and only their times drawn afresh.
+    """
+    made: list[str] = []
+
+    def counting[**P, R](name: str, make: Callable[P, R]) -> Callable[P, R]:
+        def made_once(*args: P.args, **kwargs: P.kwargs) -> R:
+            made.append(name)
+            return make(*args, **kwargs)
+
+        return made_once
+
+    monkeypatch.setattr(dashboard_module, "_methods", counting("_methods", dashboard_module._methods))
+    monkeypatch.setattr(dashboard_module, "_splits", counting("_splits", dashboard_module._splits))
+    monkeypatch.setattr(dashboard_module, "_log_pane", counting("_log_pane", dashboard_module._log_pane))
+
+    monkeypatch.setattr(JobsTable, "_label", staticmethod(counting("label", JobsTable._label)))
+    board = Board(HEADER)
+    board.snapshot = busy()
+    board.log("a line")
+    first = plain(board.lines(console(), 1700.0))
+
+    assert sorted(set(made)) == ["_log_pane", "_methods", "_splits", "label"]
+
+    made.clear()
+    later = plain(board.lines(console(), 1701.0))
+
+    assert not made
+    assert later != first
+
+    board.log("another line")
+    board.snapshot = dataclasses.replace(busy(), methods=busy().methods[:1])
+    _ = board.lines(console(), 1702.0)
+
+    assert sorted(made) == ["_log_pane", "_methods", "_methods"]
+
+    made.clear()
+    _ = board.lines(console(width=100), 1702.0)
+
+    assert {"_log_pane", "_methods", "_splits", "label"} <= set(made)

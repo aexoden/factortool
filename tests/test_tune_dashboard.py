@@ -168,13 +168,13 @@ def test_the_panels_times_never_narrow() -> None:
     """Test that the jobs' time column keeps the widest it has been, so that the column beside it holds still."""
     layout = Layout()
     _ = text(busy_status(), 1700.0, layout=layout)
-    widest = layout.time_width
+    widest = layout.jobs.time_width
     short = TuneStatus(4, 1000.0)
     short.apply(RunStarted(0, "TF at 20 digits", 1, None, 1000.0))
     _ = text(short, 1001.0, layout=layout)
 
     assert widest == len("3m / ~60s")
-    assert layout.time_width == widest
+    assert layout.jobs.time_width == widest
 
 
 def test_the_panels_foot_never_takes_fewer_lines_than_it_has() -> None:
