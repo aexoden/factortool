@@ -154,17 +154,19 @@ def log_factor_result(methods: Iterable[str], n: int, factors: list[int]) -> Non
     logger.info("{} -> {} = {}", ", ".join(methods), format_number(n), " * ".join(map(format_number, sorted(factors))))
 
 
+# The format of log messages.
+LOG_FORMAT = (
+    "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | <magenta>{elapsed}</magenta> | "
+    "<level>{level: <8}</level> | <level>{message}</level>"
+)
+
+
 def setup_logger(level: LogLevel | None = None) -> None:
     """Send log messages at or above the given level to standard error, replacing any previous setup.
 
     The level defaults to DEFAULT_LOG_LEVEL.
     """
-    logger_format = (
-        "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | <magenta>{elapsed}</magenta> | "
-        "<level>{level: <8}</level> | <level>{message}</level>"
-    )
-
-    _ = logger.configure(handlers=[{"sink": sys.stderr, "format": logger_format, "level": level or DEFAULT_LOG_LEVEL}])
+    _ = logger.configure(handlers=[{"sink": sys.stderr, "format": LOG_FORMAT, "level": level or DEFAULT_LOG_LEVEL}])
 
 
 # Options in yafu.ini that represent file or directory paths.

@@ -195,6 +195,10 @@ taskset -c 12-15 uv run tune --max-digits 100
   `--time-limit` stops it starting runs after that many seconds, `--methods`
   limits the methods run, and `--plan` forecasts the runs and their time
   without making any.
+- The log says what each CPU is running and how far tuning has come every five
+  minutes. `--dashboard` shows it instead in a panel at the foot of the
+  terminal, kept up to date: each CPU's run against its expected time, each
+  size's progress, and a rough forecast of the time left.
 - It runs in `tune` under `work_path` and can run alongside `factortool` on
   other CPUs. `yafu.ini` mustn't silence YAFU, as `tune` needs its version.
 

@@ -118,7 +118,10 @@ piece together from them.
   them as tuning runs. The planner and refits run in separate low-priority
   processes (`start_worker`, `PlanSession`, `refit_pickled`) so that tune's own
   work never shares a CPU with a run it times; keep heavy work out of the main
-  process.
+  process. Its status (`tune/status.py`) is kept from events the tuner gives
+  (`Tuner._emit`), which `--dashboard` sends with the log to a process of its
+  own that draws them (`tune/dashboard.py`), nice but not idle, as an idle
+  one would freeze while runs hold every CPU.
 - **External tools** (`tools.py`): every YAFU and CADO-NFS run goes through
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive

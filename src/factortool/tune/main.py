@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import ctypes
 import dataclasses
 import functools
@@ -25,8 +26,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    import contextlib
-
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
@@ -57,6 +56,8 @@ from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
 from factortool.tools import ToolError, ToolFailure, abandon_tools, probe_yafu
 from factortool.tune.composites import balanced_semiprime
+from factortool.tune.dashboard import Header, dashboard
+from factortool.tune.dashboard import available as dashboard_available
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
     METHOD_NAMES,
@@ -125,6 +126,7 @@ class Arguments(ConfigArguments):
     time_limit: float | None
     precision: float
     plan: bool = False
+    dashboard: bool = False
 
 
 COMMAND = click.Command(
@@ -173,6 +175,14 @@ COMMAND = click.Command(
             ["--plan"],
             is_flag=True,
             help="List the runs tuning would make, as forecast from the costs measured so far, and run none",
+        ),
+        click.Option(
+            ["--dashboard"],
+            is_flag=True,
+            help=(
+                "Show what each CPU is running and how far tuning has come in a panel at the foot of the terminal, "
+                "below the log"
+            ),
         ),
         *config_options("Number of CPUs to tune on (overrides max_threads in config)"),
     ],
@@ -380,33 +390,36 @@ LOWEST_NICENESS = 19
 if sys.platform == "win32":
     from ctypes import wintypes
 
-    # The priority class of a process that runs only when the CPUs would otherwise be idle.
+    # The priority class of a process that runs only when the CPUs would otherwise be idle, and of one that runs after
+    # those of the normal class.
     IDLE_PRIORITY_CLASS = 0x00000040
+    BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 
-    def _lower_process_priority() -> None:
-        """Give this process the idle priority class.
+    def _lower_process_priority(*, idle: bool = True) -> None:
+        """Give this process the idle priority class, or if not idle, the below normal class.
 
         Raises:
             WinError: If its priority class couldn't be set.
         """
+        priority_class = IDLE_PRIORITY_CLASS if idle else BELOW_NORMAL_PRIORITY_CLASS
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetCurrentProcess.restype = wintypes.HANDLE
         kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel32.SetPriorityClass.restype = wintypes.BOOL
 
-        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), IDLE_PRIORITY_CLASS):
+        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), priority_class):
             raise ctypes.WinError(ctypes.get_last_error())
 
 else:
 
-    def _lower_process_priority() -> None:
-        """Make this process as nice as it can be, and on Linux, schedule it only when a CPU would otherwise be idle.
+    def _lower_process_priority(*, idle: bool = True) -> None:
+        """Make this process as nice as can be, and if idle, on Linux, run it only when a CPU would otherwise be idle.
 
         Raises:
             OSError: If its niceness couldn't be set.
         """
         try:
-            if sys.platform == "linux":
+            if idle and sys.platform == "linux":
                 os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
         except OSError as e:
             logger.debug("Unable to give tuning's process {} the idle policy: {}", os.getpid(), e)
@@ -415,13 +428,17 @@ else:
         os.setpriority(os.PRIO_PROCESS, 0, LOWEST_NICENESS)
 
 
-def lower_priority() -> None:
+def lower_priority(*, idle: bool = True) -> None:
     """Give this process the lowest priority there is, so that every other process, the tools included, comes first.
 
     Where its priority can't be lowered, it is left as it is.
+
+    Args:
+        idle: Whether it runs only when a CPU would otherwise be idle, where that can be arranged, which may starve it
+            for as long as tuning's runs hold every CPU. If not, it is only as nice as can be.
     """
     try:
-        _lower_process_priority()
+        _lower_process_priority(idle=idle)
     except (OSError, AttributeError) as e:
         logger.debug("Unable to lower the priority of tuning's process {}: {}", os.getpid(), e)
 
@@ -435,6 +452,19 @@ def start_worker() -> None:
     _leave_signals_to_parent()
     _end_with_parent()
     lower_priority()
+
+
+def start_display() -> None:
+    """Prepare the process drawing tune's dashboard.
+
+    It leaves the signals that end tuning to tuning, as the others do (start_worker), and is as nice as can be, but not
+    idle, which would freeze the dashboard while tuning's runs hold every CPU. It takes a CPU little of its time as it
+    draws once a second. It ends with tuning by itself, clearing the panel first (dashboard.display), and logs nothing,
+    as a line it wrote would tear the panel.
+    """
+    _leave_signals_to_parent()
+    logger.remove()
+    lower_priority(idle=False)
 
 
 class RefitError(Exception):
@@ -548,6 +578,9 @@ class Tuner:
         self._forecast_asked: float | None = None
         self._next_forecast: float = self._start
         self._next_status: float = self._start + STATUS_INTERVAL
+
+        # Whether a dashboard shows the status, which then needn't be logged, asked each time as the dashboard may end.
+        self.status_shown: Callable[[], bool] = lambda: False
 
     @property
     def assessment(self) -> Assessment | None:
@@ -1047,10 +1080,12 @@ class Tuner:
                 self._log_status()
 
     def _log_status(self) -> None:
-        """Log what tuning is doing and how far it has come, and when to next."""
-        now = time.time()
-        lines = [self.status.summary(now), *(f"  {x}" for x in self.status.job_lines(now))]
-        logger.info("{}", "\n".join(lines))
+        """Log what tuning is doing and how far it has come, unless a dashboard shows it, and when to next."""
+        if not self.status_shown():
+            now = time.time()
+            lines = [self.status.summary(now), *(f"  {x}" for x in self.status.job_lines(now))]
+            logger.info("{}", "\n".join(lines))
+
         self._next_status = time.monotonic() + STATUS_INTERVAL
 
     def _check_runs(self) -> None:
@@ -1313,6 +1348,34 @@ def lock_tuning(config: Config) -> contextlib.ExitStack:
         sys.exit(ExitStatus.INVALID_INPUT)
 
 
+def show_dashboard(args: Arguments, config: Config, tuner: Tuner) -> contextlib.AbstractContextManager[object]:
+    """Show the dashboard while tuning runs, if asked for and standard error is a terminal, in place of status lines.
+
+    Returns:
+        AbstractContextManager[object]: Shows the dashboard while open, if it is to be shown.
+    """
+    if not args.dashboard:
+        return contextlib.nullcontext()
+
+    if not dashboard_available():
+        logger.warning("The dashboard is shown only where standard error is a terminal, so the log is shown alone")
+        return contextlib.nullcontext()
+
+    header = Header(args.min_digits, args.max_digits, config.max_threads, args.precision / 100)
+    stack = contextlib.ExitStack()
+
+    try:
+        board = stack.enter_context(dashboard(header, tuner.status, start_display, config.log_level))
+    except OSError as e:
+        logger.warning("Unable to start the dashboard's process, so the log is shown alone: {}", e)
+        return contextlib.nullcontext()
+
+    tuner.listen(board.send)
+    tuner.status_shown = lambda: board.alive
+
+    return stack
+
+
 def tune(
     args: Arguments,
     config: Config,
@@ -1347,6 +1410,9 @@ def tune(
     production = production or config
 
     if args.plan:
+        if args.dashboard:
+            logger.warning("--dashboard shows nothing with --plan, which makes no runs")
+
         try:
             assessment = refit(database.path, versions, production, tuning_setup(args, config))
         finally:
@@ -1369,14 +1435,15 @@ def tune(
         args, config, production=production, database=database, runs=runs, versions=versions, interrupts=interrupts
     )
 
-    try:
-        status = tuner.run()
-    except ToolError as e:
-        logger.critical("{}", e)
-        status = ExitStatus.TOOL_FAILURE
-    except RefitError as e:
-        logger.critical("{}", e)
-        status = ExitStatus.INTERNAL_ERROR
+    with show_dashboard(args, config, tuner):
+        try:
+            status = tuner.run()
+        except ToolError as e:
+            logger.critical("{}", e)
+            status = ExitStatus.TOOL_FAILURE
+        except RefitError as e:
+            logger.critical("{}", e)
+            status = ExitStatus.INTERNAL_ERROR
 
     runs.raise_if_failed()
 
