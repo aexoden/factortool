@@ -1433,3 +1433,132 @@ def test_a_request_underway_is_abandoned_when_a_rule_raises() -> None:
         CpuPool(2).run([1], work, skip=never_skip, priority=priority, supply=supply)
 
     assert supply.abandoned
+
+
+class RecordingWatcher:
+    """A watcher recording the jobs a run starts and ends (Watcher)."""
+
+    def __init__(self) -> None:
+        """Start with no jobs seen."""
+        self.jobs: list[tuple[int | None, int, float | None]] = []
+        self.running: set[int] = set()
+        self.finished: list[int] = []
+        self.events: list[tuple[str, int]] = []
+        self.lock: threading.Lock = threading.Lock()
+
+    def started(self, item: int | None, cpus: int, expected: float | None) -> int:
+        """Record a job's start.
+
+        Returns:
+            int: Its key.
+        """
+        with self.lock:
+            key = len(self.jobs)
+            self.jobs.append((item, cpus, expected))
+            self.running.add(key)
+            self.events.append(("started", key))
+
+        return key
+
+    def ended(self, key: int) -> None:
+        """Record a job's end."""
+        with self.lock:
+            self.running.remove(key)
+            self.finished.append(key)
+            self.events.append(("ended", key))
+
+
+def test_a_watcher_is_told_of_each_job_with_its_cpus_and_expected_time() -> None:
+    """Test that each job is told of as it starts, with its CPUs and likely duration, and as it ends."""
+    watcher = RecordingWatcher()
+
+    def duration(item: int) -> Duration:
+        return Duration(float(item), 2.0 * item)
+
+    CpuPool(4).run(
+        [1, 2],
+        lambda _item: None,
+        skip=never_skip,
+        last=lambda _item: False,
+        duration=duration,
+        watcher=watcher,
+    )
+
+    jobs = sorted(watcher.jobs, key=lambda x: x[0] or 0)
+    assert [(item, cpus) for item, cpus, _ in jobs] == [(1, 1), (2, 1)]
+
+    for item, _, expected in jobs:
+        assert item is not None
+        assert expected is not None
+        assert expected == item
+    assert not watcher.running
+    assert sorted(watcher.finished) == [0, 1]
+
+
+def test_a_watcher_is_told_of_a_request_as_a_job() -> None:
+    """Test that a request of the supply is told of as a job of one CPU, with no item, until its items are got."""
+    supply = ListSupply([[3]])
+    watcher = RecordingWatcher()
+
+    CpuPool(2).run([1], lambda _item: None, skip=never_skip, supply=supply, watcher=watcher)
+
+    assert (None, 1, None) in watcher.jobs
+    assert sorted(x[0] or 0 for x in watcher.jobs) == [0, 1, 3]
+    assert not watcher.running
+
+
+def test_a_watcher_is_told_every_job_ended_when_one_fails() -> None:
+    """Test that a run ended by a job's exception tells the watcher of the end of every job it was told started."""
+    watcher = RecordingWatcher()
+    started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+
+    def work(item: int) -> None:
+        _ = started.wait()
+
+        if item == 1:
+            message = "tool failed"
+            raise RuntimeError(message)
+
+        time.sleep(0.05)
+
+    with pytest.raises(RuntimeError, match="tool failed"):
+        CpuPool(2).run([1, 2, 3], work, skip=never_skip, last=lambda _item: False, watcher=watcher)
+
+    assert len(watcher.jobs) == 2
+    assert not watcher.running
+
+
+def test_a_watcher_is_told_a_job_ended_before_the_job_following_it_started() -> None:
+    """Test that a job is told of as ended before the job taking its CPU is told of as started."""
+    watcher = RecordingWatcher()
+
+    CpuPool(1).run([1], lambda item: 2 if item == 1 else None, skip=never_skip, watcher=watcher)
+
+    assert [item for item, _, _ in watcher.jobs] == [1, 2]
+    assert watcher.events == [("started", 0), ("ended", 0), ("started", 1), ("ended", 1)]
+
+
+def test_a_watcher_is_told_a_request_underway_ended_when_a_rule_raises() -> None:
+    """Test that a run ended by one of its rules raising tells the watcher of the end of the request underway."""
+    supply = ListSupply([[3]])
+    supply.release.clear()
+    watcher = RecordingWatcher()
+
+    def priority(item: int) -> tuple[int]:
+        if item == 2:
+            message = "rule failed"
+            raise RuntimeError(message)
+
+        return (item,)
+
+    def work(item: int) -> Successors[int]:
+        while not supply.chains:
+            time.sleep(0.01)
+
+        return 2 if item == 1 else None
+
+    with pytest.raises(RuntimeError, match="rule failed"):
+        CpuPool(2).run([1], work, skip=never_skip, priority=priority, supply=supply, watcher=watcher)
+
+    assert (None, 1, None) in watcher.jobs
+    assert not watcher.running

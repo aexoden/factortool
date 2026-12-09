@@ -57,12 +57,14 @@ class Duration(NamedTuple):
 class _Running:
     """A running job's CPUs, whether it is the last of its chain, and whether it counts as a chain short of its last.
 
-    Where its duration is estimated, it also has the monotonic time by which it likely ends (Duration.likely).
+    Where its duration is estimated, it also has how long it likely takes (Duration.likely) and the monotonic time by
+    which it likely ends.
     """
 
     cpus: int
     last: bool
     chain: bool
+    expected: float | None = None
     ends: float | None = None
 
 
@@ -101,6 +103,27 @@ class Supply[T](Protocol):
 
     def abandon(self) -> None:
         """Have the request underway end as soon as it can, as a job of the run has failed, its items being dropped."""
+        ...
+
+
+class Watcher[T](Protocol):
+    """What is told of each job a run (CpuPool.run) starts and ends, as for a display of what each CPU is doing."""
+
+    def started(self, item: T | None, cpus: int, expected: float | None) -> int:
+        """Note that a job started, in the thread running the run.
+
+        Args:
+            item: The job's item, or None for a request of the run's supply (Supply), which holds a CPU while underway.
+            cpus: The CPUs the job holds.
+            expected: The seconds it likely takes (Duration.likely), if estimated.
+
+        Returns:
+            int: The key to tell of its end by.
+        """
+        ...
+
+    def ended(self, key: int) -> None:
+        """Note that the job started under a key ended, in the thread running the run."""
         ...
 
 
@@ -196,6 +219,35 @@ class CpuPool:
         with self.job(cpus, failed):
             return work(item)
 
+    def _submit[T](
+        self,
+        executor: concurrent.futures.ThreadPoolExecutor,
+        work: Callable[[T], Successors[T]],
+        started: tuple[T, _Running],
+        failed: threading.Event,
+        watching: _Watching[T],
+    ) -> concurrent.futures.Future[Successors[T]]:
+        """Submit a started job to run, telling the run's watcher of it.
+
+        The watcher is told first, so that it knows of the job while it runs however soon it starts, and is told it
+        ended if it couldn't be submitted.
+
+        Returns:
+            concurrent.futures.Future[Successors[T]]: The job's future.
+        """
+        item, job = started
+        key = watching.started(item, job)
+
+        try:
+            submitted = executor.submit(self._run_job, work, item, job.cpus, failed)
+        except BaseException:
+            watching.cancel(key)
+            raise
+
+        watching.track(submitted, key)
+
+        return submitted
+
     def run[T](  # ruff: ignore[too-many-arguments] (Each of the run's rules is a function of an item, given by name)
         self,
         items: Iterable[T],
@@ -209,6 +261,7 @@ class CpuPool:
         filler: Callable[[T], bool] | None = None,
         duration: Callable[[T], Duration | None] | None = None,
         supply: Supply[T] | None = None,
+        watcher: Watcher[T] | None = None,
     ) -> None:
         """Run work on each item as a job, as many at once as the CPUs allow, along with the items the jobs add.
 
@@ -264,6 +317,10 @@ class CpuPool:
         and the run ends only once no job is running and no request is underway, so that, after a job fails, it asks the
         supply to abandon a request already underway (Supply.abandon) and waits for it.
 
+        A watcher, if given, is told of each job as it starts and ends, and of each request of the supply, which holds a
+        CPU while underway, as if it were a job (Watcher). Each one told of as started is told of as ended, however the
+        run ends. It must not raise.
+
         An exception in any job ends the run: no further items are started, the jobs already running are left to finish,
         and the exception is then raised here as if it had happened in the calling thread. A running job that does
         several pieces of work in turn can stop between them once run_failed says so. Any other exception is raised
@@ -275,6 +332,8 @@ class CpuPool:
         state = _RunState(self.cpus, skip, priority, last, needs, dropped, filler, duration, supply)
         requested: concurrent.futures.Future[Iterable[T]] | None = None
 
+        watching = _Watching(watcher)
+
         try:
             for item in items:
                 state.enqueue(item)
@@ -282,11 +341,10 @@ class CpuPool:
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.cpus) as executor:
                 while True:
                     while (started := state.start_next()) is not None:
-                        item, job = started
-                        state.running[executor.submit(self._run_job, work, item, job.cpus, state.failed)] = job
+                        state.running[self._submit(executor, work, started, state.failed, watching)] = started[1]
 
-                    if requested is None:
-                        requested = state.request()
+                    if requested is None and (requested := state.request()) is not None:
+                        watching.track(requested, watching.started(None, None))
 
                     if not state.running and requested is None:
                         break
@@ -299,6 +357,8 @@ class CpuPool:
                     done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
 
                     for future in done:
+                        watching.ended(future)
+
                         if requested is not None and future is requested:
                             state.supplied(requested)
                             requested = None
@@ -306,13 +366,57 @@ class CpuPool:
                             state.finish(cast("concurrent.futures.Future[Successors[T]]", future))
         finally:
             # Even if one of the run's rules raised here, the items that won't start are told of, and a request underway
-            # is abandoned, so that the supply can end it rather than leave it running.
+            # is abandoned, so that the supply can end it rather than leave it running. The executor has waited for the
+            # jobs still running, and the request is abandoned, so each job and request the watcher was told of has
+            # ended.
             state.abandon_request()
             state.drop_queued()
+
+            watching.end_all()
 
         if state.errors:
             error = next((e for e in state.errors if not isinstance(e, Interrupted)), state.errors[0])
             raise error
+
+
+class _Watching[T]:
+    """A run's watcher, if any, and the key each job and request it was told of is to be told of as ended by."""
+
+    def __init__(self, watcher: Watcher[T] | None) -> None:
+        """Tell the given watcher, if any, of a run's jobs."""
+        self._watcher: Watcher[T] | None = watcher
+        self._keys: dict[object, int] = {}
+
+    def started(self, item: T | None, job: _Running | None) -> int | None:
+        """Tell of a job, or with no item and job, a request of the supply, which holds a CPU, as started.
+
+        Returns:
+            int | None: The key the watcher gave it, to track by its future, or None if there is no watcher.
+        """
+        if self._watcher is None:
+            return None
+
+        return self._watcher.started(item, 1 if job is None else job.cpus, None if job is None else job.expected)
+
+    def track(self, future: object, key: int | None) -> None:
+        """Keep the key a job or request was told of by, to tell of its end by once its future is done."""
+        if key is not None:
+            self._keys[future] = key
+
+    def cancel(self, key: int | None) -> None:
+        """Tell of a job told of as started, which couldn't be started, as ended."""
+        if self._watcher is not None and key is not None:
+            self._watcher.ended(key)
+
+    def ended(self, future: object) -> None:
+        """Tell of a job or request as ended, if it was told of as started."""
+        if self._watcher is not None and (key := self._keys.pop(future, None)) is not None:
+            self._watcher.ended(key)
+
+    def end_all(self) -> None:
+        """Tell of every job and request still told of as running as ended, as the run has ended."""
+        for future in list(self._keys):
+            self.ended(future)
 
 
 class _RunState[T]:
@@ -529,9 +633,10 @@ class _RunState[T]:
 
             # Asked afresh, as what the item is to run may have changed since it was last asked.
             estimate = None if self._duration is None else self._duration(item)
-            ends = None if estimate is None else time.monotonic() + estimate.likely
+            expected = None if estimate is None else estimate.likely
+            ends = None if expected is None else time.monotonic() + expected
 
-            return item, _Running(cpus, last=is_last, chain=not is_last and not is_filler, ends=ends)
+            return item, _Running(cpus, last=is_last, chain=not is_last and not is_filler, expected=expected, ends=ends)
 
         return None
 
@@ -603,7 +708,11 @@ class _RunState[T]:
             self._backfilled += 1
 
             return entry.item, _Running(
-                needed, last=is_last, chain=not is_last and not is_filler, ends=now + estimate.likely
+                needed,
+                last=is_last,
+                chain=not is_last and not is_filler,
+                expected=estimate.likely,
+                ends=now + estimate.likely,
             )
 
         if self._backfilled:
