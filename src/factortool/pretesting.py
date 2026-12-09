@@ -40,7 +40,8 @@ from factortool.efficiency import ecm_batch
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from factortool.chances import PretestMethod
+    from factortool.chances import PretestMethod, YafuPretests
+    from factortool.costs import Engines
     from factortool.database import StateDatabase
     from factortool.efficiency import EcmEfficiency
 
@@ -181,16 +182,19 @@ def factor_bins(digits: int) -> int:
     return min(max(1, -(-digits // 2)), MAX_FACTOR_DIGITS)
 
 
+@cache
 def _expected_factors(digits: int) -> FloatArray:
     """Give the expected number of prime factors of a composite in each size bin up to half its digits, by depth.
 
     Returns:
-        FloatArray: The expected numbers, by depth and size bin.
+        FloatArray: The expected numbers, by depth and size bin, read-only, as they are shared.
     """
     bins = factor_bins(digits)
     means = size_bins()[1][:bins]
+    expected = np.stack([means * depth_miss(depth, digits)[:bins] for depth in DEPTHS])
+    expected.flags.writeable = False
 
-    return np.stack([means * depth_miss(depth, digits)[:bins] for depth in DEPTHS])
+    return expected
 
 
 def _composite_chance(undetected: FloatArray) -> FloatArray:
@@ -395,31 +399,116 @@ def outcome_likelihood(outcome: Outcome) -> FloatArray:
     Returns:
         FloatArray: The likelihoods, by depth.
     """
-    expected = _expected_factors(outcome.digits)
-    bins = factor_bins(outcome.digits)
-    before = _composite_chance(expected)
-    misses = [miss[:bins] for miss in outcome.misses]
+    return cast("FloatArray", outcome_likelihoods([outcome])[0])
 
-    if outcome.found_digits is not None:
-        # The last run found a factor of a size, after the runs before it missed every factor, and found none smaller.
-        earlier = expected * math.prod(misses[:-1], start=np.ones(bins, dtype=np.float64))
-        found_bin = min(outcome.found_digits, bins) - 1
-        detected = (expected - earlier).sum(axis=1) + (earlier * (1 - misses[-1]))[:, :found_bin].sum(axis=1)
-        found = -np.expm1(-earlier[:, found_bin] * (1 - misses[-1][found_bin : found_bin + 1]))
-        likelihood = np.exp(-detected) * found
-    elif outcome.smallest_digits is not None:
-        # The work missed every factor, and there were none below the smallest bin and at least one in it.
-        smallest = min(outcome.smallest_digits, bins) - 1
-        undetected = expected * math.prod(misses, start=np.ones(bins, dtype=np.float64))
-        detected = (expected - undetected)[:, smallest:].sum(axis=1)
-        likelihood = np.exp(-expected[:, :smallest].sum(axis=1) - detected) * -np.expm1(-undetected[:, smallest])
-    else:
-        undetected = expected * math.prod(misses, start=np.ones(bins, dtype=np.float64))
-        detected = (expected - undetected).sum(axis=1)
-        likelihood = np.exp(-detected) * _composite_chance(undetected)
+
+def outcome_likelihoods(outcomes: Sequence[Outcome]) -> FloatArray:
+    """Give the chance, by depth, of what the work on each of some composites showed, those of a size at once.
+
+    Returns:
+        FloatArray: The likelihoods, a row for each outcome, by depth.
+    """
+    likelihoods = np.zeros((len(outcomes), len(DEPTHS)), dtype=np.float64)
+    by_size: dict[int, list[int]] = {}
+
+    for i, outcome in enumerate(outcomes):
+        by_size.setdefault(outcome.digits, []).append(i)
+
+    for digits, indices in by_size.items():
+        likelihoods[indices] = _size_likelihoods(digits, [outcomes[i] for i in indices])
+
+    return likelihoods
+
+
+def _prefix_sums(values: FloatArray) -> FloatArray:
+    """Give the sums of the first k values along the last axis, for k from zero to all of them.
+
+    Returns:
+        FloatArray: The sums, one more along the last axis than the values.
+    """
+    return np.concatenate([np.zeros((*values.shape[:-1], 1), dtype=np.float64), np.cumsum(values, axis=-1)], axis=-1)
+
+
+def _size_likelihoods(digits: int, outcomes: Sequence[Outcome]) -> FloatArray:
+    """Give the chance, by depth, of what the work on each of some composites of one size showed (outcome_likelihoods).
+
+    Returns:
+        FloatArray: The likelihoods, a row for each outcome, by depth.
+    """
+    expected = _expected_factors(digits)
+    likelihoods = np.empty((len(outcomes), len(DEPTHS)), dtype=np.float64)
+    found = [i for i, x in enumerate(outcomes) if x.found_digits is not None]
+    other = [i for i, x in enumerate(outcomes) if x.found_digits is None]
+
+    if found:
+        likelihoods[found] = _found_likelihoods(expected, [outcomes[i] for i in found])
+
+    if other:
+        likelihoods[other] = _missed_likelihoods(expected, [outcomes[i] for i in other])
 
     with np.errstate(invalid="ignore", divide="ignore"):
-        return np.where(before > 0, likelihood / before, 0.0)
+        return np.where(_composite_chance(expected) > 0, likelihoods / _composite_chance(expected), 0.0)
+
+
+def _misses_product(outcome: Outcome, bins: int, count: int | None = None) -> FloatArray:
+    """Give the chance that the first runs of an outcome's work, or all of them, missed a factor of each size bin.
+
+    Returns:
+        FloatArray: The chances, by size bin.
+    """
+    misses = outcome.misses if count is None else outcome.misses[:count]
+
+    return math.prod((miss[:bins] for miss in misses), start=np.ones(bins, dtype=np.float64))
+
+
+def _found_likelihoods(expected: FloatArray, outcomes: Sequence[Outcome]) -> FloatArray:
+    """Give the chance, by depth, that the last run of each composite's work found a factor of its size.
+
+    It did so after the runs before it missed every factor, and found none smaller.
+
+    Args:
+        expected: The expected factors of the composites' size, by depth and size bin (_expected_factors).
+        outcomes: The outcomes, each of a run that found a factor.
+
+    Returns:
+        FloatArray: The likelihoods before the chance of a factor at all, a row for each outcome, by depth.
+    """
+    bins = int(cast("int", expected.shape[-1]))
+    rows = np.arange(len(outcomes))
+    earlier = expected * np.stack([_misses_product(x, bins, len(x.misses) - 1) for x in outcomes])[:, None, :]
+    last = 1 - np.stack([x.misses[-1][:bins] for x in outcomes])
+    found_bin = np.array([min(x.found_digits or 0, bins) - 1 for x in outcomes], dtype=np.int64)
+    smaller = _prefix_sums(earlier * last[:, None, :])[rows, :, found_bin]
+    chance = -np.expm1(-earlier[rows, :, found_bin] * last[rows, found_bin][:, None])
+
+    return np.exp(-(expected - earlier).sum(axis=-1) - smaller) * chance
+
+
+def _missed_likelihoods(expected: FloatArray, outcomes: Sequence[Outcome]) -> FloatArray:
+    """Give the chance, by depth, that each composite's work missed every factor it had.
+
+    Where a final method showed the smallest factor, there were none below its bin and at least one in it, and otherwise
+    at least one somewhere.
+
+    Args:
+        expected: The expected factors of the composites' size, by depth and size bin (_expected_factors).
+        outcomes: The outcomes, none of a run that found a factor.
+
+    Returns:
+        FloatArray: The likelihoods before the chance of a factor at all, a row for each outcome, by depth.
+    """
+    bins = int(cast("int", expected.shape[-1]))
+    undetected = expected * np.stack([_misses_product(x, bins) for x in outcomes])[:, None, :]
+    missed = expected - undetected
+    likelihoods = np.exp(-missed.sum(axis=-1)) * _composite_chance(undetected)
+
+    if shown := [i for i, x in enumerate(outcomes) if x.smallest_digits is not None]:
+        smallest = np.array([min(outcomes[i].smallest_digits or 0, bins) - 1 for i in shown], dtype=np.int64)
+        below = _prefix_sums(expected)[:, smallest].T
+        detected = missed[shown].sum(axis=-1) - _prefix_sums(missed[shown])[np.arange(len(shown)), :, smallest]
+        likelihoods[shown] = np.exp(-below - detected) * -np.expm1(-undetected[shown, :, smallest])
+
+    return likelihoods
 
 
 def recency_weights(count: int) -> FloatArray:
@@ -448,7 +537,7 @@ def fit_depth_weights(outcomes: Sequence[Outcome]) -> FloatArray:
     # The outcomes old enough to weigh less than _MIN_WEIGHT are left out.
     start = max(0, len(outcomes) - MAX_OUTCOMES)
     weight = recency_weights(len(outcomes))[start:]
-    likelihoods = np.stack([outcome_likelihood(outcome) for outcome in outcomes[start:]])
+    likelihoods = outcome_likelihoods(outcomes[start:])
     prior = PRIOR_COMPOSITES * theoretical_weights()
     weights = np.full(len(DEPTHS), 1 / len(DEPTHS), dtype=np.float64)
 
@@ -494,6 +583,56 @@ type _OutcomeRow = tuple[
 ]
 
 
+class _Misses:
+    """The chances that runs of ECM and the pretests miss a factor of each size, each worked out once (load_outcomes).
+
+    Production runs the same few steps on many composites, so their chances repeat.
+    """
+
+    def __init__(self, efficiency: EcmEfficiency) -> None:
+        """Start with none worked out, for the efficiency of ECM's engines."""
+        self._efficiency: EcmEfficiency = efficiency
+        self._ecm: dict[tuple[int, int | None, int, Engines], FloatArray] = {}
+        self._pretests: dict[tuple[PretestMethod, YafuPretests], FloatArray] = {}
+
+    def ecm(self, b1: int, b2: int | None, curves: int, engines: Engines) -> FloatArray:
+        """Give the chance that curves of ECM run with some engines miss a factor of each size (ecm_chance).
+
+        Returns:
+            FloatArray: The chances, by size bin, read-only, as they are shared.
+        """
+        key = (b1, b2, curves, engines)
+
+        if (miss := self._ecm.get(key)) is None:
+            miss = self._ecm[key] = _read_only(1 - ecm_chance(b1, b2, curves, self._efficiency.of(engines)))
+
+        return miss
+
+    def pretest(self, method: PretestMethod, pretests: YafuPretests) -> FloatArray:
+        """Give the chance that a pretest misses a factor of each size (pretest_chance).
+
+        Returns:
+            FloatArray: The chances, by size bin, read-only, as they are shared.
+        """
+        key = (method, pretests)
+
+        if (miss := self._pretests.get(key)) is None:
+            miss = self._pretests[key] = _read_only(1 - pretest_chance(method, pretests))
+
+        return miss
+
+
+def _read_only(values: FloatArray) -> FloatArray:
+    """Make an array read-only, to be shared.
+
+    Returns:
+        FloatArray: The array.
+    """
+    values.flags.writeable = False
+
+    return values
+
+
 class _History:
     """The work run so far on one fresh composite, as load_outcomes reads it."""
 
@@ -502,7 +641,7 @@ class _History:
         self.digits: int = len(n)
         self.misses: list[FloatArray] = [] if reported_t_level is None else [reported_miss(reported_t_level)]
 
-    def add_run(self, row: _OutcomeRow, efficiency: EcmEfficiency) -> bool:
+    def add_run(self, row: _OutcomeRow, misses: _Misses) -> bool:
         """Add the chance a run of a pretest or ECM missed a factor of each size to the work.
 
         YAFU stops after the batch of curves that finds a factor, so the curves of a run of ECM that split the composite
@@ -514,15 +653,14 @@ class _History:
         _, method, outcome, b1, b2, curves, stage1, stage2, threads, *_ = row
 
         if method == "ecm" and b1 is not None and curves:
-            ecm_efficiency = efficiency.of((stage1, stage2))
             batch = ecm_batch(stage1, threads, curves) if outcome == "split" else curves
 
             if batch < curves:
-                self.misses.append(1 - ecm_chance(b1, b2, curves - batch, ecm_efficiency))
+                self.misses.append(misses.ecm(b1, b2, curves - batch, (stage1, stage2)))
 
-            self.misses.append(1 - ecm_chance(b1, b2, batch, ecm_efficiency))
+            self.misses.append(misses.ecm(b1, b2, batch, (stage1, stage2)))
         elif method in {"tf", "rho", "pm1"}:
-            self.misses.append(1 - pretest_chance(cast("PretestMethod", method), stored_pretests(*row[12:])))
+            self.misses.append(misses.pretest(cast("PretestMethod", method), stored_pretests(*row[12:])))
         else:
             return False
 
@@ -595,6 +733,7 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
             ).fetchall(),
         )
 
+    misses = _Misses(efficiency)
     open_histories: dict[str, _History] = {}
     outcomes: dict[int, Outcome | None] = {}
     order: dict[str, int] = {}
@@ -617,7 +756,7 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
 
             continue
 
-        if not history.add_run(row, efficiency):
+        if not history.add_run(row, misses):
             continue
 
         if outcome == "split" and smallest is not None:

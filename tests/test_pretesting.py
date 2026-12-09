@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from factortool.database import StateDatabase
@@ -28,6 +28,7 @@ from factortool.pretesting import (
     fit_depth_weights,
     load_outcomes,
     outcome_likelihood,
+    outcome_likelihoods,
     recency_weights,
     record_reported_pretests,
     t_level_miss,
@@ -263,6 +264,43 @@ def test_outcomes_are_read_for_each_fresh_composite_of_the_backend(database: Sta
         (41, 1, None, 20),
     ]
     assert outcomes[1].misses[1] == pytest.approx(1 - ecm_chance(b1, None, curves))
+
+
+def test_outcomes_likelihoods_together_are_each_ones_own() -> None:
+    """Test that the likelihoods of outcomes of mixed sizes and kinds worked out together are those of each alone."""
+    tf, pm1 = 1 - pretest_chance("tf"), 1 - pretest_chance("pm1")
+    outcomes = [
+        Outcome(60, (tf, pm1), found_digits=8),
+        Outcome(40, (tf,), smallest_digits=12),
+        Outcome(60, (tf, pm1)),
+        Outcome(60, (t_level_miss(20.0), tf), smallest_digits=25),
+        Outcome(40, (tf, pm1), found_digits=1),
+        Outcome(61, (pm1,), found_digits=40),
+        Outcome(60, (tf,), smallest_digits=1),
+    ]
+
+    together = outcome_likelihoods(outcomes)
+
+    for row, outcome in zip(cast("list[list[float]]", together.tolist()), outcomes, strict=True):
+        assert row == pytest.approx(list(outcome_likelihood(outcome)), rel=1e-12, abs=1e-300)
+
+
+def test_runs_of_ecm_miss_with_their_own_engines_efficiency(database: StateDatabase) -> None:
+    """Test that runs of ECM of one B1 and curves on different engines each miss as their engines' efficiency says."""
+    session = add_session(database, "factordb")
+    curves, b1 = ECM_CURVES[ECM_MIN_LEVEL]
+    efficiency = EcmEfficiency(by_engines={("avx-ecm", None): 1.5, ("gmp-ecm", None): 0.5})
+    numbers = (10**30 + 3, 10**30 + 7, 10**30 + 9)
+
+    for n, engine in zip(numbers, ("avx-ecm", "gmp-ecm", "avx-ecm"), strict=True):
+        add_run(database, session, "ecm", n, b1=b1, curves=curves, engine=engine)
+
+    avx, gmp, again = (outcome.misses[0] for outcome in load_outcomes(database, "factordb", efficiency))
+
+    assert avx == pytest.approx(1 - ecm_chance(b1, None, curves, 1.5))
+    assert gmp == pytest.approx(1 - ecm_chance(b1, None, curves, 0.5))
+    assert again is avx
+    assert not avx.flags.writeable
 
 
 def test_the_pretesting_a_backend_reported_comes_before_the_work(database: StateDatabase) -> None:
