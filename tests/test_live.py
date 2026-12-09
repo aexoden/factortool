@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
-"""Tests for the numbers and running jobs a session keeps for its dashboard."""
+"""Tests for the numbers a session keeps for its dashboard, and the jobs it feeds to it."""
 
 from __future__ import annotations
+
+import threading
 
 from typing import TYPE_CHECKING, cast
 
@@ -15,7 +17,7 @@ from factortool.constants import ECM_MIN_LEVEL
 from factortool.database import DatabaseError
 from factortool.engine import FINAL_STEP, EngineStatus, FactorEngine, PendingStep, describe_step, describe_yafu
 from factortool.interrupt import InterruptState
-from factortool.live import LiveState
+from factortool.live import JobFeed, JobList, LiveState
 from factortool.model import FIRST_ECM_STAGE
 from factortool.number import ChunkedLevel, EcmChunk
 from factortool.runs import SessionInfo, start_session
@@ -38,7 +40,7 @@ def live(database: StateDatabase) -> LiveState:
     """
     session_id = start_session(database, SessionInfo(backend="factordb", factoring_mode="standard"))
 
-    return LiveState(database, session_id, 4)
+    return LiveState(database, session_id)
 
 
 def numbers_rows(database: StateDatabase) -> list[tuple[str, int, float | None, str | None]]:
@@ -49,16 +51,6 @@ def numbers_rows(database: StateDatabase) -> list[tuple[str, int, float | None, 
     """
     with database.transaction() as db:
         return db.execute("SELECT n, digits, ended_at, outcome FROM session_numbers ORDER BY id").fetchall()
-
-
-def jobs_rows(database: StateDatabase) -> list[tuple[str, str, str | None, float | None]]:
-    """Read the jobs written.
-
-    Returns:
-        list[tuple[str, str, str | None, float | None]]: Each job's CPUs, label, composite and expected time, in order.
-    """
-    with database.transaction() as db:
-        return db.execute("SELECT cpu_set, label, composite, expected FROM active_jobs ORDER BY id").fetchall()
 
 
 def test_numbers_taken_on_are_written_in_hand(live: LiveState, database: StateDatabase) -> None:
@@ -167,52 +159,21 @@ def test_a_number_taken_on_again_after_it_ended_is_a_new_row(live: LiveState, da
     assert [x[3] for x in numbers_rows(database)] == ["not started", None]
 
 
-def test_jobs_are_written_on_the_lowest_cpus_free_and_cleared_on_close(
-    live: LiveState, database: StateDatabase
-) -> None:
-    """Test that each job holds the lowest CPUs free as it starts, and the jobs written follow those running."""
-    first = live.job_started("SIQS", 1001, 2, 120.0)
-    _ = live.job_started("ECM t35", 1003, 1, None)
-    live.job_ended(first)
-    _ = live.job_started("fetching more numbers", None, 1, None)
-    _ = live.job_started("CADO-NFS", 1007, 3, 3600.0)
-
-    live._flush()
-
-    assert jobs_rows(database) == [
-        ("2", "ECM t35", "1003", None),
-        ("0", "fetching more numbers", None, None),
-        ("1,3", "CADO-NFS", "1007", 3600.0),
-    ]
-
-    live.close()
-
-    assert jobs_rows(database) == []
-
-
-def test_jobs_left_by_an_earlier_session_are_cleared(live: LiveState, database: StateDatabase) -> None:
-    """Test that the jobs an earlier session left, as it ended abruptly, are cleared as a session starts."""
-    _ = live.job_started("SIQS", 1001, 1, None)
-    live._flush()
-
-    _ = LiveState(database, live.session_id + 1, 4)
-
-    assert jobs_rows(database) == []
-
-
 def test_the_thread_writes_until_closed(
     monkeypatch: pytest.MonkeyPatch, live: LiveState, database: StateDatabase
 ) -> None:
-    """Test that, once started, the jobs are written by a thread of their own, which close ends."""
+    """Test that, once started, the numbers ended are written by a thread of their own, which close ends."""
     monkeypatch.setattr(live_module, "WRITE_INTERVAL", 0.01)
-    _ = live.job_started("SIQS", 1001, 1, None)
+    number = make_number(1001)
+    live.take_on([number])
+    number.prime_factors, number.composite_factors = [7, 11, 13], []
 
     written = False
     live.start()
 
     try:
         for _ in range(500):
-            if written := bool(jobs_rows(database)):
+            if written := numbers_rows(database)[0][3] == "factored":
                 break
 
             _ = live._stop.wait(0.01)
@@ -227,9 +188,12 @@ def test_the_thread_writes_until_closed(
 def test_a_failed_write_is_logged_once_and_retried(
     monkeypatch: pytest.MonkeyPatch, live: LiveState, database: StateDatabase
 ) -> None:
-    """Test that writes that fail are logged once, without raising, and the jobs are written once they succeed."""
+    """Test that writes that fail are logged once, without raising, and the numbers ended written once they succeed."""
     messages: list[str] = []
     handler = logger.add(messages.append, level="WARNING", format="{message}")
+    number = make_number(1001)
+    live.take_on([number])
+    number.prime_factors, number.composite_factors = [7, 11, 13], []
     real = database.transaction
 
     def failing() -> object:
@@ -239,7 +203,6 @@ def test_a_failed_write_is_logged_once_and_retried(
     monkeypatch.setattr(database, "transaction", failing)
 
     try:
-        _ = live.job_started("SIQS", 1001, 1, None)
         live._flush()
         live._flush()
     finally:
@@ -251,7 +214,7 @@ def test_a_failed_write_is_logged_once_and_retried(
 
     live._flush()
 
-    assert jobs_rows(database) == [("0", "SIQS", "1001", None)]
+    assert numbers_rows(database)[0][3] == "factored"
 
 
 def test_an_end_whose_write_failed_is_written_once_writes_succeed(
@@ -315,35 +278,37 @@ def test_a_final_step_is_described_by_the_methods_it_was_sized_for() -> None:
     assert describe_step(final) == ("SIQS", number.n)
 
 
-def test_the_engines_jobs_are_kept_while_they_run(monkeypatch: pytest.MonkeyPatch, live: LiveState) -> None:
-    """Test that each job of an engine's run is kept in its live state while it runs, and none once it ends."""
+def test_the_engines_jobs_are_fed_while_they_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that each job of an engine's run is kept in its feed while it runs, and none once it ends."""
     config = make_config(factoring_mode="yafu", max_threads=2)
+    feed = JobFeed(2, lambda _: None)
     seen: list[list[tuple[str, int | None]]] = []
 
     def factor_yafu_direct(self: Number) -> None:
-        seen.append([(x.label, x.composite) for x in live.jobs()])
+        seen.append([(x.label, x.composite) for x in feed.jobs().jobs])
         self.prime_factors, self.composite_factors = [self.n], []
 
     monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
 
-    status = FactorEngine(config, InterruptState(), live).run([make_number(1003, config)])
+    status = FactorEngine(config, InterruptState(), jobs=feed).run([make_number(1003, config)])
 
     assert status == EngineStatus.SUCCESS
     assert seen == [[("YAFU factor()", 1003)]]
-    assert not live.jobs()
+    assert not feed.jobs().jobs
 
 
-def test_the_engines_steps_are_kept_while_they_run(monkeypatch: pytest.MonkeyPatch, live: LiveState) -> None:
-    """Test that each step of an engine's run in standard mode is kept in its live state while it runs, described."""
+def test_the_engines_steps_are_fed_while_they_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that each step of an engine's run in standard mode is kept in its feed while it runs, described."""
     config = make_config(factoring_mode="standard", max_threads=2)
+    feed = JobFeed(2, lambda _: None)
     seen: list[tuple[str, list[str]]] = []
 
     def record(label: str, _number: Number) -> None:
-        seen.append((label, [x.label for x in live.jobs()]))
+        seen.append((label, [x.label for x in feed.jobs().jobs]))
 
     _ = stub_steps(monkeypatch, record)
 
-    status = FactorEngine(config, InterruptState(), live).run([make_number(104, config)])
+    status = FactorEngine(config, InterruptState(), jobs=feed).run([make_number(104, config)])
 
     assert status == EngineStatus.SUCCESS
     # Trial factoring runs before the pool, so it is no job.
@@ -354,4 +319,72 @@ def test_the_engines_steps_are_kept_while_they_run(monkeypatch: pytest.MonkeyPat
         ("ecm", [f"ECM t{ECM_MIN_LEVEL}"]),
         ("final", ["SIQS"]),
     ]
-    assert not live.jobs()
+    assert not feed.jobs().jobs
+
+
+def test_jobs_hold_the_lowest_cpus_free_as_they_start() -> None:
+    """Test that each job holds the lowest CPUs free as it starts, as many as are free if fewer than it asks for."""
+    feed = JobFeed(4, lambda _: None)
+    first = feed.started("SIQS", 1001, 2, 120.0)
+    _ = feed.started("ECM t35", 1003, 1, None)
+    feed.ended(first)
+    _ = feed.started("fetching more numbers", None, 1, None)
+    _ = feed.started("CADO-NFS", 1007, 3, 3600.0)
+
+    assert [(x.label, x.composite, x.cpus, x.expected) for x in feed.jobs().jobs] == [
+        ("ECM t35", 1003, (2,), None),
+        ("fetching more numbers", None, (0,), None),
+        ("CADO-NFS", 1007, (1, 3), 3600.0),
+    ]
+
+
+def test_the_jobs_are_sent_once_as_they_change_however_often_they_do(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the jobs are sent by the feed's thread as they change, the changes made while it sends sent once.
+
+    The jobs that start and end between two sends are never sent, and nothing is sent once nothing changes.
+    """
+    monkeypatch.setattr(live_module, "SEND_INTERVAL", 0.0)
+    sent: list[tuple[str, list[str]]] = []
+    sending, release = threading.Event(), threading.Event()
+
+    def send(jobs: JobList) -> None:
+        sent.append((threading.current_thread().name, [x.label for x in jobs.jobs]))
+        sending.set()
+        assert release.wait(30)
+
+    feed = JobFeed(4, send)
+    first = feed.started("first", None, 1, None)
+    feed.start()
+
+    try:
+        assert sending.wait(30)
+        sending.clear()
+        feed.ended(first)
+
+        for x in range(100):
+            feed.ended(feed.started(f"brief {x}", None, 1, None))
+
+        _ = feed.started("last", None, 1, None)
+        release.set()
+
+        assert sending.wait(30)
+
+        sends = len(sent)
+        _ = feed._stop.wait(0.2)
+    finally:
+        feed.close()
+
+    assert sent == [("job-feed", ["first"]), ("job-feed", ["last"])]
+    assert sends == len(sent)
+    assert not feed._thread.is_alive()
+
+
+def test_a_feed_closed_unstarted_sends_nothing() -> None:
+    """Test that a feed that was never started closes at once, sending nothing."""
+    sent: list[JobList] = []
+    feed = JobFeed(4, sent.append)
+    _ = feed.started("SIQS", 1001, 1, None)
+
+    feed.close()
+
+    assert not sent

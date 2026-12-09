@@ -25,8 +25,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   assignments and rate limit, the tools failing in a row and the latest splits,
   side by side on a wide terminal, with the latest log lines below. As it ends,
   it prints the warnings and errors logged and the last lines of the log. The
-  state database records the numbers each run takes on and how each ends, and
-  the jobs it is running, which the dashboard reads.
+  state database records the numbers each run takes on and how each ends,
+  which the dashboard reads.
 - A mersenne.ca backend, which works composites assigned by the mersenne.ca
   Aliquot composite service. Choose it with the new `backend` setting (or
   `--backend`), set `gimps_login`, and pace its requests with

@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
 """factortool's dashboard: what each CPU is doing and how the run is going, filling the terminal's alternate screen.
 
-It is drawn in a process of its own (display.Display), which is sent the run's log lines, the latest of which fill the
-foot of the screen, and reads the session's state from the state database once a tick (live.LiveState keeps its numbers
-and jobs there). It is drawn as these change and once a tick (display.watch). As it ends and the terminal's own screen
-comes back, it prints the warnings and errors logged and the lines that ended the log (Replay), which would otherwise go
-with the alternate screen.
+It is drawn in a process of its own (display.Display), which is sent the jobs running as they change (live.JobFeed) and
+the run's log lines, the latest of which fill the foot of the screen, and reads the rest of the session's state from the
+state database once a tick (live.LiveState keeps its numbers there). It is drawn as these change and once a tick
+(display.watch). As it ends and the terminal's own screen comes back, it prints the warnings and errors logged and the
+lines that ended the log (Replay), which would otherwise go with the alternate screen.
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ from factortool.display import (
     stderr_console,
     watch,
 )
+from factortool.live import JobList
 from factortool.util import format_count, format_duration
 
 if TYPE_CHECKING:
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from rich.console import Console, ConsoleOptions, RenderableType
 
     from factortool.display import Lines
+    from factortool.live import Job
     from factortool.util import LogLevel
 
 # The seconds the recent figures cover.
@@ -105,20 +107,6 @@ class Header:
     start: float
     time_limit: float | None = None
     hard_time_limit: float | None = None
-
-
-@dataclass(frozen=True)
-class ActiveJob:
-    """A job the session is running: its CPUs, from zero, what it is, and the composite it works on, if any.
-
-    It started at a time by the wall clock, and is expected to take the seconds given, if estimated.
-    """
-
-    cpus: tuple[int, ...]
-    label: str
-    composite: str | None
-    started_at: float
-    expected: float | None
 
 
 @dataclass(frozen=True)
@@ -173,7 +161,6 @@ class Snapshot:
     when the session's factoring started, by the wall clock, once it has.
     """
 
-    jobs: tuple[ActiveJob, ...] = ()
     numbers: dict[str | None, int] = field(default_factory=dict[str | None, int])
     recent_factored: int = 0
     in_hand_digits: tuple[int, int] | None = None
@@ -182,21 +169,6 @@ class Snapshot:
     backlog: Backlog = field(default_factory=Backlog)
     error: str | None = None
     factoring_started: float | None = None
-
-
-def parse_cpu_set(text: str) -> list[int]:
-    """Read a set of CPUs written as ranges, such as "0-3,6" (runs.format_cpu_set).
-
-    Returns:
-        list[int]: The CPUs.
-    """
-    cpus: list[int] = []
-
-    for part in filter(None, text.split(",")):
-        first, _, last = part.partition("-")
-        cpus.extend(range(int(first), int(last or first) + 1))
-
-    return cpus
 
 
 def method_name(method: str) -> str:
@@ -256,17 +228,6 @@ class StateReader:
         since = now - RECENT
 
         with database.transaction() as db:
-            jobs = tuple(
-                ActiveJob(tuple(parse_cpu_set(cpus)), label, composite, started_at, expected)
-                for cpus, label, composite, started_at, expected in cast(
-                    "list[tuple[str, str, str | None, float, float | None]]",
-                    db.execute(
-                        "SELECT cpu_set, label, composite, started_at, expected FROM active_jobs "
-                        "WHERE session_id = ? ORDER BY id",
-                        (session_id,),
-                    ).fetchall(),
-                )
-            )
             numbers = dict(
                 cast(
                     "list[tuple[str | None, int]]",
@@ -304,7 +265,6 @@ class StateReader:
         )
 
         return Snapshot(
-            jobs,
             numbers,
             recent_factored,
             None if smallest is None or largest is None else (smallest, largest),
@@ -411,6 +371,7 @@ class Board:
         """Draw a run, from no state and an empty log."""
         self.header: Header = header
         self.snapshot: Snapshot = Snapshot()
+        self.running: tuple[Job, ...] = ()
         self.jobs: JobsTable = JobsTable()
         self.method_width: int = 0
         self.size_width: int = 0
@@ -522,7 +483,7 @@ class Board:
         Returns:
             Lines: The lines.
         """
-        jobs, cpus = self.snapshot.jobs, self.header.cpus
+        jobs, cpus = self.running, self.header.cpus
         held = {x for job in jobs for x in job.cpus}
         free = [x for x in range(cpus) if x not in held]
         rows = self._job_rows.get(jobs, lambda: self._rows(jobs))
@@ -579,7 +540,7 @@ class Board:
 
         return drawn[1]
 
-    def _rows(self, jobs: Sequence[ActiveJob]) -> list[JobRow]:
+    def _rows(self, jobs: Sequence[Job]) -> list[JobRow]:
         """Give the jobs as rows of the jobs' table, each on a composite labelled with its method, its size and itself.
 
         The methods and sizes are padded to the widest drawn yet, so that they line up from one redraw to the next, and
@@ -588,18 +549,18 @@ class Board:
         Returns:
             list[JobRow]: The rows.
         """
-        sized = [x for x in jobs if x.composite is not None]
-        self.method_width = max(self.method_width, *(len(x.label) for x in sized), 0)
-        self.size_width = max(self.size_width, *(len(f"C{len(x.composite or '')}") for x in sized), 0)
+        composites = [(x, None if x.composite is None else str(x.composite)) for x in jobs]
+        self.method_width = max(self.method_width, *(len(x.label) for x, n in composites if n is not None), 0)
+        self.size_width = max(self.size_width, *(len(f"C{len(n)}") for _, n in composites if n is not None), 0)
         rows: list[JobRow] = []
 
-        for job in jobs:
+        for job, composite in composites:
             label: str | JobLabel = job.label
 
-            if job.composite is not None:
-                size = f"C{len(job.composite)}".rjust(self.size_width)
+            if composite is not None:
+                size = f"C{len(composite)}".rjust(self.size_width)
                 head = Text.assemble((job.label.ljust(self.method_width), "bold"), "  ", (size, "cyan"), "  ")
-                label = JobLabel(head, job.composite)
+                label = JobLabel(head, composite)
 
             rows.append(JobRow(job.cpus, label, job.started_at, job.expected))
 
@@ -840,9 +801,11 @@ class _View:
         self._replay: Replay = replay
         self._read: Callable[[float], Snapshot] = read
 
-    def take(self, message: LogLine | Stop) -> None:
-        """Add a log line to the log's pane, and keep it to print as the dashboard ends, if it is to be."""
-        if isinstance(message, LogLine):
+    def take(self, message: JobList | LogLine | Stop) -> None:
+        """Show the jobs running, or add a log line to the log's pane, keeping it to print as the dashboard ends."""
+        if isinstance(message, JobList):
+            self._board.running = message.jobs
+        elif isinstance(message, LogLine):
             self._replay.add(message)
             self._board.log(message.text)
 
@@ -858,14 +821,14 @@ class _View:
 
 
 def draw(
-    messages: multiprocessing.Queue[LogLine | Stop], *, header: Header, database_path: Path, session_id: int
+    messages: multiprocessing.Queue[JobList | LogLine | Stop], *, header: Header, database_path: Path, session_id: int
 ) -> None:
     """Fill the alternate screen with the dashboard until told to stop or the run ends, then print the log kept.
 
     What is printed of the log is what Replay keeps.
 
     Args:
-        messages: The log lines, in order.
+        messages: The jobs running, as they change, and the log lines, in order.
         header: The run.
         database_path: The state database, read only.
         session_id: The run's session.
@@ -897,7 +860,7 @@ def draw(
 @contextlib.contextmanager
 def dashboard(
     header: Header, database_path: Path, session_id: int, level: LogLevel | None
-) -> Generator[Display[LogLine]]:
+) -> Generator[Display[JobList]]:
     """Show the dashboard while the block runs, sending the run's log lines to it, and restore the log once it ends.
 
     Args:
@@ -907,9 +870,9 @@ def dashboard(
         level: The level of log messages to show.
 
     Yields:
-        Display[LogLine]: The dashboard.
+        Display[JobList]: The dashboard, to send the jobs running to.
     """
-    board: Display[LogLine] = Display(
+    board: Display[JobList] = Display(
         partial(draw, header=header, database_path=database_path, session_id=session_id),
         reset=RESTORE_SCREEN,
     )

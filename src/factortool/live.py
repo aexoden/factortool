@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
-"""What a factoring session is doing, kept in the state database for its dashboard: its numbers and its running jobs.
+"""What a factoring session is doing, for its dashboard: its numbers, kept in the state database, and its running jobs.
 
-It also writes when the session's factoring started, and the tools' failures in a row as they change, which the session
-otherwise saves only as it accounts for its numbers.
-
-A thread of its own writes them every WRITE_INTERVAL, so that the cost of keeping them is the same however short the
-jobs are, and a job that starts and ends between two writes is never written.
+LiveState writes the numbers, when the session's factoring started, and the tools' failures in a row as they change,
+which the session otherwise saves only as it accounts for its numbers. The jobs are sent to the dashboard directly
+(JobFeed), as they change too often to be worth writing, and are kept only while a dashboard is shown.
 """
 
 from __future__ import annotations
@@ -20,7 +18,6 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from factortool.runs import format_cpu_set
 from factortool.tools import tool_failures, write_streaks
 
 if TYPE_CHECKING:
@@ -31,8 +28,11 @@ if TYPE_CHECKING:
     from factortool.database import StateDatabase
     from factortool.number import Number, Outcome
 
-# The seconds between writes of the numbers ended and the jobs running.
+# The seconds between writes of the numbers ended.
 WRITE_INTERVAL = 1.0
+
+# The fewest seconds between the lists of jobs sent to a dashboard.
+SEND_INTERVAL = 0.2
 
 
 @dataclass(frozen=True)
@@ -63,33 +63,110 @@ class _Tracked:
     accounted: bool = False
 
 
+@dataclass(frozen=True)
+class JobList:
+    """The jobs a session is running, as sent to its dashboard, in the order they started."""
+
+    jobs: tuple[Job, ...]
+
+
+class JobFeed:
+    """The jobs a session is running, on its CPUs, sent to its dashboard as they change.
+
+    A thread of its own sends the whole list once it has changed, at most every SEND_INTERVAL, so that the cost is the
+    same however short the jobs are, and a job that starts and ends between two sends is never sent. Noting a job's
+    start or end, which the engine's threads do, takes only a lock and waking the thread.
+    """
+
+    def __init__(self, cpus: int, send: Callable[[JobList], object]) -> None:
+        """Keep the jobs running on a session's CPUs, to send as given once started (start). Call close once done."""
+        self._cpus: int = cpus
+        self._send: Callable[[JobList], object] = send
+        self._lock: threading.Lock = threading.Lock()
+        self._jobs: dict[int, Job] = {}
+        self._keys: itertools.count[int] = itertools.count()
+        self._changed: threading.Event = threading.Event()
+        self._stop: threading.Event = threading.Event()
+        self._thread: threading.Thread = threading.Thread(target=self._run, name="job-feed", daemon=True)
+
+    def start(self) -> None:
+        """Start sending the jobs as they change, beginning with those running now, if any, or that there are none."""
+        self._changed.set()
+        self._thread.start()
+
+    def close(self) -> None:
+        """Stop sending the jobs, waiting for a send underway."""
+        self._stop.set()
+        self._changed.set()
+
+        if self._thread.is_alive():
+            self._thread.join()
+
+    def started(self, label: str, composite: int | None, cpus: int, expected: float | None) -> int:
+        """Note that a job started on a composite, if any, holding the lowest CPUs free, or as many as are, if fewer.
+
+        Returns:
+            int: The key to tell of its end by (ended).
+        """
+        with self._lock:
+            held = {x for job in self._jobs.values() for x in job.cpus}
+            free = tuple(itertools.islice((x for x in range(self._cpus) if x not in held), cpus))
+            key = next(self._keys)
+            self._jobs[key] = Job(label, composite, free, time.time(), expected)
+
+        self._changed.set()
+
+        return key
+
+    def ended(self, key: int) -> None:
+        """Note that the job started under a key ended."""
+        with self._lock:
+            if self._jobs.pop(key, None) is None:
+                return
+
+        self._changed.set()
+
+    def jobs(self) -> JobList:
+        """Give the jobs running.
+
+        Returns:
+            JobList: The jobs, in the order they started.
+        """
+        with self._lock:
+            return JobList(tuple(self._jobs.values()))
+
+    def _run(self) -> None:
+        """Send the jobs each time they change, at most every SEND_INTERVAL, until stopped."""
+        while True:
+            _ = self._changed.wait()
+
+            if self._stop.is_set():
+                return
+
+            self._changed.clear()
+            _ = self._send(self.jobs())
+
+            if self._stop.wait(SEND_INTERVAL):
+                return
+
+
 class LiveState:
-    """A factoring session's numbers and running jobs, written to the state database for its dashboard (WRITE_INTERVAL).
+    """A factoring session's numbers, written to the state database for its dashboard (WRITE_INTERVAL).
 
     A number taken on is written at once, and its end as it is factored, its tool fails or its assignment expires, once
     the thread notices, or as its run accounts for it (end), however it ended. A failure to write is logged once and
     doesn't stop the session, as the dashboard is all that reads what is written.
     """
 
-    def __init__(self, database: StateDatabase, session_id: int, cpus: int) -> None:
-        """Keep a session's state on its CPUs, clearing the jobs that an earlier session, ended abruptly, left behind.
-
-        Call start to begin writing it, and close once the session ends.
-        """
+    def __init__(self, database: StateDatabase, session_id: int) -> None:
+        """Keep a session's state. Call start to begin writing it, and close once the session ends."""
         self._database: StateDatabase = database
         self._session_id: int = session_id
-        self._cpus: int = cpus
         self._lock: threading.Lock = threading.Lock()
         self._flushing: threading.Lock = threading.Lock()
 
         # The numbers in hand, by their objects' ids, as a number may come back as a new one equal to the old.
         self._numbers: dict[int, _Tracked] = {}
-
-        self._jobs: dict[int, Job] = {}
-        self._keys: itertools.count[int] = itertools.count()
-
-        # Whether the jobs have changed since they were last written.
-        self._changed: bool = True
 
         # The tools' failures in a row as last written, which the session has loaded (ToolFailures.load).
         self._streaks: dict[str, int] = tool_failures.streaks()
@@ -98,15 +175,13 @@ class LiveState:
         self._thread: threading.Thread | None = None
         self._failed: bool = False
 
-        _ = self._write(lambda db: db.execute("DELETE FROM active_jobs"))
-
     @property
     def session_id(self) -> int:
         """The session whose state this is."""
         return self._session_id
 
     def start(self) -> None:
-        """Start writing the numbers ended and the jobs running every WRITE_INTERVAL, in a thread of its own."""
+        """Start writing the numbers ended every WRITE_INTERVAL, in a thread of its own."""
         self._thread = threading.Thread(target=self._run, name="live-state", daemon=True)
         self._thread.start()
 
@@ -118,7 +193,7 @@ class LiveState:
         )
 
     def close(self) -> None:
-        """Stop writing, once the numbers are written as ended and the session's jobs cleared.
+        """Stop writing, once the numbers are written as ended.
 
         A number its run hasn't accounted for, as the run ended before it could, is written with its outcome as it is.
         """
@@ -130,9 +205,6 @@ class LiveState:
         now = time.time()
 
         with self._lock:
-            self._jobs.clear()
-            self._changed = True
-
             for tracked in self._numbers.values():
                 if tracked.ended is None:
                     tracked.ended = (now, tracked.number.outcome)
@@ -140,7 +212,7 @@ class LiveState:
         self._flush()
 
     def _run(self) -> None:
-        """Write the numbers ended and the jobs running every WRITE_INTERVAL until stopped."""
+        """Write the numbers ended every WRITE_INTERVAL until stopped."""
         while not self._stop.wait(WRITE_INTERVAL):
             self._flush()
 
@@ -191,54 +263,22 @@ class LiveState:
 
         self._flush()
 
-    def job_started(self, label: str, composite: int | None, cpus: int, expected: float | None) -> int:
-        """Note that a job started on a composite, if any, holding the lowest CPUs free, or as many as are, if fewer.
-
-        Returns:
-            int: The key to tell of its end by (job_ended).
-        """
-        with self._lock:
-            held = {x for job in self._jobs.values() for x in job.cpus}
-            free = tuple(itertools.islice((x for x in range(self._cpus) if x not in held), cpus))
-            key = next(self._keys)
-            self._jobs[key] = Job(label, composite, free, time.time(), expected)
-            self._changed = True
-
-        return key
-
-    def job_ended(self, key: int) -> None:
-        """Note that the job started under a key ended."""
-        with self._lock:
-            if self._jobs.pop(key, None) is not None:
-                self._changed = True
-
-    def jobs(self) -> list[Job]:
-        """Give the jobs running.
-
-        Returns:
-            list[Job]: The jobs, in the order they started.
-        """
-        with self._lock:
-            return list(self._jobs.values())
-
     def _flush(self) -> None:
-        """Write the numbers that ended since the last write and, if they changed, the jobs running.
+        """Write the numbers that ended since the last write, and the tools' failures in a row if they changed.
 
-        One write is made at a time, so that what one thread read of the jobs is never written over what another read
-        later. A number whose end couldn't be written is written next time.
+        One write is made at a time, so that what one thread read is never written over what another read later. A
+        number whose end couldn't be written is written next time.
         """
         with self._flushing:
             self._flush_now()
 
     def _flush_now(self) -> None:
-        """Write the numbers that ended since the last write and, if they changed, the jobs running, as _flush does."""
+        """Write the numbers that ended since the last write and the tools' failures in a row, as _flush does."""
         now = time.time()
 
         with self._lock:
             self._note_ended(now)
             ended = [(x, x.ended) for x in self._numbers.values() if x.ended is not None and not x.written]
-            jobs = list(self._jobs.items()) if self._changed else None
-            self._changed = False
 
         streaks = None if (current := tool_failures.streaks()) == self._streaks else current
 
@@ -248,29 +288,10 @@ class LiveState:
                 [(at, outcome.value, x.row) for x, (at, outcome) in ended],
             )
 
-            if jobs is not None:
-                _ = db.execute("DELETE FROM active_jobs WHERE session_id = ?", (self._session_id,))
-                _ = db.executemany(
-                    "INSERT INTO active_jobs (session_id, id, cpu_set, label, composite, started_at, expected) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [
-                        (
-                            self._session_id,
-                            key,
-                            format_cpu_set(x.cpus),
-                            x.label,
-                            None if x.composite is None else str(x.composite),
-                            x.started_at,
-                            x.expected,
-                        )
-                        for key, x in jobs
-                    ],
-                )
-
             if streaks is not None:
                 write_streaks(db, streaks)
 
-        written = (not ended and jobs is None and streaks is None) or self._write(write)
+        written = (not ended and streaks is None) or self._write(write)
 
         with self._lock:
             if written:
@@ -279,8 +300,6 @@ class LiveState:
 
                 if streaks is not None:
                     self._streaks = streaks
-            elif jobs is not None:
-                self._changed = True
 
             for key in [key for key, x in self._numbers.items() if x.accounted and x.written]:
                 del self._numbers[key]
@@ -304,7 +323,7 @@ class LiveState:
                 _ = write(db)
         except OSError as e:
             if not self._failed:
-                logger.warning("Failed to record the session's numbers and jobs in {}: {}", self._database.path, e)
+                logger.warning("Failed to record the session's numbers in {}: {}", self._database.path, e)
                 self._failed = True
 
             return False

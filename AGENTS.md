@@ -145,11 +145,11 @@ piece together from them.
   0.3 ms of CPU with 32 jobs at 200x60, and at most five a second (`watch`) a
   dashboard takes well under 1% of a CPU (0.2-0.6% measured for tune's, from
   idle to 50 runs ending a second). Keep a frame from rendering or writing what
-  hasn't changed (`Memo`, `JobsTable`, `Screen`, `Foot`). factortool's
-  (`dashboard.py`) is sent only the log: it reads the session's state from the
-  database each second, read-only, so what it shows must be in the database.
-  `live.py` writes the session's numbers and running jobs there once a second,
-  the jobs as the engine's `CpuPool` tells its `Watcher` of them.
+  hasn't changed (`Memo`, `JobsTable`, `Screen`, `Foot`). Its queue carries the
+  log lines and tune's events or factortool's running jobs (`live.JobFeed`,
+  only while a dashboard is shown); the rest of what factortool's
+  (`dashboard.py`) shows it reads from the database each second, read-only, so
+  it must be there (`live.LiveState`).
 - **External tools** (`tools.py`): every YAFU and CADO-NFS run goes through
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive

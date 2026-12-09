@@ -180,6 +180,36 @@ def test_cado_nfs_runs_recorded_without_their_workers_lose_their_cpu_time(tmp_pa
         upgraded.close()
 
 
+def test_upgrading_drops_the_jobs_sessions_were_running(tmp_path: Path) -> None:
+    """Test that upgrading drops the table of the jobs sessions were running, those an earlier one left with it."""
+    path = tmp_path / "factortool.db"
+    version = next(i for i, script in enumerate(SCHEMA) if script.strip().endswith("DROP TABLE active_jobs;"))
+
+    with contextlib.closing(sqlite3.connect(path, autocommit=True)) as connection:
+        _ = connection.executescript("".join(SCHEMA[:version]) + f"PRAGMA user_version = {version};")
+        _ = connection.execute(
+            "INSERT INTO sessions (started_at, backend, factoring_mode) VALUES (0.0, 'factordb', 'standard')"
+        )
+        _ = connection.execute(
+            "INSERT INTO active_jobs (session_id, id, cpu_set, label, started_at) VALUES (1, 0, '0', 'SIQS', 0.0)"
+        )
+
+    upgraded = StateDatabase(path)
+
+    try:
+        with upgraded.transaction() as db:
+            rows = cast(
+                "list[tuple[str]]", db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchall()
+            )
+            tables = {x for (x,) in rows}
+
+        assert "active_jobs" not in tables
+        assert "sessions" in tables
+        assert upgraded._user_version() == SCHEMA_VERSION
+    finally:
+        upgraded.close()
+
+
 def test_a_file_that_is_not_a_database_is_refused(tmp_path: Path) -> None:
     """Test that a file that isn't a database is reported rather than overwritten."""
     path = tmp_path / "factortool.db"

@@ -1499,7 +1499,7 @@ def test_the_session_records_yafus_version(monkeypatch: pytest.MonkeyPatch, tmp_
 
 
 def test_the_session_records_its_numbers_and_how_they_ended(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that the numbers a session takes on are recorded with how each ended, and no job is left running."""
+    """Test that the numbers a session takes on are recorded with how each ended."""
     write_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["factortool", "--batch-size", "2"])
@@ -1512,10 +1512,8 @@ def test_the_session_records_its_numbers_and_how_they_ended(monkeypatch: pytest.
 
     with state_database(make_config(state_path=tmp_path / "state")).transaction() as db:
         numbers = db.execute("SELECT n, ended_at IS NOT NULL, outcome FROM session_numbers ORDER BY n").fetchall()
-        jobs = cast("tuple[int]", db.execute("SELECT COUNT(*) FROM active_jobs").fetchone())
 
     assert numbers == [(str(n), 1, "factored") for n in FETCHED[:2]]
-    assert jobs == (0,)
 
 
 def test_a_session_that_cannot_be_recorded_ends_the_run_as_a_configuration_error(
@@ -1656,7 +1654,7 @@ def make_refills(
     session_id = (
         start_session(database, SessionInfo(backend="factordb", factoring_mode="standard")) if recorded else None
     )
-    live = None if session_id is None else LiveState(database, session_id, 1)
+    live = None if session_id is None else LiveState(database, session_id)
     session = Session(
         config,
         make_model(),

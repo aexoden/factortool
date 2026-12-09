@@ -29,7 +29,7 @@ from factortool.util import format_count, format_number
 
 if TYPE_CHECKING:
     from factortool.config import Config
-    from factortool.live import LiveState
+    from factortool.live import JobFeed, LiveState
 
 
 class EngineStatus(Enum):
@@ -259,11 +259,11 @@ def describe_step(pending: PendingStep) -> tuple[str, int | None]:
 
 
 class _JobWatcher[T]:
-    """Keeps the jobs of a run of the engine's pool in a session's live state, each described by its item (Watcher)."""
+    """Feeds the jobs of a run of the engine's pool to a session's dashboard, each described by its item (Watcher)."""
 
-    def __init__(self, live: LiveState, describe: Callable[[T], tuple[str, int | None]]) -> None:
-        """Keep the jobs in the live state, describing each by its item."""
-        self._live: LiveState = live
+    def __init__(self, feed: JobFeed, describe: Callable[[T], tuple[str, int | None]]) -> None:
+        """Feed the jobs to the dashboard, describing each by its item."""
+        self._feed: JobFeed = feed
         self._describe: Callable[[T], tuple[str, int | None]] = describe
 
     def started(self, item: T | None, cpus: int, expected: float | None) -> int:
@@ -274,20 +274,26 @@ class _JobWatcher[T]:
         """
         label, composite = (FETCHING_LABEL, None) if item is None else self._describe(item)
 
-        return self._live.job_started(label, composite, cpus, expected)
+        return self._feed.started(label, composite, cpus, expected)
 
     def ended(self, key: int) -> None:
         """Note that a job ended."""
-        self._live.job_ended(key)
+        self._feed.ended(key)
 
 
 class FactorEngine:
     """Engine for managing factorization tasks."""
 
-    def __init__(self, config: Config, interrupts: InterruptState, live: LiveState | None = None) -> None:
-        """Initialize the factorization engine, keeping the jobs it runs in a session's live state, if given."""
+    def __init__(
+        self, config: Config, interrupts: InterruptState, live: LiveState | None = None, jobs: JobFeed | None = None
+    ) -> None:
+        """Initialize the factorization engine, with a session's live state and its dashboard's feed of jobs, if any.
+
+        Its start is noted in the live state, and the jobs it runs fed to the dashboard.
+        """
         self._config: Config = config
         self._live: LiveState | None = live
+        self._jobs: JobFeed | None = jobs
 
         self._limits: TimeLimits = TimeLimits()
         self._start_time: float = time.monotonic()
@@ -637,7 +643,7 @@ class FactorEngine:
                 needs=lambda number: number.final_cpus(self._time_left(number)),
                 duration=lambda number: number.final_duration(self._time_left(number)),
                 supply=refills,
-                watcher=None if self._live is None else _JobWatcher(self._live, describe_yafu),
+                watcher=None if self._jobs is None else _JobWatcher(self._jobs, describe_yafu),
             )
         finally:
             if refills is not None:
@@ -702,7 +708,7 @@ class FactorEngine:
                 filler=self._is_filler,
                 duration=self._pending_duration,
                 supply=refills,
-                watcher=None if self._live is None else _JobWatcher(self._live, describe_step),
+                watcher=None if self._jobs is None else _JobWatcher(self._jobs, describe_step),
             )
         finally:
             if refills is not None:

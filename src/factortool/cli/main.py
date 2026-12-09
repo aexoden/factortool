@@ -14,7 +14,7 @@ from functools import partial
 from typing import TYPE_CHECKING, get_args
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Generator, Sequence
 
 import click
 
@@ -37,7 +37,7 @@ from factortool.exit_status import ExitStatus
 from factortool.explore import Explorer, explorer_for, explorer_from, load_troubled, notice
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
-from factortool.live import LiveState
+from factortool.live import JobFeed, LiveState
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel, latest_pretests
 from factortool.number import Number, Outcome
@@ -223,8 +223,9 @@ class Session:
     session_id: int | None = None
     cleanup: Cleanup = field(default_factory=Cleanup)
 
-    # The numbers and running jobs kept for the dashboard, if kept.
+    # The numbers kept for the dashboard, if kept, and where the jobs running are fed to it, while it is shown.
     live: LiveState | None = None
+    jobs: JobFeed | None = None
 
 
 def validate_arguments(args: Arguments, backend_name: str) -> None:
@@ -986,7 +987,7 @@ def factor_numbers(
     # Each number retains its own state, so we can safely process them independently, regardless of what happens in the
     # engine.
     try:
-        engine = FactorEngine(session.config, session.interrupts, session.live)
+        engine = FactorEngine(session.config, session.interrupts, session.live, session.jobs)
         limits = get_time_limits(args, session.backend)
         status = (
             engine.run(sorted(numbers), limits) if refills is None else engine.run(sorted(numbers), limits, refills)
@@ -1145,18 +1146,21 @@ def run_session(args: Arguments, config: Config) -> ExitStatus:
         database.close()
 
 
-def show_dashboard(args: Arguments, session: Session) -> contextlib.AbstractContextManager[object]:
+@contextlib.contextmanager
+def show_dashboard(args: Arguments, session: Session) -> Generator[JobFeed | None]:
     """Show the dashboard while the session runs, if asked for and standard error is a terminal, with the log below it.
 
-    Returns:
-        AbstractContextManager[object]: Shows the dashboard while open, if it is to be shown.
+    Yields:
+        JobFeed | None: What feeds the session's jobs to the dashboard, if it is shown.
     """
     if not args.dashboard or session.session_id is None:
-        return contextlib.nullcontext()
+        yield None
+        return
 
     if not dashboard_available():
         logger.warning("The dashboard is shown only where standard error is a terminal, so the log is shown alone")
-        return contextlib.nullcontext()
+        yield None
+        return
 
     config = session.config
     limits = get_time_limits(args, session.backend)
@@ -1171,15 +1175,21 @@ def show_dashboard(args: Arguments, session: Session) -> contextlib.AbstractCont
         time_limit=limits.soft,
         hard_time_limit=limits.hard,
     )
-    stack = contextlib.ExitStack()
 
-    try:
-        _ = stack.enter_context(dashboard(header, config.database_path, session.session_id, config.log_level))
-    except OSError as e:
-        logger.warning("Unable to start the dashboard's process, so the log is shown alone: {}", e)
-        return contextlib.nullcontext()
+    with contextlib.ExitStack() as stack:
+        jobs: JobFeed | None = None
 
-    return stack
+        try:
+            board = stack.enter_context(dashboard(header, config.database_path, session.session_id, config.log_level))
+        except OSError as e:
+            logger.warning("Unable to start the dashboard's process, so the log is shown alone: {}", e)
+        else:
+            jobs = JobFeed(config.max_threads, board.send)
+            jobs.start()
+            _ = stack.callback(jobs.close)
+
+        # Yielded outside the handler, so that what the session raises isn't taken as raised while handling it.
+        yield jobs
 
 
 def run_session_with_state(
@@ -1194,10 +1204,11 @@ def run_session_with_state(
     runs = RunLog(database, session_id)
     model = load_model(config, database, session_id)
     backend = start_backend(config, model, database, interrupts, runs)
-    live = LiveState(database, session_id, config.max_threads)
+    live = LiveState(database, session_id)
     session = Session(config, model, database, backend, interrupts, runs, session_id, live=live)
 
-    with show_dashboard(args, session):
+    with show_dashboard(args, session) as jobs:
+        session = replace(session, jobs=jobs)
         logger.info("Using backend: {}", config.backend)
         logger.info("Using factoring mode: {}", config.factoring_mode)
         logger.info("Using up to {}", format_count(config.max_threads, "CPU"))
@@ -1207,7 +1218,7 @@ def run_session_with_state(
             live.start()
             status = run_batch(args, session)
         finally:
-            session.cleanup.run("stop recording the numbers and jobs", live.close)
+            session.cleanup.run("stop recording the numbers", live.close)
             session.cleanup.run("close the backend", session.backend.close)
 
     # The refused results are kept for the next run, but whatever caused the refusal needs attention first.

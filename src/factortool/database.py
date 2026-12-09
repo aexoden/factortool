@@ -271,6 +271,10 @@ SCHEMA: tuple[str, ...] = (
         PRIMARY KEY (session_id, id)
     ) STRICT;
     """,
+    """
+    -- The jobs factoring sessions were running, which are now sent to their dashboards rather than written here.
+    DROP TABLE active_jobs;
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)
