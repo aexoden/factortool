@@ -155,6 +155,9 @@ STALL_AIM = 0.5
 # (CostRun.serial), zero where it doesn't.
 type _Run = tuple[float, float, float, float, float]
 
+# Runs alike as a term's fit takes them (_Run), and how many there are, perhaps a share of a group's.
+type _Runs = tuple[_Run, float]
+
 # The least reduction of the target a run must bring to be made, below which it is rounding.
 _MIN_GAIN = 1e-12
 
@@ -392,8 +395,8 @@ class Term:
     cost: float | None = None
     role: Literal["plan", "next", "final"] = "plan"
 
-    # The runs near the size its estimate is from, each as its fit takes it (_Run).
-    window: tuple[_Run, ...] = ()
+    # The runs near the size its estimate is from, as its fit takes them, those alike together (_Runs).
+    window: tuple[_Runs, ...] = ()
 
     # The precisions of the priors of the fit's slopes in size and in the log of B1, in units of its runs' noise, and
     # that noise, in the log: the one its fit found near the size, or without an estimate there, the method's.
@@ -917,8 +920,11 @@ class _Assessor:
         noise: float,
         serial: float | None = None,
         observation_sd: float = CPU_SERIAL_SD,
-    ) -> list[_Run]:
-        """Give the runs a step's estimate at a size is from, each as its fit takes them (_Run).
+    ) -> list[_Runs]:
+        """Give the runs a step's estimate at a size is from, as its fit takes them, those alike together (_Runs).
+
+        The runs of each row a fit takes for several (CostFit.groups_near, EcmFit.groups) are alike, as they share a
+        size, threads, and for ECM a B1, but for those of them whose CPU time observes the serial share.
 
         Args:
             step: The step.
@@ -929,46 +935,48 @@ class _Assessor:
             observation_sd: How far the share each run's CPU time implies strays (ThreadScaling.observation_sd).
 
         Returns:
-            list[_Run]: The runs.
+            list[_Runs]: The runs.
         """
         if step.method == "ecm" and self.ecm is not None and step.b1 is not None:
             if (engines := self.ecm.engines_near(step.b1, digits)) is None:
                 return []
 
-            runs = self.ecm.pairs[engines]
+            runs = self.ecm.groups[engines]
             index, weights = runs.near(math.log(step.b1), digits, NEAR_DIGITS)
-            sizes = cast("list[int]", index.tolist())
-
             log_b1s = cast("list[float]", runs.log_b1.tolist())
+            counts = cast("list[float]", runs.count.tolist())
 
             return [
-                (weight, runs.digits[i] - digits, log_b1s[i] - math.log(step.b1), 0.0, 0.0)
-                for i, weight in zip(sizes, cast("list[float]", weights.tolist()), strict=True)
+                ((weight, runs.digits[i] - digits, log_b1s[i] - math.log(step.b1), 0.0, 0.0), counts[i])
+                for i, weight in zip(
+                    cast("list[int]", index.tolist()), cast("list[float]", weights.tolist()), strict=True
+                )
             ]
 
-        if isinstance(fit := self._fits.get(step), CostFit):
+        if not isinstance(fit := self._fits.get(step), CostFit):
+            return []
 
-            def observes(run: CostRun) -> bool:
-                return (
-                    serial is not None
-                    and step.method in CPU_SHARE_METHODS
-                    and run.threads > 1
-                    and run.cpu_use is not None
-                )
+        precision = (
+            share_observation_precision(noise, observation_sd)
+            if serial is not None and step.method in CPU_SHARE_METHODS
+            else 0.0
+        )
+        window: list[_Runs] = []
 
-            return [
-                (
-                    weight,
-                    run.digits - digits,
-                    0.0,
-                    0.0 if serial is None else log_overhead_slope(serial, run.threads),
-                    share_observation_precision(noise, observation_sd) if observes(run) else 0.0,
-                )
-                for run in fit.runs
-                if (weight := _size_weight(run.digits, digits)) > 0
-            ]
+        for group in fit.groups_near(digits):
+            if (weight := _size_weight(group.digits, digits)) <= 0:
+                continue
 
-        return []
+            slope = 0.0 if serial is None else log_overhead_slope(serial, group.threads)
+            observed = group.observed if precision > 0 and group.threads > 1 else 0.0
+
+            if observed > 0:
+                window.append(((weight, group.digits - digits, 0.0, slope, precision), observed))
+
+            if group.runs > observed:
+                window.append(((weight, group.digits - digits, 0.0, slope, 0.0), group.runs - observed))
+
+        return window
 
     def slope_prior(self, step: Step, digits: int, fitted: float | None = None) -> tuple[tuple[float, float], float]:
         """Give the precisions of the priors of a step's slopes at a size, in units of its runs' noise, and that noise.
@@ -1944,7 +1952,7 @@ class _Moments:
 
     def __init__(
         self,
-        window: Iterable[_Run],
+        window: Iterable[_Runs],
         precisions: tuple[float, float],
         point: float = 0.0,
         serial_precision: float = 0.0,
@@ -1955,8 +1963,8 @@ class _Moments:
         self.b: list[float] = list(self.a)
         self.point: float = point
 
-        for run in window:
-            self.add(run)
+        for run, count in window:
+            self.add(run, count)
 
     def copy(self) -> _Moments:
         """Copy the sums.

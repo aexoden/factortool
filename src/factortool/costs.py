@@ -1172,6 +1172,21 @@ def _fit_window(window: _Window, method: str, prior: tuple[float, float]) -> _So
     return _WindowFit(window, method, prior).solution()
 
 
+class RunGroup(NamedTuple):
+    """Runs of a step of one size, parameter set and threads that its fits take together as a row (CostFit.groups_near).
+
+    A group of several is two rows, each of half its runs (_CostColumns.grouped).
+    """
+
+    digits: int
+    threads: int
+
+    # The runs, and how many of them observe the serial share by their CPU time on several threads, each perhaps a
+    # share of a group's.
+    runs: float
+    observed: float
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class CostFit:
     """A step's cost, fitted afresh at each size from its runs near it.
@@ -1237,6 +1252,27 @@ class CostFit:
             _digits=tuple(cast("list[int]", columns.digits.tolist())),
             _columns=columns,
         )
+
+    def groups_near(self, digits: int) -> list[RunGroup]:
+        """Give the rows standing for the runs within NEAR_DIGITS of a size (_CostColumns.grouped), in order of size.
+
+        Returns:
+            list[RunGroup]: The rows, none if no runs are near it.
+        """
+        first = bisect.bisect_left(self._digits, digits - NEAR_DIGITS)
+        last = bisect.bisect_right(self._digits, digits + NEAR_DIGITS)
+        columns = self._columns
+
+        return [
+            RunGroup(size, round(threads), count, observed)
+            for size, threads, count, observed in zip(
+                self._digits[first:last],
+                _floats(columns.threads[first:last]),
+                _floats(columns.count[first:last]),
+                _floats(columns.share_count[first:last]),
+                strict=True,
+            )
+        ]
 
     def threads_near(self, digits: int) -> frozenset[int]:
         """Give the threads the runs within NEAR_DIGITS of a size had.
@@ -1966,7 +2002,7 @@ class EcmFit:
 
     @functools.cached_property
     def pairs(self) -> Mapping[Engines, _EcmRuns]:
-        """Each pair's runs, a row for each, as tuning's planner counts them, gathered when first asked for."""
+        """Each pair's runs, a row for each rather than grouped, gathered when first asked for."""
         return {pair: _EcmRuns.of(runs) for pair, runs in self.runs.items()}
 
     def sizes(self, b1: int, engines: Engines | None = None) -> tuple[int, ...]:
