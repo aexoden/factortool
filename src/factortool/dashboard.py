@@ -61,8 +61,17 @@ REFRESH_INTERVAL = 1.0
 # The seconds the recent figures cover.
 RECENT = 3600.0
 
-# The most splits shown.
+# The splits always shown, if there are as many, and the most shown, where the log keeps room enough (ROOMY_LOG_LINES).
 SPLITS_SHOWN = 6
+SPLITS_KEPT = 12
+
+# The lines the log's pane keeps, at least, once more splits than SPLITS_SHOWN take what it would otherwise have.
+ROOMY_LOG_LINES = 10
+
+# The fewest columns on which the numbers and methods are laid out beside the backlog and splits, not above them, and
+# the columns between the two.
+WIDE_COLUMNS = 150
+BESIDE_GAP = 4
 
 # The seconds factoring runs before the rate it factors at is shown, as one taken from a few numbers would mislead.
 RATE_AFTER = 600.0
@@ -238,7 +247,7 @@ class StateReader:
         self._recent: list[tuple[float, str]] = []
         self._recent_counts: collections.Counter[str] = collections.Counter()
 
-        self._splits: collections.deque[Split] = collections.deque(maxlen=SPLITS_SHOWN)
+        self._splits: collections.deque[Split] = collections.deque(maxlen=SPLITS_KEPT)
 
     def read(self, database: StateDatabase, now: float) -> Snapshot:
         """Read the state.
@@ -330,7 +339,7 @@ class StateReader:
                 (self._last_run, self._session_id),
             ).fetchall(),
         )
-        splits = [x for x in rows if x[2] == "split"][-SPLITS_SHOWN:]
+        splits = [x for x in rows if x[2] == "split"][-SPLITS_KEPT:]
         factors = _read_factors(db, [x[0] for x in splits])
 
         for _, method, outcome, cpu_time, started_at, _, _ in rows:
@@ -406,7 +415,9 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
     """Draw the dashboard: each CPU's job, the numbers, the methods, the backlog, the latest splits and the log.
 
     A heading sums up the run, each job's time is drawn against the time expected, and the latest log lines fill what
-    the rest leaves of the console's height.
+    the rest leaves of the console's height. On a console of WIDE_COLUMNS or more, where half of it holds the methods'
+    table, the numbers and methods go beside the backlog and splits rather than above them. SPLITS_SHOWN splits are
+    shown, and more of those kept where they take no more lines or leave the log ROOMY_LOG_LINES.
 
     Args:
         snapshot: The session's state.
@@ -419,31 +430,61 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
     Returns:
         RenderableType: The dashboard.
     """
-    parts: list[RenderableType] = [Rule(_heading(header, snapshot.factoring_started, now), align="left")]
+    height = console.height or 0
+    heading = Rule(_heading(header, snapshot.factoring_started, now), align="left")
+    log_rule = Rule("Log", align="left", style="dim")
 
     if snapshot.error is not None:
-        parts.append(Text(f"Unable to read the state: {snapshot.error}", style="red"))
+        top = Group(heading, Text(f"Unable to read the state: {snapshot.error}", style="red"), log_rule)
+        lines = _lines(top, console)
     else:
         held = {x for job in snapshot.jobs for x in job.cpus}
         free = [x for x in range(header.cpus) if x not in held]
-        parts += [
+        jobs = (
             Rule(f"Jobs · {len(held)} of {format_count(header.cpus, 'CPU')} busy", align="left", style="dim"),
             jobs_table(_job_rows(snapshot.jobs, layout), free, None, header.cpus, now, layout.jobs),
-            Rule("Numbers", align="left", style="dim"),
-            _numbers(snapshot, header, now),
-            _methods(snapshot.methods),
-            Rule("Backlog", align="left", style="dim"),
-            _backlog(snapshot.backlog, now),
-        ]
+        )
+        methods = _methods(snapshot.methods)
+        numbers = (Rule("Numbers", align="left", style="dim"), _numbers(snapshot, header, now), methods)
+        backlog = (Rule("Backlog", align="left", style="dim"), _backlog(snapshot.backlog, now))
+        wide = console.width >= WIDE_COLUMNS and console.measure(methods).maximum <= (console.width - BESIDE_GAP) // 2
 
-        if snapshot.splits:
-            parts += [Rule("Latest splits", align="left", style="dim"), _splits(snapshot.splits)]
+        def arrange(shown: int) -> Group:
+            splits = snapshot.splits[:shown]
+            latest = (Rule("Latest splits", align="left", style="dim"), _splits(splits)) if splits else ()
 
-    parts.append(Rule("Log", align="left", style="dim"))
-    top = Group(*parts)
-    room = (console.height or 0) - len(console.render_lines(top, console.options, pad=False))
+            if not wide:
+                return Group(heading, *jobs, *numbers, *backlog, *latest, log_rule)
 
-    return Group(top, *_log_pane(log, max(room, MIN_LOG_LINES)))
+            beside = Table.grid(expand=True, padding=(0, 0, 0, BESIDE_GAP))
+            beside.add_column(ratio=1)
+            beside.add_column(ratio=1)
+            beside.add_row(Group(*numbers), Group(*backlog, *latest))
+
+            return Group(heading, *jobs, beside, log_rule)
+
+        shown = SPLITS_SHOWN
+        top = arrange(shown)
+        lines = _lines(top, console)
+
+        while shown < len(snapshot.splits):
+            more = arrange(shown + 1)
+
+            if (more_lines := _lines(more, console)) > lines and height - more_lines < ROOMY_LOG_LINES:
+                break
+
+            shown, top, lines = shown + 1, more, more_lines
+
+    return Group(top, *_log_pane(log, max(height - lines, MIN_LOG_LINES)))
+
+
+def _lines(renderable: RenderableType, console: Console) -> int:
+    """Count the lines a renderable takes on a console.
+
+    Returns:
+        int: The lines.
+    """
+    return len(console.render_lines(renderable, console.options, pad=False))
 
 
 def _job_rows(jobs: Sequence[ActiveJob], layout: Layout) -> list[JobRow]:

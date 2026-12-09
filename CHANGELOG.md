@@ -18,15 +18,15 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   the numbers in hand. Each refill retries the results that failed to submit,
   and once an hour the run refits its costs from the runs recorded since, its
   own and `tune`'s, in a low-priority process of its own.
-- `--dashboard` fills the terminal with what each CPU is running, against the
-  time it is expected to take, the numbers in hand and their sizes, those
-  factored and how fast, each method's runs, splits, share split, failures and
-  CPU time, the results waiting to be sent, the backend's assignments and rate
-  limit, the tools failing in a row and the latest splits, with the latest log
-  lines below. As it ends, it prints the
-  warnings and errors logged and the last lines of the log. The state database
-  records the numbers each run takes on and how each ends, and the jobs it is
-  running, which the dashboard reads.
+- `--dashboard` fills the terminal with what each CPU is running and on which
+  composite, against the time it is expected to take, the numbers in hand and
+  their sizes, those factored and how fast, each method's runs, splits, share
+  split, failures and CPU time, the results waiting to be sent, the backend's
+  assignments and rate limit, the tools failing in a row and the latest splits,
+  side by side on a wide terminal, with the latest log lines below. As it ends,
+  it prints the warnings and errors logged and the last lines of the log. The
+  state database records the numbers each run takes on and how each ends, and
+  the jobs it is running, which the dashboard reads.
 - A mersenne.ca backend, which works composites assigned by the mersenne.ca
   Aliquot composite service. Choose it with the new `backend` setting (or
   `--backend`), set `gimps_login`, and pace its requests with

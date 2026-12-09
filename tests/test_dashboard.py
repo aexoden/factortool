@@ -21,6 +21,9 @@ from factortool import dashboard as dashboard_module
 from factortool.cli.main import Session, parse_arguments, show_dashboard
 from factortool.dashboard import (
     KEPT_TAIL,
+    ROOMY_LOG_LINES,
+    SPLITS_KEPT,
+    SPLITS_SHOWN,
     ActiveJob,
     Backlog,
     Header,
@@ -60,10 +63,15 @@ HEADER = Header("factordb", "standard", 60, 120, 4, continuous=True, start=1000.
 def text(snapshot: Snapshot, now: float, log: list[str] | None = None, height: int = 40, width: int = 120) -> str:
     """Draw the dashboard as plain text on a console of the given size.
 
+    The console is never a legacy Windows one, which Rich makes a column narrower than asked, so that the dashboard is
+    drawn alike everywhere.
+
     Returns:
         str: The dashboard's text.
     """
-    console = Console(record=True, width=width, height=height, color_system=None, file=io.StringIO())
+    console = Console(
+        record=True, width=width, height=height, color_system=None, file=io.StringIO(), legacy_windows=False
+    )
     console.print(render(snapshot, HEADER, now, log or [], console, Layout()))
 
     return console.export_text()
@@ -139,6 +147,66 @@ def test_a_jobs_composite_is_shown_whole_where_it_fits_and_cut_in_its_middle_whe
 def test_the_numbers_in_hand_are_given_with_their_sizes(digits: tuple[int, int] | None, expected: str) -> None:
     """Test that the numbers in hand are given with the range of their digits, a single size alone, if any is read."""
     assert expected in text(dataclasses.replace(busy(), in_hand_digits=digits), 1700.0)
+
+
+def test_a_wide_dashboard_lays_the_numbers_beside_the_backlog() -> None:
+    """Test that on a wide console the numbers and methods go beside the backlog and splits, else above them."""
+    wide = text(busy(), 1700.0, width=224).splitlines()
+    narrow = text(busy(), 1700.0).splitlines()
+
+    beside = next(x for x in wide if x.startswith("Numbers "))
+    assert "Backlog " in beside
+    assert any(x.startswith("3 in hand") and "Results to send: 2" in x for x in wide)
+    assert any(x.split()[0] in {"ECM", "SIQS"} and "C95 into 31 · 64 digits" in x for x in wide)
+    assert not any("Backlog " in x for x in narrow if x.startswith("Numbers "))
+
+
+def test_the_numbers_go_beside_the_backlog_only_where_half_the_width_holds_the_methods() -> None:
+    """Test that a console too narrow for the methods' table in half its width stacks them, however wide it is."""
+    methods = tuple(
+        MethodSummary(x, 123_456, 12_345, 1_234, 9_000_000.0, 12_345) for x in ("yafu", "ecm", "pm1", "nfs_cado")
+    )
+    snapshot = dataclasses.replace(busy(), methods=methods)
+
+    def beside(width: int) -> bool:
+        drawn = text(snapshot, 1700.0, width=width).splitlines()
+        return "Backlog " in next(x for x in drawn if x.startswith("Numbers "))
+
+    assert not beside(149)
+    assert not beside(150)
+    assert beside(224)
+    assert "Backlog " in next(x for x in text(busy(), 1700.0, width=150).splitlines() if x.startswith("Numbers "))
+
+
+def test_more_splits_are_shown_beside_taller_methods_however_little_room_the_log_has() -> None:
+    """Test that on a wide console splits beside a taller methods' table are shown, as they take no more lines."""
+    methods = tuple(MethodSummary(str(x), 10, 1, 0, 60.0, 1) for x in range(SPLITS_KEPT))
+    splits = tuple(Split(1690.0 - x, "ecm", 95, (31, 64)) for x in range(SPLITS_KEPT))
+    snapshot = dataclasses.replace(busy(), methods=methods, splits=splits)
+
+    drawn = text(snapshot, 1700.0, [f"line {x}" for x in range(100)], height=30, width=224).splitlines()
+
+    assert sum(x.startswith("line ") for x in drawn) < ROOMY_LOG_LINES
+    assert sum("into" in x for x in drawn) > SPLITS_SHOWN
+
+
+@pytest.mark.parametrize("width", [120, 224], ids=["stacked", "wide"])
+def test_more_splits_are_shown_where_the_log_keeps_room_enough(width: int) -> None:
+    """Test that the splits kept beyond those always shown are shown only while the log keeps its room."""
+    splits = tuple(Split(1690.0 - x, "ecm", 95, (31, 64)) for x in range(SPLITS_KEPT))
+    snapshot = dataclasses.replace(busy(), splits=splits)
+
+    def shown(height: int) -> tuple[int, int]:
+        drawn = text(snapshot, 1700.0, [f"line {x}" for x in range(100)], height=height, width=width).splitlines()
+        return sum("into" in x for x in drawn), sum(x.startswith("line ") for x in drawn)
+
+    assert shown(15)[0] == SPLITS_SHOWN
+    assert shown(60)[0] == SPLITS_KEPT
+
+    for height in range(15, 61, 3):
+        splits_shown, log_lines = shown(height)
+        assert SPLITS_SHOWN <= splits_shown <= SPLITS_KEPT
+        assert splits_shown == SPLITS_SHOWN or log_lines >= ROOMY_LOG_LINES
 
 
 def test_the_logs_pane_takes_what_the_rest_leaves_of_the_height() -> None:
