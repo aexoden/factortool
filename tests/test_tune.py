@@ -1599,7 +1599,7 @@ def test_the_report_compares_each_check_with_its_estimate(capsys: pytest.Capture
 
     assert "Checks of ECM" in output
     assert "Level B1 Digits Curves Estimate Interval Actual Ratio Within" in output
-    assert f"t30 {ECM_CURVES[30][1]} 80 {ECM_CURVES[30][0]} 10 8.33\u201312 10.5 1.05 yes" in output
+    assert f"t30 {ECM_CURVES[30][1]} 80 {ECM_CURVES[30][0]} 10.0 8.33\u201312.0 10.5 1.05 yes" in output
     assert "t25" in output
     assert "1.50 no" in output
     assert "The check of t25 lies outside its interval" in output
@@ -1649,7 +1649,7 @@ def test_a_check_off_the_schedule_is_named_by_its_b1(capsys: pytest.CaptureFixtu
     output = flat(capsys.readouterr().out)
 
     assert check.level is None
-    assert f"- 12345 80 {ECM_CURVES[30][0]} 10 8.33\u201312 15 1.50 no" in output
+    assert f"- 12345 80 {ECM_CURVES[30][0]} 10.0 8.33\u201312.0 15.0 1.50 no" in output
     assert "The check of B1 = 12345 lies outside its interval" in output
 
 

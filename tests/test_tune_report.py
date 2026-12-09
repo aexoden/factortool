@@ -116,14 +116,48 @@ def test_a_table_is_laid_out_in_full() -> None:
     assert format_table(rows) == ["  Digits  Why", "      60  a long reason that doesn't fit"]
 
 
+def test_a_tables_numbers_are_aligned_on_their_decimal_points() -> None:
+    """Test that a column's numbers line up on their points, a whole number's after it, other cells at its end."""
+    rows = [["Cost", "Run"], ["0.0126", "a"], ["11.4", "b"], ["12,300", "c"], ["built-in", "d"], ["-", "e"]]
+
+    assert format_table(rows, "") == [
+        "       Cost  Run",
+        "     0.0126  a",
+        "    11.4     b",
+        "12,300       c",
+        "   built-in  d",
+        "          -  e",
+    ]
+
+
+def test_the_reports_costs_line_up_on_their_points_and_how_closely_known_on_its_edge(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Test that the report's costs align on their points, and its Known column, where it ends the table, right."""
+    sizes = [summary(60, cost=0.0126), dataclasses.replace(summary(61, cost=11.4), uncertainty=0.1)]
+    report(assessment(sizes), width=200)
+    lines = table(capsys.readouterr().out)
+
+    assert [x.index(".") for x in lines[1:]] == [lines[1].index(".")] * 2
+    assert [x.rstrip()[-4:] for x in lines] == ["nown", " \u00b15%", "\u00b110%"]
+
+
+def test_a_table_may_right_align_its_last_column() -> None:
+    """Test that a table whose last column isn't text right-aligns it, as the others."""
+    rows = [["Digits", "Known"], ["60", "\u00b18%"], ["61", "\u00b110%"]]
+
+    assert format_table(rows, "", text_last=False) == ["Digits  Known", "    60    \u00b18%", "    61   \u00b110%"]
+
+
 @pytest.mark.parametrize(
     ("seconds", "expected"),
     [
         (0.00989, "0.00989"),
         (0.0000123, "0.0000123"),
-        (0.5, "0.5"),
+        (0.5, "0.500"),
         (2.04, "2.04"),
-        (2.0, "2"),
+        (2.0, "2.00"),
+        (0.013, "0.0130"),
         (412.0, "412"),
         (999.5, "1,000"),
         (12345.0, "12,300"),
@@ -131,7 +165,7 @@ def test_a_table_is_laid_out_in_full() -> None:
     ],
 )
 def test_costs_are_given_to_three_significant_figures(seconds: float, expected: str) -> None:
-    """Test that a cost is given to three significant figures, with no exponent however large or small."""
+    """Test that a cost is given to three significant figures, its zeros included, with no exponent however large."""
     assert format_cost(seconds) == expected
 
 

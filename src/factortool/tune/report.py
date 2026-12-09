@@ -12,6 +12,7 @@ from settling, what that means for factortool's plan there, and what to do about
 from __future__ import annotations
 
 import math
+import re
 import shutil
 import sys
 import textwrap
@@ -70,28 +71,56 @@ def terminal_width() -> int | None:
     return shutil.get_terminal_size((80, 24)).columns
 
 
-def format_table(rows: Sequence[Sequence[str]], indent: str = "  ") -> list[str]:
-    """Lay out a table in columns as wide as their contents, the last left-aligned and the others right-aligned.
+def format_table(rows: Sequence[Sequence[str]], indent: str = "  ", *, text_last: bool = True) -> list[str]:
+    """Lay out a table in columns as wide as their contents, the last left-aligned if text and the others right-aligned.
+
+    The numbers in a right-aligned column are aligned on their decimal points, a whole number's being after its last
+    digit, and the column's other cells, such as its heading, to its right edge.
 
     Args:
         rows: The rows, the first being the headings.
         indent: What each line starts with.
+        text_last: Whether the last column is text, left-aligned, rather than right-aligned as the others.
 
     Returns:
         list[str]: The lines of the table.
     """
-    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
-    last = len(widths) - 1
+    # The column left-aligned, if any.
+    left = len(rows[0]) - 1 if text_last else None
+    columns = [[row[i] for row in rows] for i in range(len(rows[0]))]
+    columns = [x if i == left else _align_points(x) for i, x in enumerate(columns)]
+    rows = [list(x) for x in zip(*columns, strict=True)]
+    widths = [max(len(x) for x in column) for column in columns]
 
     return [
         (
             indent
             + "  ".join(
-                x.ljust(w) if i == last else x.rjust(w) for i, (x, w) in enumerate(zip(row, widths, strict=True))
+                x.ljust(w) if i == left else x.rjust(w) for i, (x, w) in enumerate(zip(row, widths, strict=True))
             )
         ).rstrip()
         for row in rows
     ]
+
+
+# A number as a table gives one: digits, perhaps grouped by commas, and perhaps a decimal point and more digits.
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _align_points(cells: Sequence[str]) -> list[str]:
+    """Pad the numbers among a column's cells on the right so that, right-aligned, their decimal points line up.
+
+    Returns:
+        list[str]: The cells, the numbers padded.
+    """
+
+    def fraction(cell: str) -> int:
+        return len(cell) - cell.index(".") if "." in cell else 0
+
+    numbers = [x for x in cells if _NUMBER.fullmatch(x)]
+    places = max((fraction(x) for x in numbers), default=0)
+
+    return [x + " " * (places - fraction(x)) if _NUMBER.fullmatch(x) else x for x in cells]
 
 
 def format_sizes(sizes: Iterable[int], *, unit: bool = True) -> str:
@@ -118,19 +147,18 @@ def format_sizes(sizes: Iterable[int], *, unit: bool = True) -> str:
 
 
 def format_cost(seconds: float) -> str:
-    """Give a cost in seconds of a CPU to three significant figures, never with an exponent.
+    """Give a cost in seconds of a CPU to three significant figures, its zeros included, never with an exponent.
 
     Returns:
-        str: The cost, "0.00989", "2.04", "412" or "12,300".
+        str: The cost, "0.00989", "2.00", "412" or "12,300".
     """
     if seconds <= 0:
         return "0"
 
     rounded = round(seconds, 2 - math.floor(math.log10(seconds)))
     places = max(0, 2 - math.floor(math.log10(rounded)))
-    text = f"{rounded:,.{places}f}"
 
-    return text.rstrip("0").rstrip(".") if places else text
+    return f"{rounded:,.{places}f}"
 
 
 def format_width(half_width: float) -> str:
@@ -787,7 +815,7 @@ def report(
         )
     )
 
-    for line in format_table([headings, *rows], ""):
+    for line in format_table([headings, *rows], "", text_last=bool(reasons)):
         print(line)
 
     if any(x.cost is None for x in assessment.sizes):
