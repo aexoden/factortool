@@ -12,8 +12,6 @@ import math
 import os
 import pickle  # ruff: ignore[suspicious-pickle-import] (As tuning's processes exchange assessments)
 import random
-import signal
-import subprocess
 import sys
 import threading
 import time
@@ -33,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from factortool import processes
 from factortool.chances import GMP_ECM_PM1
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
@@ -2061,7 +2060,7 @@ def refit_process() -> Generator[concurrent.futures.ProcessPoolExecutor]:
     Yields:
         ProcessPoolExecutor: The process.
     """
-    pool = concurrent.futures.ProcessPoolExecutor(1, initializer=tune_main.start_worker)
+    pool = concurrent.futures.ProcessPoolExecutor(1, initializer=processes.start_worker)
 
     try:
         yield pool
@@ -2958,20 +2957,6 @@ def test_only_a_time_limit_set_and_reached_counts_as_timing_out(tmp_path: Path, 
     assert stopped(limited) == (False, "CADO-NFS's revision couldn't be read")
 
 
-def test_the_refitting_process_leaves_terminal_signals_to_tuning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that the refitting process ignores an interrupt typed at the terminal, which tuning handles."""
-    ignored: list[int] = []
-
-    def ignore(signum: int, handler: object) -> None:
-        assert handler is signal.SIG_IGN
-        ignored.append(signum)
-
-    monkeypatch.setattr("factortool.tune.main.signal.signal", ignore, raising=True)
-    tune_main._leave_signals_to_parent()
-
-    assert {signal.SIGINT, signal.SIGTERM} <= set(ignored)
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no niceness")
 def test_tunings_processes_take_the_lowest_priority_and_tuning_keeps_its_own(
     refit_process: concurrent.futures.ProcessPoolExecutor,
@@ -2979,35 +2964,8 @@ def test_tunings_processes_take_the_lowest_priority_and_tuning_keeps_its_own(
     """Test that the processes refitting the costs and choosing the runs are as nice as can be, and tuning isn't."""
     niceness = os.getpriority(os.PRIO_PROCESS, 0)
 
-    assert refit_process.submit(os.getpriority, os.PRIO_PROCESS, 0).result() == tune_main.LOWEST_NICENESS
+    assert refit_process.submit(os.getpriority, os.PRIO_PROCESS, 0).result() == processes.LOWEST_NICENESS
     assert os.getpriority(os.PRIO_PROCESS, 0) == niceness
-
-
-def test_a_priority_that_cant_be_lowered_is_left_as_it_is(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a process whose priority can't be lowered carries on as it is."""
-    lower = Mock(side_effect=PermissionError("not permitted"))
-    monkeypatch.setattr("factortool.tune.main._lower_process_priority", lower, raising=True)
-    tune_main.lower_priority()
-
-    lower.assert_called_once()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no niceness")
-def test_a_process_is_made_as_nice_as_it_can_be(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that lowering a process's priority on POSIX systems sets the lowest niceness, whatever it started with."""
-    setpriority = Mock()
-    # Mocked too, as giving the test's own process the idle policy would starve it for the tests it has left.
-    setscheduler = Mock()
-    monkeypatch.setattr("factortool.tune.main.os.setpriority", setpriority, raising=True)
-    monkeypatch.setattr("factortool.tune.main.os.sched_setscheduler", setscheduler, raising=sys.platform == "linux")
-    tune_main.lower_priority()
-
-    setpriority.assert_called_once_with(os.PRIO_PROCESS, 0, tune_main.LOWEST_NICENESS)
-
-    if sys.platform == "linux":
-        setscheduler.assert_called_once_with(0, os.SCHED_IDLE, os.sched_param(0))
-    else:
-        setscheduler.assert_not_called()
 
 
 def test_the_choosing_process_chooses_the_runs_a_planner_here_would(
@@ -3156,42 +3114,6 @@ def test_tuning_ends_as_interrupted_if_its_processes_end_with_it(
     monkeypatch.setattr(tuner, "_make_runs", broken, raising=True)
 
     assert tuner.run() == ExitStatus.INTERRUPTED
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="The test kills its stand-in for tuning with SIGKILL")
-def test_tunings_processes_end_when_it_is_killed(tmp_path: Path) -> None:
-    """Test that the processes tuning works in end once it is killed, and leave nothing running."""
-    script = tmp_path / "killed.py"
-    _ = script.write_text(
-        "import concurrent.futures, os, signal\n"
-        "from factortool.tune.main import start_worker\n"
-        "if __name__ == '__main__':\n"
-        "    pool = concurrent.futures.ProcessPoolExecutor(1, initializer=start_worker)\n"
-        "    print(pool.submit(os.getpid).result(), flush=True)\n"
-        "    os.kill(os.getpid(), signal.SIGKILL)\n"
-    )
-    result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=False, timeout=60)
-    worker = int(result.stdout.split()[0])
-    deadline = time.monotonic() + 10
-
-    while time.monotonic() < deadline and alive(worker):
-        time.sleep(0.05)
-
-    assert not alive(worker)
-
-
-def alive(pid: int) -> bool:
-    """Whether a process is still running.
-
-    Returns:
-        bool: True if it is.
-    """
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-
-    return True
 
 
 def test_tuning_stops_if_the_choosing_process_fails(tmp_path: Path, database: StateDatabase) -> None:
