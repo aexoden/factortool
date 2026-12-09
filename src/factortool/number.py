@@ -1653,11 +1653,12 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
     def factor_yafu_direct(self) -> None:
         """Factor using YAFU's automatic method selection.
 
-        YAFU does its own pretesting, so the progress recorded by the standard methods is not consulted, but a t-level
-        of ECM the backend reported is passed on as work YAFU need not repeat. A composite factor YAFU leaves, which
-        factor() isn't expected to, is warned about and factored in turn. Each run splits its composite or sets the
-        number aside, so the runs come to an end, but as a guard, they stop once one leaves the factors as they were.
-        A composite is first split as far as it can be without running YAFU (resolve_composite).
+        YAFU does its own pretesting, but the t-level of ECM the backend reported, or where standard mode ran ECM on the
+        composite before, the t-level that and the work recorded amount to (CompositeProgress.t_level), is passed on as
+        work YAFU need not repeat. A composite factor YAFU leaves, which factor() isn't expected to, is warned about and
+        factored in turn. Each run splits its composite or sets the number aside, so the runs come to an end, but as a
+        guard, they stop once one leaves the factors as they were. A composite is first split as far as it can be
+        without running YAFU (resolve_composite).
         """
         self._resolve_remaining()
 
@@ -1668,7 +1669,9 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 n,
                 "YAFU",
                 lambda n, progress: (
-                    factor_yafu_direct(n, *self._yafu_args, work=progress.reported_t_level),
+                    factor_yafu_direct(
+                        n, *self._yafu_args, work=progress.t_level if progress.ecm_work else progress.reported_t_level
+                    ),
                     progress,
                     None,
                 ),

@@ -1024,16 +1024,28 @@ def test_yafu_is_told_the_ecm_already_run(
     assert cmd[2:] == ["-threads", "4", *option]
 
 
-def test_yafu_mode_passes_on_the_reported_t_level(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that YAFU's factor() is given the t-level the backend reported for a composite."""
-    progress = (CompositeProgress(n=1001, reported_t_level=24.8),)
-    number = Number(15015, make_config(), make_model(), None, (3, 5, 1001), progress)
+@pytest.mark.parametrize(
+    ("progress", "work"),
+    [
+        (CompositeProgress(n=1001, reported_t_level=24.8), 24.8),
+        (CompositeProgress(n=1001, reported_t_level=0.5), 0.5),
+        (CompositeProgress(n=1001, ecm_work=schedule_work(25)), pytest.approx(25, abs=0.1)),
+        (CompositeProgress(n=1001, ecm_work=schedule_work(25), reported_t_level=25), pytest.approx(26.3, abs=0.1)),
+        (CompositeProgress(n=1001), None),
+    ],
+    ids=["reported", "reported-below-1", "retained", "both", "none"],
+)
+def test_yafu_mode_passes_on_the_t_level_of_the_ecm_recorded(
+    monkeypatch: pytest.MonkeyPatch, progress: CompositeProgress, work: object
+) -> None:
+    """Test that YAFU's factor() is given the t-level the ECM run on a composite and reported for it amount to."""
+    number = Number(15015, make_config(), make_model(), None, (3, 5, 1001), (progress,))
     factor_yafu_direct = Mock(return_value=[7, 11, 13])
     monkeypatch.setattr("factortool.number.factor_yafu_direct", factor_yafu_direct, raising=True)
 
     number.factor_yafu_direct()
 
-    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=24.8)
+    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=work)
     assert number.factored
 
 

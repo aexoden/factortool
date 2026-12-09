@@ -22,9 +22,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   so that it finishes before its assignments expire, and a `--batch-size`
   expected to take longer than the hour is warned about. `--no-new-work` works
   only the retained assignments without fetching more. The ECM pretesting the
-  service reports for a composite isn't repeated: `yafu` mode passes it to YAFU
-  as `-work`, and `standard` mode skips the ECM levels it covers, and trial
-  factoring, rho and P-1 with them.
+  service reports for a composite isn't repeated: `standard` mode skips the ECM
+  levels it covers, and trial factoring, rho and P-1 with them, and `yafu` mode
+  passes YAFU as `-work` the t-level it amounts to with any ECM a `standard`-mode
+  run left on the composite.
 - YAFU's built-in NFS as a final factoring method, enabled with `use_nfs_yafu`.
   A run in which YAFU doesn't run its own NFS, as when it falls back to SIQS
   without its GGNFS sievers, counts as a failure of YAFU rather than being

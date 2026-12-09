@@ -5,21 +5,6 @@ dropped as findings change the priorities.
 
 ## Factoring Changes After the Migration
 
-- Review ECM curve counts and B1 bounds with the tuning data, including the
-  value of the lowest levels and differences with AVX-ECM, and apply the revised
-  schedule. Map retained work to YAFU's `-work` option, as the t-level the work
-  recorded on a composite amounts to, omitting a t-level below 1, which YAFU
-  reads as a fraction of the input's size.
-  - Note: A composite's ECM progress is the work as it ran, and the level it has
-    reached is for now found by matching that work against the current schedule
-    (`ecm_level_reached` in `progress.py`). Compute the t-level the work amounts
-    to instead, which `-work` needs too, taking work recorded without B2 (runs
-    whose output YAFU silenced, and progress imported into development databases
-    by earlier versions) at GMP-ECM's default B2.
-  - Note: YAFU's AVX-ECM runs 8 curves at once on each thread, rounding up the
-    count it is asked for (16 curves on 4 threads ran 32, on a C80), so at the
-    lowest levels, where `ECM_CURVES` asks for a single curve, factortool runs
-    at least 8 per thread, which the revised schedule should allow for.
 - Compare standard and yafu modes before changing the default. Tune once on a
   representative set of random or pretested composites (real inputs, unlike the
   `tune` command's seeded ones), then evaluate across input regimes. Include
