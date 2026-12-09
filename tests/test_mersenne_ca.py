@@ -259,3 +259,21 @@ def test_fetch_keeps_the_reported_pretest_as_progress(mersenne_ca: MersenneCA, m
         assert db.execute("SELECT backend, n, t_level FROM reported_pretests").fetchall() == [
             (mersenne_ca._config.backend, "1001", 1.0)
         ]
+
+
+def test_a_number_whose_assignment_expired_is_fetched_afresh(
+    mersenne_ca: MersenneCA, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a number handed back after its assignment expired is a new one, while one still assigned is kept."""
+    request = Mock(return_value=Mock(spec=requests.Response, text="999\n1001\n"))
+    monkeypatch.setattr(HttpClient, "request", request)
+    criteria = FetchCriteria(count=2, min_digits=2, max_digits=4)
+    first = {number.n: number for number in mersenne_ca.fetch(criteria)}
+    first[999].expires_at = 0.0
+
+    second = {number.n: number for number in mersenne_ca.fetch(criteria)}
+
+    assert second[999] is not first[999]
+    assert not second[999].assignment_expired
+    assert first[999].assignment_expired
+    assert second[1001] is first[1001]

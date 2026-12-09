@@ -104,6 +104,9 @@ class FakeBackend:
         self.criteria: list[FetchCriteria] = []
         self.submitted: list[int] = []
         self.submissions_refused: bool = False
+        self.sending: bool = True
+        self.retried: int = 0
+        self.models: list[FactoringModel] = []
 
     def resume(self) -> set[Number]:
         """Hand back the composites this backend resumes.
@@ -129,6 +132,14 @@ class FakeBackend:
     def submit(self, numbers: Collection[Number]) -> None:
         """Record a factorization instead of reporting it anywhere."""
         self.submitted.extend(x.n for x in numbers)
+
+    def retry_set_aside(self) -> None:
+        """Count a request to retry the results set aside, of which there are none."""
+        self.retried += 1
+
+    def use_model(self, model: FactoringModel) -> None:
+        """Record the model the numbers fetched from now on are to use."""
+        self.models.append(model)
 
     def checkpoint(self, number: Number) -> None:
         """Ignore the progress made on a number."""

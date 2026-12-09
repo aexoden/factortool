@@ -29,6 +29,7 @@ from factortool.backends.base import (
     Backend,
     BaseBackend,
     FetchCriteria,
+    QueuedSubmission,
     SubmitOutcome,
 )
 from factortool.backends.factordb import (
@@ -561,6 +562,164 @@ def test_base_retries_failed_submissions_then_leaves_them_for_the_next_run(
     assert retry_wait.call_args_list[0] == call(1.0)
     sleep.assert_not_called()
     assert pending(config) == [21]
+
+
+def test_a_result_set_aside_is_retried_on_request(config: Config, sleep: Mock, retry_wait: Mock) -> None:
+    """Test that a result set aside after failing repeatedly is sent again when asked, its attempts afresh."""
+    backend = make_fake_backend(config)
+    backend.outcomes[21] = [SubmitOutcome.FAILED] * (SUBMIT_ATTEMPTS + 1)
+
+    backend.submit(make_factored(config, backend, [3, 7]))
+    deadline = time.monotonic() + 10
+
+    while time.monotonic() < deadline and not backend._set_aside:
+        time.sleep(0.01)
+
+    assert backend.submitted.count(21) == SUBMIT_ATTEMPTS
+    assert backend.sending
+
+    backend.retry_set_aside()
+    backend.retry_set_aside()
+    backend.close()
+
+    # The first attempt after the retry fails too, and the next is accepted, as its attempts started afresh.
+    assert backend.submitted.count(21) == SUBMIT_ATTEMPTS + 2
+    assert backend.get_successful_submission_count() == 1
+    assert retry_wait.called
+    sleep.assert_not_called()
+    assert pending(config) == []
+
+
+def test_results_set_aside_are_left_stored_once_sending_has_stopped(config: Config) -> None:
+    """Test that a retry after the worker gave up leaves the results set aside stored, for the next run."""
+    backend = make_fake_backend(config)
+    queued = QueuedSubmission(make_submission(3, 7))
+    backend._set_aside = [queued]
+    backend._give_up.set()
+
+    try:
+        assert not backend.sending
+        backend.retry_set_aside()
+
+        assert backend._set_aside == [queued]
+    finally:
+        backend.close()
+
+
+def test_a_fetch_gives_up_at_the_time_given(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a fetch waiting for work ends at the time it is to give up by, rather than after its usual wait."""
+
+    def sleeping(timeout: float, **_: object) -> bool:
+        time.sleep(timeout)
+        return False
+
+    wait = Mock(side_effect=sleeping)
+    monkeypatch.setattr(InterruptState, "wait", wait)
+    backend = make_fake_backend(config, ["", "15\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+    start = time.monotonic()
+
+    try:
+        assert backend.fetch(FetchCriteria(count=3, min_digits=2, until=start + 0.3)) == set()
+        assert backend.fetch(FetchCriteria(count=3, min_digits=2, until=time.monotonic() - 1.0)) == set()
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert time.monotonic() - start < NO_WORK_DELAY / 2
+    assert backend.requested == [3]
+    assert messages == ["Abandoning fetch from Fake, as the time limit was reached\n"] * 2
+
+
+def test_a_fetch_is_given_up_once_its_run_fails(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a fetch waiting for work ends once the event its criteria give is set, as when its run fails."""
+    stop = threading.Event()
+
+    def stopping(_timeout: float, **_: object) -> bool:
+        stop.set()
+        return False
+
+    wait = Mock(side_effect=stopping)
+    monkeypatch.setattr(InterruptState, "wait", wait)
+    backend = make_fake_backend(config, ["", "15\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        assert backend.fetch(FetchCriteria(count=3, min_digits=2, stop=stop)) == set()
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert backend.requested == [3]
+    assert messages == ["Abandoning fetch from Fake, as the run has failed\n"]
+
+
+def test_a_fetch_leaves_out_the_numbers_excluded_or_whose_results_arent_sent(config: Config, wait: Mock) -> None:
+    """Test that a fetch leaves out the numbers it is told to and those whose results are still to be sent."""
+    backend = make_fake_backend(config, ["15\n21\n33\n35\n"])
+    assert backend._submissions.add([make_submission(3, 7)])
+
+    try:
+        numbers = backend.fetch(FetchCriteria(count=4, min_digits=2, exclude=frozenset({33})))
+    finally:
+        backend.close()
+
+    assert {x.n for x in numbers} == {15, 35}
+    wait.assert_not_called()
+
+
+def test_a_fetch_asks_past_the_numbers_left_out_and_keeps_the_smallest(config: Config, wait: Mock) -> None:
+    """Test that a service that doesn't assign work is asked for as many more as are left out, the smallest kept.
+
+    Otherwise a sequential fetch would get back the numbers a continuous run holds, and nothing else.
+    """
+    backend = make_fake_backend(config, ["15\n21\n33\n35\n39\n"])
+
+    try:
+        numbers = backend.fetch(FetchCriteria(count=2, min_digits=2, sequential=True, exclude=frozenset({15, 21})))
+    finally:
+        backend.close()
+
+    assert backend.requested == [4]
+    assert {x.n for x in numbers} == {33, 35}
+    wait.assert_not_called()
+
+
+@pytest.mark.usefixtures("wait")
+def test_a_fetch_returning_only_numbers_left_out_says_so(config: Config) -> None:
+    """Test that a fetch that got back only numbers left out says so, rather than that there was no work."""
+    backend = make_fake_backend(config, ["15\n", "21\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="INFO")
+
+    try:
+        numbers = backend.fetch(FetchCriteria(count=1, min_digits=2, exclude=frozenset({15})))
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert {x.n for x in numbers} == {21}
+    assert any(x.startswith("Every composite Fake returned is in hand or awaiting submission") for x in messages)
+    assert not any(x.startswith("No work available") for x in messages)
+
+
+def test_numbers_fetched_after_a_new_model_is_given_use_it(config: Config, wait: Mock) -> None:
+    """Test that the numbers a backend fetches decide their steps with the model it was last given."""
+    backend = make_fake_backend(config, ["15", "21"])
+    refitted = FactoringModel(config)
+
+    try:
+        (before,) = backend.fetch(FetchCriteria(count=1, min_digits=2))
+        backend.use_model(refitted)
+        (after,) = backend.fetch(FetchCriteria(count=1, min_digits=2))
+    finally:
+        backend.close()
+
+    assert before._model is not refitted
+    assert after._model is refitted
+    wait.assert_not_called()
 
 
 def test_base_resubmits_what_a_previous_run_left_unsent(config: Config, sleep: Mock) -> None:

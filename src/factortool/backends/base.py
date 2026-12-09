@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 # The longest a partial batch of submissions is held before submission.
 SUBMIT_MAX_HOLD = 30.0
 
-# How many times to attempt a submission during a run before leaving it for the next run.
+# How many times to attempt a submission before setting it aside, for the next run or a continuous run's next refill.
 SUBMIT_ATTEMPTS = 5
 
 # How long a backend that is shutting down keeps retrying submissions before giving up.
@@ -68,6 +68,14 @@ class FetchCriteria:
 
     # Whether the smallest composites must be fetched first, rather than whichever the service picks.
     sequential: bool = False
+
+    # The composites to leave out, as a continuous run leaves out those it holds.
+    exclude: frozenset[int] = frozenset()
+
+    # The monotonic time to give up waiting for composites by, if any, as a continuous run stops fetching at its time
+    # limit, and an event that, once set, has the fetch given up, as when the run has failed.
+    until: float | None = None
+    stop: threading.Event | None = None
 
     def __post_init__(self) -> None:
         """Validate fetch constraints.
@@ -168,6 +176,19 @@ class Backend(Protocol):
 
     def submit(self, numbers: Collection[Number]) -> None:
         """Queue factored numbers for submission, releasing their assignments."""
+        ...
+
+    @property
+    def sending(self) -> bool:
+        """Whether results are still being sent, rather than left for the next run after a failure that stopped it."""
+        ...
+
+    def retry_set_aside(self) -> None:
+        """Queue again the submissions set aside after failing repeatedly, as a continuous run does now and then."""
+        ...
+
+    def use_model(self, model: FactoringModel) -> None:
+        """Have the numbers fetched or resumed from now on decide their steps with another model."""
         ...
 
     def checkpoint(self, number: Number) -> None:
@@ -311,6 +332,12 @@ class BaseBackend(ABC):
         self._successful_submissions: int = 0
         self._submission_lock: threading.Lock = threading.Lock()
 
+        # The submissions set aside after SUBMIT_ATTEMPTS failures, still stored, until retry_set_aside.
+        self._set_aside: list[QueuedSubmission] = []
+
+        # The criteria of the fetch underway, which may say when to give it up (_fetch_ended).
+        self._fetching: FetchCriteria | None = None
+
         self._submit_thread: threading.Thread = threading.Thread(
             target=self._submit_worker, name=f"{type(self).__name__}-Submission-Worker", daemon=True
         )
@@ -320,6 +347,11 @@ class BaseBackend(ABC):
     def submissions_refused(self) -> bool:
         """Whether the service refused a submission request outright during the run."""
         return self._refused.is_set()
+
+    @property
+    def sending(self) -> bool:
+        """Whether the submission worker is still sending results, rather than having stopped or given up."""
+        return self._submitting and self._submit_thread.is_alive() and not self._give_up.is_set()
 
     def _start_submitting(self) -> None:
         """Start the submission worker."""
@@ -350,7 +382,8 @@ class BaseBackend(ABC):
 
         A request for more composites than the service returns at once (_fetch_limit) is reduced to that limit.
         Composites above criteria.max_digits are discarded even if the service would otherwise return them. Retries
-        continue until composites are found, unless an interrupt arrives, in which case an empty set is returned.
+        continue until composites are found, unless an interrupt arrives or criteria.until passes, in which case an
+        empty set is returned.
 
         Returns:
             set[Number]: A set of composite numbers matching the criteria.
@@ -366,11 +399,45 @@ class BaseBackend(ABC):
             return set()
 
         self._raise_if_refused()
+        wanted = criteria.count
+
+        # A service that doesn't assign work hands back the composites left out (_left_out) as readily as any, the
+        # smallest above all, so as many more are asked for, and the smallest of the rest kept.
+        if self._assignments is None and (left_out := self._left_out(criteria)):
+            criteria = replace(criteria, count=wanted + len(left_out))
 
         criteria = self._limit_fetch_count(criteria)
+        self._fetching = criteria
+
+        try:
+            return self._fetch_until_found(criteria, wanted)
+        finally:
+            self._fetching = None
+
+    def _left_out(self, criteria: FetchCriteria) -> frozenset[int]:
+        """Give the composites a fetch leaves out: those excluded, and those whose results aren't yet sent.
+
+        Returns:
+            frozenset[int]: The composites.
+        """
+        return criteria.exclude | self._submissions.pending_numbers()
+
+    def _fetch_until_found(self, criteria: FetchCriteria, wanted: int) -> set[Number]:
+        """Request composites until some are found, the fetch is abandoned, or the time to give up by passes.
+
+        Args:
+            criteria: The criteria, their count widened to allow for the composites left out.
+            wanted: The most numbers to keep.
+
+        Returns:
+            set[Number]: The numbers fetched, or an empty set if none were.
+
+        Raises:
+            PermanentHttpError: If a permanent client error is encountered, or the service refused a submission request.
+        """
         delay = RETRY_DELAY
 
-        while not self._interrupts.stop_fetching:
+        while not self._interrupts.stop_fetching and self._fetch_ended() is None:
             self._raise_if_refused()
 
             try:
@@ -385,7 +452,7 @@ class BaseBackend(ABC):
                 delay = min(MAX_DELAY, delay * 2)
                 continue
 
-            if numbers := self._to_numbers(composites, criteria):
+            if numbers := self._to_numbers(composites, criteria, wanted):
                 # A request already sent when a submission request was refused can still return work.
                 assigned = self._assign(numbers)
                 self._raise_if_refused()
@@ -393,14 +460,37 @@ class BaseBackend(ABC):
                 logger.info("Fetched {} from {}", format_count(len(numbers), "number"), self.name)
                 return assigned
 
-            if self._wait_for_work(criteria):
+            left_out = self._left_out(criteria)
+
+            if self._wait_for_work(criteria, held=bool(composites) and all(x.n in left_out for x in composites)):
                 break
 
         # The fetch may have been abandoned due to a refused submission request.
         self._raise_if_refused()
 
-        logger.warning("Abandoning fetch from {} due to an interrupt", self.name)
+        if self._interrupts.stop_fetching or (ended := self._fetch_ended()) is None:
+            logger.warning("Abandoning fetch from {} due to an interrupt", self.name)
+        else:
+            logger.warning("Abandoning fetch from {}, as {}", self.name, ended)
+
         return set()
+
+    def _fetch_ended(self) -> str | None:
+        """Tell why the fetch underway is to be given up, as its criteria have it, if it is.
+
+        Returns:
+            str | None: Why, or None if it isn't.
+        """
+        if (criteria := self._fetching) is None:
+            return None
+
+        if criteria.stop is not None and criteria.stop.is_set():
+            return "the run has failed"
+
+        if criteria.until is not None and time.monotonic() >= criteria.until:
+            return "the time limit was reached"
+
+        return None
 
     def _limit_fetch_count(self, criteria: FetchCriteria) -> FetchCriteria:
         """Reduce a fetch to the service's maximum count, logging how many composites will be fetched.
@@ -447,24 +537,38 @@ class BaseBackend(ABC):
 
         return None
 
-    def _wait_for_work(self, criteria: FetchCriteria) -> bool:
+    def _wait_for_work(self, criteria: FetchCriteria, *, held: bool = False) -> bool:
         """Wait before asking again for work, after the service had none matching the criteria.
+
+        Args:
+            criteria: The criteria.
+            held: Whether the service returned only composites left out (_left_out).
 
         Returns:
             bool: True if the fetch should be abandoned instead.
         """
-        logger.info(
-            "No work available from {} between {} and {} digits. Retrying in {} seconds...",
-            self.name,
-            criteria.min_digits,
-            criteria.max_digits if criteria.max_digits is not None else "unlimited",
-            NO_WORK_DELAY,
-        )
+        if held:
+            logger.info(
+                "Every composite {} returned is in hand or awaiting submission. Retrying in {} seconds...",
+                self.name,
+                NO_WORK_DELAY,
+            )
+        else:
+            logger.info(
+                "No work available from {} between {} and {} digits. Retrying in {} seconds...",
+                self.name,
+                criteria.min_digits,
+                criteria.max_digits if criteria.max_digits is not None else "unlimited",
+                NO_WORK_DELAY,
+            )
 
         return self._fetch_wait(NO_WORK_DELAY)
 
-    def _to_numbers(self, composites: Sequence[FetchedComposite], criteria: FetchCriteria) -> set[Number]:
+    def _to_numbers(self, composites: Sequence[FetchedComposite], criteria: FetchCriteria, wanted: int) -> set[Number]:
         """Make numbers to factor from the composites a service returned, discarding any outside the criteria.
+
+        Those excluded, or whose results are still to be sent, are left out too, and of the rest, at most the wanted
+        count is kept, the smallest first.
 
         A t-level of ECM the service reported for a composite is kept as its progress, and recorded for the fit of the
         backend's pretesting.
@@ -472,16 +576,18 @@ class BaseBackend(ABC):
         Returns:
             set[Number]: The composites within criteria.max_digits.
         """
-        # Composites out of range are discarded first, sparing a primality test.
+        # Composites out of range are discarded first, sparing a primality test, as are those left out: those excluded,
+        # and those whose results aren't yet sent, which would otherwise be factored again.
+        left_out = self._left_out(criteria)
         in_range = {
             x.n: x.reported_t_level
             for x in composites
-            if criteria.max_digits is None or len(str(x.n)) <= criteria.max_digits
+            if (criteria.max_digits is None or len(str(x.n)) <= criteria.max_digits) and x.n not in left_out
         }
         numbers: set[Number] = set()
         reported: dict[int, float] = {}
 
-        for n in self._discard_non_composites(list(in_range)):
+        for n in sorted(self._discard_non_composites(list(in_range)))[:wanted]:
             progress: tuple[CompositeProgress, ...] = ()
 
             if (t_level := in_range[n]) is not None:
@@ -567,7 +673,10 @@ class BaseBackend(ABC):
 
         with self._assigned_lock:
             for fetched in numbers:
-                number = self._assigned.setdefault(fetched.n, fetched)
+                # One whose earlier assignment expired, which the run gave up on, is worked afresh as another number.
+                if (number := self._assigned.get(fetched.n)) is None or number.assignment_expired:
+                    number = self._assigned[fetched.n] = fetched
+
                 number.expires_at = expires_at
                 assigned.add(number)
 
@@ -653,6 +762,31 @@ class BaseBackend(ABC):
                 lifetime = submission.expires_at - now
                 hold_until = queued_at + min(hold, max(0.0, lifetime - SUBMIT_MAX_HOLD))
                 self._submit_queue.put_nowait(QueuedSubmission(submission, hold_until=hold_until))
+
+    def retry_set_aside(self) -> None:
+        """Queue again the submissions set aside after SUBMIT_ATTEMPTS failures, each with its attempts afresh.
+
+        A run that stops relies on the next to retry them, as it loads them from the state database; a continuous run
+        does so at each refill instead.
+        """
+        if not self.sending:
+            # They are left stored, for the next run.
+            return
+
+        with self._submission_lock:
+            set_aside, self._set_aside = self._set_aside, []
+
+        if not set_aside:
+            return
+
+        logger.info("Retrying {} set aside after failing", format_count(len(set_aside), "result"))
+
+        for queued in set_aside:
+            self._submit_queue.put_nowait(QueuedSubmission(queued.submission))
+
+    def use_model(self, model: FactoringModel) -> None:
+        """Have the numbers fetched or resumed from now on decide their steps with another model, as refitted."""
+        self._model = model
 
     def get_successful_submission_count(self) -> int:
         """Get the number of accepted factorizations.
@@ -803,10 +937,21 @@ class BaseBackend(ABC):
     def _fetch_wait(self, delay: float) -> bool:
         """Wait before another attempt at a fetch, ending early if an interrupt arrives or a submission is refused.
 
+        A fetch whose criteria say when to give it up (_fetch_ended) waits in short turns, abandoned once they do.
+
         Returns:
             bool: True if the fetch should be abandoned, False otherwise.
         """
-        return self._interrupts.wait(delay, until=self._refused)
+        if (criteria := self._fetching) is None or (criteria.until is None and criteria.stop is None):
+            return self._interrupts.wait(delay, until=self._refused)
+
+        deadline = time.monotonic() + delay
+
+        while (left := deadline - time.monotonic()) > 0:
+            if self._fetch_ended() is not None or self._interrupts.wait(min(left, POLL_INTERVAL), until=self._refused):
+                return True
+
+        return self._fetch_ended() is not None
 
     def _submission_wait(self, delay: float) -> bool:
         """Wait before another attempt at a submission, for as long as the attempt should continue.
@@ -938,10 +1083,13 @@ class BaseBackend(ABC):
                 retrying = True
             else:
                 logger.warning(
-                    "Leaving the result for {} for the next run after {} failed attempts",
+                    "Setting the result for {} aside after {} failed attempts, to be retried later",
                     format_number(queued.submission.n, truncate=False),
                     queued.attempts,
                 )
+
+                with self._submission_lock:
+                    self._set_aside.append(queued)
 
         self._submissions.resolve(resolved)
         self._release_unrecorded(x.n for x in resolved)

@@ -70,6 +70,15 @@ class SubmissionStore(TrackedStore):
         with self._lock:
             return len(self._pending)
 
+    def pending_numbers(self) -> frozenset[int]:
+        """Give the numbers whose submissions are pending, which a fetch leaves out, as their results aren't yet sent.
+
+        Returns:
+            frozenset[int]: The numbers.
+        """
+        with self._lock:
+            return frozenset(self._pending)
+
     @property
     def rate_limited_until(self) -> float:
         """When the backend's most recently recorded rate limit ends, as a timestamp."""

@@ -40,7 +40,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - Results are recorded in the state directory as soon as they are ready. One
   that fails to submit five times, or is still unsent when a run ends, is
   submitted at the start of the next run. Unsent FactorDB results are discarded
-  after 30 days.
+  after 30 days. A number whose result is still to be sent isn't fetched again
+  meanwhile.
 - FactorDB receives partial factorizations when a run ends after finding some
   but not all factors of a number, and submissions are sent in batches.
 - Rate limits a service imposes are respected across runs.
