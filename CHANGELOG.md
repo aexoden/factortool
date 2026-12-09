@@ -104,7 +104,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   it possibly cheaper, and so through where it becomes the cheapest; it runs on
   the threads `factortool` would give it. Every run's time is predicted (a
   step's first run from a rough guess), a long run is logged with its estimate,
-  and none is started that is expected to end after `--time-limit`. A cost runs
+  each run is logged as it ends with its time beside the estimate, and none is
+  started that is expected to end after `--time-limit`. A cost runs
   don't narrow is given up on rather than run for ever. A size is settled only
   once `factortool` chooses each of its steps from measured costs, and a step
   with no runs near that couldn't move its expected cost by a tenth of the

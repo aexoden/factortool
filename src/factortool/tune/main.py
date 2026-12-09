@@ -51,7 +51,7 @@ from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool
 from factortool.lock import DirectoryInUseError, lock_directories
-from factortool.model import FactoringModel
+from factortool.model import FactoringModel, stops_on_factor
 from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
 from factortool.tools import ToolError, ToolFailure, abandon_tools, probe_yafu
@@ -1090,11 +1090,26 @@ class Tuner:
         except Interrupted:
             self._interrupted = True
         else:
-            logger.debug("Finished {}", sample)
             self._unassessed.append((started, sample, held))
 
+            # A check's own line gives its time, beside the estimate it checks.
             if choice.kind == "check":
                 log_check(choice, run)
+            else:
+                log_finished(choice, run)
+
+
+def log_finished(choice: Candidate, run: MethodRun) -> None:
+    """Log that a run ended, with how long it took beside the time expected of it, and whether it found the factor.
+
+    A run of a step that stops once it finds a factor (stops_on_factor) and found it stopped early, so its time is no
+    guide to the step's, and it is said to have. A final method always finds it, so its runs aren't.
+    """
+    took = format_duration(run.execution_time)
+    found = ", finding the factor" if stops_on_factor(choice.sample.step) and len(run.factors) > 1 else ""
+    expected = "" if choice.wall is None else f" (expected {format_duration(choice.wall)})"
+
+    logger.info("Finished {} in {}{}{}", choice.sample, took, expected, found)
 
 
 def log_check(choice: Candidate, run: MethodRun) -> None:

@@ -1655,6 +1655,32 @@ def test_a_check_is_logged_beside_its_estimate(
         assert call.args[3] == pytest.approx(actual / estimate)
 
 
+@pytest.mark.parametrize(
+    ("step", "wall", "factors", "message"),
+    [
+        (Step("siqs"), 38.0, [3, 10**79 // 3], "Finished SIQS at 80 digits in 41s (expected 38s)"),
+        (Step("siqs"), None, [3, 10**79 // 3], "Finished SIQS at 80 digits in 41s"),
+        (Step("rho"), 38.0, [10**79 + 1], "Finished Rho at 80 digits in 41s (expected 38s)"),
+        (Step("rho"), 38.0, [3, 10**79 // 3], "Finished Rho at 80 digits in 41s (expected 38s), finding the factor"),
+    ],
+    ids=["final-method", "unpredicted", "stopping-step", "found"],
+)
+def test_a_finished_run_is_logged_with_its_time_beside_the_time_expected(
+    monkeypatch: pytest.MonkeyPatch, step: Step, wall: float | None, factors: list[int], message: str
+) -> None:
+    """Test that a run that ends is logged with how long it took, the time expected of it, and whether it stopped early.
+
+    A final method always finds the factor, so only a step that stops once it finds one is said to have.
+    """
+    info = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
+
+    tune_main.log_finished(Candidate(Sample(step, 80), "run", wall, None), MethodRun(factors, 41.0, 1))
+    template, *values = cast("tuple[str, ...]", info.call_args.args)
+
+    assert template.format(*values) == message
+
+
 def test_a_forecast_lists_the_runs_it_expects_and_their_time(capsys: pytest.CaptureFixture[str]) -> None:
     """Test that the forecast lists runs in order with their predicted times and the total."""
     sim = simulation()
@@ -2489,7 +2515,7 @@ def test_an_interrupted_run_ends_tuning_as_interrupted(tmp_path: Path, database:
 def test_a_check_that_finds_the_factor_is_logged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
 ) -> None:
-    """Test that a check is logged as it ends, as checking nothing if it found the factor, and a batch isn't logged."""
+    """Test that a check is logged as it ends, as checking nothing if it found the factor, and a batch as finished."""
     info = Mock()
     monkeypatch.setattr("factortool.tune.main.logger.info", info, raising=True)
     tuner = make_tuner(tmp_path, database, arguments())
@@ -2504,6 +2530,7 @@ def test_a_check_that_finds_the_factor_is_logged(
         tuner._finish_run(future)
 
     assert [cast("str", x.args[0]).split(":")[0] for x in info.call_args_list] == [
+        "Finished {} in {}{}{}",
         "Checked {}",
         "{} found the factor, so it checks nothing, and another will be run in its place",
     ]
