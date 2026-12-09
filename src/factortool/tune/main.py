@@ -45,7 +45,6 @@ from factortool.costs import (
 )
 from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
 from factortool.display import available as dashboard_available
-from factortool.display import start_display
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool
@@ -1249,7 +1248,7 @@ def show_dashboard(args: Arguments, config: Config, tuner: Tuner) -> contextlib.
     stack = contextlib.ExitStack()
 
     try:
-        board = stack.enter_context(dashboard(header, tuner.status, start_display, config.log_level))
+        board = stack.enter_context(dashboard(header, tuner.status, config.log_level))
     except OSError as e:
         logger.warning("Unable to start the dashboard's process, so the log is shown alone: {}", e)
         return contextlib.nullcontext()

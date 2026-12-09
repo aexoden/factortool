@@ -18,7 +18,7 @@ from loguru import logger
 from rich.console import Console
 
 from factortool import display
-from factortool.display import Display, LogLine, Stop, start_display
+from factortool.display import Display, LogLine, Stop
 from factortool.tune import dashboard as tune_dashboard
 from factortool.tune.dashboard import Header, Layout, dashboard, draw, render
 from factortool.tune.main import Arguments, Tuner, show_dashboard
@@ -56,7 +56,7 @@ def tune_display() -> Display[StatusEvent]:
     Returns:
         Display[StatusEvent]: The dashboard.
     """
-    return Display(partial(draw, header=HEADER, start=1000.0, time_limit=None), start_display)
+    return Display(partial(draw, header=HEADER, start=1000.0, time_limit=None))
 
 
 def text(status: TuneStatus, now: float, width: int = 120, layout: Layout | None = None) -> str:
@@ -350,7 +350,7 @@ def test_the_dashboard_takes_the_log_while_open_and_gives_it_back_once_closed(
 
     monkeypatch.setattr(tune_dashboard, "Display", FakeDashboard, raising=True)
 
-    with dashboard(HEADER, TuneStatus(4, 1000.0), start_display, "WARNING") as board:
+    with dashboard(HEADER, TuneStatus(4, 1000.0), "WARNING") as board:
         logger.info("not shown")
         logger.warning("shown")
 

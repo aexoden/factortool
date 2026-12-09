@@ -11,6 +11,7 @@ import threading
 import time
 import warnings
 
+from functools import partial
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -34,6 +35,8 @@ from factortool.display import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import loguru
 
     from rich.table import Table
@@ -227,6 +230,23 @@ def test_the_terminal_is_restored_after_a_dashboard_that_failed_by_itself(capsys
     display.close()
 
     assert capsys.readouterr().err == "<reset>"
+
+
+def report_priority(path: Path, _messages: object) -> None:
+    """Write the niceness of the dashboard's process, and on Linux its scheduling policy, to a file, and end."""
+    policy = os.sched_getscheduler(0) if sys.platform == "linux" else None
+    _ = path.write_text(f"{os.getpriority(os.PRIO_PROCESS, 0)} {policy}", encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no niceness")
+def test_a_dashboard_is_drawn_at_the_commands_own_priority(tmp_path: Path) -> None:
+    """Test that the dashboard's process keeps the command's priority, as a lower one would freeze it while busy."""
+    path = tmp_path / "priority"
+    display: Display[object] = Display(partial(report_priority, path))
+    display.close()
+    policy = os.sched_getscheduler(0) if sys.platform == "linux" else None
+
+    assert path.read_text(encoding="utf-8") == f"{os.getpriority(os.PRIO_PROCESS, 0)} {policy}"
 
 
 def test_what_would_be_written_to_standard_error_is_logged() -> None:

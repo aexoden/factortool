@@ -32,7 +32,7 @@ from factortool.util import format_count, format_duration
 if TYPE_CHECKING:
     import multiprocessing
 
-    from collections.abc import Callable, Generator
+    from collections.abc import Generator
 
     from rich.console import ConsoleOptions, RenderableType, RenderResult
     from rich.table import Table
@@ -237,7 +237,6 @@ def draw(messages: multiprocessing.Queue[Message], header: Header, start: float,
 def dashboard(
     header: Header,
     status: TuneStatus,
-    initializer: Callable[[], None],
     level: LogLevel | None,
 ) -> Generator[Display[StatusEvent]]:
     """Show the dashboard while the block runs, sending tuning's log lines to it, and restore the log once it ends.
@@ -245,14 +244,13 @@ def dashboard(
     Args:
         header: The session.
         status: Tuning's status, whose start and time limit the dashboard's own is kept with.
-        initializer: What prepares the dashboard's process.
         level: The level of log messages to show.
 
     Yields:
         Display[StatusEvent]: The dashboard, to send tuning's events to.
     """
     board: Display[StatusEvent] = Display(
-        partial(draw, header=header, start=status.start, time_limit=status.time_limit), initializer
+        partial(draw, header=header, start=status.start, time_limit=status.time_limit)
     )
 
     with showing(board, level):

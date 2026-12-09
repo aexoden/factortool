@@ -67,36 +67,33 @@ LOWEST_NICENESS = 19
 if sys.platform == "win32":
     from ctypes import wintypes
 
-    # The priority class of a process that runs only when the CPUs would otherwise be idle, and of one that runs after
-    # those of the normal class.
+    # The priority class of a process that runs only when the CPUs would otherwise be idle.
     IDLE_PRIORITY_CLASS = 0x00000040
-    BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 
-    def _lower_process_priority(*, idle: bool = True) -> None:
-        """Give this process the idle priority class, or if not idle, the below normal class.
+    def _lower_process_priority() -> None:
+        """Give this process the idle priority class.
 
         Raises:
             WinError: If its priority class couldn't be set.
         """
-        priority_class = IDLE_PRIORITY_CLASS if idle else BELOW_NORMAL_PRIORITY_CLASS
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetCurrentProcess.restype = wintypes.HANDLE
         kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel32.SetPriorityClass.restype = wintypes.BOOL
 
-        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), priority_class):
+        if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), IDLE_PRIORITY_CLASS):
             raise ctypes.WinError(ctypes.get_last_error())
 
 else:
 
-    def _lower_process_priority(*, idle: bool = True) -> None:
-        """Make this process as nice as can be, and if idle, on Linux, run it only when a CPU would otherwise be idle.
+    def _lower_process_priority() -> None:
+        """Make this process as nice as can be, and on Linux, run it only when a CPU would otherwise be idle.
 
         Raises:
             OSError: If its niceness couldn't be set.
         """
         try:
-            if idle and sys.platform == "linux":
+            if sys.platform == "linux":
                 os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
         except OSError as e:
             logger.debug("Unable to give the helper process {} the idle policy: {}", os.getpid(), e)
@@ -105,17 +102,14 @@ else:
         os.setpriority(os.PRIO_PROCESS, 0, LOWEST_NICENESS)
 
 
-def lower_priority(*, idle: bool = True) -> None:
+def lower_priority() -> None:
     """Give this process the lowest priority there is, so that every other process, the tools included, comes first.
 
-    Where its priority can't be lowered, it is left as it is.
-
-    Args:
-        idle: Whether it runs only when a CPU would otherwise be idle, where that can be arranged, which may starve it
-            for as long as the command's runs hold every CPU. If not, it is only as nice as can be.
+    It runs only when a CPU would otherwise be idle, where that can be arranged, which may starve it for as long as the
+    command's runs hold every CPU. Where its priority can't be lowered, it is left as it is.
     """
     try:
-        _lower_process_priority(idle=idle)
+        _lower_process_priority()
     except (OSError, AttributeError) as e:
         logger.debug("Unable to lower the priority of the helper process {}: {}", os.getpid(), e)
 

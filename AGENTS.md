@@ -133,18 +133,19 @@ piece together from them.
 - **Tuning** (`tune/`): runs generated semiprimes as `CpuPool` jobs and records
   them as tuning runs. The planner and refits run in separate low-priority
   processes (`processes.start_worker`, `PlanSession`, `refit_pickled`) so that
-  tune's own work never shares a CPU with a run it times; keep heavy work out
+  tune's heavy work never takes a CPU from a run it times; keep heavy work out
   of the main process, as a continuous run does too. Its status
   (`tune/status.py`) is kept from events the tuner gives (`Tuner._emit`), which
   `--dashboard` sends with the log to a process of its own that draws them
-  (`tune/dashboard.py`), nice but not idle, as an idle one would freeze while
-  runs hold every CPU.
+  (`tune/dashboard.py`).
 - **Dashboards** (`display.py`): both commands' `--dashboard` run in such a
-  process (`Display`). factortool's (`dashboard.py`) is sent only the log: it
-  reads the session's state from the database each second, read-only, so what
-  it shows must be in the database. `live.py` writes the session's numbers and
-  running jobs there once a second, the jobs as the engine's `CpuPool` tells
-  its `Watcher` of them.
+  process (`Display`), at the tools' normal priority, as a lower one starves it
+  while they hold every CPU. It thus takes its CPU time from the runs, timed
+  ones included, so keep its drawing cheap. factortool's (`dashboard.py`) is
+  sent only the log: it reads the session's state from the database each
+  second, read-only, so what it shows must be in the database. `live.py` writes
+  the session's numbers and running jobs there once a second, the jobs as the
+  engine's `CpuPool` tells its `Watcher` of them.
 - **External tools** (`tools.py`): every YAFU and CADO-NFS run goes through
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive

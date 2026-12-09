@@ -26,7 +26,7 @@ from rich.progress_bar import ProgressBar
 from rich.table import Table
 from rich.text import Text
 
-from factortool.processes import leave_signals_to_parent, lower_priority
+from factortool.processes import leave_signals_to_parent
 from factortool.util import DEFAULT_LOG_LEVEL, LOG_FORMAT, format_cpus, format_duration, setup_logger
 
 if TYPE_CHECKING:
@@ -82,26 +82,20 @@ def parent_ended() -> bool:
     return parent is not None and not parent.is_alive()
 
 
-def start_display() -> None:
-    """Prepare the process drawing a dashboard.
-
-    It leaves the signals that end the command to the command, as its helper processes do (processes.start_worker),
-    and is as nice as can be, but not idle, which would freeze the dashboard while the command's jobs hold every CPU. It
-    takes a CPU little of its time as it draws once a second. It ends with the command by itself (parent_ended), and
-    logs nothing, as a line it wrote would tear the dashboard.
-    """
-    leave_signals_to_parent()
-    logger.remove()
-    lower_priority(idle=False)
-
-
 def _run[E](
     draw: Callable[[multiprocessing.Queue[E | LogLine | Stop]], None],
     messages: multiprocessing.Queue[E | LogLine | Stop],
-    initializer: Callable[[], None],
 ) -> None:
-    """Prepare the dashboard's process, and draw the dashboard."""
-    initializer()
+    """Draw a dashboard in its own process, from the messages sent.
+
+    The process leaves the signals that end the command to the command, as its helper processes do
+    (processes.start_worker), but keeps the normal priority the command's tools run at: a lower one would freeze the
+    dashboard while they hold every CPU. What it takes of a CPU it thus takes from them, so its drawing is to stay
+    cheap. It ends with the command by itself (parent_ended), and logs nothing, as a line it wrote would tear the
+    dashboard.
+    """
+    leave_signals_to_parent()
+    logger.remove()
     draw(messages)
 
 
@@ -111,7 +105,6 @@ class Display[E]:
     def __init__(
         self,
         draw: Callable[[multiprocessing.Queue[E | LogLine | Stop]], None],
-        initializer: Callable[[], None] = start_display,
         reset: str = SHOW_CURSOR,
     ) -> None:
         """Start the dashboard's process.
@@ -119,7 +112,6 @@ class Display[E]:
         Args:
             draw: What draws the dashboard in the process from the messages sent, until told to stop (Stop) or the
                 command ends (parent_ended). It must pickle, as a function of a module, or a partial of one.
-            initializer: What prepares the process, as its signals and priority, run in it first.
             reset: What restores the terminal, as the dashboard left it, if its process had to be killed.
         """
         self._reset: str = reset
@@ -129,7 +121,7 @@ class Display[E]:
         context = multiprocessing.get_context()
         self._messages: multiprocessing.Queue[E | LogLine | Stop] = context.Queue()
         self._process: multiprocessing.process.BaseProcess = context.Process(
-            target=_run, args=(draw, self._messages, initializer), daemon=True
+            target=_run, args=(draw, self._messages), daemon=True
         )
         self._process.start()
 
@@ -153,7 +145,7 @@ class Display[E]:
     def close(self) -> None:
         """Have the dashboard end, waiting for it to, and kill its process if it doesn't.
 
-        It is killed, as it ignores the signals that ask it to end, which are the command's (start_display). Where its
+        It is killed, as it ignores the signals that ask it to end, which are the command's (_run). Where its
         process didn't end by itself, as it was killed, here or otherwise, or failed, the terminal is restored.
         """
         if self.alive:
