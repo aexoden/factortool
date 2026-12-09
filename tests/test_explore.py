@@ -26,7 +26,7 @@ from loguru import logger
 from factortool.cli.main import Session, start_exploring
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import NEAR_DIGITS, CostRun, Step, Versions
-from factortool.explore import Explorer, explorer_for, load_troubled, notice
+from factortool.explore import Explorer, assess_sizes, explorer_for, explorer_from, load_troubled, notice
 from factortool.model import FIRST_ECM_STAGE, PROBE_SAFETY, STAGES, CostSource, Decision, FactoringModel
 from factortool.number import EcmRun, Number
 from factortool.progress import CompositeProgress, EcmWork
@@ -791,3 +791,28 @@ def test_an_explored_final_method_is_logged_in_place_of_the_method_chosen(monkey
         logger.remove(sink)
 
     assert any("Running CADO-NFS on" in x and "in place of SIQS, to explore its cost" in x for x in messages)
+
+
+def test_an_explorer_built_from_an_assessment_made_apart_explores_as_one_made_at_once() -> None:
+    """Test that the assessment of a batch's sizes, made apart, gives the explorer explorer_for would build."""
+    config = make_config(**CADO)
+    sizes = [DIGITS] * 3
+    model = cado_model(1.3)
+    whole = explorer_for(model, config, sizes, seed=7)
+    apart = explorer_from(model, config, sizes, assess_sizes(model, config, sizes), seed=7)
+
+    assert whole is not None
+    assert apart is not None
+    assert (apart.budget, apart.draw) == (whole.budget, whole.draw)
+    assert model._explorer is apart
+
+
+def test_no_assessment_leaves_the_model_exploring_nothing() -> None:
+    """Test that a batch without an assessment, as in yafu mode, detaches any explorer an earlier batch attached."""
+    config = make_config(**CADO)
+    model = cado_model(1.3)
+    _ = explorer_for(model, config, [DIGITS])
+
+    assert assess_sizes(model, make_config(factoring_mode="yafu", **CADO), [DIGITS]) is None
+    assert explorer_from(model, config, [DIGITS], None) is None
+    assert model._explorer is None

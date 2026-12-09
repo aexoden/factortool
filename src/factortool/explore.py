@@ -651,19 +651,86 @@ def load_troubled(database: StateDatabase, versions: Versions) -> dict[str, list
     return troubled
 
 
+def assess_sizes(model: FactoringModel, config: Config, sizes: Collection[int]) -> Assessment | None:
+    """Assess the sizes of a batch's composites, as what the batch explores is valued from (explorer_from).
+
+    Nothing is explored in yafu mode, which chooses nothing, or with explore_share zero, so nothing is assessed.
+
+    Args:
+        model: The model, built from the costs fitted so far.
+        config: The configuration.
+        sizes: The size of each of the batch's composites, with repeats.
+
+    Returns:
+        Assessment | None: The assessment, or None if nothing is explored.
+    """
+    if config.factoring_mode != "standard" or config.explore_share <= 0 or not sizes:
+        return None
+
+    setup = Setup(
+        min(sizes),
+        max(sizes),
+        frozenset(configured_methods(config)),
+        config.max_threads,
+        DEFAULT_PRECISION,
+        frozenset(sizes),
+    )
+
+    return assess(model, setup)
+
+
+def explorer_from(  # ruff: ignore[too-many-arguments] (The batch, its assessment, and how it explores)
+    model: FactoringModel,
+    config: Config,
+    sizes: Collection[int],
+    assessment: Assessment | None,
+    *,
+    troubled: Mapping[str, Collection[int]] | None = None,
+    seed: int | str | None = None,
+) -> Explorer | None:
+    """Build what a batch explores from the assessment of its sizes (assess_sizes), and attach it to the model.
+
+    The budget is explore_share of the cost of the batch's composites if their planned steps all find nothing
+    (SizeSummary.unsplit), what factoring them is expected to cost at most, less the cofactors' smaller costs. Without
+    an assessment, nothing is explored, and the model is left exploring nothing.
+
+    Args:
+        model: The model, built from the costs fitted so far.
+        config: The configuration.
+        sizes: The size of each of the batch's composites, with repeats.
+        assessment: The assessment of the sizes, or None if nothing is explored.
+        troubled: The sizes of each final method's recent production runs that failed or were contended.
+        seed: What the explorer's one draw is seeded by, the session's id (and for a continuous run, its refill), or
+            None for a draw that never makes a measurement beyond the budget left.
+
+    Returns:
+        Explorer | None: The explorer, or None if nothing is explored.
+    """
+    if assessment is None:
+        model.explore_with(None)
+        return None
+
+    summaries = {x.digits: x for x in assessment.sizes}
+    budget = config.explore_share * sum(summaries[d].unsplit for d in sizes)
+    # ruff: ignore[suspicious-non-cryptographic-random-usage] (A repeatable draw, not a secret)
+    draw = 1.0 if seed is None else random.Random(f"explore:{seed}").random()
+    explorer = Explorer(model, assessment, budget, draw=draw, troubled=troubled)
+    model.explore_with(explorer)
+
+    return explorer
+
+
 def explorer_for(
     model: FactoringModel,
     config: Config,
     sizes: Collection[int],
     *,
     troubled: Mapping[str, Collection[int]] | None = None,
-    seed: int | None = None,
+    seed: int | str | None = None,
 ) -> Explorer | None:
     """Build what a batch explores, from the sizes of its composites, one for each, and attach it to the model.
 
-    The budget is explore_share of the cost of the batch's composites if their planned steps all find nothing
-    (SizeSummary.unsplit), what factoring them is expected to cost at most, less the cofactors' smaller costs. Nothing
-    is explored in yafu mode, which chooses nothing, or with explore_share zero.
+    The sizes are assessed (assess_sizes) and the explorer built from the assessment (explorer_from).
 
     Args:
         model: The model, built from the costs fitted so far.
@@ -676,27 +743,9 @@ def explorer_for(
     Returns:
         Explorer | None: The explorer, or None if nothing is explored.
     """
-    if config.factoring_mode != "standard" or config.explore_share <= 0 or not sizes:
-        model.explore_with(None)
-        return None
+    assessment = assess_sizes(model, config, sizes)
 
-    setup = Setup(
-        min(sizes),
-        max(sizes),
-        frozenset(configured_methods(config)),
-        config.max_threads,
-        DEFAULT_PRECISION,
-        frozenset(sizes),
-    )
-    assessment = assess(model, setup)
-    summaries = {x.digits: x for x in assessment.sizes}
-    budget = config.explore_share * sum(summaries[d].unsplit for d in sizes)
-    # ruff: ignore[suspicious-non-cryptographic-random-usage] (A repeatable draw, not a secret)
-    draw = 1.0 if seed is None else random.Random(f"explore:{seed}").random()
-    explorer = Explorer(model, assessment, budget, draw=draw, troubled=troubled)
-    model.explore_with(explorer)
-
-    return explorer
+    return explorer_from(model, config, sizes, assessment, troubled=troubled, seed=seed)
 
 
 def notice(explorer: Explorer) -> str | None:

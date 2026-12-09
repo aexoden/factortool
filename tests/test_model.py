@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import pickle  # ruff: ignore[suspicious-pickle-import] (The test pickles its own model)
 import random
 
 from typing import TYPE_CHECKING, cast
@@ -1478,3 +1479,18 @@ def test_a_final_job_running_a_method_explored_is_taken_to_last_a_multiple_of_it
     monkeypatch.setattr(model, "_rough_cost", Mock(return_value=50.0), raising=True)
 
     assert model.job_duration([("nfs_cado", 80)], 1) == pytest.approx((50.0, PROBE_SAFETY * 50.0))
+
+
+def test_a_pickled_model_decides_as_the_original_without_its_explorer() -> None:
+    """Test that a model pickled, as a refit in another process hands it back, decides as it did, exploring nothing."""
+    config = make_config()
+    costs = {"rho": 0.01, "pm1": 0.02, "ecm": 0.5, "siqs": 30.0}
+    model = FactoringModel(config, flat_costs(costs))
+    model.explore_with(Mock())
+    progress = CompositeProgress(n=10**59 + 1)
+
+    copy = cast("FactoringModel", pickle.loads(pickle.dumps(model)))  # ruff: ignore[suspicious-pickle-usage] (Pickled here)
+
+    assert copy._explorer is None
+    assert copy._lock is not model._lock
+    assert copy.decide(progress) == FactoringModel(config, flat_costs(costs)).decide(progress)

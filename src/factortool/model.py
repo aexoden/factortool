@@ -32,7 +32,7 @@ import threading
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast, override
 
 import numpy as np
 import numpy.typing as npt
@@ -629,6 +629,24 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         weights = fit_depth_weights(load_outcomes(database, backend or config.backend, efficiency))
 
         return cls(config, costs, efficiency, weights, bounds, job_limit=job_limit, pretests=pretests)
+
+    @override
+    def __getstate__(self) -> dict[str, object]:
+        """Give the model's state to pickle, as a process refitting it hands it back, without its lock or explorer.
+
+        Returns:
+            dict[str, object]: The state.
+        """
+        state = self.__dict__.copy()
+        del state["_lock"]
+        state["_explorer"] = None
+
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        """Restore a pickled model, with a lock of its own and no explorer."""
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
 
     @property
     def weights(self) -> FloatArray:
