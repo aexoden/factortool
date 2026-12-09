@@ -2,55 +2,46 @@
 # SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
 """tune's dashboard: a panel at the foot of the terminal showing what each CPU is doing and how far tuning has come.
 
-It is drawn in a process of its own, from the events tuning gives (status.StatusEvent) and its log lines, sent to it in
-order: drawing in tuning's own process would hold the interpreter's lock, delaying the threads timing the runs, as a
-refit would (main.Tuner).
+It is drawn in a process of its own (display.Display), from the events tuning gives (status.StatusEvent) and its log
+lines, sent to it in order: drawing in tuning's own process would hold the interpreter's lock, delaying the threads
+timing the runs, as a refit would (main.Tuner).
 """
 
 from __future__ import annotations
 
 import contextlib
 import math
-import multiprocessing
-import multiprocessing.process
 import queue
-import sys
 import time
 
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
-from loguru import logger
 from rich.console import Console, Group
 from rich.live import Live
-from rich.progress_bar import ProgressBar
 from rich.rule import Rule
 from rich.segment import Segment
-from rich.table import Table
 from rich.text import Text
 
+from factortool.display import Display, JobRow, JobsLayout, LogLine, Stop, jobs_table, parent_ended, showing
 from factortool.tune.report import format_sizes
-from factortool.tune.status import TuneStatus, format_cpus
-from factortool.util import DEFAULT_LOG_LEVEL, LOG_FORMAT, format_count, format_duration, setup_logger
+from factortool.tune.status import TuneStatus
+from factortool.util import format_count, format_duration
 
 if TYPE_CHECKING:
+    import multiprocessing
+
     from collections.abc import Callable, Generator
 
-    import loguru
-
     from rich.console import ConsoleOptions, RenderableType, RenderResult
+    from rich.table import Table
 
     from factortool.tune.status import Progress, StatusEvent
     from factortool.util import LogLevel
 
 # The seconds between redraws of the panel, which also bound how late an event is shown.
 REFRESH_INTERVAL = 1.0
-
-# The seconds tuning waits for the dashboard's process to end once told to, before ending it.
-STOP_TIMEOUT = 5.0
-
-# The width of a job's progress bar, in columns.
-BAR_WIDTH = 20
 
 
 @dataclass(frozen=True)
@@ -63,31 +54,17 @@ class Header:
     precision: float
 
 
-@dataclass(frozen=True)
-class LogLine:
-    """A line of tuning's log, formatted, with its colors as ANSI escapes, to be shown above the panel."""
-
-    text: str
-
-
-@dataclass(frozen=True)
-class Stop:
-    """The dashboard is to end."""
-
-
 type Message = StatusEvent | LogLine | Stop
 
 
 @dataclass
-class Layout:
+class Layout(JobsLayout):
     """What the panel keeps between redraws so that it holds still: its times never narrow, nor it shortens.
 
-    Each is the most it has been: the width of the jobs' times, the rows of the jobs, and the lines the progress and
-    the sizes below them have taken together at the width they were last drawn at.
+    Besides the jobs' (JobsLayout), it is the most lines the progress and the sizes below them have taken together at
+    the width they were last drawn at.
     """
 
-    time_width: int = 0
-    job_rows: int = 0
     foot_lines: int = 0
     foot_width: int = 0
 
@@ -119,59 +96,14 @@ def render(status: TuneStatus, header: Header, now: float, layout: Layout | None
 
 
 def _jobs(status: TuneStatus, now: float, layout: Layout) -> Table:
-    """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any.
-
-    The CPUs' column is as wide as a range of the highest two, CPUs that don't fit going before the label instead, and
-    the times never narrower than they have been (Layout). Blank rows follow the jobs to make as many rows as there
-    have been, so that the panel's height changes seldom as jobs start and end.
+    """Lay out each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any (jobs_table).
 
     Returns:
         Table: The table.
     """
-    rows: list[tuple[str, str | Text, Text, str | Text | ProgressBar]] = []
+    rows = [JobRow(x.cpus, x.label, x.began, x.expected, quiet=x is status.refit) for x in status.held()]
 
-    for job in status.held():
-        took = now - job.began
-        cpus = format_cpus(job.cpus).split(" ", 1)[1]
-
-        if job.expected is None:
-            unknown = "" if job is status.refit else Text("time unknown", style="dim")
-            rows.append((cpus, job.label, Text(format_duration(took)), unknown))
-            continue
-
-        over = took > job.expected
-        time_text = Text(f"{format_duration(took)} / ~{format_duration(job.expected)}", style="red" if over else "")
-        bar = ProgressBar(
-            total=max(job.expected, 1e-9),
-            completed=min(took, job.expected),
-            width=BAR_WIDTH,
-            complete_style="red" if over else "bar.complete",
-        )
-        rows.append((cpus, job.label, time_text, bar))
-
-    if free := status.free():
-        reason = "free" if status.waiting is None else f"free, {status.waiting}"
-        rows.append((format_cpus(free).split(" ", 1)[1], Text(reason, style="dim"), Text(), ""))
-
-    width = len(format_cpus(range(max(status.cpus - 2, 0), status.cpus)).split(" ", 1)[1])
-    rows = [x if len(x[0]) <= width else ("", Text.assemble(f"CPUs {x[0]}: ", x[1]), *x[2:]) for x in rows]
-    layout.time_width = max(layout.time_width, *(x[2].cell_len for x in rows), 0)
-    layout.job_rows = max(layout.job_rows, len(rows))
-
-    # The table spans the width, the jobs' labels taking what the other columns leave, so that they stay put.
-    table = Table(box=None, pad_edge=False, show_edge=False, expand=True)
-    table.add_column("CPU", no_wrap=True, width=width)
-    table.add_column("Job", ratio=1)
-    table.add_column("Time", justify="right", no_wrap=True, min_width=layout.time_width)
-    table.add_column("", no_wrap=True, width=BAR_WIDTH)
-
-    for row in rows:
-        table.add_row(*row)
-
-    for _ in range(layout.job_rows - len(rows)):
-        table.add_row("", "", "", "")
-
-    return table
+    return jobs_table(rows, status.free(), status.waiting, status.cpus, now, layout)
 
 
 class _Steady:
@@ -263,7 +195,7 @@ def _sizes(progress: Progress | None) -> Text:
     return text
 
 
-def display(messages: multiprocessing.Queue[Message], header: Header, start: float, time_limit: float | None) -> None:
+def draw(messages: multiprocessing.Queue[Message], header: Header, start: float, time_limit: float | None) -> None:
     """Draw the panel at the foot of standard error until told to stop, with the log lines sent printed above it.
 
     The panel goes as it ends, leaving the log, so that tune's report follows it. It ends too once the process that
@@ -277,7 +209,6 @@ def display(messages: multiprocessing.Queue[Message], header: Header, start: flo
     """
     status = TuneStatus(header.cpus, start, time_limit)
     console = Console(stderr=True)
-    parent = multiprocessing.parent_process()
     layout = Layout()
 
     with Live(render(status, header, time.time(), layout), console=console, auto_refresh=False, transient=True) as live:
@@ -289,7 +220,7 @@ def display(messages: multiprocessing.Queue[Message], header: Header, start: flo
             except queue.Empty:
                 message = None
 
-            if isinstance(message, Stop) or (parent is not None and not parent.is_alive()):
+            if isinstance(message, Stop) or parent_ended():
                 return
 
             if isinstance(message, LogLine):
@@ -302,76 +233,13 @@ def display(messages: multiprocessing.Queue[Message], header: Header, start: flo
                 deadline = time.monotonic() + REFRESH_INTERVAL
 
 
-def _run_display(
-    messages: multiprocessing.Queue[Message],
-    header: Header,
-    start: float,
-    time_limit: float | None,
-    initializer: Callable[[], None],
-) -> None:
-    """Prepare the dashboard's process, and draw the panel (display)."""
-    initializer()
-    display(messages, header, start, time_limit)
-
-
-class Dashboard:
-    """The dashboard's process, and what sends tuning's events and log lines to it."""
-
-    def __init__(self, header: Header, start: float, time_limit: float | None, initializer: Callable[[], None]) -> None:
-        """Start the dashboard's process.
-
-        Args:
-            header: The session.
-            start: When tuning started, by the wall clock.
-            time_limit: Tuning's time limit, if any.
-            initializer: What prepares the process, as its signals and priority, run in it first.
-        """
-        context = multiprocessing.get_context()
-        self._messages: multiprocessing.Queue[Message] = context.Queue()
-        self._process: multiprocessing.process.BaseProcess = context.Process(
-            target=_run_display, args=(self._messages, header, start, time_limit, initializer), daemon=True
-        )
-        self._process.start()
-
-    @property
-    def alive(self) -> bool:
-        """Whether the dashboard's process is running."""
-        return self._process.is_alive()
-
-    def send(self, message: Message) -> None:
-        """Send an event or log line to the dashboard, unless its process has ended, as nothing would read it."""
-        if self.alive:
-            self._messages.put(message)
-
-    def write(self, message: loguru.Message) -> None:
-        """Send a log line to the dashboard, or where its process has ended, write it to standard error instead."""
-        if self.alive:
-            self.send(LogLine(str(message)))
-        else:
-            _ = sys.stderr.write(str(message))
-
-    def close(self) -> None:
-        """Have the dashboard end, waiting for it to, and end its process if it doesn't."""
-        if self.alive:
-            self.send(Stop())
-            self._process.join(STOP_TIMEOUT)
-
-        if self._process.is_alive():  # pragma: no cover (Only if drawing hangs)
-            self._process.terminate()
-            self._process.join()
-
-        # What wasn't read by the time the process ended never will be, and waiting to flush it would wait for ever.
-        self._messages.close()
-        self._messages.cancel_join_thread()
-
-
 @contextlib.contextmanager
 def dashboard(
     header: Header,
     status: TuneStatus,
     initializer: Callable[[], None],
     level: LogLevel | None,
-) -> Generator[Dashboard]:
+) -> Generator[Display[StatusEvent]]:
     """Show the dashboard while the block runs, sending tuning's log lines to it, and restore the log once it ends.
 
     Args:
@@ -381,26 +249,11 @@ def dashboard(
         level: The level of log messages to show.
 
     Yields:
-        Dashboard: The dashboard, to send tuning's events to.
+        Display[StatusEvent]: The dashboard, to send tuning's events to.
     """
-    board = Dashboard(header, status.start, status.time_limit, initializer)
+    board: Display[StatusEvent] = Display(
+        partial(draw, header=header, start=status.start, time_limit=status.time_limit), initializer
+    )
 
-    try:
-        _ = logger.configure(
-            handlers=[
-                {"sink": board.write, "format": LOG_FORMAT, "level": level or DEFAULT_LOG_LEVEL, "colorize": True}
-            ]
-        )
+    with showing(board, level):
         yield board
-    finally:
-        board.close()
-        setup_logger(level)
-
-
-def available() -> bool:
-    """Whether the dashboard can be shown: standard error, which it is drawn on, is a terminal.
-
-    Returns:
-        bool: True if it can be.
-    """
-    return sys.stderr.isatty()

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    from collections.abc import Generator, Iterable, Sequence
 
 import gmpy2
 
@@ -113,6 +113,26 @@ def format_count(count: int, singular: str, plural: str | None = None) -> str:
         str: The count and the word.
     """
     return f"{count} {pluralize(count, singular, plural)}"
+
+
+def format_cpus(cpus: Sequence[int]) -> str:
+    """Name CPUs by their place among a command's, given from zero but counted from one, consecutive ones as a range.
+
+    Returns:
+        str: The CPUs, "CPU 3" or "CPUs 3-4" (with an en dash), or "no CPU" for none, as no job should hold.
+    """
+    places = sorted(x + 1 for x in cpus)
+
+    if not places:
+        return "no CPU"
+
+    if len(places) == 1:
+        return f"CPU {places[0]}"
+
+    if places == list(range(places[0], places[-1] + 1)):
+        return f"CPUs {places[0]}\u2013{places[-1]}"
+
+    return "CPUs " + ", ".join(str(x) for x in places)
 
 
 @cache

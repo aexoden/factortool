@@ -9,6 +9,7 @@ import io
 import queue
 import threading
 
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
@@ -16,9 +17,10 @@ from unittest.mock import Mock
 from loguru import logger
 from rich.console import Console
 
+from factortool import display
+from factortool.display import Display, LogLine, Stop, start_display
 from factortool.tune import dashboard as tune_dashboard
-from factortool.tune import main as tune_main
-from factortool.tune.dashboard import Dashboard, Header, Layout, LogLine, Stop, dashboard, display, render
+from factortool.tune.dashboard import Header, Layout, dashboard, draw, render
 from factortool.tune.main import Arguments, Tuner, show_dashboard
 from factortool.tune.status import (
     Forecast,
@@ -46,6 +48,15 @@ if TYPE_CHECKING:
     from factortool.tune.status import StatusEvent
 
 HEADER = Header(20, 23, 4, 0.1)
+
+
+def tune_display() -> Display[StatusEvent]:
+    """Start the process drawing tune's dashboard, from a session started at 1000 with no time limit.
+
+    Returns:
+        Display[StatusEvent]: The dashboard.
+    """
+    return Display(partial(draw, header=HEADER, start=1000.0, time_limit=None), start_display)
 
 
 def text(status: TuneStatus, now: float, width: int = 120, layout: Layout | None = None) -> str:
@@ -188,7 +199,7 @@ def test_the_dashboard_shows_the_log_lines_sent_and_ends_when_told(capsys: pytes
     for message in (RunStarted(0, "TF at 20 digits", 1, 1.0, 1000.0), LogLine("\x1b[32mRunning TF\x1b[0m\n"), Stop()):
         messages.put(message)
 
-    display(cast("multiprocessing.Queue[Message]", cast("object", messages)), HEADER, 1000.0, None)
+    draw(cast("multiprocessing.Queue[Message]", cast("object", messages)), HEADER, 1000.0, None)
 
     assert "Running TF" in capsys.readouterr().err
 
@@ -197,7 +208,7 @@ def test_the_dashboards_process_ends_when_closed_and_the_log_then_goes_to_standa
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Test that the dashboard's process starts, takes events, and ends once closed, its log lines then written here."""
-    board = Dashboard(HEADER, 1000.0, None, tune_main.start_display)
+    board: Display[StatusEvent] = tune_display()
 
     try:
         board.send(RunStarted(0, "TF at 20 digits", 1, 1.0, 1000.0))
@@ -253,7 +264,7 @@ def test_the_dashboard_is_shown_only_if_asked_for_and_standard_error_is_a_termin
     config = make_config(work_path=tmp_path)
     shown: list[Header] = []
 
-    board = Mock(spec=Dashboard)
+    board = Mock(spec=Display)
     board.alive = True
 
     @contextlib.contextmanager
@@ -293,7 +304,7 @@ def test_the_dashboard_is_available_only_where_standard_error_is_a_terminal(monk
     """Test that the dashboard is drawn only on a terminal."""
     monkeypatch.setattr("sys.stderr", io.StringIO(), raising=True)
 
-    assert not tune_dashboard.available()
+    assert not display.available()
 
 
 def test_tuning_carries_on_with_the_log_alone_if_the_dashboards_process_cant_start(
@@ -301,7 +312,7 @@ def test_tuning_carries_on_with_the_log_alone_if_the_dashboards_process_cant_sta
 ) -> None:
     """Test that a dashboard whose process can't be started is warned of, and tuning logs its status instead."""
 
-    def failing(*_args: object) -> contextlib.AbstractContextManager[Dashboard]:
+    def failing(*_args: object) -> contextlib.AbstractContextManager[Display[StatusEvent]]:
         msg = "no processes left"
         raise OSError(msg)
 
@@ -337,9 +348,9 @@ def test_the_dashboard_takes_the_log_while_open_and_gives_it_back_once_closed(
         def close(self) -> None:
             self.closed = True
 
-    monkeypatch.setattr(tune_dashboard, "Dashboard", FakeDashboard, raising=True)
+    monkeypatch.setattr(tune_dashboard, "Display", FakeDashboard, raising=True)
 
-    with dashboard(HEADER, TuneStatus(4, 1000.0), tune_main.start_display, "WARNING") as board:
+    with dashboard(HEADER, TuneStatus(4, 1000.0), start_display, "WARNING") as board:
         logger.info("not shown")
         logger.warning("shown")
 
@@ -357,7 +368,7 @@ def test_a_dead_dashboard_takes_no_events_and_closes_at_once() -> None:
 
     Its queue would otherwise fill, and closing would wait for ever to flush it.
     """
-    board = Dashboard(HEADER, 1000.0, None, tune_main.start_display)
+    board: Display[StatusEvent] = tune_display()
     board._process.kill()
     board._process.join()
 
@@ -383,9 +394,9 @@ def test_the_dashboard_ends_once_the_process_that_started_it_has(monkeypatch: py
             self.asked.append(False)
             return False
 
-    monkeypatch.setattr("factortool.tune.dashboard.multiprocessing.parent_process", Ended, raising=True)
+    monkeypatch.setattr("factortool.display.multiprocessing.parent_process", Ended, raising=True)
     messages: queue.Queue[Message] = queue.Queue()
 
-    display(cast("multiprocessing.Queue[Message]", cast("object", messages)), HEADER, 1000.0, None)
+    draw(cast("multiprocessing.Queue[Message]", cast("object", messages)), HEADER, 1000.0, None)
 
     assert asked

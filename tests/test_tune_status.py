@@ -22,7 +22,6 @@ from factortool.tune.status import (
     Waiting,
     forecast,
     forecast_left,
-    format_cpus,
     progress,
 )
 
@@ -176,13 +175,3 @@ def test_a_status_before_any_refit_or_run_says_only_how_long_tuning_has_run() ->
 
     assert status.summary(1030.0) == "Tuning for 30s, 0 runs made"
     assert status.job_lines(1030.0) == ["CPUs 1\u20132: free"]
-
-
-@pytest.mark.parametrize(
-    ("cpus", "expected"),
-    [((2,), "CPU 3"), ((2, 3), "CPUs 3\u20134"), ((0, 2), "CPUs 1, 3"), ((), "no CPU")],
-    ids=["one", "range", "apart", "none"],
-)
-def test_cpus_are_named_by_their_place_from_one(cpus: tuple[int, ...], expected: str) -> None:
-    """Test that CPUs are named from one, consecutive ones as a range."""
-    assert format_cpus(cpus) == expected

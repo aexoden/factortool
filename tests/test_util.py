@@ -31,6 +31,7 @@ from factortool.util import (
     WORK_DIR_MARKER,
     LogLevel,
     format_count,
+    format_cpus,
     format_number,
     get_work_dir,
     is_prime,
@@ -69,6 +70,16 @@ def test_format_number_truncates_to_display_width(digits: int) -> None:
     assert formatted.startswith("1")
     assert formatted.endswith(f"7 <{digits}>")
     assert len(formatted) == NUMBER_DISPLAY_WIDTH
+
+
+@pytest.mark.parametrize(
+    ("cpus", "expected"),
+    [((2,), "CPU 3"), ((2, 3), "CPUs 3\u20134"), ((0, 2), "CPUs 1, 3"), ((), "no CPU")],
+    ids=["one", "range", "apart", "none"],
+)
+def test_cpus_are_named_by_their_place_from_one(cpus: tuple[int, ...], expected: str) -> None:
+    """Test that CPUs are named from one, consecutive ones as a range."""
+    assert format_cpus(cpus) == expected
 
 
 def test_format_number_without_truncation() -> None:

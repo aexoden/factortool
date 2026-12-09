@@ -11,11 +11,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from factortool.tune.planner import forecast_time, simulate
-from factortool.util import format_count, format_duration
+from factortool.util import format_count, format_cpus, format_duration
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from factortool.tune.planner import Assessment
 
 # The most runs a forecast of the time left schedules, beyond which it stops and gives the time as at least theirs.
@@ -181,26 +179,6 @@ class Job:
     cpus: tuple[int, ...]
     began: float
     expected: float | None = None
-
-
-def format_cpus(cpus: Sequence[int]) -> str:
-    """Name CPUs by their place among tuning's, counting from one, consecutive ones as a range.
-
-    Returns:
-        str: The CPUs, "CPU 3" or "CPUs 3-4" (with an en dash), or "no CPU" for none, as no job should hold.
-    """
-    places = sorted(x + 1 for x in cpus)
-
-    if not places:
-        return "no CPU"
-
-    if len(places) == 1:
-        return f"CPU {places[0]}"
-
-    if places == list(range(places[0], places[-1] + 1)):
-        return f"CPUs {places[0]}\u2013{places[-1]}"
-
-    return "CPUs " + ", ".join(str(x) for x in places)
 
 
 class TuneStatus:

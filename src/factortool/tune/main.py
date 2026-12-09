@@ -43,18 +43,19 @@ from factortool.costs import (
     load_cost_runs,
 )
 from factortool.database import DatabaseError, StateDatabase, UnusableDatabaseError
+from factortool.display import available as dashboard_available
+from factortool.display import start_display
 from factortool.exit_status import ExitStatus
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel, stops_on_factor
 from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
-from factortool.processes import leave_signals_to_parent, lower_priority, start_worker
+from factortool.processes import start_worker
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
 from factortool.tools import ToolError, ToolFailure, abandon_tools, probe_yafu
 from factortool.tune.composites import balanced_semiprime
 from factortool.tune.dashboard import Header, dashboard
-from factortool.tune.dashboard import available as dashboard_available
 from factortool.tune.planner import (
     DEFAULT_PRECISION,
     METHOD_NAMES,
@@ -341,19 +342,6 @@ def plan_outcome(token: int) -> PlanOutcome:
         PlanOutcome: The outcome.
     """
     return _plan_sessions.setdefault(token, PlanSession()).outcome()
-
-
-def start_display() -> None:
-    """Prepare the process drawing tune's dashboard.
-
-    It leaves the signals that end tuning to tuning, as the others do (start_worker), and is as nice as can be, but not
-    idle, which would freeze the dashboard while tuning's runs hold every CPU. It takes a CPU little of its time as it
-    draws once a second. It ends with tuning by itself, clearing the panel first (dashboard.display), and logs nothing,
-    as a line it wrote would tear the panel.
-    """
-    leave_signals_to_parent()
-    logger.remove()
-    lower_priority(idle=False)
 
 
 class RefitError(Exception):
