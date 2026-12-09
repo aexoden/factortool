@@ -1140,7 +1140,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         candidates = {1}
 
         if isinstance(fit, CostFit):
-            candidates.update(run.threads for run in fit.runs if abs(run.digits - digits) <= NEAR_DIGITS)
+            candidates.update(fit.threads_near(digits))
 
         best: tuple[float, float] | None = None
 
@@ -1292,7 +1292,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         shortest = 0.0
 
-        for threads in {run.threads for run in fit.runs if abs(run.digits - digits) <= NEAR_DIGITS}:
+        for threads in fit.threads_near(digits):
             if (at := fit.estimate(digits, threads=threads)) is not None and at.run_range is not None:
                 shortest = max(shortest, at.run_range[0] / threads)
 

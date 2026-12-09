@@ -461,6 +461,71 @@ def test_scattered_shares_count_for_less() -> None:
     assert relative_width(scattered) > 2 * relative_width(tight)
 
 
+@pytest.mark.parametrize("step", [SIQS, CADO, Step("rho")])
+def test_a_fit_of_grouped_runs_is_that_of_the_runs(step: Step) -> None:
+    """Test that a step's cost fitted from grouped runs is that fitted from each run, intervals, shares and count too.
+
+    The runs repeat sizes, on different threads and in two parameter sets, with CPU times that show the serial share,
+    and one size has many runs of one number. The threads the runs near a size had are those of the runs.
+    """
+    rng = random.Random(11)  # ruff: ignore[suspicious-non-cryptographic-random-usage] (Repeatable test data)
+    runs: list[CostRun] = []
+
+    for d in range(70, 91, 2):
+        for _ in range(rng.randint(1, 6)):
+            t = rng.choice((1, 4, 8))
+            runs.append(
+                CostRun(
+                    step,
+                    d,
+                    log_n(d) + rng.uniform(-1, 1),
+                    "a" if d < 80 else "b",
+                    siqs_cost(d) * (1 + 0.1 * (t - 1)) * math.exp(rng.gauss(0, 0.1)),
+                    threads=t,
+                    cpu_use=None if rng.random() < 0.2 else 1 / (1 + rng.uniform(0.05, 0.15) * (t - 1)) + 0.02,
+                )
+            )
+
+    # Many runs at one size, all of one number, as production repeats a size.
+    runs.extend(
+        CostRun(
+            step,
+            84,
+            log_n(84),
+            "b",
+            siqs_cost(84) * 1.3 * math.exp(rng.gauss(0, 0.1)),
+            threads=4,
+            cpu_use=1 / (1 + rng.uniform(0.05, 0.15) * 3) + 0.02,
+        )
+        for _ in range(200)
+    )
+    grouped, each = fitted(step, runs), CostFit.fit(step, runs, grouped=False)
+
+    assert each is not None
+
+    if step != CADO:
+        assert len(grouped._digits) < len(each._digits)
+
+    for digits in range(66, 96, 3):
+        for threads in (1, 4, 16):
+            mine, single = estimate_at(grouped, digits, threads), estimate_at(each, digits, threads)
+
+            assert mine.log_cost == pytest.approx(single.log_cost, abs=1e-9)
+            assert mine.half_width == pytest.approx(single.half_width, rel=1e-6)
+            assert mine.dof == pytest.approx(single.dof, rel=1e-9)
+            assert mine.run_interval == pytest.approx(single.run_interval, abs=1e-9)
+            assert mine.noise == pytest.approx(single.noise, rel=1e-9)
+            assert mine.runs == single.runs
+
+            if single.scaling is not None:
+                assert mine.scaling is not None
+                assert mine.scaling.serial == pytest.approx(single.scaling.serial, abs=1e-6)
+                assert mine.scaling.observation_sd == pytest.approx(single.scaling.observation_sd, rel=1e-6)
+
+            assert grouped.slope_prior(digits) == pytest.approx(each.slope_prior(digits), abs=1e-9)
+        assert grouped.threads_near(digits) == {run.threads for run in runs if abs(run.digits - digits) <= NEAR_DIGITS}
+
+
 def test_only_runs_of_one_method_scale_with_threads() -> None:
     """Test that a step that always runs on one thread has no serial share."""
     fit = fitted(Step("rho"), [CostRun(Step("rho"), 60, log_n(60), None, 0.1)])

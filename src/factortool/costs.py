@@ -689,23 +689,41 @@ def _default_log_n(digits: int) -> float:
 
 @dataclass(frozen=True, kw_only=True)
 class _Window:
-    """The runs of a step within some distance of a size, as a fit there takes them, in a fixed order."""
+    """The runs of a step within some distance of a size, as a fit there takes them, in a fixed order.
 
-    # Each run's distance in digits from the size, by its log, then the log of its cost, its weight, and its threads.
+    Each row stands for some runs (_CostColumns.grouped), and its weight is theirs together.
+    """
+
+    # Each row's distance in digits from the size, by its log, then the log of its cost, its weight, the sum of its
+    # runs' weights squared, the weighted sum of squares of its runs' logs of cost that it doesn't carry itself, and its
+    # threads.
     x: FloatArray
     y: FloatArray
     weights: FloatArray
+    squares: FloatArray
+    residual: FloatArray
     threads: FloatArray
 
-    # Each run's CPU time over its wall time times its threads (CostRun.cpu_use), or NaN where it doesn't show it.
+    # Each row's CPU time over its wall time times its threads (CostRun.cpu_use), or NaN where it doesn't show it.
     cpu_use: FloatArray
 
-    # The parameter sets, ordered, and each run's, as an index into them.
+    # The serial share each row's runs on several threads imply by their CPU time with no work beside their threads
+    # (cpu_serial_share), or NaN where none does, the weight of those runs, the sum of their weights squared, and the
+    # weighted sum of squares of their shares about the row's.
+    shares: FloatArray
+    share_weights: FloatArray
+    share_squares: FloatArray
+    share_residual: FloatArray
+
+    # The parameter sets, ordered, and each row's, as an index into them.
     sets: tuple[str | None, ...]
     set_index: npt.NDArray[np.int64]
 
     # The sizes with runs, each with a set it used, in order of size, then set.
     observed: tuple[SetRange, ...]
+
+    # The runs the rows stand for.
+    runs: int
 
     @property
     def intercepts(self) -> int:
@@ -737,40 +755,167 @@ class _Window:
         return np.array([1.0, *offsets, x], dtype=np.float64)
 
 
+class _MomentRow(NamedTuple):
+    """A row standing for runs' logs of the number and of the cost (_moment_rows)."""
+
+    log_n: float
+    log_cost: float
+
+    # The runs the row stands for, and the sum of squares of their logs of cost about its line in the log of the number
+    # that it doesn't carry itself.
+    runs: float
+    residual: float
+
+
+def _moment_rows(log_n: Sequence[float], log_cost: Sequence[float]) -> list[_MomentRow]:
+    """Give rows standing for some runs, with their first and second moments of the logs of the number and the cost.
+
+    One run is a row of its own. Several are two rows of half their count each, either side of their mean log of the
+    number, so that a fit linear in the two takes the rows exactly as it would the runs, the part of the second moment
+    of the cost that the rows' line doesn't carry kept apart as their residual. Runs of one log of the number are one
+    row of their count.
+
+    Returns:
+        list[_MomentRow]: The rows.
+    """
+    if len(log_n) == 1:
+        return [_MomentRow(log_n[0], log_cost[0], 1.0, 0.0)]
+
+    n = float(len(log_n))
+    x_mean, y_mean = math.fsum(log_n) / n, math.fsum(log_cost) / n
+    x = np.array(log_n, dtype=np.float64) - x_mean
+    y = np.array(log_cost, dtype=np.float64) - y_mean
+    sxx, sxy, syy = float(x @ x), float(x @ y), float(y @ y)
+
+    if sxx <= 0:
+        return [_MomentRow(x_mean, y_mean, n, syy)]
+
+    dx = math.sqrt(sxx / n)
+    dy = sxy / (n * dx)
+    residual = max(syy - sxy * sxy / sxx, 0.0) / 2
+
+    return [_MomentRow(x_mean + sign * dx, y_mean + sign * dy, n / 2, residual) for sign in (1, -1)]
+
+
+def _run_share(run: CostRun) -> float:
+    """Give the serial share a run's CPU time implies with no work beside its threads (cpu_serial_share).
+
+    Returns:
+        float: The share, or NaN for a run on one thread or whose CPU time doesn't show it.
+    """
+    return math.nan if run.threads <= 1 or run.cpu_use is None else cpu_serial_share(run.cpu_use, run.threads)
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class _CostColumns:
-    """A step's runs, in order, as columns a window slices (CostFit._window)."""
+    """A step's runs, as rows in order of size that a window slices (CostFit._window), each standing for some runs."""
 
     digits: npt.NDArray[np.int64]
     log_n: FloatArray
     log_cost: FloatArray
     threads: FloatArray
 
-    # Each run's CPU use (CostRun.cpu_use), or NaN where it doesn't show it.
+    # The runs each row stands for, and the sum of squares of their logs of cost that it doesn't carry (_moment_rows).
+    count: FloatArray
+    residual: FloatArray
+
+    # Each row's CPU use (CostRun.cpu_use), or NaN where it doesn't show it, which only rows of a single run carry.
     cpu_use: FloatArray
 
-    # The runs' parameter sets, ordered (_set_key), and each run's, as an index into them.
+    # The serial share the row's runs on several threads imply by their CPU time with no work beside their threads
+    # (_run_share), their mean, or NaN where none does, those runs' share of the row's count, and the sum of squares of
+    # their shares about the mean, the row's share of it.
+    share: FloatArray
+    share_count: FloatArray
+    share_residual: FloatArray
+
+    # The runs' parameter sets, ordered (_set_key), and each row's, as an index into them.
     sets: tuple[str | None, ...]
     set_index: npt.NDArray[np.int64]
 
     @classmethod
     def of(cls, runs: Sequence[CostRun]) -> _CostColumns:
-        """Gather the columns of runs, already in order.
+        """Gather runs, already in order, a row for each.
 
         Returns:
             _CostColumns: The columns.
         """
-        sets = tuple(sorted({run.parameter_set for run in runs}, key=_set_key))
+        return cls._of_groups([[run] for run in runs])
+
+    @classmethod
+    def grouped(cls, runs: Sequence[CostRun]) -> _CostColumns:
+        """Gather runs, already in order, into rows standing for the runs of each size, parameter set and threads.
+
+        A fit takes a row as the runs it stands for, as _moment_rows gives them, the runs' serial shares summed in the
+        same way, so that a fit linear in the log of the number takes the rows exactly as it would the runs. A run of a
+        method whose shares depend on its window (SERVER_METHODS, server_share) is a row of its own.
+
+        Returns:
+            _CostColumns: The columns.
+        """
+        if not runs or runs[0].step.method in SERVER_METHODS:
+            return cls.of(runs)
+
+        groups: dict[tuple[int, str | None, int], list[CostRun]] = {}
+
+        for run in runs:
+            groups.setdefault((run.digits, run.parameter_set, run.threads), []).append(run)
+
+        # The runs are in order of size, and so are their groups.
+        return cls._of_groups(list(groups.values()))
+
+    @classmethod
+    def _of_groups(cls, groups: Sequence[Sequence[CostRun]]) -> _CostColumns:
+        """Gather groups of runs of one size, parameter set and threads, in order of size, each as rows of its own.
+
+        Returns:
+            _CostColumns: The columns.
+        """
+        sets = tuple(sorted({run.parameter_set for group in groups for run in group}, key=_set_key))
         index = {s: i for i, s in enumerate(sets)}
+        columns: list[tuple[int, float, float, float, float, float, float, float, float, float, int]] = []
+
+        for group in groups:
+            first = group[0]
+            rows = _moment_rows([run.log_n for run in group], [math.log(run.cost) for run in group])
+            shares = [share for run in group if math.isfinite(share := _run_share(run))]
+            share = math.fsum(shares) / len(shares) if shares else math.nan
+            spread = math.fsum((x - share) ** 2 for x in shares)
+            use = math.nan if len(group) > 1 or first.cpu_use is None else first.cpu_use
+
+            columns.extend(
+                (
+                    first.digits,
+                    row.log_n,
+                    row.log_cost,
+                    first.threads,
+                    row.runs,
+                    row.residual,
+                    use,
+                    share,
+                    len(shares) * row.runs / len(group),
+                    spread * row.runs / len(group),
+                    index[first.parameter_set],
+                )
+                for row in rows
+            )
+
+        def column(i: int) -> FloatArray:
+            return np.array([row[i] for row in columns], dtype=np.float64)
 
         return cls(
-            digits=np.array([run.digits for run in runs], dtype=np.int64),
-            log_n=np.array([run.log_n for run in runs], dtype=np.float64),
-            log_cost=np.array([math.log(run.cost) for run in runs], dtype=np.float64),
-            threads=np.array([run.threads for run in runs], dtype=np.float64),
-            cpu_use=np.array([math.nan if run.cpu_use is None else run.cpu_use for run in runs], dtype=np.float64),
+            digits=np.array([row[0] for row in columns], dtype=np.int64),
+            log_n=column(1),
+            log_cost=column(2),
+            threads=column(3),
+            count=column(4),
+            residual=column(5),
+            cpu_use=column(6),
+            share=column(7),
+            share_count=column(8),
+            share_residual=column(9),
             sets=sets,
-            set_index=np.array([index[run.parameter_set] for run in runs], dtype=np.int64),
+            set_index=np.array([row[10] for row in columns], dtype=np.int64),
         )
 
 
@@ -820,7 +965,10 @@ class _WindowFit:
         shares = _shares(window, method) if self._scaled else np.full_like(window.weights, math.nan)
         observed = np.isfinite(shares)
         self._shares: FloatArray = np.where(observed, shares, 0.0)
-        self._share_weights: FloatArray = np.where(observed, window.weights, 0.0)
+        self._share_weights: FloatArray = np.where(observed, window.share_weights, 0.0)
+        self._share_squares: FloatArray = np.where(observed, window.share_squares, 0.0)
+        self._share_residual: float = float(window.share_residual @ observed)
+        self._residual: float = float(window.residual.sum())
         self._share_variance: float = CPU_SERIAL_SD**2
         self._fitted: bool = self._varies or bool(observed.any())
 
@@ -835,21 +983,23 @@ class _WindowFit:
         for _ in range(_NOISE_ITERATIONS):
             serial = self._serial(variance)
             residuals = self._residuals(serial, variance)[1]
-            variance = (NOISE_PRIOR_RUNS * self._noise**2 + float(self._window.weights @ residuals**2)) / self._dof(
-                serial, variance
-            )
+            variance = (
+                NOISE_PRIOR_RUNS * self._noise**2 + float(self._window.weights @ residuals**2) + self._residual
+            ) / self._dof(serial, variance)
 
             if self._share_weights.any():
                 self._share_variance = (
-                    NOISE_PRIOR_RUNS * CPU_SERIAL_SD**2 + float(self._share_weights @ (self._shares - serial) ** 2)
+                    NOISE_PRIOR_RUNS * CPU_SERIAL_SD**2
+                    + float(self._share_weights @ (self._shares - serial) ** 2)
+                    + self._share_residual
                 ) / (NOISE_PRIOR_RUNS + float(self._share_weights.sum()))
 
         serial = self._serial(variance)
         coefficients = self._residuals(serial, variance)[0]
         terms, precision = self._terms(serial)
-        weights = self._window.weights
-        inverse = np.linalg.inv(terms.T @ (weights[:, None] * terms) / variance + np.diag(precision))
-        middle = terms.T @ ((weights**2)[:, None] * terms) / variance + np.diag(self._precisions(squared=True))
+        window = self._window
+        inverse = np.linalg.inv(terms.T @ (window.weights[:, None] * terms) / variance + np.diag(precision))
+        middle = terms.T @ (window.squares[:, None] * terms) / variance + np.diag(self._precisions(squared=True))
 
         return _Solution(
             coefficients=np.append(coefficients, serial) if self._scaled else coefficients,
@@ -864,7 +1014,7 @@ class _WindowFit:
         )
 
     def _offsets(self, serial: float) -> FloatArray:
-        """Give each run's log of its cost over a single-threaded run's, for a serial share.
+        """Give each row's log of its cost over a single-threaded run's, for a serial share.
 
         Returns:
             FloatArray: The offsets.
@@ -877,7 +1027,7 @@ class _WindowFit:
         """Solve for the coefficients at a serial share and residual variance.
 
         Returns:
-            tuple[FloatArray, FloatArray]: The coefficients, and each run's residual.
+            tuple[FloatArray, FloatArray]: The coefficients, and each row's residual.
         """
         weights, y = self._window.weights, self._window.y - self._offsets(serial)
         gram = self._design.T @ (weights[:, None] * self._design) / variance + np.diag(self._precision)
@@ -888,6 +1038,8 @@ class _WindowFit:
 
     def _objective(self, serial: float, variance: float) -> float:
         """Give the penalized weighted sum of squares at a serial share, the coefficients fitted to it.
+
+        The sums of squares the rows don't carry (_moment_rows) are left out, as they don't change with the share.
 
         Returns:
             float: The sum.
@@ -918,10 +1070,10 @@ class _WindowFit:
         return float(cast("float", result.x))
 
     def _terms(self, serial: float) -> tuple[FloatArray, FloatArray]:
-        """Give the terms of each run and the prior's precision, with the serial share's, linearized at a share.
+        """Give the terms of each row and the prior's precision, with the serial share's, linearized at a share.
 
         Returns:
-            tuple[FloatArray, FloatArray]: The terms, a row for each run, and the precision of each.
+            tuple[FloatArray, FloatArray]: The terms, a row for each of the window's, and the precision of each.
         """
         if not self._scaled:
             return self._design, self._precision
@@ -944,7 +1096,7 @@ class _WindowFit:
         if not self._scaled:
             return self._precision
 
-        weights = self._share_weights**2 if squared else self._share_weights
+        weights = self._share_squares if squared else self._share_weights
 
         return np.append(self._precision, _SERIAL_PRIOR_PRECISION + float(weights.sum()) / self._share_variance)
 
@@ -982,23 +1134,22 @@ def server_share(cpu_use: Iterable[tuple[float, float]]) -> float:
 
 
 def _shares(window: _Window, method: str) -> FloatArray:
-    """Give the serial share each run in a window on several threads implies by its CPU time (cpu_serial_share).
+    """Give the serial share each row of a window implies by its runs' CPU time on several threads (cpu_serial_share).
 
     For a method that works beside its threads, that work is taken off as its runs on one thread in the window show it
-    (server_share).
+    (server_share), each run a row of its own (_CostColumns.grouped). Any other method's are the rows' own.
 
     Returns:
-        FloatArray: The shares, NaN for a run on one thread or whose CPU time doesn't show it.
+        FloatArray: The shares, NaN for a row none of whose runs shows it, being on one thread or of an unknown CPU
+            time.
     """
+    if method not in SERVER_METHODS:
+        return window.shares
+
     use = cast("list[float]", window.cpu_use.tolist())
     threads = cast("list[float]", window.threads.tolist())
-    server = 0.0
-
-    if method in SERVER_METHODS:
-        weights = cast("list[float]", window.weights.tolist())
-        server = server_share(
-            (w, u) for w, u, t in zip(weights, use, threads, strict=True) if t == 1 and math.isfinite(u)
-        )
+    weights = cast("list[float]", window.weights.tolist())
+    server = server_share((w, u) for w, u, t in zip(weights, use, threads, strict=True) if t == 1 and math.isfinite(u))
 
     return np.array(
         [
@@ -1031,7 +1182,8 @@ class CostFit:
     NEAR_DIGITS has no estimate, though tuning may project one there (project).
 
     The tools switch parameter sets at fixed sizes, which may step the cost, so each set has an intercept of its own,
-    drawn toward a common one.
+    drawn toward a common one. The fits take the runs of each size, parameter set and threads together
+    (_CostColumns.grouped), so that their time follows how many of those there are rather than the runs.
     """
 
     step: Step
@@ -1042,10 +1194,10 @@ class CostFit:
     # The sizes the runs are at, in order.
     sizes: tuple[int, ...]
 
+    # The sizes of the rows standing for the runs, in order.
     _digits: tuple[int, ...] = field(repr=False)
 
-    # The runs' columns, as a window takes them: their sizes, logs of the number and of the cost, threads, CPU use
-    # (CostRun.cpu_use, NaN where it doesn't show it), and parameter sets, as an index into sets, ordered (_set_key).
+    # The rows standing for the runs (_CostColumns.grouped), as a window takes them.
     _columns: _CostColumns = field(repr=False)
     _estimates: dict[tuple[int, float, int], CostEstimate | None] = field(
         default_factory=dict[tuple[int, float, int], "CostEstimate | None"], repr=False
@@ -1055,8 +1207,15 @@ class CostFit:
     )
 
     @classmethod
-    def fit(cls, step: Step, runs: Iterable[CostRun]) -> CostFit | None:
+    def fit(cls, step: Step, runs: Iterable[CostRun], *, grouped: bool = True) -> CostFit | None:
         """Gather a step's runs to estimate its cost from.
+
+        Args:
+            step: The step.
+            runs: The runs, of any steps, the step's used.
+            grouped: Whether its fits take the runs of each size, parameter set and threads together
+                (_CostColumns.grouped), rather than each run as a row of its own, which only a test of the grouping
+                needs.
 
         Returns:
             CostFit | None: The fit, or None if the step has no runs.
@@ -1066,13 +1225,26 @@ class CostFit:
         if not ordered:
             return None
 
+        columns = _CostColumns.grouped(ordered) if grouped else _CostColumns.of(ordered)
+
         return cls(
             step=step,
             runs=tuple(ordered),
             sizes=tuple(sorted({run.digits for run in ordered})),
-            _digits=tuple(run.digits for run in ordered),
-            _columns=_CostColumns.of(ordered),
+            _digits=tuple(cast("list[int]", columns.digits.tolist())),
+            _columns=columns,
         )
+
+    def threads_near(self, digits: int) -> frozenset[int]:
+        """Give the threads the runs within NEAR_DIGITS of a size had.
+
+        Returns:
+            frozenset[int]: The threads, none if no runs are near it.
+        """
+        first = bisect.bisect_left(self._digits, digits - NEAR_DIGITS)
+        last = bisect.bisect_right(self._digits, digits + NEAR_DIGITS)
+
+        return frozenset(round(x) for x in _floats(np.unique(self._columns.threads[first:last])))
 
     def reaches(self, digits: int) -> bool:
         """Whether a size has runs within NEAR_DIGITS of it, and so an estimate.
@@ -1227,16 +1399,25 @@ class CostFit:
         sets = tuple(columns.sets[i] for i in _indices(present))
         keys = cast("list[int]", np.unique(sizes * len(sets) + set_index).tolist())
         observed = tuple(SetRange(sets[key % len(sets)], key // len(sets)) for key in keys)
+        kernel = _tricube(np.abs(sizes - digits) / (distance + 1))
+        count, share_count = columns.count[first:last], columns.share_count[first:last]
 
         return _Window(
             x=(columns.log_n[first:last] - log_n) / math.log(10),
             y=columns.log_cost[first:last],
-            weights=_tricube(np.abs(sizes - digits) / (distance + 1)),
+            weights=kernel * count,
+            squares=kernel * kernel * count,
+            residual=kernel * columns.residual[first:last],
             threads=columns.threads[first:last],
             cpu_use=columns.cpu_use[first:last],
+            shares=columns.share[first:last],
+            share_weights=kernel * share_count,
+            share_squares=kernel * kernel * share_count,
+            share_residual=kernel * columns.share_residual[first:last],
             sets=sets,
             set_index=set_index.astype(np.int64),
             observed=observed,
+            runs=round(float(count.sum())),
         )
 
     def _estimate_with(self, window: _Window, digits: int, threads: int, prior: tuple[float, float]) -> CostEstimate:
@@ -1268,7 +1449,7 @@ class CostFit:
                     solution.dof,
                     not window.observed[0].digits <= digits <= window.observed[-1].digits,
                     (log_median - run_error, log_median + run_error),
-                    len(window.x),
+                    window.runs,
                     solution.scaling,
                     math.sqrt(solution.variance),
                 )
@@ -1474,10 +1655,9 @@ class _EcmRuns:
     def grouped(cls, runs: Sequence[CostRun]) -> _EcmRuns:
         """Gather runs, already in order, into rows standing for the runs of each size, B1 and count of curves.
 
-        A fit takes a row as the runs it stands for. One run is a row of its own. Several are two rows of half their
-        count each, either side of their mean log of the number, with the runs' first and second moments of the logs
-        of the number and of the cost, so that a fit linear in the two takes them exactly as it would the runs, and a
-        fit of ECM's cost, all but linear across a single size, very nearly.
+        A fit takes a row as the runs it stands for, as _moment_rows gives them, so that a fit linear in the logs of the
+        number and of the cost takes them exactly as it would the runs, and a fit of ECM's cost, all but linear across a
+        single size, very nearly.
 
         Returns:
             _EcmRuns: The rows.
@@ -1488,30 +1668,13 @@ class _EcmRuns:
             groups.setdefault((run.digits, run.step.b1 or 1, run.units), []).append(run)
 
         # The runs are in order of size, and so are their groups.
-        rows: list[_EcmRow] = []
-
-        for (digits, b1, curves), group in groups.items():
-            xs, ys = [run.log_n for run in group], [math.log(run.cost) for run in group]
-            n = float(len(group))
-            x_mean, y_mean = math.fsum(xs) / n, math.fsum(ys) / n
-            x = np.array(xs, dtype=np.float64)
-            y = np.array(ys, dtype=np.float64)
-            sxx = float((x - x_mean) @ (x - x_mean))
-            sxy = float((x - x_mean) @ (y - y_mean))
-            syy = float((y - y_mean) @ (y - y_mean))
-
-            if sxx <= 0:
-                rows.append(_EcmRow(digits, b1, curves, x_mean, y_mean, n, syy))
-                continue
-
-            dx = math.sqrt(sxx / n)
-            dy = sxy / (n * dx)
-            residual = max(syy - sxy * sxy / sxx, 0.0) / 2
-            rows.extend(
-                _EcmRow(digits, b1, curves, x_mean + sign * dx, y_mean + sign * dy, n / 2, residual) for sign in (1, -1)
-            )
-
-        return cls._of_rows(rows)
+        return cls._of_rows(
+            [
+                _EcmRow(digits, b1, curves, *row)
+                for (digits, b1, curves), group in groups.items()
+                for row in _moment_rows([run.log_n for run in group], [math.log(run.cost) for run in group])
+            ]
+        )
 
     @classmethod
     def _of_rows(cls, rows: Sequence[_EcmRow]) -> _EcmRuns:
