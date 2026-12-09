@@ -26,11 +26,13 @@ from factortool.display import (
     Foot,
     JobRow,
     JobsTable,
+    Lateness,
     Lines,
     LogLine,
     Memo,
     Stop,
     encode,
+    heading,
     job_columns,
     render_lines,
     showing,
@@ -94,6 +96,7 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
     header: Header,
     now: float,
     layout: Layout | None = None,
+    late: str | None = None,
 ) -> Lines:
     """Draw the panel: a heading, each CPU's job and its time against the time expected, the progress and the sizes.
 
@@ -107,6 +110,7 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
         header: The session.
         now: The time, by the wall clock.
         layout: What the panel has kept from its earlier redraws, which this one adds to, if any.
+        late: How late the panel was last drawn, to say in its heading, if it is to be said (Lateness).
 
     Returns:
         Lines: The panel's lines, each as wide as the console, cut short where they are more than its lines.
@@ -118,9 +122,8 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
         f"tune {sizes} · {format_count(header.cpus, 'CPU')} · ±{header.precision:.0%} · "
         f"{format_duration(now - status.start)}"
     )
-    heading = layout.heading.get(
-        (title, width), lambda: render_lines(console, options, Rule(title, align="left"), width)
-    )
+    marked = heading(title, (late,))
+    top = layout.heading.get((marked, width), lambda: render_lines(console, options, Rule(marked, align="left"), width))
     rows = [JobRow(x.cpus, x.label, x.began, x.expected, quiet=x is status.refit) for x in status.held()]
     columns = job_columns(status.cpus, width, options.max_height - 1 - FOOT_LINES - LOG_LINES)
     jobs = layout.jobs.lines(console, options, rows, status.free(), status.waiting, status.cpus, now, columns=columns)
@@ -139,7 +142,7 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
     layout.foot_lines = max(layout.foot_lines, len(foot))
     blank = [Segment(" " * width)]
 
-    return [*heading, *jobs, *foot, *([blank] * (layout.foot_lines - len(foot)))][: options.max_height]
+    return [*top, *jobs, *foot, *([blank] * (layout.foot_lines - len(foot)))][: options.max_height]
 
 
 def _progress(status: TuneStatus, now: float) -> Text:
@@ -213,6 +216,7 @@ class _Panel:
         self._foot: Foot = foot
         self._layout: Layout = Layout()
         self._log: list[str] = []
+        self._lateness: Lateness = Lateness()
 
     def take(self, message: Message) -> None:
         """Apply an event to the status, or keep a log line to print above the panel as it is next drawn."""
@@ -221,13 +225,15 @@ class _Panel:
         elif not isinstance(message, Stop):
             self._status.apply(message)
 
-    def tick(self) -> None:
-        """Do nothing, as the clocks and bars are drawn afresh as the panel is."""
+    def tick(self, late: float) -> None:
+        """Note how late the tick came, as the clocks and bars are drawn afresh as the panel is."""
+        self._lateness.note(late, time.monotonic())
 
     def draw(self) -> None:
         """Draw the panel, printing the log lines kept since it was last drawn, if any, above it."""
         options = self._console.options
-        lines = render(self._console, options, self._status, self._header, time.time(), self._layout)
+        late = self._lateness.marker(time.monotonic())
+        lines = render(self._console, options, self._status, self._header, time.time(), self._layout, late)
         self._foot.draw([encode(self._console, x) for x in lines], options.max_width, self._log)
         self._log = []
 

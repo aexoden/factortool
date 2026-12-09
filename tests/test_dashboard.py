@@ -35,7 +35,7 @@ from factortool.dashboard import (
     draw,
 )
 from factortool.database import DatabaseError
-from factortool.display import JobsTable, LogLine, Stop
+from factortool.display import LATE_AFTER, LATE_SHOWN, JobsTable, LogLine, Screen, Stop
 from factortool.live import Job, JobList, LiveState
 from factortool.runs import RunEntry, RunLog, SessionInfo, start_session
 
@@ -101,7 +101,7 @@ def text(
         str: The dashboard's text.
     """
     board = Board(header)
-    board.snapshot = snapshot
+    board.read(snapshot, now)
     board.running = running
 
     for message in log or []:
@@ -290,12 +290,75 @@ def test_the_time_left_is_all_of_it_until_factoring_starts() -> None:
     )
 
 
-def test_a_state_that_cant_be_read_is_said_so() -> None:
-    """Test that a dashboard whose state can't be read says why, and still shows the log."""
-    drawn = text(Snapshot(error="database is locked"), 1700.0, ["a log line"])
+def test_a_state_never_read_is_said_so_with_the_jobs_and_the_log() -> None:
+    """Test that a dashboard whose state has never been read says why at once, and still shows the jobs and the log.
 
+    Once a second read has failed, the heading says how long since the first.
+    """
+    board = Board(HEADER)
+    board.running = RUNNING
+    board.log("a log line")
+    board.read("database is locked", 50.0)
+    once = plain(board.lines(console(), 1700.0, at=51.0))
+    board.read("database is locked", 51.0)
+    drawn = plain(board.lines(console(), 1700.0, at=60.0))
+
+    assert "Unable to read the state: database is locked" in once
+    assert "unread" not in once.splitlines()[0]
     assert "Unable to read the state: database is locked" in drawn
+    assert "state unread for 10s" in drawn.splitlines()[0]
+    assert "SIQS" in drawn
     assert "a log line" in drawn
+    assert "in hand" not in drawn
+
+
+def test_a_state_that_cant_be_read_now_is_shown_as_last_read_and_marked_stale() -> None:
+    """Test that where the state can't be read, the state last read is shown, the heading saying since it was read.
+
+    A single read that failed isn't marked, and once the state is read again, the mark goes. The time is counted by
+    the monotonic clock, whatever the wall clock does.
+    """
+    board = Board(HEADER)
+    board.read(busy(), 50.0)
+    board.read("database is locked", 51.0)
+    blip = plain(board.lines(console(), 1700.0, at=51.5))
+    board.read("disk I/O error", 52.0)
+    stale = plain(board.lines(console(), 100.0, at=55.0))
+    board.read(busy(), 56.0)
+    fresh = plain(board.lines(console(), 1701.0, at=56.0))
+
+    assert "unread" not in blip.splitlines()[0]
+    assert "state unread for 5s" in stale.splitlines()[0]
+    assert "3 in hand" in stale
+    assert "Unable to read" not in stale
+    assert "unread" not in fresh
+
+
+def test_a_tick_that_came_late_is_marked_for_a_while() -> None:
+    """Test that a frame drawn notably late says so in the heading for LATE_SHOWN, and a slightly late one doesn't."""
+    board = Board(HEADER)
+    board.read(busy(), 50.0)
+    board.lateness.note(LATE_AFTER / 2, 50.0)
+    on_time = plain(board.lines(console(), 1700.0, at=50.0)).splitlines()[0]
+    board.lateness.note(4.0, 51.0)
+    late = plain(board.lines(console(), 1701.0, at=51.0)).splitlines()[0]
+    later = plain(board.lines(console(), 1701.0, at=51.0 + LATE_SHOWN)).splitlines()[0]
+
+    assert "drawn" not in on_time
+    assert "drawn 4s late" in late
+    assert "drawn" not in later
+
+
+def test_a_tick_that_came_late_is_marked_on_the_screen() -> None:
+    """Test that the dashboard's view, told a tick came late, draws the mark in its heading."""
+    file = io.StringIO()
+    screen = Screen(file)
+    view = dashboard_module._View(Board(HEADER), console(), screen, Replay(), lambda _now: busy())
+
+    view.tick(4.0)
+    view.draw()
+
+    assert "drawn 4s late" in file.getvalue()
 
 
 def test_a_run_with_no_time_limit_or_maximum_size_has_none_in_its_heading() -> None:
@@ -360,7 +423,6 @@ def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabas
     assert snapshot.splits == (Split(2002.0, "ecm", 4, (1, 3)),)
     assert snapshot.backlog == Backlog(1, 2, 6000.0, 2500.0, (("siqs", 2),))
     assert snapshot.factoring_started is not None
-    assert snapshot.error is None
 
 
 def test_each_read_adds_only_the_runs_recorded_since_the_last(database: StateDatabase, session_id: int) -> None:
@@ -428,16 +490,19 @@ def test_warnings_beyond_those_kept_are_noted(monkeypatch: pytest.MonkeyPatch) -
     assert replay.lines() == ["(3 earlier warnings and errors not shown)", "warning 3", "warning 4"]
 
 
-def recording(monkeypatch: pytest.MonkeyPatch, messages: queue.Queue[JobList | LogLine | Stop]) -> list[Snapshot]:
+def recording(
+    monkeypatch: pytest.MonkeyPatch, messages: queue.Queue[JobList | LogLine | Stop]
+) -> list[tuple[Snapshot | None, str | None]]:
     """Have the dashboard record each state it draws in place of drawing it, and then be told to stop.
 
     Returns:
-        list[Snapshot]: The states drawn, filled in as they are.
+        list[tuple[Snapshot | None, str | None]]: The states drawn, if read, and why they couldn't be, filled in as
+            they are.
     """
-    drawn: list[Snapshot] = []
+    drawn: list[tuple[Snapshot | None, str | None]] = []
 
     def lines(board: Board, *_: object) -> Lines:
-        drawn.append(board.snapshot)
+        drawn.append((board.snapshot, board.unread))
         messages.put(Stop())
         return []
 
@@ -466,7 +531,8 @@ def test_the_dashboard_prints_the_log_kept_as_it_ends(
     err = capsys.readouterr().err
     assert err.index("watch out") < err.index("all done")
     assert drawn
-    assert drawn[0].error is None
+    assert drawn[0][0] is not None
+    assert drawn[0][1] is None
 
 
 def test_the_jobs_sent_are_drawn(monkeypatch: pytest.MonkeyPatch, database: StateDatabase, session_id: int) -> None:
@@ -530,11 +596,12 @@ def test_the_dashboard_draws_why_the_state_cant_be_read(monkeypatch: pytest.Monk
     )
 
     assert drawn
-    assert drawn[0].error is not None
+    assert drawn[0][0] is None
+    assert drawn[0][1] is not None
 
 
-def test_a_read_that_fails_is_drawn_as_its_error(monkeypatch: pytest.MonkeyPatch, database: StateDatabase) -> None:
-    """Test that a failure to read the state is given as the snapshot's error, rather than ending the dashboard."""
+def test_a_read_that_fails_is_given_as_why(monkeypatch: pytest.MonkeyPatch, database: StateDatabase) -> None:
+    """Test that a failure to read the state is given as why, rather than ending the dashboard."""
 
     def fail(*_: object) -> Snapshot:
         message = "database is locked"
@@ -543,7 +610,8 @@ def test_a_read_that_fails_is_drawn_as_its_error(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(StateReader, "read", fail)
     reader = StateReader(1, "factordb")
 
-    assert dashboard_module._read(database, None, reader, 0.0) == Snapshot(error="database is locked")
+    assert dashboard_module._read(database, reader, 0.0) == "database is locked"
+    assert dashboard_module._read("no database", reader, 0.0) == "no database"
 
 
 def test_the_dashboard_ends_once_the_process_that_started_it_has(
@@ -678,7 +746,7 @@ def test_each_part_is_rendered_again_only_once_what_it_shows_changes(monkeypatch
 
     monkeypatch.setattr(JobsTable, "_label", staticmethod(counting("label", JobsTable._label)))
     board = Board(HEADER)
-    board.snapshot = busy()
+    board.read(busy(), 1700.0)
     board.log("a line")
     first = plain(board.lines(console(), 1700.0))
 
@@ -691,7 +759,7 @@ def test_each_part_is_rendered_again_only_once_what_it_shows_changes(monkeypatch
     assert later != first
 
     board.log("another line")
-    board.snapshot = dataclasses.replace(busy(), methods=busy().methods[:1])
+    board.read(dataclasses.replace(busy(), methods=busy().methods[:1]), 1702.0)
     _ = board.lines(console(), 1702.0)
 
     assert sorted(made) == ["_log_pane", "_methods", "_methods"]
@@ -712,6 +780,7 @@ def test_the_jobs_go_in_two_columns_only_where_one_would_leave_the_log_too_littl
     header = dataclasses.replace(HEADER, cpus=8)
     running = tuple(Job(f"ECM t{30 + x}", int(C95), (x,), 1650.0, 100.0) for x in (6, 0, 5, 1, 3))
     board = Board(header)
+    board.read(Snapshot(), 1700.0)
     board.running = running
     short = plain(board.lines(console(174, 30), 1700.0)).splitlines()
     board.running = running[:1]
@@ -720,6 +789,7 @@ def test_the_jobs_go_in_two_columns_only_where_one_would_leave_the_log_too_littl
     spread = plain(board.lines(console(174, 30), 1700.0)).splitlines()
     tall = plain(board.lines(console(174, 60), 1700.0)).splitlines()
     narrow = Board(header)
+    narrow.read(Snapshot(), 1700.0)
     narrow.running = running
     single = plain(narrow.lines(console(160, 30), 1700.0)).splitlines()
 

@@ -609,14 +609,16 @@ class RecordingView:
         """Record by a clock."""
         self.clock: list[float] = clock
         self.seen: list[tuple[str, float]] = []
+        self.late: list[float] = []
 
     def take(self, message: object) -> None:
         """Record a message taken."""
         self.seen.append((f"take {message}", round(self.clock[0], 6)))
 
-    def tick(self) -> None:
-        """Record a tick."""
+    def tick(self, late: float) -> None:
+        """Record a tick, and how late it came."""
         self.seen.append(("tick", round(self.clock[0], 6)))
+        self.late.append(round(late, 6))
 
     def draw(self) -> None:
         """Record a draw."""
@@ -690,6 +692,7 @@ def test_ticks_missed_while_starved_are_not_made_up(monkeypatch: pytest.MonkeyPa
     ticks = [at for what, at in view.seen if what == "tick"]
 
     assert ticks[:4] == [0.0, 4.0, 5.0, 6.0]
+    assert view.late[:4] == [0.0, 3.0, 0.0, 0.0]
 
 
 class SlowView(RecordingView):
@@ -702,8 +705,8 @@ class SlowView(RecordingView):
         self.drawing: float = drawing
 
     @override
-    def tick(self) -> None:
-        super().tick()
+    def tick(self, late: float) -> None:
+        super().tick(late)
         self.clock[0] += self.ticking
 
     @override

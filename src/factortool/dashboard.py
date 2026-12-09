@@ -35,11 +35,13 @@ from factortool.display import (
     JobLabel,
     JobRow,
     JobsTable,
+    Lateness,
     LogLine,
     Memo,
     Screen,
     Stop,
     encode,
+    heading,
     job_columns,
     render_lines,
     showing,
@@ -91,6 +93,9 @@ KEPT_LEVEL = 30
 # The most warnings and errors kept to print as the dashboard ends, the latest kept, and the latest lines of any level.
 KEPT_WARNINGS = 5000
 KEPT_TAIL = 20
+
+# The reads of the state that fail in a row before the dashboard says how long it has gone unread.
+UNREAD_AFTER = 2
 
 # The fewest lines the log's pane keeps, however little room the rest leaves it, and the most messages it keeps.
 MIN_LOG_LINES = 3
@@ -160,7 +165,7 @@ class Backlog:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """The session's state as read at once (StateReader), or why it couldn't be read.
+    """The session's state as read at once (StateReader).
 
     The numbers are counted by their outcomes, those still in hand under None, and the recent ones factored apart, and
     the sizes of those in hand are given as the fewest and most digits, if there are any. The time limits count from
@@ -173,7 +178,6 @@ class Snapshot:
     methods: tuple[MethodSummary, ...] = ()
     splits: tuple[Split, ...] = ()
     backlog: Backlog = field(default_factory=Backlog)
-    error: str | None = None
     factoring_started: float | None = None
 
 
@@ -376,11 +380,19 @@ class Board:
     def __init__(self, header: Header) -> None:
         """Draw a run, from no state and an empty log."""
         self.header: Header = header
-        self.snapshot: Snapshot = Snapshot()
         self.running: tuple[Job, ...] = ()
         self.jobs: JobsTable = JobsTable()
         self.method_width: int = 0
         self.size_width: int = 0
+        self.lateness: Lateness = Lateness()
+
+        # The state as last read, if it has been, and when, by the monotonic clock, and why it couldn't be read since,
+        # if it couldn't, with how many reads in a row failed, and when the first of them was.
+        self.snapshot: Snapshot | None = None
+        self.read_at: float | None = None
+        self.unread: str | None = None
+        self._failures: int = 0
+        self._failed_at: float = 0.0
 
         # The latest messages of the log, and how many have been added, which tells the log's pane it has changed.
         self._log: collections.deque[str] = collections.deque(maxlen=KEPT_LOG)
@@ -397,45 +409,78 @@ class Board:
         self._splits: Memo[Lines] = Memo()
         self._log_pane: Memo[Lines] = Memo()
 
+    def read(self, state: Snapshot | str, at: float) -> None:
+        """Show the state as read, or where it couldn't be read, why, keeping the state last read.
+
+        Args:
+            state: The state, or why it couldn't be read.
+            at: When it was read, by the monotonic clock.
+        """
+        if isinstance(state, Snapshot):
+            self.snapshot, self.read_at, self.unread, self._failures = state, at, None, 0
+            return
+
+        if not self._failures:
+            self._failed_at = at
+
+        self.unread, self._failures = state, self._failures + 1
+
+    def _unread(self, at: float) -> str | None:
+        """Say how long the state has gone unread, since it was last read or, if never, first failed to be.
+
+        It is said only once UNREAD_AFTER reads in a row have failed, so that a read that failed as the database was
+        busy for a moment isn't taken for stale state.
+
+        Returns:
+            str | None: What to say, if anything.
+        """
+        if self._failures < UNREAD_AFTER:
+            return None
+
+        since = self._failed_at if self.read_at is None else self.read_at
+
+        return f"state unread for {format_duration(at - since)}"
+
     def log(self, message: str) -> None:
         """Add a message to the log's pane, formatted with ANSI escapes, of one line or more."""
         self._log.append(message.rstrip("\n"))
         self._logged += 1
 
-    def lines(self, console: Console, now: float, options: ConsoleOptions | None = None) -> Lines:
+    def lines(
+        self, console: Console, now: float, options: ConsoleOptions | None = None, at: float | None = None
+    ) -> Lines:
         """Draw the dashboard to fill the console: the run's jobs, numbers, methods, backlog and splits, and the log.
 
-        A heading sums up the run, each job's time is drawn against the time expected, and the latest log lines fill
-        what the rest leaves of the console's height, at least MIN_LOG_LINES, the rest cut short where it leaves fewer.
-        On a console of WIDE_COLUMNS or more, where half of it holds the methods' table, the numbers and methods go
-        beside the backlog and splits rather than above them. SPLITS_SHOWN splits are shown, and more of those kept
-        where they take no more lines or leave the log ROOMY_LOG_LINES.
+        A heading sums up the run, and says if what is shown is stale: if the state can't be read now, the state last
+        read is shown, if any, and if a tick came late, that the screen was stale till then (Lateness). Each job's time
+        is drawn against the time expected, and the latest log lines fill what the rest leaves of the console's height,
+        at least MIN_LOG_LINES, the rest cut short where it leaves fewer. On a console of WIDE_COLUMNS or more, where
+        half of it holds the methods' table, the numbers and methods go beside the backlog and splits rather than above
+        them. SPLITS_SHOWN splits are shown, and more of those kept where they take no more lines or leave the log
+        ROOMY_LOG_LINES.
 
         Args:
             console: The console drawn on, whose size the dashboard fills.
             now: The time, by the wall clock.
             options: The console's options, giving its size as read once for the frame, if not to be read here.
+            at: The time by the monotonic clock, which says how stale what is shown is, or if not given, now, as where
+                the state was read by the same clock.
 
         Returns:
             Lines: The dashboard's lines, as many as the console's height.
         """
         options = options or console.options
         width, height = options.max_width, options.max_height
-        title = _heading(self.header, self.snapshot.factoring_started, now)
-        heading = self._heading.get(
+        started = None if self.snapshot is None else self.snapshot.factoring_started
+        at = now if at is None else at
+        title = heading(_heading(self.header, started, now), (self._unread(at), self.lateness.marker(at)))
+        top = self._heading.get(
             (title, width), lambda: render_lines(console, options, Rule(title, align="left"), width)
         )
-
-        if (error := self.snapshot.error) is not None:
-            body = self._error.get(
-                (error, width),
-                lambda: render_lines(console, options, Text(f"Unable to read the state: {error}", style="red"), width),
-            )
-        else:
-            body = self._body(console, options, now, height - len(heading) - 1)
+        body = self._body(console, options, now, height - len(top) - 1)
 
         log_rule = self._rule(console, options, "Log", width)
-        top = [*heading, *body][: max(height - MIN_LOG_LINES - 1, 0)]
+        top = [*top, *body][: max(height - MIN_LOG_LINES - 1, 0)]
         room = height - len(top) - 1
         log = self._log_pane.get(
             (self._logged, room, width),
@@ -448,14 +493,25 @@ class Board:
     def _body(self, console: Console, options: ConsoleOptions, now: float, room: int) -> Lines:
         """Draw what goes between the heading and the log: the jobs, the numbers, the methods, the backlog and splits.
 
-        As many splits are shown as lines allows (lines), given the room between the heading and the log's rule.
+        As many splits are shown as lines allows (lines), given the room between the heading and the log's rule. Until
+        the state is read, the jobs are shown alone, with why the state can't be read, if it can't.
 
         Returns:
             Lines: The lines.
         """
         width = options.max_width
         jobs = self._jobs(console, options, now)
-        methods = self.snapshot.methods
+
+        if self.snapshot is None:
+            if self.unread is None:
+                return jobs
+
+            error = Text(f"Unable to read the state: {self.unread}", style="red")
+
+            return jobs + self._error.get((error, width), lambda: render_lines(console, options, error, width))
+
+        snapshot = self.snapshot
+        methods = snapshot.methods
         # Measured however wide it is, not only up to the width now, which may grow.
         methods_width = self._methods_width.get(
             methods, lambda: console.measure(_methods(methods), options=options.update_width(sys.maxsize)).maximum
@@ -463,7 +519,7 @@ class Board:
         wide = width >= WIDE_COLUMNS and methods_width <= (width - BESIDE_GAP) // 2
         left = (width - BESIDE_GAP + 1) // 2 if wide else width
         right = width - BESIDE_GAP - left if wide else width
-        numbers, backlog, splits = self._summaries(console, options, now, left, right)
+        numbers, backlog, splits = self._summaries(console, options, snapshot, now, (left, right))
 
         def lines(shown: int) -> int:
             latest = shown + 1 if shown else 0
@@ -504,15 +560,15 @@ class Board:
         ]
 
     def _summaries(
-        self, console: Console, options: ConsoleOptions, now: float, left: int, right: int
+        self, console: Console, options: ConsoleOptions, snapshot: Snapshot, now: float, widths: tuple[int, int]
     ) -> tuple[Lines, Lines, Lines]:
         """Draw the numbers and methods under their rule, and the backlog under its own, and each split kept.
 
         Returns:
-            tuple[Lines, Lines, Lines]: The numbers' lines, the width on the left, the backlog's and the splits', on the
-                right, the splits' without their rule.
+            tuple[Lines, Lines, Lines]: The numbers' lines, the width on the left, the backlog's and the splits', the
+                width on the right, the splits' without their rule.
         """
-        snapshot = self.snapshot
+        left, right = widths
         summary = _numbers(snapshot, self.header, now)
         numbers = [
             self._rule(console, options, "Numbers", left),
@@ -782,33 +838,38 @@ class Replay:
         return (note if self._dropped else []) + [kept[x] for x in sorted(kept)]
 
 
-def _read(database: StateDatabase | None, error: str | None, reader: StateReader, now: float) -> Snapshot:
+def _read(database: StateDatabase | str, reader: StateReader, now: float) -> Snapshot | str:
     """Read the session's state, or give why it can't be read.
 
+    Args:
+        database: The state database, or why it couldn't be opened.
+        reader: What reads the state.
+        now: The time, by the wall clock.
+
     Returns:
-        Snapshot: The state.
+        Snapshot | str: The state, or why it can't be read.
     """
-    if database is None:
-        return Snapshot(error=error)
+    if isinstance(database, str):
+        return database
 
     try:
         return reader.read(database, now)
     except OSError as e:
-        return Snapshot(error=str(e))
+        return str(e)
 
 
 class _View:
     """The dashboard as drawn on the alternate screen from the run's log lines and the state read once a tick (View)."""
 
     def __init__(
-        self, board: Board, console: Console, screen: Screen, replay: Replay, read: Callable[[float], Snapshot]
+        self, board: Board, console: Console, screen: Screen, replay: Replay, read: Callable[[float], Snapshot | str]
     ) -> None:
         """Draw a board on a console's screen, keeping the log in a replay, and reading the state as given."""
         self._board: Board = board
         self._console: Console = console
         self._screen: Screen = screen
         self._replay: Replay = replay
-        self._read: Callable[[float], Snapshot] = read
+        self._read: Callable[[float], Snapshot | str] = read
 
     def take(self, message: JobList | LogLine | Stop) -> None:
         """Show the jobs running, or add a log line to the log's pane, keeping it to print as the dashboard ends."""
@@ -818,14 +879,17 @@ class _View:
             self._replay.add(message)
             self._board.log(message.text)
 
-    def tick(self) -> None:
-        """Read the session's state."""
-        self._board.snapshot = self._read(time.time())
+    def tick(self, late: float) -> None:
+        """Read the session's state, and note how late the tick came."""
+        state = self._read(time.time())
+        at = time.monotonic()
+        self._board.read(state, at)
+        self._board.lateness.note(late, at)
 
     def draw(self) -> None:
         """Draw the board on the screen, filling it."""
         options = self._console.options
-        lines = self._board.lines(self._console, time.time(), options)
+        lines = self._board.lines(self._console, time.time(), options, time.monotonic())
         self._screen.draw([encode(self._console, x) for x in lines], options.max_width)
 
 
@@ -846,19 +910,18 @@ def draw(
     replay = Replay()
     board = Board(header)
     reader = StateReader(session_id, header.backend)
-    database: StateDatabase | None = None
-    error: str | None = None
+    database: StateDatabase | str
 
     try:
         database = StateDatabase(database_path, read_only=True)
     except UnusableDatabaseError as e:
-        error = str(e)
+        database = str(e)
 
     try:
         with Screen(console.file).entered() as screen:
-            watch(messages, _View(board, console, screen, replay, partial(_read, database, error, reader)))
+            watch(messages, _View(board, console, screen, replay, partial(_read, database, reader)))
     finally:
-        if database is not None:
+        if isinstance(database, StateDatabase):
             database.close()
 
         # Printed however drawing ended, as the log kept is nowhere else.

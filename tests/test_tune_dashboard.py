@@ -18,7 +18,7 @@ from loguru import logger
 from rich.console import Console
 
 from factortool import display
-from factortool.display import Display, LogLine, Stop
+from factortool.display import Display, Foot, LogLine, Stop
 from factortool.tune import dashboard as tune_dashboard
 from factortool.tune.dashboard import Header, Layout, dashboard, draw, render
 from factortool.tune.main import Arguments, Tuner, show_dashboard
@@ -108,6 +108,29 @@ def test_the_panel_gives_each_cpus_job_and_time_and_how_far_tuning_has_come() ->
     assert "Sizes: 2 of 4 settled \u00b7 Runs: 0 made, 1 failed \u00b7 " in drawn
     assert "Time left: about 2h 28m (rough forecast) \u00b7 1h 48m to the time limit" in drawn
     assert "20\u201321 \u2713  22 \u00b120%  23 ?" in drawn
+
+
+def test_the_panels_heading_says_it_was_drawn_late() -> None:
+    """Test that a panel drawn late after its process was starved says so in its heading."""
+    console = Console(width=120, height=40, color_system=None, file=io.StringIO(), legacy_windows=False)
+    lines = render(console, console.options, busy_status(), HEADER, 1700.0, late="drawn 4s late")
+
+    assert "".join(x.text for x in lines[0]).startswith(
+        "tune 20\u201323 digits \u00b7 4 CPUs \u00b7 \u00b110% \u00b7 12m \u00b7 drawn 4s late \u2500"
+    )
+
+
+def test_a_panel_told_a_tick_came_late_draws_the_mark() -> None:
+    """Test that the panel, told a tick came late, says so in its heading as it is next drawn."""
+    file = io.StringIO()
+    console = Console(width=120, height=40, color_system=None, file=file, legacy_windows=False)
+
+    with Foot(file).entered() as foot:
+        panel = tune_dashboard._Panel(busy_status(), HEADER, console, foot)
+        panel.tick(4.0)
+        panel.draw()
+
+    assert "drawn 4s late" in file.getvalue()
 
 
 def test_the_panel_gives_the_free_cpus_and_why_they_wait_and_waits_for_the_first_refit() -> None:

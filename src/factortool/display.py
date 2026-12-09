@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import io
+import math
 import multiprocessing
 import multiprocessing.process
 import queue
@@ -50,6 +51,11 @@ STOP_TIMEOUT = 5.0
 # The fewest seconds between a dashboard's frames, and the seconds between its ticks, which redraw its clocks and bars.
 FRAME_INTERVAL = 0.2
 TICK_INTERVAL = 1.0
+
+# How late a dashboard's tick may come, in seconds, as where its process was starved, before it says it was drawn late,
+# and how long it says so.
+LATE_AFTER = 1.0
+LATE_SHOWN = 10.0
 
 # The width of a job's progress bar, in columns.
 BAR_WIDTH = 20
@@ -139,8 +145,12 @@ class View[M](Protocol):
         """Take in a message sent, as an event or a line of the log, but never one telling it to stop (Stop)."""
         ...
 
-    def tick(self) -> None:
-        """Bring what is shown up to date as a tick does, a second after the last, as by reading state anew."""
+    def tick(self, late: float) -> None:
+        """Bring what is shown up to date as a tick does, a second after the last, as by reading state anew.
+
+        Args:
+            late: The seconds the tick came late, as where the process was starved (Lateness).
+        """
         ...
 
     def draw(self) -> None:
@@ -191,7 +201,7 @@ def watch[M](messages: Inbox[M], view: View[M]) -> None:
         worked = now >= tick
 
         if worked:
-            view.tick()
+            view.tick(now - tick)
             # A tick that came late, as where the process was starved, is the last of those missed.
             tick = tick + TICK_INTERVAL if tick + TICK_INTERVAL > now else now + TICK_INTERVAL
             changed = True
@@ -202,6 +212,49 @@ def watch[M](messages: Inbox[M], view: View[M]) -> None:
 
         if worked:
             rested = time.monotonic()
+
+
+class Lateness:
+    """When a dashboard's tick last came notably late, and how late, which it says in its heading for a while.
+
+    A frozen dashboard can't say so, so it says once it is drawn again, for LATE_SHOWN, that what was on the screen was
+    stale, so that a screen that held still isn't taken for a quiet run.
+    """
+
+    def __init__(self) -> None:
+        """Start with no tick late."""
+        self._at: float = -math.inf
+        self._by: float = 0.0
+
+    def note(self, late: float, now: float) -> None:
+        """Note how late a tick came, if more than LATE_AFTER.
+
+        Args:
+            late: The seconds it came late.
+            now: The time, by the monotonic clock, so that a step of the wall clock doesn't keep it said.
+        """
+        if late > LATE_AFTER:
+            self._at, self._by = now, late
+
+    def marker(self, now: float) -> str | None:
+        """Say how late the last tick to come notably late was, if it came less than LATE_SHOWN ago.
+
+        Args:
+            now: The time, by the monotonic clock.
+
+        Returns:
+            str | None: What to say, if anything.
+        """
+        return f"drawn {format_duration(self._by)} late" if now - self._at < LATE_SHOWN else None
+
+
+def heading(title: str, markers: Iterable[str | None]) -> Text:
+    """Give a dashboard's heading: its title, and after it in red, anything that marks what is shown as stale.
+
+    Returns:
+        Text: The heading.
+    """
+    return Text.assemble(title, *((f" \u00b7 {x}", "bold red") for x in markers if x is not None))
 
 
 def _take[M](messages: Inbox[M], first: M, view: View[M]) -> bool:
