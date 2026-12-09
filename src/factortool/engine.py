@@ -4,16 +4,18 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import threading
 import time
+import weakref
 
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Iterable
 
 from loguru import logger
 
@@ -119,6 +121,91 @@ class PendingStep(NamedTuple):
     chunk: EcmChunk | None = None
 
 
+class Refill(NamedTuple):
+    """What a continuous run's source is told as it is asked for more numbers (NumberSource.more)."""
+
+    # The numbers still being factored, which the run won't take on again. Those the engine gave up on, as their
+    # assignments expired, have ended, and may be taken on afresh under a new assignment (FactorEngine.admit).
+    held: frozenset[Number]
+
+    # The monotonic time the run stops fetching by, at its time limit, if it has one.
+    until: float | None
+
+    # Set once the run has failed, so that the refill is abandoned as soon as it can be, its numbers being dropped.
+    abandoned: threading.Event
+
+
+class NumberSource(Protocol):
+    """Where a continuous run gets more numbers to factor as the ones in hand run out (FactorEngine.run)."""
+
+    def more(self, refill: Refill) -> Collection[Number] | None:
+        """Get more numbers to factor, which may take some time, or None once no more will come.
+
+        Called from a thread of the engine's own, one call at a time. Numbers already held are left out of the refill
+        (FactorEngine.admit), so the source should leave them out itself, and wait for others. An empty collection
+        means none for now: the source is asked again once a job ends, or at once if none is running. An exception ends
+        the run as a failed job does.
+        """
+        ...
+
+
+class _Refills[T]:
+    """The supply of a run with a source of numbers (jobs.Supply): fetches more once fewer chains than CPUs are left.
+
+    That is when the last jobs would otherwise start sharing the spare CPUs, as the end of a batch does. The numbers are
+    got in a thread of their own, and made the run's items there (FactorEngine.admit), while the pool holds a CPU for
+    it.
+    """
+
+    def __init__(
+        self, engine: FactorEngine, source: NumberSource, items: Callable[[Collection[Number]], list[T]]
+    ) -> None:
+        """Supply a run of an engine with the items made from the numbers a source gives."""
+        self._engine: FactorEngine = engine
+        self._source: NumberSource = source
+        self._items: Callable[[Collection[Number]], list[T]] = items
+        self._exhausted: bool = False
+        self._executor: concurrent.futures.ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor(
+            1, thread_name_prefix="Refill"
+        )
+
+    @property
+    def live(self) -> bool:
+        """Whether more numbers may still come: the source has more and the run is still fetching."""
+        return not self._exhausted and self._engine.fetching
+
+    def request(self, chains: int) -> concurrent.futures.Future[Iterable[T]] | None:
+        """Start getting more numbers, if the chains left are fewer than the CPUs.
+
+        Returns:
+            Future[Iterable[T]] | None: The items made from them, or None if none are wanted now.
+        """
+        if not self.live or chains >= self._engine.cpus:
+            return None
+
+        return self._executor.submit(self._refill)
+
+    def _refill(self) -> Iterable[T]:
+        """Get more numbers from the source and make the run's items of them.
+
+        Returns:
+            Iterable[T]: The items.
+        """
+        if (numbers := self._source.more(self._engine.refill())) is None:
+            self._exhausted = True
+            return []
+
+        return self._items(self._engine.admit(numbers))
+
+    def abandon(self) -> None:
+        """Have the refill underway abandoned, as the run has failed (Refill.abandoned)."""
+        self._engine.abandon_refills()
+
+    def close(self) -> None:
+        """Stop the thread getting the numbers, once any request underway has ended."""
+        self._executor.shutdown()
+
+
 class FactorEngine:
     """Engine for managing factorization tasks."""
 
@@ -128,8 +215,14 @@ class FactorEngine:
 
         self._limits: TimeLimits = TimeLimits()
         self._start_time: float = time.monotonic()
-        self._expired: set[Number] = set()
+
+        # The numbers given up on as their assignments expired, by object rather than value (admit), keyed by their ids,
+        # each forgotten once nothing refers to it, as when no work on it is left queued.
+        self._expired: weakref.WeakValueDictionary[int, Number] = weakref.WeakValueDictionary()
         self._expired_lock: threading.Lock = threading.Lock()
+
+        # Set once a continuous run has failed, abandoning its refills (Refill.abandoned).
+        self._abandoned: threading.Event = threading.Event()
 
         # The steps whose first job has started in the current run, as indexes into STEPS.
         self._started_steps: set[int] = set()
@@ -138,6 +231,81 @@ class FactorEngine:
         self._interrupts: InterruptState = interrupts
         self._pool: CpuPool = CpuPool(config.max_threads)
 
+        # The numbers in hand, replaced rather than changed, so that a thread may read them as more come in. Each was
+        # added with the generation of its refill (admit), the numbers given to run being the first.
+        self._numbers: tuple[Number, ...] = ()
+        self._generations: dict[Number, int] = {}
+        self._generation: int = 0
+        self._numbers_lock: threading.Lock = threading.Lock()
+
+    @property
+    def cpus(self) -> int:
+        """The CPUs the engine's jobs share."""
+        return self._pool.cpus
+
+    @property
+    def fetching(self) -> bool:
+        """Whether a run with a source of numbers may still get more: no interrupt or time limit has stopped it."""
+        return not self._interrupts.stop_fetching and not self._is_time_limit_exceeded()
+
+    def refill(self) -> Refill:
+        """Describe the run to its source as it is asked for more numbers.
+
+        Returns:
+            Refill: The numbers held, and when the run stops fetching.
+        """
+        with self._numbers_lock:
+            held = frozenset(self._held())
+
+        limit = self._limits.earliest
+
+        return Refill(held, None if limit is None else self._start_time + limit, self._abandoned)
+
+    def _held(self) -> Iterable[Number]:
+        """Give the numbers in hand still being factored: active, and not given up on as their assignments expired.
+
+        Returns:
+            Iterable[Number]: The numbers.
+        """
+        return (number for number in self._numbers if number.active and not self._is_expired(number))
+
+    def abandon_refills(self) -> None:
+        """Have a refill underway abandoned, and its numbers not trial factored, as the run has failed."""
+        self._abandoned.set()
+
+    def admit(self, numbers: Collection[Number]) -> list[Number]:
+        """Take on more numbers as a refill of the run, but for those already held, forgetting those that have ended.
+
+        A number given up on as its assignment expired has ended, and may come back under a new assignment as another
+        object, which is taken on: a number's expiry is kept by object, so that the work on the old one still queued is
+        skipped as it comes up, while the new one is worked.
+
+        Returns:
+            list[Number]: The numbers taken on, in order, as the first refill's are given.
+        """
+        with self._numbers_lock:
+            kept = list(self._held())
+            added = sorted(set(numbers) - set(kept))
+            kept_ids = {id(number) for number in kept}
+            ended = [number for number in self._numbers if id(number) not in kept_ids]
+            self._generation += 1
+            self._numbers = (*kept, *added)
+
+            for number in ended:
+                _ = self._generations.pop(number, None)
+
+            self._generations.update((number, self._generation) for number in added)
+
+        return added
+
+    def _generation_of(self, number: Number) -> int:
+        """Give the refill a number came with, zero for those given to run.
+
+        Returns:
+            int: The generation.
+        """
+        return self._generations.get(number, 0)
+
     def _skip_expired(self, number: Number) -> bool:
         """Check if a number's assignment is expired, logging the first time it is skipped.
 
@@ -145,13 +313,13 @@ class FactorEngine:
             bool: True if the number's assignment is expired, False otherwise.
         """
         with self._expired_lock:
-            if number in self._expired:
+            if self._expired.get(id(number)) is number:
                 return True
 
             if not number.assignment_expired:
                 return False
 
-            self._expired.add(number)
+            self._expired[id(number)] = number
             logger.warning("Skipping {} as its assignment has expired", format_number(number.n))
 
         return True
@@ -251,7 +419,7 @@ class FactorEngine:
     def _mark_expired(self, number: Number) -> None:
         """Count a number as expired for the rest of the run, as its work would be thrown away."""
         with self._expired_lock:
-            self._expired.add(number)
+            self._expired[id(number)] = number
 
     def _is_expired(self, number: Number) -> bool:
         """Check if a number's assignment is expired, or its tool was abandoned at its expiry, without logging it.
@@ -260,15 +428,15 @@ class FactorEngine:
             bool: True if the number's assignment is expired.
         """
         with self._expired_lock:
-            return number in self._expired or number.assignment_expired
+            return self._expired.get(id(number)) is number or number.assignment_expired
 
-    def _count_left(self, numbers: Collection[Number]) -> int:
-        """Count the numbers still being factored, leaving out those whose assignment has expired.
+    def _count_left(self) -> int:
+        """Count the numbers in hand still being factored, leaving out those whose assignment has expired.
 
         Returns:
             int: The count of numbers left.
         """
-        return sum(1 for number in numbers if number.active and not self._is_expired(number))
+        return sum(1 for number in self._numbers if number.active and not self._is_expired(number))
 
     def _skip(self, number: Number) -> bool:
         """Check if a job on a number should not be started, as factoring is stopping or its assignment has expired.
@@ -278,14 +446,14 @@ class FactorEngine:
         """
         return self._interrupts.stop_factoring or self._is_time_limit_exceeded() or self._skip_expired(number)
 
-    def _end_status(self, numbers: Collection[Number]) -> EngineStatus:
+    def _end_status(self) -> EngineStatus:
         """Decide the status a run ends with, logging why it ended early if it did.
 
         Returns:
             EngineStatus: The status to end the run with.
         """
         if self._interrupts.stop_factoring:
-            if left := self._count_left(numbers):
+            if left := self._count_left():
                 logger.info("Leaving {} unfinished due to interrupt", format_count(left, "number"))
 
             return EngineStatus.INTERRUPTED
@@ -297,7 +465,7 @@ class FactorEngine:
                 self._limits.earliest,
             )
 
-            if left := self._count_left(numbers):
+            if left := self._count_left():
                 logger.info("Leaving {} unfinished due to the time limit", format_count(left, "number"))
 
             return EngineStatus.TIME_LIMIT_EXCEEDED
@@ -308,8 +476,16 @@ class FactorEngine:
     # Public Methods
     #
 
-    def run(self, numbers: Collection[Number], limits: TimeLimits | None = None) -> EngineStatus:
+    def run(
+        self, numbers: Collection[Number], limits: TimeLimits | None = None, source: NumberSource | None = None
+    ) -> EngineStatus:
         """Run factorization using the configured mode.
+
+        With a source, the run is continuous: once fewer numbers are left short of their final step than there are
+        CPUs, it gets more from the source (_Refills) while the rest go on, until the source has no more or an interrupt
+        or the time limit stops it fetching, and the numbers in hand are then finished as a batch's are. The numbers of
+        each refill come after those of the earlier ones, whatever their steps, so that the work in hand isn't held up
+        by the work that comes after it.
 
         Returns:
             EngineStatus: The ending status of the factorization run.
@@ -322,30 +498,36 @@ class FactorEngine:
         self._limits = limits if limits is not None else TimeLimits()
         self._start_time = time.monotonic()
 
+        with self._numbers_lock:
+            self._numbers = tuple(numbers)
+            self._generations = {}
+            self._generation = 0
+
         # A number may come back with a new assignment after an earlier one expired.
         with self._expired_lock:
             self._expired.clear()
 
+        self._abandoned.clear()
+
         try:
             with self._interrupts.abortable(abandon_tools):
-                if self._config.factoring_mode == "yafu":
-                    status = self._run_yafu(numbers)
-                else:
-                    status = self._run_standard(numbers)
+                run = self._run_yafu if self._config.factoring_mode == "yafu" else self._run_standard
+                status = run(source)
         except Interrupted:
             logger.warning("Abandoned the factorizations in progress")
             status = EngineStatus.INTERRUPTED
 
         return status
 
-    def _run_yafu(self, numbers: Collection[Number]) -> EngineStatus:
+    def _run_yafu(self, source: NumberSource | None) -> EngineStatus:
         """Factor numbers using direct YAFU calls, as many at once as the CPUs allow.
 
         Each number is a job, holding one CPU unless fewer numbers are left to start than CPUs are free, when it is
         given its share of them, or unless it needs more to finish within the job limit or before its deadline
         (Number.final_cpus), when it waits for them, while those estimated to end before it could start run on the
         CPUs it can't yet use (Number.final_duration). The numbers with the largest composites start first, leaving the
-        shortest jobs to fill the CPUs at the end. A number sure to outlast its assignment is skipped (_skip_final).
+        shortest jobs to fill the CPUs at the end, but for those of a later refill. A number sure to outlast its
+        assignment is skipped (_skip_final).
 
         Returns:
             EngineStatus: The ending status of the factorization run.
@@ -353,6 +535,7 @@ class FactorEngine:
         Raises:
             Interrupted: If a job's tool is killed because the work is being abandoned, and no other job failed.
         """
+        numbers = self._numbers
         logger.info("Using direct YAFU factoring mode for {}", format_count(len(numbers), "number"))
 
         def factor(number: Number) -> None:
@@ -361,19 +544,29 @@ class FactorEngine:
             logger.info("Factoring {} using YAFU{}", format_number(number.n), on)
             Number.factor_yafu_direct(number)
 
-        self._pool.run(
-            [number for number in numbers if number.active],
-            partial(self._attempt, factor=factor),
-            skip=self._skip_final,
-            priority=lambda number: (-max(number.composite_factors),),
-            needs=lambda number: number.final_cpus(self._time_left(number)),
-            duration=lambda number: number.final_duration(self._time_left(number)),
-        )
+        def items(added: Collection[Number]) -> list[Number]:
+            return [number for number in added if number.active]
+
+        refills = None if source is None else _Refills(self, source, items)
+
+        try:
+            self._pool.run(
+                items(numbers),
+                partial(self._attempt, factor=factor),
+                skip=self._skip_final,
+                priority=lambda number: (self._generation_of(number), -max(number.composite_factors)),
+                needs=lambda number: number.final_cpus(self._time_left(number)),
+                duration=lambda number: number.final_duration(self._time_left(number)),
+                supply=refills,
+            )
+        finally:
+            if refills is not None:
+                refills.close()
 
         # Check once more for an interrupt that may have occurred during the final factorizations.
-        return self._end_status(numbers)
+        return self._end_status()
 
-    def _run_standard(self, numbers: Collection[Number]) -> EngineStatus:
+    def _run_standard(self, source: NumberSource | None) -> EngineStatus:
         """Factor numbers using the built-in sequence of methods, pipelined across the batch.
 
         Trial factoring runs first on each number in turn. It is pure Python, taking milliseconds a number, so running
@@ -389,7 +582,8 @@ class FactorEngine:
         to reach theirs, as described in CpuPool.run, and its job holds at least the CPUs it needs to finish within the
         job limit and before its deadline (Number.final_cpus), waiting for them if need be. Meanwhile, the steps and
         chunks estimated to end before it could start run on the CPUs it can't yet use (_pending_duration). A number
-        sure to outlast its assignment isn't finished (_skip_final).
+        sure to outlast its assignment isn't finished (_skip_final). The numbers a refill brings are trial factored in
+        the thread that got them, and their steps follow those of the numbers already in hand.
 
         Returns:
             EngineStatus: The ending status of the factorization run.
@@ -397,36 +591,59 @@ class FactorEngine:
         Raises:
             Interrupted: If a job's tool is killed because the work is being abandoned, and no other job failed.
         """
+        numbers = self._numbers
         logger.info("Using standard factoring mode for {}", format_count(len(numbers), "number"))
 
         with self._started_steps_lock:
             self._started_steps.clear()
 
         logger.info(
-            "Starting trial factoring ({} of {} left)", self._count_left(numbers), format_count(len(numbers), "number")
+            "Starting trial factoring ({} of {} left)", self._count_left(), format_count(len(numbers), "number")
         )
 
+        if not self._trial_factor(numbers):
+            return self._end_status()
+
+        def items(added: Collection[Number]) -> list[PendingStep]:
+            _ = self._trial_factor(added)
+            return [pending for number in added if (pending := self._next_step(number, 0)) is not None]
+
+        refills = None if source is None else _Refills(self, source, items)
+
+        try:
+            self._pool.run(
+                [pending for number in numbers if (pending := self._next_step(number, 0)) is not None],
+                self._run_step,
+                skip=self._skip_pending,
+                priority=self._priority,
+                last=lambda pending: pending.step == FINAL_STEP,
+                needs=self._pending_cpus,
+                dropped=self._drop_pending,
+                filler=self._is_filler,
+                duration=self._pending_duration,
+                supply=refills,
+            )
+        finally:
+            if refills is not None:
+                refills.close()
+
+        return self._end_status()
+
+    def _trial_factor(self, numbers: Collection[Number]) -> bool:
+        """Trial factor each number in turn that needs it, unless factoring stops first.
+
+        Returns:
+            bool: False if factoring stopped before every number was trial factored.
+        """
         for number in numbers:
-            if self._interrupts.stop_factoring or self._is_time_limit_exceeded():
-                return self._end_status(numbers)
+            if self._interrupts.stop_factoring or self._is_time_limit_exceeded() or self._abandoned.is_set():
+                return False
 
             if number.active and not self._skip_expired(number) and number.needs(0):
                 with self._pool.job(1):
                     _ = self._attempt(number, partial(Number.factor_stage, stage=0))
 
-        self._pool.run(
-            [pending for number in numbers if (pending := self._next_step(number, 0)) is not None],
-            partial(self._run_step, numbers=numbers),
-            skip=self._skip_pending,
-            priority=self._priority,
-            last=lambda pending: pending.step == FINAL_STEP,
-            needs=self._pending_cpus,
-            dropped=self._drop_pending,
-            filler=self._is_filler,
-            duration=self._pending_duration,
-        )
-
-        return self._end_status(numbers)
+        return True
 
     @staticmethod
     def _is_filler(pending: PendingStep) -> bool:
@@ -437,8 +654,11 @@ class FactorEngine:
         """
         return pending.chunk is not None and pending.chunk.part > 0
 
-    def _priority(self, pending: PendingStep) -> tuple[int, int]:
-        """Give an item's priority: its step, then the size of its number's largest composite, largest first.
+    def _priority(self, pending: PendingStep) -> tuple[int, int, int, int]:
+        """Give an item's priority: its number's refill, its step, then its number's largest composite, largest first.
+
+        Fillers come after every other item, whatever their refill. A number's refill comes first, so that a refill's
+        numbers, whose early steps would otherwise come first, don't hold up the numbers already in hand.
 
         The chunks of a level of ECM but its first come after every step, the final one included, so that they run only
         on CPUs nothing else wants (_is_filler), while the first takes its step's place, and goes on with the others
@@ -448,11 +668,12 @@ class FactorEngine:
         mixed sizes.
 
         Returns:
-            tuple[int, int]: The priority.
+            tuple[int, int, int, int]: The priority.
         """
-        step = len(STEPS) if self._is_filler(pending) else pending.step
+        filler = self._is_filler(pending)
+        step = len(STEPS) if filler else pending.step
 
-        return (step, -max(pending.number.composite_factors))
+        return (int(filler), self._generation_of(pending.number), step, -max(pending.number.composite_factors))
 
     def _skip_pending(self, pending: PendingStep) -> bool:
         """Check if a number's step should not be started (_skip, or for its final step, _skip_final).
@@ -522,7 +743,7 @@ class FactorEngine:
             (PendingStep(number, step) for step in range(first, len(STEPS)) if STEPS[step].needed(number)), None
         )
 
-    def _run_step(self, pending: PendingStep, numbers: Collection[Number]) -> Successors[PendingStep]:
+    def _run_step(self, pending: PendingStep) -> Successors[PendingStep]:
         """Run a step on a number, unless it no longer needs it, as its composites' decisions may have changed since.
 
         A step that comes to a level of ECM to run as chunks gives a job for each, which go on with it once they end
@@ -537,7 +758,7 @@ class FactorEngine:
             return self._run_chunk(number, step, chunk)
 
         if STEPS[step].needed(number):
-            self._log_first_start(step, numbers)
+            self._log_first_start(step)
 
             if step == FINAL_STEP and (cpus := job_cpus()) > 1:
                 logger.info("Finishing {} on {}", format_number(number.n), format_count(cpus, "CPU"))
@@ -585,7 +806,7 @@ class FactorEngine:
 
             chunk, claimed = following, True
 
-    def _log_first_start(self, step: int, numbers: Collection[Number]) -> None:
+    def _log_first_start(self, step: int) -> None:
         """Log the start of a step, with how many numbers are left, if no job has started it yet in this run."""
         with self._started_steps_lock:
             if step in self._started_steps:
@@ -596,6 +817,6 @@ class FactorEngine:
         logger.info(
             "Starting {} ({} of {} left)",
             STEPS[step].description,
-            self._count_left(numbers),
-            format_count(len(numbers), "number"),
+            self._count_left(),
+            format_count(len(self._numbers), "number"),
         )

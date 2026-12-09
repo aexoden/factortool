@@ -539,9 +539,12 @@ def largest_first(pending: PendingStep) -> tuple[int, ...]:
 def earliest_step_first(pending: PendingStep) -> tuple[int, ...]:
     """Order items by their step, then by their number's size, largest first, with the chunks but the first last.
 
+    The numbers are all of one refill, the first, as a batch's are (FactorEngine._priority).
+
     Returns:
         tuple[int, ...]: The priority.
     """
-    step = len(STEPS) if (chunk := pending.chunk) is not None and chunk.part > 0 else pending.step
+    filler = (chunk := pending.chunk) is not None and chunk.part > 0
+    step = len(STEPS) if filler else pending.step
 
-    return (step, -max(pending.number.composite_factors))
+    return (int(filler), 0, step, -max(pending.number.composite_factors))

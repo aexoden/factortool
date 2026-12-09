@@ -168,8 +168,8 @@ class CpuPool:
     def job(self, cpus: int, failed: threading.Event | None = None) -> Generator[None]:
         """Run the block as a job of this pool holding the given number of CPUs, alongside any others running.
 
-        Outside a run, the CPUs aren't taken from those run shares out, so this is for work done while no run is
-        underway.
+        The CPUs aren't taken from those a run shares out, so this is for work done while no run is underway, or on the
+        CPU a run holds for a request of its supply (Supply).
 
         Args:
             cpus: The CPUs the job holds.

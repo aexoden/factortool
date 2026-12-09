@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import gc
 import signal
 import subprocess
 import threading
@@ -25,11 +26,11 @@ import pytest
 from loguru import logger
 
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
-from factortool.engine import EngineStatus, FactorEngine, TimeLimits
+from factortool.engine import EngineStatus, FactorEngine, PendingStep, Refill, TimeLimits
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
 from factortool.jobs import Duration, job_cpus, run_failed
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
-from factortool.number import ChunkedLevel, EcmRun, Number, Outcome
+from factortool.number import ChunkedLevel, EcmChunk, EcmRun, Number, Outcome
 from factortool.progress import CompositeProgress, EcmWork, level_curves_left
 from factortool.tools import (
     CompletedTool,
@@ -1703,3 +1704,228 @@ def test_chunks_of_ecm_fill_the_cpus_a_waiting_final_job_cannot_yet_use(monkeypa
     assert events[1] == ("final", waiting_n)
     assert sorted(events[2:]) == sorted([("final", CHUNKED), ("pm1", slow_n), ("final", slow_n)])
     assert held[waiting_n] == 4
+
+
+class ListSource:
+    """A source of numbers giving its batches in turn, then no more, counting how often it is asked."""
+
+    def __init__(self, batches: list[list[Number]], *, after: Callable[[], None] | None = None) -> None:
+        """Give the batches in turn, calling after, if given, as each is asked for."""
+        self.batches: list[list[Number]] = batches
+        self.asked: int = 0
+        self.refills: list[Refill] = []
+        self._after: Callable[[], None] | None = after
+
+    def more(self, refill: Refill) -> list[Number] | None:
+        """Give the next batch, if any.
+
+        Returns:
+            list[Number] | None: The batch, or None once none is left.
+        """
+        self.asked += 1
+        self.refills.append(refill)
+
+        if self._after is not None:
+            self._after()
+
+        return self.batches.pop(0) if self.batches else None
+
+
+@pytest.mark.parametrize("mode", ["yafu", "standard"])
+def test_a_continuous_run_factors_what_its_source_gives_until_it_has_no_more(
+    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"]
+) -> None:
+    """Test that a run with a source factors the numbers it gives as those in hand end, until it gives no more."""
+    config = make_config(factoring_mode=mode, max_threads=2)
+    given, *refills = (make_number(n, config) for n in COMPOSITES)
+    factored: list[int] = []
+
+    def record(_label: str, number: Number) -> None:
+        if _label in {"final", "yafu"}:
+            factored.append(number.n)
+
+    def factor_yafu_direct(self: Number) -> None:
+        record("yafu", self)
+
+    _ = stub_steps(monkeypatch, record)
+    monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    source = ListSource([[refills[0]], [refills[1]]])
+
+    assert FactorEngine(config, InterruptState()).run([given], source=source) == EngineStatus.SUCCESS
+    assert sorted(factored) == sorted(COMPOSITES)
+    assert source.asked == 3
+
+
+def test_a_refills_numbers_are_trial_factored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the numbers of a refill are trial factored before their other steps, as those given to run are."""
+    config = make_config(max_threads=2)
+    given, refill = (make_number(n, config) for n in COMPOSITES[:2])
+    attempted = stub_steps(monkeypatch)
+    source = ListSource([[refill]])
+
+    assert FactorEngine(config, InterruptState()).run([given], source=source) == EngineStatus.SUCCESS
+
+    steps = [label for label, n in attempted if n == refill.n]
+    assert steps[0] == "tf"
+    assert "final" in steps
+
+
+def test_a_refill_leaves_out_the_numbers_held_but_takes_back_one_given_up_on() -> None:
+    """Test that a number a refill brings again is left out while held, but taken back once its assignment expired.
+
+    The old object stays expired, so that its work still queued is skipped, while the new one is factored.
+    """
+    engine = FactorEngine(make_config(), InterruptState())
+    going, expired, new = (make_number(n) for n in COMPOSITES)
+    engine._mark_expired(expired)
+    engine._numbers = (going, expired)
+    reassigned = make_number(expired.n)
+
+    added = engine.admit([make_number(going.n), reassigned, new, make_number(new.n)])
+
+    assert {id(x) for x in added} == {id(reassigned), id(new)}
+    assert len(added) == 2
+    assert [id(x) for x in engine._numbers] == [id(going), *(id(x) for x in added)]
+    assert engine._is_expired(expired)
+    assert not engine._is_expired(reassigned)
+
+
+def test_a_number_whose_assignment_expired_is_factored_once_it_comes_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a continuous run factors a number given back under a new assignment after its first one expired."""
+    config = make_config(factoring_mode="yafu", max_threads=2)
+    expired = make_number(COMPOSITES[0], config)
+    expired.expires_at = 0.0
+    reassigned = make_number(COMPOSITES[0], config)
+    factored: list[int] = []
+
+    def factor_yafu_direct(self: Number) -> None:
+        factored.append(id(self))
+
+    monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    source = ListSource([[reassigned]])
+
+    assert FactorEngine(config, InterruptState()).run([expired], source=source) == EngineStatus.SUCCESS
+    assert factored == [id(reassigned)]
+    assert source.refills[0].held == frozenset()
+
+
+def test_a_source_is_told_the_numbers_held_and_when_fetching_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a refill tells its source the numbers still factored, and the time limit."""
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    engine = FactorEngine(make_config(), InterruptState())
+    engine._limits = TimeLimits(soft=50.0, hard=80.0)
+    done, going, expired = (make_number(n) for n in COMPOSITES)
+    done.prime_factors = [2, 2, 2, 13]
+    done.composite_factors = []
+    engine._mark_expired(expired)
+    engine._numbers = (done, going, expired)
+
+    assert engine.refill() == Refill(frozenset({going}), engine._start_time + 50.0, engine._abandoned)
+
+
+def test_a_failed_job_abandons_the_refill_underway(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a run whose job fails has its source abandon the refill underway, rather than wait for its numbers."""
+    config = make_config(factoring_mode="yafu", max_threads=2)
+    given = make_number(COMPOSITES[0], config)
+    asked = threading.Event()
+    abandoned: list[bool] = []
+
+    class WaitingSource:
+        @staticmethod
+        def more(refill: Refill) -> list[Number]:
+            asked.set()
+            abandoned.append(refill.abandoned.wait(10))
+            return []
+
+    def factor_yafu_direct(_self: Number) -> None:
+        _ = asked.wait(10)
+        message = "tool failed"
+        raise RuntimeError(message)
+
+    monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
+
+    with pytest.raises(RuntimeError, match="tool failed"):
+        _ = FactorEngine(config, InterruptState()).run([given], source=WaitingSource())
+
+    assert abandoned == [True]
+
+
+def test_a_refills_numbers_come_after_those_in_hand(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a step of a number in hand goes before an earlier step of a refill's, and fillers after both."""
+    _ = stub_steps(monkeypatch)
+    engine = FactorEngine(make_config(), InterruptState())
+    old, new = make_number(COMPOSITES[2]), make_number(COMPOSITES[0])
+    engine._numbers = (old,)
+    _ = engine.admit([new])
+
+    assert engine._priority(PendingStep(old, 3)) < engine._priority(PendingStep(new, 0))
+    filler = PendingStep(old, 3, cast("EcmChunk", Mock(part=1)))
+    assert engine._priority(PendingStep(new, len(STAGES) - 1)) < engine._priority(filler)
+    assert list(engine._numbers) == [old, new]
+
+
+def test_a_refill_forgets_the_numbers_no_longer_active() -> None:
+    """Test that the numbers that have ended are forgotten as more come, so that a long run doesn't keep them all."""
+    engine = FactorEngine(make_config(), InterruptState())
+    done, going, new = (make_number(n) for n in COMPOSITES)
+    engine._numbers = (done, going)
+    done.prime_factors = [2, 2, 2, 13]
+    done.composite_factors = []
+
+    assert engine.admit([new]) == [new]
+    assert list(engine._numbers) == [going, new]
+
+
+def test_an_interrupt_stops_a_continuous_run_fetching(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the first interrupt stops a continuous run asking for more, and the numbers in hand are finished."""
+    config = make_config(max_threads=2)
+    interrupts = InterruptState()
+    given, refill, later = (make_number(n, config) for n in COMPOSITES)
+    attempted = stub_steps(monkeypatch)
+
+    def interrupt() -> None:
+        interrupts._level = FINISH_BATCH
+
+    source = ListSource([[refill], [later]], after=interrupt)
+
+    assert FactorEngine(config, interrupts).run([given], source=source) == EngineStatus.SUCCESS
+    assert source.asked == 1
+    assert {n for label, n in attempted if label == "final"} == {given.n, refill.n}
+
+
+def test_the_time_limit_stops_a_continuous_run_fetching(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a continuous run asks for no more once its time limit has passed."""
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    config = make_config(max_threads=2)
+    given, refill, later = (make_number(n, config) for n in COMPOSITES)
+    _ = stub_steps(monkeypatch)
+
+    def advance() -> None:
+        clock.now += 100.0
+
+    source = ListSource([[refill], [later]], after=advance)
+
+    assert FactorEngine(config, InterruptState()).run([given], TimeLimits(soft=50.0), source) == (
+        EngineStatus.TIME_LIMIT_EXCEEDED
+    )
+    assert source.asked == 1
+    assert source.refills[0].until == pytest.approx(1050.0)
+
+
+def test_an_expiry_is_forgotten_once_nothing_refers_to_its_number() -> None:
+    """Test that a continuous run doesn't keep every number it gave up on, once no work on one is left."""
+    engine = FactorEngine(make_config(), InterruptState())
+    expired = make_number(COMPOSITES[0])
+    engine._mark_expired(expired)
+    engine._numbers = (expired,)
+
+    assert engine._is_expired(expired)
+
+    _ = engine.admit([])
+    del expired
+    _ = gc.collect()
+
+    assert len(engine._expired) == 0
+    assert not engine._numbers
