@@ -105,8 +105,12 @@ REFIT_SPACING = 4.0
 REFIT_RUNS_PER_CPU = 4
 REFIT_MIN_RUNS = 16
 
-# The seconds between forecasts of the time tuning's runs take still, each made by a refit (status.forecast).
-FORECAST_INTERVAL = 600.0
+# The least seconds between forecasts of the time tuning's runs take still, each made by a refit (status.forecast),
+# and the most CPU time a forecast takes, as a share of the time until the next, so that forecasting holds up few
+# refits, yet gives a time that follows tuning as it goes, but never more seconds apart than FORECAST_MAX_INTERVAL.
+FORECAST_INTERVAL = 60.0
+FORECAST_SHARE = 0.05
+FORECAST_MAX_INTERVAL = 600.0
 
 # The seconds between the status lines logged (TuneStatus).
 STATUS_INTERVAL = 300.0
@@ -570,7 +574,8 @@ class Tuner:
         self.outcome: PlanOutcome | None = None
 
         # What tuning is doing and how far it has come, kept from the events it gives, as is anything else listening
-        # for them. A refit begun once FORECAST_INTERVAL has passed since the last forecast was asked for makes another,
+        # for them. A refit begun once FORECAST_INTERVAL has passed since the last forecast was asked for, or longer
+        # (up to FORECAST_MAX_INTERVAL) if that forecast took more than FORECAST_SHARE of the time, makes another,
         # unless the other CPUs wait for it (_start_refit), and _forecast_asked is when the refit running asked for one,
         # if it did. The status is logged every STATUS_INTERVAL.
         self.status: TuneStatus = TuneStatus(config.max_threads, time.time(), args.time_limit)
@@ -715,6 +720,11 @@ class Tuner:
 
         self._refit_time, self._exhausted = result.cpu_time, False
         self._assessment_data, self._assessment = result.assessment, None
+
+        if (made := result.progress.forecast) is not None and self._forecast_asked is not None:
+            spacing = min(made.cpu_time / FORECAST_SHARE, FORECAST_MAX_INTERVAL)
+            self._next_forecast = max(self._next_forecast, self._forecast_asked + spacing)
+
         self._note_progress(result.progress)
         self._plan(plan_adopt, self._token, result.assessment, [x[1] for x in self._unassessed[: self._submitted]])
 

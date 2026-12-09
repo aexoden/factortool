@@ -126,7 +126,7 @@ from factortool.tune.report import (
     report,
     short_reasons,
 )
-from factortool.tune.status import Progress, RunStarted, SizeProgress, StatusEvent
+from factortool.tune.status import Forecast, Progress, RunStarted, SizeProgress, StatusEvent
 from factortool.util import format_duration
 
 from .helpers import fake_time, flat, make_config
@@ -2204,6 +2204,48 @@ def test_a_refit_forecasts_once_the_interval_since_the_last_forecast_has_passed(
     tuner.close()
 
     assert asked == [True, False, True]
+
+
+@pytest.mark.parametrize(
+    ("cpu_time", "spacing"),
+    [
+        (1.0, tune_main.FORECAST_INTERVAL),
+        (10.0, 10.0 / tune_main.FORECAST_SHARE),
+        (100.0, tune_main.FORECAST_MAX_INTERVAL),
+    ],
+    ids=["quick", "slow", "capped"],
+)
+def test_a_forecast_taking_long_spaces_the_next_further(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, cpu_time: float, spacing: float
+) -> None:
+    """Test that the next forecast waits until the last took no more than FORECAST_SHARE of the time since it.
+
+    The wait is never less than FORECAST_INTERVAL, nor more than FORECAST_MAX_INTERVAL.
+    """
+    assert tune_main.FORECAST_INTERVAL < 10.0 / tune_main.FORECAST_SHARE < tune_main.FORECAST_MAX_INTERVAL
+    assert 100.0 / tune_main.FORECAST_SHARE > tune_main.FORECAST_MAX_INTERVAL
+
+    now = [1000.0]
+    monkeypatch.setattr("factortool.tune.main.time", fake_time(monotonic=lambda: now[0]), raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+    monkeypatch.setattr(tuner, "_note_progress", Mock(), raising=True)
+    monkeypatch.setattr(tuner, "_plan", Mock(), raising=True)
+    made = Forecast(1, 1.0, capped=False, probes=0, projected=0, cpu_time=cpu_time)
+    asked: list[bool] = []
+
+    _ = tuner._submit_refit(forecasting=True)
+    future: concurrent.futures.Future[tune_main.Refit] = concurrent.futures.Future()
+    future.set_result(tune_main.Refit(b"", 0.1, Progress((), made)))
+    tuner._take_refit(future)
+
+    for elapsed in (spacing - 1, spacing + 1):
+        now[0] = 1000.0 + elapsed
+        _ = tuner._submit_refit(forecasting=True)
+        asked.append(tuner._forecast_asked is not None)
+
+    tuner.close()
+
+    assert asked == [False, True]
 
 
 def test_tuning_counts_each_run_once_until_the_next_refit(
