@@ -81,9 +81,7 @@ def _stage_description(stage: int) -> str:
     if info.level is None:
         return {"tf": "trial factoring", "rho": "rho factoring", "pm1": "P-1 factoring"}[info.method]
 
-    curves, b1 = ECM_CURVES[info.level]
-
-    return f"ECM at t-level {info.level} with {format_count(curves, 'curve')} of B1 = {b1}"
+    return f"ECM to t-level {info.level} with B1 = {ECM_CURVES[info.level][1]}"
 
 
 def _stage_step(stage: int) -> Step:

@@ -340,12 +340,18 @@ class Explorer:
     def _ecm_option(self, digits: int, level: int, terms: Iterable[Term]) -> Exploration | None:
         """Give the exploration of a level of ECM at a size, if it can be costed and would narrow anything.
 
+        The level is the next beyond those the plan runs, so above the first it runs only the curves the levels below
+        it leave (FactoringModel.following_estimate).
+
         Returns:
             Exploration | None: The exploration.
         """
         step = ecm_step(level)
         term = next((x for x in terms if x.step == step and x.cost is not None), None)
-        estimate = self._model.stage_estimate(STAGES[FIRST_ECM_STAGE + level - ECM_MIN_LEVEL], digits)
+        estimate = self._model.following_estimate(level, digits) if level > ECM_MIN_LEVEL else None
+
+        if estimate is None or estimate.cost <= 0:
+            estimate = self._model.stage_estimate(STAGES[FIRST_ECM_STAGE + level - ECM_MIN_LEVEL], digits)
 
         if term is not None and term.cost is not None:
             cost = term.cost

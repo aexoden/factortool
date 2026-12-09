@@ -9,6 +9,7 @@ import math
 import sys
 import time
 
+from functools import cache
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, override
 
@@ -26,16 +27,30 @@ from factortool.database import StateDatabase
 from factortool.interrupt import InterruptState
 from factortool.model import FIRST_ECM_STAGE, STAGES, CostSource, Decision, FactoringModel, stage_position
 from factortool.number import EcmRun, Number
-from factortool.progress import EcmWork
+from factortool.progress import EcmWork, curves_to_reach, ecm_expected
+
+
+@cache
+def ladder_curves(level: int) -> int:
+    """Give the curves of a level of ECM left once each level of the schedule below it has run its curves left in turn.
+
+    Returns:
+        int: The curves.
+    """
+    work = tuple(EcmWork(b1=ECM_CURVES[x][1], curves=ladder_curves(x)) for x in ECM_CURVES if x < level)
+
+    return curves_to_reach(ecm_expected(work), level)
 
 
 def schedule_work(level: int) -> tuple[EcmWork, ...]:
-    """Give the work the ECM schedule runs up to and including a level, with B2 and the engines unknown.
+    """Give the work of the ECM schedule's levels up to and including one, run in turn, with B2 and the engines unknown.
+
+    Each level runs the curves left once those below it have run (ladder_curves), so the work reaches the level.
 
     Returns:
         tuple[EcmWork, ...]: The work of each level in turn.
     """
-    return tuple(EcmWork(b1=ECM_CURVES[x][1], curves=ECM_CURVES[x][0]) for x in range(ECM_MIN_LEVEL, level + 1))
+    return tuple(EcmWork(b1=ECM_CURVES[x][1], curves=ladder_curves(x)) for x in range(ECM_MIN_LEVEL, level + 1))
 
 
 def flat(text: str) -> str:

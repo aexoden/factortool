@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 import numpy as np
 import pytest
 
-from factortool.constants import AVX_ECM_CURVES_PER_THREAD, ECM_CURVES
+from factortool.constants import AVX_ECM_CURVES_PER_THREAD, ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     CONTENDED_MIN_TIME,
     COST_FEATURES,
@@ -700,14 +700,13 @@ def test_a_short_run_of_ecm_is_kept_however_little_of_its_time_it_spent_on_a_cpu
     """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs=None)
     session = add_session(database, "CPU", "3.1.9", None)
-    curves, b1 = ECM_CURVES[10]
+    _, b1 = ECM_CURVES[ECM_MIN_LEVEL]
     add_run(database, session, "ecm", 0.03, b1=b1, curves=8, cpu_time=0.029, engines=AVX)
     add_run(database, session, "ecm", 0.09, b1=b1, curves=8, cpu_time=0.03, engines=AVX)
     add_run(database, session, "ecm", 0.025, b1=b1, curves=8, cpu_time=0.01, engines=AVX)
     add_run(database, session, "ecm", 2.0, b1=b1, curves=8, cpu_time=1.0, engines=AVX)
 
     assert CONTENDED_MIN_TIME > 0.09
-    assert curves < 8
     assert [(run.step, run.cost) for run in load_cost_runs(database, versions)] == [
         (Step("ecm", b1), 0.03),
         (Step("ecm", b1), 0.09),
@@ -892,9 +891,9 @@ def test_ecm_is_fitted_as_one_law_of_a_runs_fixed_cost_and_the_curves() -> None:
     between two that have is estimated too.
     """
     sizes = range(50, 81, 3)
-    fit = ecm_fit(ecm_law_runs(range(4, 40, 2), sizes, level_curves))
+    fit = ecm_fit(ecm_law_runs(range(ECM_MIN_LEVEL, 40, 2), sizes, level_curves))
 
-    for level in (9, 15, 21, 27, 33, 37):
+    for level in (ECM_MIN_LEVEL, 19, 23, 27, 33, 37):
         curves, b1 = ECM_CURVES[level]
         rounded = ecm_run_curves(curves, AVX_ECM_CURVES_PER_THREAD)
 
@@ -919,12 +918,13 @@ def test_runs_of_any_curves_are_pooled() -> None:
     sizes = range(58, 63)
     curves, b1 = ECM_CURVES[30]
     batches = ecm_law_runs(range(30, 31), sizes, lambda _: [8, 8], seed=1)
-    others = ecm_law_runs(range(30, 31), sizes, lambda _: [16, 40, 112], seed=2)
+    rounded = ecm_run_curves(curves, AVX_ECM_CURVES_PER_THREAD)
+    others = ecm_law_runs(range(30, 31), sizes, lambda _: [16, 40, rounded], seed=2)
     fit = ecm_fit([*batches, *others])
     estimate = ecm_at(fit, b1, curves, 60)
 
     assert estimate.total.runs == len(batches) + len(others)
-    assert estimate.total.cost == pytest.approx(ecm_true_cost(b1, 112, 60), rel=0.03)
+    assert estimate.total.cost == pytest.approx(ecm_true_cost(b1, rounded, 60), rel=0.03)
     assert ecm_at(fit, b1, 8, 60).total.cost == pytest.approx(ecm_true_cost(b1, 8, 60), rel=0.03)
 
 
@@ -973,17 +973,16 @@ def test_runs_that_are_almost_all_start_up_dont_skew_the_curves() -> None:
 def test_a_short_runs_interval_is_wider_than_a_long_ones() -> None:
     """Test that a run's spread grows as it shortens, its timing's share of its cost growing."""
     sizes = range(55, 66)
-    fit = ecm_fit(ecm_law_runs(range(18, 32), sizes, level_curves))
+    fit = ecm_fit(ecm_law_runs(range(ECM_MIN_LEVEL, 32), sizes, level_curves))
 
-    def spread(level: int) -> float:
-        curves, b1 = ECM_CURVES[level]
-        interval = ecm_at(fit, b1, curves, 60).total.run_interval
+    def spread(level: int, curves: int) -> float:
+        interval = ecm_at(fit, ECM_CURVES[level][1], curves, 60).total.run_interval
 
         assert interval is not None
 
         return interval[1] - interval[0]
 
-    assert spread(18) > 2 * spread(30)
+    assert spread(ECM_MIN_LEVEL, AVX_ECM_CURVES_PER_THREAD) > 2 * spread(30, ECM_CURVES[30][0])
 
 
 def test_ecm_has_no_estimate_beyond_the_reach_of_its_runs() -> None:

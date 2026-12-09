@@ -35,7 +35,7 @@ from factortool.constants import (
 from factortool.ecm import gmp_ecm_default_b2
 from factortool.jobs import Duration, job_cpus, limit_threads
 from factortool.model import STAGES, Decision, ExploreKind
-from factortool.progress import CompositeProgress, EcmWork, level_curves_left
+from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import logged_run
 from factortool.tools import (
     ToolFailure,
@@ -58,9 +58,9 @@ from factortool.util import (
 )
 
 if TYPE_CHECKING:
+    from factortool.chances import PretestMethod
     from factortool.config import Config, YafuPaths
     from factortool.model import FactoringModel, SplitRun
-    from factortool.progress import PretestMethod
     from factortool.runs import RunLog
     from factortool.submissions import Submission
 
@@ -686,8 +686,9 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
     _progress: dict[int, CompositeProgress]
 
-    # The composites and ECM levels already run on them. A level is run only once per composite, and a composite that
-    # would run one again, as one YAFU ran fewer curves of than asked, is finished instead.
+    # The composites and the ECM levels running or cut short on them: those YAFU ran fewer curves of than asked, or
+    # whose run failed or was dropped. A composite that would run one again is finished instead. A level that ran every
+    # curve asked but fell short of its t-level, as YAFU's B2 was smaller than planned, may run again for the rest.
     _ecm_runs: set[tuple[int, int]]
 
     # The final method each composite's job was last sized for (final_cpus), so that one that runs another instead is
@@ -967,7 +968,9 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             if decision.stage is None or decision.stage > stage:
                 continue
 
-            if (duration := self._model.stage_duration(STAGES[decision.stage], len(str(n)))) is None:
+            stage_info = STAGES[decision.stage]
+
+            if (duration := self._model.stage_duration(stage_info, len(str(n)), self._progress_of(n))) is None:
                 return None
 
             likely += duration.likely
@@ -1366,12 +1369,15 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         def run(n: int, progress: CompositeProgress) -> MethodOutcome:
             self._ecm_runs.add((n, level))
-            factors, work, found = factor_ecm(n, level, *self._yafu_args, curves=level_curves_left(progress, level))
+            curves = self._model.curves_left(progress, level, len(str(n)))
+            factors, work, found = factor_ecm(n, level, *self._yafu_args, curves=curves)
+
+            if len(factors) == 1 and work.curves < curves:
+                _warn_incomplete_level(n, level, work.curves)
+            elif work.curves >= curves:
+                self._ecm_runs.discard((n, level))
 
             after = progress.after_ecm(work)
-
-            if len(factors) == 1 and after.ecm_level < level:
-                _warn_incomplete_level(n, level, work.curves)
 
             return factors, after, found
 
@@ -1406,7 +1412,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         finished. A level of ECM whose curves the model divides into several chunks (FactoringModel.ecm_chunks) isn't
         run here, but returned, for the caller to run each of its chunks (run_ecm_chunk, end_ecm_chunk), at once if it
         likes, and then to call this again for the stages after it. Its curves are those of the level left to run, as
-        are a level's run here (level_curves_left).
+        are a level's run here (FactoringModel.curves_left).
 
         Returns:
         A composite is first split as far as it can be without running a method (resolve_composite), as one resumed may
@@ -1457,7 +1463,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         if decision.stage is None or (level := STAGES[decision.stage].level) is None:
             return None
 
-        curves = self._model.ecm_chunks(level, len(str(n)), level_curves_left(self._progress_of(n), level))
+        digits = len(str(n))
+        curves = self._model.ecm_chunks(level, digits, self._model.curves_left(self._progress_of(n), level, digits))
 
         if len(curves) == 1:
             return None
@@ -1633,9 +1640,11 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 not level.split
                 and not level.incomplete
                 and level.n in self.composite_factors
-                and self._progress_of(level.n).ecm_level < level.level
+                and level.curves_run < sum(level.curves)
             ):
                 _warn_incomplete_level(level.n, level.level, level.curves_run)
+            elif not level.incomplete and level.curves_run >= sum(level.curves):
+                self._ecm_runs.discard((level.n, level.level))
 
             self._finish()
 

@@ -19,7 +19,7 @@ import pytest
 
 from factortool import number as number_module
 from factortool import runs as runs_module
-from factortool.constants import ECM_CURVES
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.database import DatabaseError
 from factortool.interrupt import Interrupted
 from factortool.number import Number
@@ -279,7 +279,8 @@ def test_each_method_is_recorded_under_its_key(
     config = make_config(work_path=tmp_path)
 
     if method == "ecm":
-        _ = number_module.factor_ecm(C90, 2, config.yafu_paths, run_log, curves=ECM_CURVES[2][0])
+        curves = ECM_CURVES[ECM_MIN_LEVEL][0]
+        _ = number_module.factor_ecm(C90, ECM_MIN_LEVEL, config.yafu_paths, run_log, curves=curves)
     elif method == "yafu":
         _ = number_module.factor_yafu_direct(C90, config.yafu_paths, run_log)
     elif method == "nfs_cado":
@@ -396,13 +397,13 @@ def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
 ) -> None:
     """Test that ECM that fails is recorded with its B1 and curves, so that its time can be put down to its level."""
+    curves, b1 = ECM_CURVES[ECM_MIN_LEVEL]
     monkeypatch.setattr("factortool.tools.run_tool", Mock(side_effect=OSError("no yafu")), raising=True)
     config = make_config(work_path=tmp_path)
 
     with pytest.raises(ToolFailure):
-        _ = number_module.factor_ecm(C90, 3, config.yafu_paths, run_log, curves=ECM_CURVES[3][0])
+        _ = number_module.factor_ecm(C90, ECM_MIN_LEVEL, config.yafu_paths, run_log, curves=curves)
 
-    curves, b1 = ECM_CURVES[3]
     assert stored_runs(database) == [("ecm", str(C90), 90, 1, None, "tool_failure", b1, None, curves)]
 
 
@@ -447,8 +448,9 @@ def test_each_run_function_records_its_run(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
 ) -> None:
     """Test that the run functions record each run with what it found and ran."""
+    curves, b1 = ECM_CURVES[ECM_MIN_LEVEL]
     yafu = (
-        "ecm: 8/8 curves on C90 @ B1=11000, B2=1784474\n"
+        f"ecm: 8/8 curves on C90 @ B1={b1}, B2=1784474\n"
         f"\n\n***factors found***\nP3 = {C90_SPLIT[0]}\nP88 = {C90_SPLIT[1]}\n"
     )
 
@@ -466,13 +468,13 @@ def test_each_run_function_records_its_run(
 
     tf = number_module.run_tf(2 * 1000003, run_log)
     rho = number_module.run_yafu_method(C90, "rho", config.yafu_paths, run_log)
-    ecm, work, _ = number_module.run_ecm(C90, *ECM_CURVES[16], config.yafu_paths, run_log)
+    ecm, work, _ = number_module.run_ecm(C90, curves, b1, config.yafu_paths, run_log)
     cado = number_module.run_nfs_cado(C90, tmp_path / "cado-nfs.py", tmp_path, run_log)
 
     assert tf.factors == [2, 1000003]
     assert rho.factors == ecm.factors == cado.factors == C90_SPLIT
     assert (rho.threads, ecm.threads, cado.threads) == (1, 1, 1)
-    assert work == EcmWork(b1=11100, curves=8, b2=1784474, stage1_engine="avx-ecm", stage2_engine="avx-ecm")
+    assert work == EcmWork(b1=b1, curves=8, b2=1784474, stage1_engine="avx-ecm", stage2_engine="avx-ecm")
 
     with database.transaction() as db:
         rows = cast(
@@ -484,7 +486,7 @@ def test_each_run_function_records_its_run(
     assert [row[0] for row in rows] == ["tf", "rho", "ecm", "nfs_cado"]
     assert rows[1:] == [
         ("rho", 1.5, "split", None, None),
-        ("ecm", 1.5, "split", 11100, None),
+        ("ecm", 1.5, "split", b1, None),
         ("nfs_cado", 2.5, "split", None, "c90"),
     ]
     assert version == ("abc123",)

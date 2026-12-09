@@ -44,20 +44,21 @@ from factortool.backends.factordb import (
 )
 from factortool.backends.factory import create_backend
 from factortool.backends.mersenne_ca import MersenneCA
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.database import DatabaseError
 from factortool.engine import EngineStatus, FactorEngine
 from factortool.http import HttpClient, PermanentHttpError, build_user_agent
 from factortool.interrupt import ABORT, POLL_INTERVAL, Interrupted, InterruptState
 from factortool.model import FactoringModel
 from factortool.number import EcmRun, Number, Outcome
-from factortool.progress import CompositeProgress
+from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.submissions import Submission, SubmissionStore
 
 if TYPE_CHECKING:
     from factortool.config import BackendName, Config
 
-from .helpers import FinishingModel, ecm_run, ecm_to, fake_time, make_config, schedule_work, state_database
+from .helpers import FinishingModel, ecm_to, fake_time, make_config, schedule_work, state_database
 
 
 class FakeBackend(BaseBackend):
@@ -2054,19 +2055,20 @@ def test_resumed_work_continues_from_the_methods_already_run(monkeypatch: pytest
 def test_resumed_work_continues_ecm_from_the_level_reached(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
     """Test that the engine resumes ECM on a retained number after its saved level, saving each level as it ends."""
     composite = HARD_COMPOSITES[0]
-    saved = CompositeProgress(n=composite, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(3))
+    level = ECM_MIN_LEVEL + 1
+    saved = CompositeProgress(n=composite, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(level))
     retain(config, Assignment(n=composite, expires_at=time.time() + 1800.0, progress=(saved,)))
     backend = make_assigning_backend(config)
     levels: list[int] = []
     retained_levels: list[int] = []
 
-    def factor_ecm(n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
+    def factor_ecm(n: int, level: int, *_args: object, curves: int) -> EcmRun:
         retained_levels.append(retained(config)[0].progress[0].ecm_level)
         levels.append(level)
-        return ecm_run([n], level)
+        return EcmRun([n], EcmWork(b1=ECM_CURVES[level][1], curves=curves))
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
-    backend._model = ecm_to(5)
+    backend._model = ecm_to(level + 2)
     monkeypatch.setattr("factortool.number.Number.factor_final", Mock(return_value=None), raising=True)
 
     try:
@@ -2074,9 +2076,9 @@ def test_resumed_work_continues_ecm_from_the_level_reached(monkeypatch: pytest.M
         assert not number.started
 
         assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
-        assert levels == [4, 5]
-        assert retained_levels == [3, 4]
-        assert retained(config)[0].progress == (saved.model_copy(update={"ecm_work": schedule_work(5)}),)
+        assert levels == [level + 1, level + 2]
+        assert retained_levels == [level, level + 1]
+        assert retained(config)[0].progress == (saved.model_copy(update={"ecm_work": schedule_work(level + 2)}),)
     finally:
         backend.close()
 

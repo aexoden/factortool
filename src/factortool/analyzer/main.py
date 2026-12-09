@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from factortool.explore import Exploration, Explorer
-    from factortool.model import Estimate, Report
+    from factortool.model import Estimate, Report, StageReport
 
 import click
 
@@ -174,20 +174,18 @@ def _format_range(estimate: Estimate | None) -> str:
     return f"{_format_seconds(low)}s-{_format_seconds(high)}s"
 
 
-def _stage_name(stage: int) -> str:
-    """Name a stage for a table.
+def _stage_name(stage: StageReport) -> str:
+    """Name a stage for a table, a level of ECM with the curves it runs there.
 
     Returns:
         str: The name.
     """
-    info = STAGES[stage]
+    info = STAGES[stage.stage]
 
     if info.level is None:
         return STAGE_NAMES[info.method]
 
-    curves, b1 = ECM_CURVES[info.level]
-
-    return f"ECM t{info.level} ({curves} x B1={b1})"
+    return f"ECM t{info.level} ({stage.curves} x B1={ECM_CURVES[info.level][1]})"
 
 
 def _print_stages(report: Report, composite: str) -> None:
@@ -198,7 +196,7 @@ def _print_stages(report: Report, composite: str) -> None:
     for stage in report.stages:
         cost, source = _format_cost(stage.estimate)
         decision = "skip" if not stage.run else "run" if stage.estimate is not None else "run (built-in policy)"
-        print(f"  {_stage_name(stage.stage):<28}  {cost}  {source:<10}  {stage.chance * 100:8.3f}%  {decision}")
+        print(f"  {_stage_name(stage):<28}  {cost}  {source:<10}  {stage.chance * 100:8.3f}%  {decision}")
 
 
 def _print_final_methods(  # ruff: ignore[too-many-arguments] (The report, and what production explores)
@@ -292,7 +290,7 @@ def _print_model(  # ruff: ignore[too-many-arguments] (The report and how it was
 ) -> None:
     """Print the expected cost, and what the chances were fitted from."""
     if report.cost is None:
-        uncosted = next((x.stage for x in report.stages if x.run and x.estimate is None), None)
+        uncosted = next((x for x in report.stages if x.run and x.estimate is None), None)
 
         if model.final_estimate(model.final_order(digits)[0], digits) is None:
             reason = "No final method has a cost near this size"

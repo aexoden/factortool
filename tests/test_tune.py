@@ -34,7 +34,7 @@ from pathlib import Path
 import pytest
 
 from factortool.chances import GMP_ECM_PM1
-from factortool.constants import ECM_CURVES
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import (
     CONTENDED_MIN_TIME,
     ECM_B1_WINDOW,
@@ -55,16 +55,19 @@ from factortool.exit_status import ExitStatus
 from factortool.interrupt import FINISH_BATCH, Interrupted, InterruptState
 from factortool.jobs import CpuPool, job_cpus
 from factortool.model import (
+    FIRST_ECM_STAGE,
     PROBE_SAFETY,
     REACH_RUNS,
     SAMPLE_COST_LIMIT,
     STAGES,
     CostSource,
     FactoringModel,
+    FreshPlan,
+    PlannedStage,
     ecm_batches,
 )
 from factortool.number import MethodRun
-from factortool.progress import EcmWork
+from factortool.progress import EcmWork, ecm_level_reached
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
 from factortool.scaling import CPU_SERIAL_SD, CPU_SHARE_METHODS, DEFAULT_SERVER_SHARE, SERVER_METHODS
 from factortool.tools import ToolFailure, YafuBuild, YafuError
@@ -1069,9 +1072,10 @@ def test_a_negligible_term_with_no_estimate_settles_and_a_needed_one_doesnt() ->
     """
     setup = Setup(60, 60, frozenset({"tf", "ecm"}), 4)
     known = Term(60, Step("tf"), "TF", 0.9, 0.01, 10.0, known=True, cost=1.0, window=((1.0, 0, 0.0, 0.0, 0.0),) * 10)
-    tiny = Term(60, ecm_step(13), "ECM t13 (the next level)", 1e-7, MAX_HALF_WIDTH, 1.0, known=False, cost=0.1)
+    step = ecm_step(ECM_MIN_LEVEL)
+    tiny = Term(60, step, f"ECM t{ECM_MIN_LEVEL} (the next level)", 1e-7, MAX_HALF_WIDTH, 1.0, known=False, cost=0.1)
     outline = SizeSummary(60, ("TF",), 0, "siqs", 1, 1, 1.0, 0.0, ())
-    candidates = (Candidate(Sample(ecm_step(13), 60, level=13), "run", 0.1, 0.1),)
+    candidates = (Candidate(Sample(step, 60, level=ECM_MIN_LEVEL), "run", 0.1, 0.1),)
 
     for needed in (False, True):
         terms = (known, dataclasses.replace(tiny, needed=needed))
@@ -1191,6 +1195,22 @@ def test_a_size_whose_cofactors_have_no_final_cost_says_so_and_draws_no_runs_for
     assert all(x.step != Step("nfs_cado") for x in started)
 
 
+def test_the_next_level_is_the_first_the_plans_rounded_curves_leave_short(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the next level of ECM is past any the plan's curves reach, as rounding may take them past its last."""
+    model = FactoringModel(make_config(max_threads=8), CostSource.from_runs(realistic_runs()))
+    level = ECM_MIN_LEVEL
+    work = (EcmWork(b1=ECM_CURVES[level][1], curves=8 * math.ceil(ECM_CURVES[level][0] / 8) * 2),)
+    plan = FreshPlan((PlannedStage(FIRST_ECM_STAGE, 0.0, work[0].curves),), "siqs", 1.0, ecm_work=work)
+    monkeypatch.setattr(model, "fresh_plan", Mock(return_value=plan), raising=True)
+
+    assessment = assess(model, Setup(60, 60, frozenset({"tf", "rho", "pm1", "ecm", "siqs"}), 8))
+
+    assert ecm_level_reached(work) > level
+    assert [x.label for x in assessment.terms if "next level" in x.label] == [
+        f"ECM t{ecm_level_reached(work) + 1} (the next level)"
+    ]
+
+
 def test_a_run_that_may_not_be_usable_gives_a_term_with_no_estimate_one_only_with_that_chance() -> None:
     """Test that a run likely to find the factor gains a term with no estimate only its chance of giving it one."""
     setup = Setup(60, 60, frozenset({"rho", "siqs"}), 4)
@@ -1221,8 +1241,10 @@ def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_n
     model = sim.model()
     setup = sim.setup(60, 61, ["tf", "ecm", "siqs"])
     assessor = _Assessor(model, setup)
-    step = ecm_step(5)
-    term = Term(60, step, "ECM t5", 0.1, 0.2, 5.0, known=True, cost=0.1, window=((1.0, 0, 0.0, 0.0, 0.0),) * 5)
+    step = ecm_step(ECM_MIN_LEVEL)
+    term = Term(
+        60, step, f"ECM t{ECM_MIN_LEVEL}", 0.1, 0.2, 5.0, known=True, cost=0.1, window=((1.0, 0, 0.0, 0.0, 0.0),) * 5
+    )
     terms = [term]
     plan = dataclasses.replace(model.fresh_plan(60), lacking=(step,))
     reasons = _needed(assessor, plan, 60, terms)
@@ -1234,7 +1256,9 @@ def test_a_step_tuning_has_an_estimate_for_but_the_model_lacks_is_unmeasurable_n
 
 def test_a_level_of_ecm_runs_a_batch_of_its_curves() -> None:
     """Test that a run of a level of ECM asks for its curves, up to a small or large batch, and another step for one."""
-    assert Sample(ecm_step(15), 60, level=15).curves == ECM_CURVES[15][0]
+    level = ECM_MIN_LEVEL
+    assert Sample(ecm_step(level), 60, level=level).curves == ECM_BATCH_CURVES
+    assert Sample(ecm_step(level), 60, level=level, large=True).curves == ECM_CURVES[level][0] < ECM_LARGE_BATCH_CURVES
     assert Sample(ecm_step(30), 60, level=30).curves == ecm_batches(30)[0] == ECM_BATCH_CURVES
     assert Sample(ecm_step(30), 60, level=30, large=True).curves == ecm_batches(30)[1] == ECM_LARGE_BATCH_CURVES
     assert ECM_CURVES[30][0] > ECM_LARGE_BATCH_CURVES
@@ -1320,19 +1344,20 @@ def checks(assessment: Assessment) -> list[Candidate]:
 def test_ecm_is_checked_once_a_b1_window_at_the_largest_size_whose_plan_runs_the_level() -> None:
     """Test that the levels checked are a window of B1 apart, from the highest planned down, at their largest sizes.
 
-    A level whose run in production is no larger than a batch isn't checked, nor does it take a window.
+    A level whose run in production is no larger than a batch isn't checked, nor does it take a window, though at these
+    sizes every level planned runs more than a batch.
     """
     model = realistic_model()
     setup = realistic_setup(90, 95)
     due = checks(assess(model, setup))
-    planned: dict[int, int] = {}
+    planned: dict[int, tuple[int, int]] = {}
 
     for digits in setup.sizes:
         for stage in model.fresh_plan(digits).stages:
             if (level := STAGES[stage.stage].level) is not None:
-                planned[level] = max(planned.get(level, 0), digits)
+                planned[level] = max(planned.get(level, (0, 0)), (digits, cast("int", stage.curves)))
 
-    larger = [x for x in planned if check_curves(model, x, planned[x]) is not None]
+    larger = [x for x in planned if check_curves(model, x, *planned[x]) is not None]
     levels = [cast("int", x.sample.level) for x in due]
     log_b1s = [math.log(ECM_CURVES[x][1]) for x in levels]
 
@@ -1341,9 +1366,11 @@ def test_ecm_is_checked_once_a_b1_window_at_the_largest_size_whose_plan_runs_the
     assert levels[0] == max(larger)
     assert all(abs(a - b) >= ECM_B1_WINDOW for a, b in itertools.combinations(log_b1s, 2))
     assert all(any(abs(math.log(ECM_CURVES[x][1]) - y) < ECM_B1_WINDOW for y in log_b1s) for x in larger)
-    assert set(planned) - set(larger)
-    assert all(x.sample.digits == planned[cast("int", x.sample.level)] for x in due)
-    assert all(x.sample.curves == check_curves(model, cast("int", x.sample.level), x.sample.digits) for x in due)
+    assert all(x.sample.digits == planned[cast("int", x.sample.level)][0] for x in due)
+    assert all(
+        x.sample.curves == check_curves(model, cast("int", x.sample.level), *planned[cast("int", x.sample.level)])
+        for x in due
+    )
     assert all(x.wall is not None for x in due)
 
     # --methods without ECM makes none.
@@ -1353,12 +1380,12 @@ def test_ecm_is_checked_once_a_b1_window_at_the_largest_size_whose_plan_runs_the
 def test_a_check_runs_a_whole_level_or_its_first_chunk_where_larger_than_a_batch() -> None:
     """Test that a check asks for the curves factortool would, only where more than a batch, as YAFU rounds both.
 
-    A level of no more curves than a batch is no larger, and a level divided into chunks runs its first, which may be
-    a batch's curves where a curve takes long enough.
+    Even the first level runs more curves than a batch, and a level divided into chunks runs its first, which may be
+    a batch's curves where a curve takes long enough, and is then no larger.
     """
     model = realistic_model()
 
-    assert check_curves(model, 15, 80) is None
+    assert check_curves(model, ECM_MIN_LEVEL, 80) == ECM_CURVES[ECM_MIN_LEVEL][0]
     assert check_curves(model, 20, 80) == ECM_CURVES[20][0]
     assert model.ecm_chunks(20, 80, ECM_CURVES[20][0]) == (ECM_CURVES[20][0],)
     assert (chunks := model.ecm_chunks(30, 80, ECM_CURVES[30][0]))[0] < ECM_CURVES[30][0]
@@ -1377,7 +1404,7 @@ def test_a_check_is_due_once_its_level_has_an_estimate_and_until_one_is_made() -
 
     def due(planned: dict[int, int], model: FactoringModel = model) -> list[Sample]:
         assessor = _Assessor(model, setup)
-        assessor.planned_levels = planned
+        assessor.planned_levels = {level: (digits, ECM_CURVES[level][0]) for level, digits in planned.items()}
         return [x.sample for x in _checks(assessor)]
 
     assert due({30: 100}) == []
@@ -1460,7 +1487,7 @@ def test_a_check_likely_to_find_the_factor_is_not_made() -> None:
 
     def due(planned: dict[int, int]) -> list[Candidate]:
         assessor = _Assessor(model, setup)
-        assessor.planned_levels = planned
+        assessor.planned_levels = {level: (digits, ECM_CURVES[level][0]) for level, digits in planned.items()}
         return _checks(assessor)
 
     assert 2 * model.ecm_found_chance(25, 50, ECM_CURVES[25][0]) > 1
@@ -2605,7 +2632,7 @@ def test_each_method_is_run_with_its_cpus(
         ("yafu_method", 6, 3),
     ]
     assert ecm_calls == [
-        (ECM_CURVES[15][0], ECM_CURVES[15][1], False),
+        (ecm_batches(15)[0], ECM_CURVES[15][1], False),
         (ecm_batches(30)[0], ECM_CURVES[30][1], False),
         (ecm_batches(30)[1], ECM_CURVES[30][1], False),
         (40, ECM_CURVES[30][1], True),

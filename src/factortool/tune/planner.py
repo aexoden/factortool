@@ -61,6 +61,7 @@ from factortool.model import (
     ecm_batches,
     ecm_max_level,
 )
+from factortool.progress import ecm_level_reached
 from factortool.scaling import (
     CPU_SERIAL_SD,
     CPU_SHARE_METHODS,
@@ -637,7 +638,7 @@ class _Assessor:
         # The sizes at which each final method may be the cheapest, and the largest whose fresh plan runs each level of
         # ECM.
         self.contenders: dict[str, set[int]] = {}
-        self.planned_levels: dict[int, int] = {}
+        self.planned_levels: dict[int, tuple[int, int]] = {}
 
         # The first run of each final method with no runs, or the second of one with runs at one size, where it is to
         # be made; where one couldn't be made, as it would take too long, its size and time; and what tuning leaves
@@ -1005,7 +1006,7 @@ class _Assessor:
 
         for planned in plan.stages:
             stage = STAGES[planned.stage]
-            curves = 1 if stage.level is None else self.model.planned_work(stage.level, digits).curves
+            curves = 1 if stage.level is None else planned.curves or self.model.planned_work(stage.level, digits).curves
             forecast = self.forecast(stage.step, digits, curves=curves)
             cost += rough_cost(stage.step, digits, curves) if forecast is None else forecast.cost
             near = near and forecast is not None and forecast.estimate is not None
@@ -1272,12 +1273,14 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
         stage = STAGES[planned.stage]
         step = stage.step
 
-        curves = 1 if stage.level is None else model.planned_work(stage.level, digits).curves
+        curves = 1 if stage.level is None else planned.curves or model.planned_work(stage.level, digits).curves
 
         if stage.level is not None:
             last_ecm = max(last_ecm, stage.level)
             ecm_levels.append(stage.level)
-            assessor.planned_levels[stage.level] = max(assessor.planned_levels.get(stage.level, 0), digits)
+            assessor.planned_levels[stage.level] = max(
+                assessor.planned_levels.get(stage.level, (0, 0)), (digits, curves)
+            )
 
         forecast = assessor.forecast(step, digits, curves=curves)
         parts.append((step, _stage_label(planned.stage), reached, forecast))
@@ -1301,14 +1304,17 @@ def _size_terms(  # ruff: ignore[too-many-locals] (The plan's parts, and the ter
         weight = 0.0 if forecast is None else share * forecast.cost / total
         terms.append(assessor.term(digits, step, label, weight, forecast))
 
-    next_level = last_ecm + 1
+    # The next level is the first the plan's work leaves short of its t-level, as its rounded curves may reach past
+    # the last it runs.
+    next_level = max(last_ecm, ecm_level_reached(plan.ecm_work)) + 1
 
     if (
         "ecm" in methods
         and ECM_MIN_LEVEL <= next_level <= ecm_max_level(digits)
         and digits > model.reach(step := ecm_step(next_level))
     ):
-        forecast = assessor.forecast(step, digits, curves=model.planned_work(next_level, digits).curves)
+        curves = model.planned_work(next_level, digits, model.curves_after(plan, next_level, digits)).curves
+        forecast = assessor.forecast(step, digits, curves=curves)
         weight = 0.0 if forecast is None else reached * forecast.cost / total
         terms.append(assessor.term(digits, step, f"{step_name(step)} (the next level)", weight, forecast, "next"))
 
@@ -1576,17 +1582,24 @@ def _probes(assessor: _Assessor) -> list[Candidate]:
     ]
 
 
-def check_curves(model: FactoringModel, level: int, digits: int) -> int | None:
+def check_curves(model: FactoringModel, level: int, digits: int, curves: int | None = None) -> int | None:
     """Give the curves a check of a level of ECM at a size asks for, if factortool's run there is larger than a batch.
 
-    factortool runs a fresh composite's level whole, or where the model divides it into chunks, as those
-    (FactoringModel.ecm_chunks), the first of which a check runs. It is larger than tuning's small batch (ecm_batches)
-    if it runs more curves, as YAFU rounds both for the engine planned there (ecm_at_once).
+    factortool runs a fresh composite's level as the curves its plan runs there, those left to reach the level's
+    t-level, whole, or where the model divides them into chunks, as those (FactoringModel.ecm_chunks), the first of
+    which a check runs. It is larger than tuning's small batch (ecm_batches) if it runs more curves, as YAFU rounds both
+    for the engine planned there (ecm_at_once).
+
+    Args:
+        model: The model.
+        level: The level.
+        digits: The size.
+        curves: The curves factortool's plan runs at the level, or by default the level's own.
 
     Returns:
         int | None: The curves, as factortool asks for them, or None if its run is no larger than a small batch.
     """
-    curves = model.ecm_chunks(level, digits, ECM_CURVES[level][0])[0]
+    curves = model.ecm_chunks(level, digits, ECM_CURVES[level][0] if curves is None else curves)[0]
     at_once = ecm_at_once(model.planned_work(level, digits).stage1_engine)
 
     return curves if ecm_run_curves(curves, at_once) > ecm_run_curves(ecm_batches(level)[0], at_once) else None
@@ -1616,12 +1629,12 @@ def _checks(assessor: _Assessor) -> list[Candidate]:
     chosen = [math.log(run.step.b1 or 1) for run in made_checks(assessor.ecm, setup)]
     checks: list[Candidate] = []
 
-    for level, digits in sorted(assessor.planned_levels.items(), reverse=True):
+    for level, (digits, planned) in sorted(assessor.planned_levels.items(), reverse=True):
         step = ecm_step(level)
         log_b1 = math.log(ECM_CURVES[level][1])
 
         if (
-            (curves := check_curves(model, level, digits)) is None
+            (curves := check_curves(model, level, digits, planned)) is None
             or 2 * (usable := 1 - model.ecm_found_chance(level, digits, curves)) < 1
             or any(abs(log_b1 - x) < ECM_B1_WINDOW for x in chosen)
         ):

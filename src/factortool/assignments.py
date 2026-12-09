@@ -13,8 +13,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from sqlite3 import Connection
 
+    from factortool.chances import PretestMethod
     from factortool.database import StateDatabase
-    from factortool.progress import PretestMethod
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field

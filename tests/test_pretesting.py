@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from factortool.chances import Pm1Method, YafuPretests, ecm_chance, pretest_chance
-from factortool.constants import ECM_CURVES
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.efficiency import EcmEfficiency
 from factortool.pretesting import (
     DEPTHS,
@@ -243,7 +243,7 @@ def test_outcomes_are_read_for_each_fresh_composite_of_the_backend(database: Sta
     other = add_session(database, "mersenne_ca")
     yafu = add_session(database, "factordb", "yafu")
     a, b, c, d = 10**20 + 1, 10**30 + 3, 10**40 + 7, 10**25 + 9
-    curves, b1 = ECM_CURVES[10]
+    curves, b1 = ECM_CURVES[ECM_MIN_LEVEL]
 
     add_run(database, session, "tf", a, factors=(73, a // 73))
     add_run(database, session, "tf", b)
@@ -342,7 +342,7 @@ def test_a_run_of_ecm_that_found_a_factor_is_split_at_its_last_batch(database: S
     session = add_session(database, "factordb")
     n = 10**30 + 3
     p = 10**5 + 3
-    curves, b1 = ECM_CURVES[10]
+    curves, b1 = ECM_CURVES[ECM_MIN_LEVEL]
     add_run(database, session, "ecm", n, b1=b1, curves=curves + 4, engine="gmp-ecm", factors=(p, n // p))
 
     (outcome,) = load_outcomes(database, "factordb", EcmEfficiency())

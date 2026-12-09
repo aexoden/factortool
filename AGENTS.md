@@ -112,6 +112,14 @@ piece together from them.
   backend's outcomes. Where a cost is missing it defers to a built-in policy
   (`_default_decision`). Production, `analyzer` and `tune` must decide by the
   same rules, so put a rule in the model rather than in one of them.
+- **ECM levels** (`constants.py`, `progress.py`): each level is a t-level, and
+  `ECM_CURVES` gives the curves that reach it alone. A composite's level is the
+  t-level its recorded work and any reported t-level amount to, and a level
+  runs only the curves left to reach its t-level (`curves_left`), so its real
+  cost depends on what ran before: plans cost a level that follows another as
+  the levels below run in turn leave it (`FactoringModel._ladder`). Anything
+  that costs or sizes a level's run must use the curves it runs there, not
+  `ECM_CURVES`.
 - **Exploration** (`explore.py`): spends `explore_share` of a batch on runs that
   measure uncertain costs, valued as `tune`'s planner values its runs.
 - **Tuning** (`tune/`): runs generated semiprimes as `CpuPool` jobs and records

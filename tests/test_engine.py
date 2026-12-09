@@ -16,9 +16,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from factortool.chances import PretestMethod
     from factortool.model import ExploreKind
     from factortool.number import ResultSink
-    from factortool.progress import PretestMethod
 
 import pytest
 
@@ -30,7 +30,7 @@ from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, 
 from factortool.jobs import Duration, job_cpus, run_failed
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
 from factortool.number import ChunkedLevel, EcmRun, Number, Outcome
-from factortool.progress import CompositeProgress, EcmWork
+from factortool.progress import CompositeProgress, EcmWork, level_curves_left
 from factortool.tools import (
     CompletedTool,
     ToolDeadlineExceeded,
@@ -48,6 +48,7 @@ from .helpers import (
     flat_costs,
     heartbeat_stopped,
     installed_interrupts,
+    ladder_curves,
     make_config,
     make_model,
     make_number,
@@ -87,8 +88,8 @@ def stub_steps(
 ) -> list[tuple[str, int]]:
     """Make every stage and final method a stand-in that records itself and marks its work done.
 
-    The numbers run every pretest, then ECM up to a level (or the level a function gives for their digits), and then
-    a final method, which leaves them as they were.
+    The numbers run every pretest, then ECM up to a level (or the level a function gives for their digits), each level
+    running the curves that bring the work up to it, and then a final method, which leaves them as they were.
 
     Args:
         monkeypatch: The monkeypatch fixture.
@@ -119,8 +120,8 @@ def stub_steps(
         if info.level is None:
             self._progress[n] = progress.after(cast("PretestMethod", info.method))
         else:
-            curves, b1 = ECM_CURVES[info.level]
-            self._progress[n] = progress.after_ecm(EcmWork(b1=b1, curves=curves))
+            work = EcmWork(b1=ECM_CURVES[info.level][1], curves=level_curves_left(progress, info.level))
+            self._progress[n] = progress.after_ecm(work)
 
         label = STAGE_LABELS.get(stage, "ecm")
         attempted.append((label, self.n))
@@ -884,12 +885,12 @@ def test_ecm_skips_levels_a_number_has_already_done(monkeypatch: pytest.MonkeyPa
     config = make_config()
     early = Number(105, config, make_model(), None)
     ahead = Number(1001, config, make_model(), None)
-    ahead._progress = {1001: CompositeProgress(n=1001, completed=PRETESTED, ecm_work=schedule_work(3))}
-    steps = stub_steps(monkeypatch, ecm_level=lambda digits: {3: 2, 4: 4}[digits])
+    ahead._progress = {1001: CompositeProgress(n=1001, completed=PRETESTED, ecm_work=schedule_work(ECM_MIN_LEVEL + 1))}
+    steps = stub_steps(monkeypatch, ecm_level=lambda digits: {3: ECM_MIN_LEVEL, 4: ECM_MIN_LEVEL + 2}[digits])
 
     assert FactorEngine(config, InterruptState()).run([early, ahead]) == EngineStatus.SUCCESS
     assert [x for x in steps if x[0] == "ecm"] == [("ecm", 105), ("ecm", 1001)]
-    assert [x._progress_of(x.n).ecm_level for x in (early, ahead)] == [2, 4]
+    assert [x._progress_of(x.n).ecm_level for x in (early, ahead)] == [ECM_MIN_LEVEL, ECM_MIN_LEVEL + 2]
 
 
 @pytest.mark.parametrize(("mode", "steps"), [("yafu", ["yafu"]), ("standard", ["ecm", "final"])])
@@ -936,7 +937,7 @@ def test_each_step_says_how_many_numbers_are_left_when_it_starts(monkeypatch: py
         "Starting trial factoring (2 of 2 numbers left)",
         "Starting rho factoring (2 of 2 numbers left)",
         "Starting P-1 factoring (2 of 2 numbers left)",
-        f"Starting ECM at t-level {ECM_MIN_LEVEL} with 5 curves of B1 = 340 (2 of 2 numbers left)",
+        f"Starting ECM to t-level {ECM_MIN_LEVEL} with B1 = {ECM_CURVES[ECM_MIN_LEVEL][1]} (2 of 2 numbers left)",
         "Starting final factoring (1 of 2 numbers left)",
     ]
 
@@ -1128,10 +1129,12 @@ def test_a_final_job_is_told_the_time_left_before_the_hard_time_limit(monkeypatc
     assert all(x is not None and 990.0 < x <= 1000.0 for x in asked)
 
 
-# The level of ECM the chunk tests run, its B1, and the work its composites have had before it.
+# The level of ECM the chunk tests run, its B1, the work its composites have had before it, and the curves of it left
+# after that work.
 CHUNKED_LEVEL = 30
 CHUNKED_B1 = ECM_CURVES[CHUNKED_LEVEL][1]
 BEFORE_CHUNKED = schedule_work(CHUNKED_LEVEL - 1)
+CHUNKED_CURVES = ladder_curves(CHUNKED_LEVEL)
 
 # Primes, and a composite to be their cofactor, as the chunk tests take them.
 PRIME = 1009
@@ -1183,7 +1186,7 @@ class ChunkRuns:
             int: The curves.
         """
         with self.lock:
-            return sum(curves or ECM_CURVES[CHUNKED_LEVEL][0] for x, curves, _ in self.ecm if x == n)
+            return sum(curves or CHUNKED_CURVES for x, curves, _ in self.ecm if x == n)
 
 
 def chunked_ecm(monkeypatch: pytest.MonkeyPatch, script: ChunkScript) -> ChunkRuns:
@@ -1200,7 +1203,7 @@ def chunked_ecm(monkeypatch: pytest.MonkeyPatch, script: ChunkScript) -> ChunkRu
         with runs.lock:
             runs.ecm.append((n, curves, part))
 
-        return script(n, curves or ECM_CURVES[CHUNKED_LEVEL][0], part)
+        return script(n, curves or CHUNKED_CURVES, part)
 
     def factor_final(self: Number, n: int, _method: str, **_kwargs: object) -> None:
         with runs.lock:
@@ -1274,7 +1277,7 @@ def test_one_number_runs_a_level_of_ecm_on_every_cpu(monkeypatch: pytest.MonkeyP
     assert FactorEngine(make_config(max_threads=cpus), InterruptState()).run([number]) == EngineStatus.SUCCESS
     assert held == [1] * cpus
     assert runs.parts(CHUNKED) == list(range(cpus))
-    assert runs.curves(CHUNKED) == ECM_CURVES[CHUNKED_LEVEL][0]
+    assert runs.curves(CHUNKED) == CHUNKED_CURVES
     assert runs.finished == [CHUNKED]
     assert number.factored
 
@@ -1310,12 +1313,12 @@ def test_a_level_stops_claiming_chunks_once_another_job_raises(monkeypatch: pyte
 
 
 def test_a_level_of_ecm_of_one_chunk_runs_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that a level the model doesn't divide runs as one job asking for the level's curves, as before chunks."""
+    """Test that a level the model doesn't divide runs as one job asking for its curves left, as before chunks."""
     runs = chunked_ecm(monkeypatch, finding_nothing)
     number = chunked_number(monkeypatch, CHUNKED, 1)
 
     assert FactorEngine(make_config(max_threads=4), InterruptState()).run([number]) == EngineStatus.SUCCESS
-    assert runs.ecm == [(CHUNKED, ECM_CURVES[CHUNKED_LEVEL][0], 0)]
+    assert runs.ecm == [(CHUNKED, CHUNKED_CURVES, 0)]
     assert runs.finished == [CHUNKED]
 
 
@@ -1353,11 +1356,11 @@ def test_a_factor_found_mid_level_drops_the_chunks_not_started_and_replans_the_c
     monkeypatch.setattr(Number, "_apply_ecm_chunk", applied, raising=True)
     runs = chunked_ecm(monkeypatch, script)
     number = chunked_number(monkeypatch, n, 4)
-    total = ECM_CURVES[CHUNKED_LEVEL][0]
+    total = CHUNKED_CURVES
 
     assert FactorEngine(make_config(max_threads=2), InterruptState()).run([number]) == EngineStatus.SUCCESS
     assert runs.parts(n) == [0, 1]
-    assert runs.curves(CHUNKED) == total - 9 - 28
+    assert runs.curves(CHUNKED) == total - 9 - split_evenly(4)(CHUNKED_LEVEL, 41, total)[1]
     assert runs.parts(CHUNKED) == [0, 1, 2, 3]
     assert number.prime_factors == [PRIME, CHUNKED]
     assert runs.finished == [CHUNKED]
@@ -1432,7 +1435,7 @@ def test_an_interrupted_level_resumes_with_the_curves_left(monkeypatch: pytest.M
 
     backend = Mock(checkpoint=Mock(side_effect=checkpoint))
     number = chunked_number(monkeypatch, CHUNKED, 4, backend=backend)
-    total = ECM_CURVES[CHUNKED_LEVEL][0]
+    total = CHUNKED_CURVES
 
     assert FactorEngine(make_config(), interrupts).run([number]) == EngineStatus.INTERRUPTED
     assert runs.parts(CHUNKED) == [0, 1]
@@ -1589,7 +1592,7 @@ def test_a_levels_first_chunk_runs_the_rest_on_one_cpu_while_nothing_is_spare(mo
     assert FactorEngine(make_config(), InterruptState()).run([number]) == EngineStatus.SUCCESS
     assert runs.parts(CHUNKED) == [0, 1, 2, 3]
     assert len(set(threads.values())) == 1
-    assert runs.curves(CHUNKED) == ECM_CURVES[CHUNKED_LEVEL][0]
+    assert runs.curves(CHUNKED) == CHUNKED_CURVES
 
 
 def test_failing_chunks_of_one_level_count_once_toward_the_tools_failures(monkeypatch: pytest.MonkeyPatch) -> None:

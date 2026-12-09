@@ -14,13 +14,14 @@ from unittest.mock import Mock
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
-    from factortool.progress import PretestMethod
+    from factortool.chances import PretestMethod
 
 import pytest
 
 from loguru import logger
 
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
+from factortool.ecm import gmp_ecm_default_b2
 from factortool.jobs import Duration
 from factortool.model import FIRST_ECM_STAGE
 from factortool.number import ChunkedLevel, EcmChunk, EcmRun, Number, refine_by_found
@@ -28,7 +29,7 @@ from factortool.progress import CompositeProgress, EcmWork
 from factortool.tools import ToolFailure
 from factortool.util import format_number
 
-from .helpers import TOOL_STOP_TIMEOUT, ecm_to, make_config, schedule_work
+from .helpers import TOOL_STOP_TIMEOUT, ecm_to, ladder_curves, make_config, schedule_work
 
 PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
 
@@ -37,8 +38,10 @@ LEVEL = 30
 B1 = ECM_CURVES[LEVEL][1]
 STAGE = FIRST_ECM_STAGE + LEVEL - ECM_MIN_LEVEL
 
-# The work each composite has had before the level.
+# The work each composite has had before the level, and the curves of the level that work leaves (ladder_curves) in
+# three chunks of different sizes.
 BEFORE = schedule_work(LEVEL - 1)
+CHUNKS = (50, 45, 38)
 
 # Primes, and a cofactor taken to be composite.
 P, Q = 1009, 1013
@@ -124,12 +127,13 @@ def test_a_level_divided_into_chunks_is_returned_for_its_chunks_to_run(monkeypat
     number, level, ran = chunked_number(
         monkeypatch,
         COFACTOR,
-        (40, 40, 31),
+        CHUNKS,
         nothing,
         backend=lambda number: snapshots.append(len(ecm_of(number, COFACTOR))),
     )
 
-    assert level.curves == (40, 40, 31)
+    assert sum(CHUNKS) == ladder_curves(LEVEL)
+    assert level.curves == CHUNKS
     ended: list[bool] = []
 
     for chunk in level.chunks:
@@ -138,7 +142,7 @@ def test_a_level_divided_into_chunks_is_returned_for_its_chunks_to_run(monkeypat
 
     assert ran == [0, 1, 2]
     assert ended == [False, False, True]
-    assert ecm_of(number, COFACTOR) == (*BEFORE, work(40), work(40), work(31))
+    assert ecm_of(number, COFACTOR) == (*BEFORE, *map(work, CHUNKS))
     assert snapshots == [len(BEFORE) + 1, len(BEFORE) + 2, len(BEFORE) + 3]
     assert number._progress_of(COFACTOR).ecm_level == LEVEL
     assert number.factor_stage(STAGE) is None
@@ -151,7 +155,7 @@ def test_a_level_whose_chunks_ran_short_of_their_curves_is_warned_about(monkeypa
     def short(n: int, curves: int, part: int) -> EcmRun:
         return nothing(n, curves - 10, part)
 
-    number, level, _ = chunked_number(monkeypatch, COFACTOR, (40, 40, 31), short)
+    number, level, _ = chunked_number(monkeypatch, COFACTOR, CHUNKS, short)
     messages: list[str] = []
     sink = logger.add(messages.append, format="{message}", level="WARNING")
 
@@ -163,8 +167,26 @@ def test_a_level_whose_chunks_ran_short_of_their_curves_is_warned_about(monkeypa
         logger.remove(sink)
 
     assert number._progress_of(COFACTOR).ecm_level < LEVEL
-    expected = f"ECM ran only 81 curves at level {LEVEL} on {format_number(COFACTOR)} without finding a factor"
+    curves = sum(CHUNKS) - 10 * len(CHUNKS)
+    expected = f"ECM ran only {curves} curves at level {LEVEL} on {format_number(COFACTOR)} without finding a factor"
     assert messages == [f"{expected}, so the level is left incomplete\n"]
+
+
+def test_a_level_whose_chunks_fell_short_on_b2_runs_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a level whose chunks ran every curve asked, short of its t-level on a smaller B2, may run the rest."""
+
+    def small_b2(n: int, curves: int, _part: int) -> EcmRun:
+        return EcmRun([n], EcmWork(b1=B1, curves=curves, b2=gmp_ecm_default_b2(B1) // 2))
+
+    number, level, _ = chunked_number(monkeypatch, COFACTOR, CHUNKS, small_b2)
+
+    for chunk in level.chunks:
+        number.run_ecm_chunk(chunk)
+        _ = number.end_ecm_chunk(chunk)
+
+    assert number._progress_of(COFACTOR).ecm_level < LEVEL
+    assert number._decision(COFACTOR).stage == STAGE
+    assert not number.needs_final()
 
 
 def test_a_chunk_counted_as_ended_twice_ends_the_level_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -431,7 +453,7 @@ def test_refining_a_composite_by_factors_found_keeps_its_product() -> None:
 
 def test_a_claimed_chunk_runs_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that the first chunk still to start is claimed, run by its claimant, and not run again by its own job."""
-    number, level, ran = chunked_number(monkeypatch, COFACTOR, (40, 40, 31), nothing)
+    number, level, ran = chunked_number(monkeypatch, COFACTOR, CHUNKS, nothing)
     first, second, third = level.chunks
 
     number.run_ecm_chunk(first)
@@ -458,21 +480,21 @@ def test_a_levels_first_chunk_is_estimated_to_run_the_chunks_still_to_start(monk
 
     Every other chunk's job runs only its own.
     """
-    number, level, _ = chunked_number(monkeypatch, COFACTOR, (40, 40, 31), nothing)
+    number, level, _ = chunked_number(monkeypatch, COFACTOR, CHUNKS, nothing)
     first, second, third = level.chunks
     longest = Mock(return_value=Duration(1.0, 2.0))
     monkeypatch.setattr(number._model, "ecm_chunks_duration", longest, raising=True)
 
     assert number.chunk_duration(first) == Duration(1.0, 2.0)
-    longest.assert_called_with(LEVEL, len(str(COFACTOR)), [40, 40, 31])
+    longest.assert_called_with(LEVEL, len(str(COFACTOR)), list(CHUNKS))
 
     number.run_ecm_chunk(first)
     assert number.claim_ecm_chunk(level) == second
     assert number.chunk_duration(first) == Duration(1.0, 2.0)
-    longest.assert_called_with(LEVEL, len(str(COFACTOR)), [40, 31])
+    longest.assert_called_with(LEVEL, len(str(COFACTOR)), [CHUNKS[0], CHUNKS[2]])
 
     assert number.chunk_duration(third) == Duration(1.0, 2.0)
-    longest.assert_called_with(LEVEL, len(str(COFACTOR)), [31])
+    longest.assert_called_with(LEVEL, len(str(COFACTOR)), [CHUNKS[2]])
 
 
 # Primes, so large that trial division wouldn't find them.

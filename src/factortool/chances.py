@@ -13,7 +13,7 @@ import itertools
 import math
 
 from functools import cache
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -27,9 +27,10 @@ from factortool.util import SMALL_PRIME_LIMIT
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-    from factortool.progress import PretestMethod
-
 FloatArray = npt.NDArray[np.float64]
+
+# The methods run once on each composite before ECM.
+PretestMethod = Literal["tf", "rho", "pm1"]
 
 # The group order of a curve of ECM is as likely smooth as a number this much smaller in the log, as its torsion makes
 # it divisible by small primes. GMP-ECM's value, which an engine's efficiency (`efficiency` below) adjusts.

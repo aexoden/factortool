@@ -16,8 +16,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
     from pathlib import Path
 
+    from factortool.chances import PretestMethod
     from factortool.config import Config
-    from factortool.progress import PretestMethod
 
 import pytest
 
@@ -127,7 +127,9 @@ def finishing(model: FactoringModel, digits: int = DIGITS) -> CompositeProgress:
         if info.level is None:
             progress = progress.after(cast("PretestMethod", info.method))
         else:
-            progress = progress.after_ecm(model.planned_work(info.level, digits))
+            progress = progress.after_ecm(
+                model.planned_work(info.level, digits, model.curves_left(progress, info.level, digits))
+            )
 
     return progress
 
@@ -468,7 +470,7 @@ def test_the_notice_names_each_step_lacking_once_in_the_order_they_run() -> None
     sizes, labels = explored.lacking()
 
     assert sizes == list(range(40, 111))
-    assert labels == ["TF", "Rho", "P-1", "ECM t2\u2013t37", "CADO-NFS", "SIQS"]
+    assert labels == ["TF", "Rho", "P-1", f"ECM t{ECM_MIN_LEVEL}\u2013t37", "CADO-NFS", "SIQS"]
     assert any((x.kind, x.step, x.digits) == ("first_run_too_long", "YAFU NFS", 85) for x in explored.assessment.notes)
 
 

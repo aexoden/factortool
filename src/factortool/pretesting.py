@@ -40,9 +40,9 @@ from factortool.efficiency import ecm_batch
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from factortool.chances import PretestMethod
     from factortool.database import StateDatabase
     from factortool.efficiency import EcmEfficiency
-    from factortool.progress import PretestMethod
 
 # The B1 GMP-ECM's table gives each t-level, by which the depth of a t-level is the expected number of its curves needed
 # to find a factor of that many digits. B1 between them is interpolated in the log.
@@ -110,21 +110,30 @@ def t_level_b1(t: float) -> float:
     return math.exp(float(np.interp(t, levels, [math.log(_T_LEVEL_B1[x]) for x in levels])))
 
 
-def t_level_miss(t: float) -> FloatArray:
-    """Give the chance that ECM to a t-level misses a prime factor of each size bin.
+def t_level_expected(t: float) -> FloatArray:
+    """Give the factors of each size bin that ECM to a t-level is expected to find.
 
-    A t-level is the curves at its B1 expected to find a factor of t digits, so it misses a factor of each size with a
-    chance of exp(-c(s) / c(t)), where c is the chance a curve finds one.
+    A t-level is the curves at its B1 expected to find a factor of t digits, so it is expected to find c(s) / c(t) of
+    each size, where c is the chance a curve finds one.
 
     Returns:
-        FloatArray: The chances, by size bin.
+        FloatArray: The expected factors, by size bin.
     """
     b1 = round(t_level_b1(t))
     chance = ecm_curve_chance(b1, gmp_ecm_default_b2(b1))
     # The bin of factors of t digits is at index t - 1.
     at_t = float(np.interp(t - 1, np.arange(MAX_FACTOR_DIGITS, dtype=np.float64), chance))
 
-    return np.exp(-chance / at_t)
+    return chance / at_t
+
+
+def t_level_miss(t: float) -> FloatArray:
+    """Give the chance that ECM to a t-level misses a prime factor of each size bin (t_level_expected).
+
+    Returns:
+        FloatArray: The chances, by size bin.
+    """
+    return np.exp(-t_level_expected(t))
 
 
 @cache

@@ -325,6 +325,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   run at once, so allow memory for them: about 1 GiB for each CPU up to 120
   digits. A tool that fails three times in a row ends the run once the other
   numbers being factored have finished.
+- ECM's schedule is revised: its levels are the t-levels from t15 to t70, each
+  with a B1 chosen for AVX-ECM's measured costs and the curves that alone reach
+  its t-level, and a level run after others runs only the curves that bring
+  their work, with any t-level the backend reported, up to its own, so that the
+  work of each level counts toward the next. The levels below t15, which trial
+  factoring, rho and P-1 leave almost nothing for and AVX-ECM's batches of 8
+  curves ran together, are gone. Runs of the old schedule's B1s still inform the
+  new levels' costs.
 - Rho takes at most 1,000 gcds on each polynomial, YAFU's `rhomax`, which
   YAFU calls iterations though each gcd follows up to 256 of them, and P-1 runs
   with B1 = 100,000 and B2 = 10^7, given to YAFU explicitly so that `yafu.ini`

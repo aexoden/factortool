@@ -22,7 +22,7 @@ from loguru import logger
 
 from factortool.analyzer import main as analyzer_main
 from factortool.analyzer.main import NO_DATA_EXIT_STATUS, main
-from factortool.constants import ECM_CURVES
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.costs import ECM_B1_WINDOW, NEAR_DIGITS
 from factortool.database import StateDatabase
 from factortool.exit_status import ExitStatus
@@ -166,7 +166,7 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
     assert steps[0].split()[:4] == ["TF", "0.002s", "12", "runs"]
     assert steps[0].endswith("run")
     # A level of ECM rests on the runs of ECM near both its B1 and the size, of every B1 near its own.
-    b1 = ECM_CURVES[2][1]
+    b1 = ECM_CURVES[ECM_MIN_LEVEL][1]
     near = sum(
         1
         for run in realistic_runs()
@@ -174,7 +174,8 @@ def test_the_steps_and_final_methods_are_shown_as_factortool_decides_them(
         and abs(run.digits - DIGITS) <= NEAR_DIGITS
         and abs(math.log((run.step.b1 or 1) / b1)) < ECM_B1_WINDOW
     )
-    ecm = next(line for line in steps if line.startswith("ECM t2 "))
+    ecm = next(line for line in steps if line.startswith(f"ECM t{ECM_MIN_LEVEL} "))
+    assert ecm.split()[2:5] == [f"({ECM_CURVES[ECM_MIN_LEVEL][0]}", "x", f"B1={b1})"]
     assert ecm.split()[6:8] == [str(near), "runs"]
     assert near > len(REALISTIC_SIZES)
 
@@ -305,7 +306,7 @@ def test_a_composite_with_a_reported_pretest_can_be_analyzed(
 ) -> None:
     """Test that --pretest-ratio analyzes a composite the backend reports pretested, from the first stage it leaves.
 
-    A ratio of 0.25 is t15 at 60 digits, whose B1 of 2,000 covers the ECM levels up to t9, at 1,950.
+    A ratio of 0.25 is t15 at 60 digits, which reaches the schedule's first level of ECM, t15, so it starts at t16.
     """
     record_tuning(tmp_path)
 
@@ -313,7 +314,7 @@ def test_a_composite_with_a_reported_pretest_can_be_analyzed(
 
     assert lines[0] == f"Factoring a {DIGITS}-digit composite from factordb, reported pretested to t15.0:"
     steps = lines[lines.index("Steps, for a composite pretested as reported whose earlier steps found nothing:") + 2 :]
-    assert steps[0].startswith("ECM t10 ")
+    assert steps[0].startswith(f"ECM t{ECM_MIN_LEVEL + 1} ")
     assert any(line.startswith("Expected cost of completing a composite pretested as reported:") for line in lines)
 
 

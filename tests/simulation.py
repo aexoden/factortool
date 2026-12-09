@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     import pytest
 
+from factortool.constants import ECM_MIN_LEVEL
 from factortool.engine import FINAL_STEP, STEPS, PendingStep
 from factortool.jobs import (
     Duration,
@@ -425,7 +426,7 @@ def _ecm_step(level: int) -> int:
     Returns:
         int: The index into STEPS.
     """
-    step = FIRST_ECM_STAGE + level - 2 - 1
+    step = FIRST_ECM_STAGE + level - ECM_MIN_LEVEL - 1
     assert STAGES[step + 1].level == level
     assert STEPS[step].stage == step + 1
 
@@ -437,9 +438,9 @@ def make_number(
 ) -> SimNumber:
     """Make a number of a size: rho, P-1 and ECM level by level, then a final method, each step finding nothing.
 
-    ECM takes ecm_share of the final method's CPU time, over levels each 1.3 times as long as the one before, up to
-    level digits / 4, and a level longer than CHUNK_SECONDS is divided into chunks of no more than that. Each job's time
-    is its estimate times a lognormal factor of the noise.
+    ECM takes ecm_share of the final method's CPU time, over digits / 4 - 1 levels from the schedule's first, each 1.3
+    times as long as the one before, and a level longer than CHUNK_SECONDS is divided into chunks of no more than that.
+    Each job's time is its estimate times a lognormal factor of the noise.
 
     Returns:
         SimNumber: The number.
@@ -448,16 +449,16 @@ def make_number(
     def actual(estimate: float) -> float:
         return estimate * math.exp(rng.gauss(0.0, noise)) if noise else estimate
 
-    top = max(2, digits // 4)
+    levels = max(1, digits // 4 - 1)
     ratio = 1.3
-    first = ecm_share * final * (ratio - 1) / (ratio ** (top - 1) - 1)
+    first = ecm_share * final * (ratio - 1) / (ratio**levels - 1)
     steps = {
         0: SimStep(0, rho := max(0.05, 0.002 * final), actual(rho)),
         1: SimStep(1, pm1 := 0.01 * final, actual(pm1)),
     }
 
-    for level in range(2, top + 1):
-        estimate = first * ratio ** (level - 2)
+    for level in range(ECM_MIN_LEVEL, ECM_MIN_LEVEL + levels):
+        estimate = first * ratio ** (level - ECM_MIN_LEVEL)
         step = _ecm_step(level)
         steps[step] = SimStep(step, estimate, actual(estimate), max(1, math.ceil(estimate / CHUNK_SECONDS)))
 

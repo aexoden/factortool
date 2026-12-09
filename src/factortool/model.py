@@ -78,18 +78,17 @@ from factortool.pretesting import (
     fit_depth_weights,
     load_outcomes,
     reported_miss,
-    t_level_b1,
     theoretical_weights,
 )
-from factortool.progress import CompositeProgress, EcmWork, level_curves_left
+from factortool.progress import CompositeProgress, EcmWork, level_curves, level_curves_left
 from factortool.scaling import JobSizing, ThreadScaling
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
+    from factortool.chances import PretestMethod
     from factortool.config import Config
     from factortool.database import StateDatabase
-    from factortool.progress import PretestMethod
 
 # A run that split a composite, as split_weights takes it: a pretest, curves of ECM, or a final method.
 type SplitRun = PretestMethod | EcmWork | Literal["final"]
@@ -243,17 +242,6 @@ def default_ecm_level(digits: int) -> int:
     return digits // 3 if digits // 3 >= ECM_MIN_LEVEL else 0
 
 
-def reported_ecm_level(t_level: float) -> int:
-    """Give the highest level of the ECM schedule a reported t-level covers: the last whose B1 is no higher than its.
-
-    Returns:
-        int: The level, or zero if it covers none.
-    """
-    b1 = t_level_b1(t_level)
-
-    return max((level for level, (_, level_b1) in ECM_CURVES.items() if level_b1 <= b1), default=0)
-
-
 def _fresh_progress(digits: int, reported_t_level: float | None = None) -> CompositeProgress:
     """Give the work of a fresh composite of a size, which is none but any the backend reported.
 
@@ -268,19 +256,16 @@ def _fresh_progress(digits: int, reported_t_level: float | None = None) -> Compo
 def stage_position(progress: CompositeProgress) -> int:
     """Give the first stage a composite may still run: the one after the last it has run.
 
-    A t-level of ECM the backend reported counts as having run the levels it covers (reported_ecm_level).
+    A composite with ECM run on it, or reported to a t-level that reaches a level, may run only the levels above the
+    t-level that reaches (CompositeProgress.ecm_level). A reported t-level that reaches none leaves the pretests to run.
 
     Returns:
         int: The stage's index into STAGES.
     """
     position = max((i + 1 for i, x in enumerate(STAGES[:FIRST_ECM_STAGE]) if x.method in progress.completed), default=0)
-    levels = [progress.ecm_level + 1] if progress.ecm_work else []
 
-    if progress.reported_t_level is not None and (reported := reported_ecm_level(progress.reported_t_level)) > 0:
-        levels.append(reported + 1)
-
-    if levels:
-        level = max(ECM_MIN_LEVEL, *levels)
+    if progress.ecm_work or progress.ecm_level >= ECM_MIN_LEVEL:
+        level = max(ECM_MIN_LEVEL, progress.ecm_level + 1)
         position = max(position, FIRST_ECM_STAGE + level - ECM_MIN_LEVEL)
 
     return position
@@ -483,12 +468,18 @@ class _Sizing:
 
 @dataclass(frozen=True)
 class StageReport:
-    """A stage as the analyzer reports it: its cost, its chance of finding a factor, and whether it is run."""
+    """A stage as the analyzer reports it: its cost, its chance of finding a factor, and whether it is run.
+
+    A level of ECM is reported as it would run there, its curves those left to reach its t-level.
+    """
 
     stage: int
     estimate: Estimate | None
     chance: float
     run: bool
+
+    # The curves a level of ECM runs, as YAFU rounds them, or None for a pretest.
+    curves: int | None = None
 
 
 @dataclass(frozen=True)
@@ -510,6 +501,9 @@ class PlannedStage:
     stage: int
     chance: float
 
+    # The curves a level of ECM runs there, those left to reach its t-level, as YAFU rounds them, or None for a pretest.
+    curves: int | None = None
+
 
 @dataclass(frozen=True)
 class FreshPlan:
@@ -526,6 +520,9 @@ class FreshPlan:
     # final method's cost, the largest such cofactor's size (FactoringModel.cofactor_gap), or zero.
     lacking: tuple[Step, ...] = ()
     cofactors: int = 0
+
+    # The curves of ECM the plan runs, as production would record them.
+    ecm_work: tuple[EcmWork, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -587,7 +584,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         self._spreads: dict[tuple[Step, int], tuple[float, float] | None] = {}
         self._decisions: dict[tuple[object, ...], Decision] = {}
         self._stage_estimates: dict[tuple[int, int, bool], Estimate | None] = {}
-        self._detects: dict[tuple[int, int], FloatArray] = {}
+        self._detects: dict[tuple[int, int, bool], FloatArray] = {}
+        self._following: dict[tuple[int, int, bool], float] = {}
+        self._ladders: dict[int, dict[int, EcmWork | None]] = {}
         self._usable: dict[tuple[Step, int], float] = {}
         self._reach: dict[Step, int] = {}
 
@@ -886,13 +885,13 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
     def _partial_stages(
         self, progress: CompositeProgress, digits: int, position: int
     ) -> dict[int, tuple[float, FloatArray]]:
-        """Give the cost and chances of each level of ECM from a composite's position that it has run in part.
+        """Give the cost and chances of each level of ECM from a composite's position that its work has gone partway to.
 
-        A composite may have run some curves of a level above its position, as one interrupted in a level its plan
-        skipped up to, and curves run at a higher B1 count for each level below. Such a level runs only the curves of it
-        left (progress.level_curves_left), so that is what it costs and what its chances are of, the curves already run
-        being in the composite's posterior. As only curves at its B1 or above count for a level, the levels below it
-        that a plan runs first leave its curves left as they are.
+        The ECM run on a composite, and any a backend reported, take it part of the way to the t-level of each level
+        above, so a level a plan starts at runs only the curves that bring it the rest of the way
+        (curves_left), and that is what it costs and what its chances are of, the work already run being
+        in the composite's posterior. A level that follows another in a plan is costed instead as the levels below it
+        leave it (_plan_steps).
 
         Returns:
             dict[int, tuple[float, FloatArray]]: The cost (infinite if it has none) and chance of finding a factor of
@@ -900,17 +899,19 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """
         partial: dict[int, tuple[float, FloatArray]] = {}
 
-        if not progress.ecm_work:
+        if not progress.ecm_work and progress.reported_t_level is None:
             return partial
 
         for stage in range(max(position, FIRST_ECM_STAGE), len(STAGES)):
             level = cast("int", STAGES[stage].level)
 
-            if (left := level_curves_left(progress, level)) == ECM_CURVES[level][0]:
+            if (left := self.curves_left(progress, level, digits)) == level_curves(
+                level, self.planned_work(level, digits).b2
+            ):
                 continue
 
             work = self.planned_work(level, digits, left)
-            estimate = self._work_estimate(work, digits, strict=True)
+            estimate = self._work_estimate(work, digits, strict=not self._found(STAGES[stage], digits))
             partial[stage] = (math.inf if estimate is None else estimate.cost, self._work_chance(work))
 
         return partial
@@ -951,17 +952,24 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return fit.estimate(_clamp(fits, (step,), digits), threads=threads)
 
-    def stage_duration(self, stage: Stage, digits: int) -> Duration | None:
+    def stage_duration(self, stage: Stage, digits: int, progress: CompositeProgress | None = None) -> Duration | None:
         """Estimate how long a run of a stage on a composite of a size takes, on one CPU.
 
         It likely takes the low end of the interval a run lies in, from the stage's estimate (stage_estimate) and its
         spread (_run_spread), and at the longest the high end, where that can be trusted, and otherwise the estimate
-        and ESTIMATE_SAFETY times it.
+        and ESTIMATE_SAFETY times it. A level of ECM on a composite with the given progress runs only the curves left
+        to reach its t-level (curves_left).
 
         Returns:
             Duration | None: The duration, or None if the stage has no estimate at the size.
         """
-        if (estimate := self.stage_estimate(stage, digits)) is None:
+        if progress is not None and stage.level is not None:
+            work = self.planned_work(stage.level, digits, self.curves_left(progress, stage.level, digits))
+            estimate = self._work_estimate(work, digits, strict=not self._found(stage, digits))
+        else:
+            estimate = self.stage_estimate(stage, digits)
+
+        if estimate is None:
             return None
 
         low, high = self._run_bounds(self._costs.fits.get(stage.step), digits)
@@ -1509,7 +1517,8 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         A stage is taken at a time, deciding again after each, as the plan chosen at a point needn't be the best from
         its later points, where a plan may skip levels of ECM. Each stage's chance is that of finding a factor where it
-        runs, the stages before it having found none. This is what report gives.
+        runs, the stages before it having found none, a level of ECM's of the curves it runs there, those left to reach
+        its t-level. This is what report gives.
 
         Returns:
             FreshPlan: The plan.
@@ -1538,11 +1547,13 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
             if not plan:
                 final = decision.final_method or self.final_order(digits)[0]
-                return FreshPlan(tuple(stages), final, first_cost, tuple(lacking), cofactors)
+                return FreshPlan(tuple(stages), final, first_cost, tuple(lacking), cofactors, progress.ecm_work)
 
             stage = plan[0]
             posterior = self.posterior(progress, digits)
-            stages.append(PlannedStage(stage, posterior.split_chance(self._detect(stage, digits))))
+            work = self._stage_work(progress, stage, digits)
+            detect = self._detect(stage, digits) if work is None else self._work_chance(work)
+            stages.append(PlannedStage(stage, posterior.split_chance(detect), None if work is None else work.curves))
             progress = self._after_stage(progress, stage, digits)
 
     def report(self, digits: int, reported_t_level: float | None = None) -> Report:
@@ -1572,7 +1583,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             skipped = range(position, min(end, FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1))
 
             for stage in skipped:
-                stages.append(self._stage_report(stage, digits, posterior, run=False))
+                stages.append(self._stage_report(progress, stage, digits, posterior, run=False))
 
                 if decision.stage is None and STAGES[stage].level is not None:
                     break
@@ -1580,7 +1591,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             if decision.stage is None:
                 return Report(tuple(stages), decision, cost)
 
-            stages.append(self._stage_report(decision.stage, digits, posterior, run=True))
+            stages.append(self._stage_report(progress, decision.stage, digits, posterior, run=True))
             progress = self._after_stage(progress, decision.stage, digits)
 
     def _after_stage(self, progress: CompositeProgress, stage: int, digits: int) -> CompositeProgress:
@@ -1591,22 +1602,40 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         Returns:
             CompositeProgress: The work.
         """
-        info = STAGES[stage]
+        if (work := self._stage_work(progress, stage, digits)) is None:
+            return progress.after(cast("PretestMethod", STAGES[stage].method))
 
-        if info.level is None:
-            return progress.after(cast("PretestMethod", info.method))
+        return progress.after_ecm(work)
 
-        return progress.after_ecm(self.planned_work(info.level, digits, level_curves_left(progress, info.level)))
+    def _stage_work(self, progress: CompositeProgress, stage: int, digits: int) -> EcmWork | None:
+        """Give the curves a stage that is a level of ECM runs on a composite: those left to reach its t-level.
 
-    def _stage_report(self, stage: int, digits: int, posterior: FactorPosterior, *, run: bool) -> StageReport:
-        """Describe a stage of a report.
+        They are as production would record them (planned_work).
+
+        Returns:
+            EcmWork | None: The curves, or None for a pretest.
+        """
+        if (level := STAGES[stage].level) is None:
+            return None
+
+        return self.planned_work(level, digits, self.curves_left(progress, level, digits))
+
+    def _stage_report(
+        self, progress: CompositeProgress, stage: int, digits: int, posterior: FactorPosterior, *, run: bool
+    ) -> StageReport:
+        """Describe a stage of a report, a level of ECM as it runs on a composite with the given progress.
 
         Returns:
             StageReport: The description.
         """
-        return StageReport(
-            stage, self.stage_estimate(STAGES[stage], digits), posterior.split_chance(self._detect(stage, digits)), run
-        )
+        if (work := self._stage_work(progress, stage, digits)) is None:
+            estimate = self.stage_estimate(STAGES[stage], digits)
+            detect = self._detect(stage, digits)
+        else:
+            estimate = self._work_estimate(work, digits, strict=not self._found(STAGES[stage], digits))
+            detect = self._work_chance(work)
+
+        return StageReport(stage, estimate, posterior.split_chance(detect), run, None if work is None else work.curves)
 
     def _lacking(self, digits: int, position: int) -> Step | None:
         """Give the step whose lack of a cost has the built-in policy decide for a composite of a size at a position.
@@ -1745,8 +1774,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         A plan may skip the levels of ECM below the one it starts at, which pretesting elsewhere may have made worth
         less than they cost, to run those above. Only stages with a cost near the size are planned, as one without can't
         be valued: the pretests without are left out, and ECM runs up to the highest level worth considering, stopping
-        at the first level without. A plan's ECM stops too before the first level costing at least the final method, a
-        level run in part costing the curves left (partial), as running it costs at least as much as finishing the
+        at the first level without. A plan's ECM stops too before the first level costing at least the final method, the
+        level the plan starts at costing the curves left on the composite (partial), and each after it the curves left
+        once the levels below have run in turn (_stage_cost), as running it costs at least as much as finishing the
         composite, so that it is never run, and the levels above it are never reached from below.
 
         Returns:
@@ -1755,6 +1785,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         pretests = [x for x in range(position, FIRST_ECM_STAGE) if self.stage_estimate(STAGES[x], digits) is not None]
         ecm: list[int] = []
         dear: list[bool] = []
+        dear_following: list[bool] = []
 
         for stage in range(max(position, FIRST_ECM_STAGE), FIRST_ECM_STAGE + ecm_max_level(digits) - ECM_MIN_LEVEL + 1):
             if (estimate := self.stage_estimate(STAGES[stage], digits)) is None:
@@ -1762,13 +1793,14 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
             ecm.append(stage)
             dear.append((partial[stage][0] if stage in partial else estimate.cost) >= final_cost)
+            dear_following.append(self._stage_cost(stage, digits, strict=True, following=True) >= final_cost)
 
         # Each start's levels, up to the first too dear to run, as levels above one too dear may not be.
         runs: list[list[int]] = [] if ecm else [[]]
 
         for start in range(len(ecm)):
             if not dear[start]:
-                end = next((i for i in range(start, len(ecm)) if dear[i]), len(ecm))
+                end = next((i for i in range(start + 1, len(ecm)) if dear_following[i]), len(ecm))
                 runs.append(ecm[start:end])
 
         plans = [
@@ -1780,55 +1812,154 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return [plan for plan in plans if plan]
 
-    def _stage_cost(self, stage: int, digits: int, *, strict: bool) -> float:
+    def _stage_cost(self, stage: int, digits: int, *, strict: bool, following: bool = False) -> float:
         """Give a stage's cost at a size, or infinity if it has none, so that it is never run.
+
+        A level of ECM that follows the level below it runs only the curves left once the levels below have run in turn
+        (_ladder), nothing if they have reached it already, and otherwise its own.
 
         Returns:
             float: The cost, in seconds of a CPU.
         """
-        estimate = self.stage_estimate(STAGES[stage], digits, strict=strict)
+        level = STAGES[stage].level
 
-        return math.inf if estimate is None else estimate.cost
+        if not following or level is None:
+            estimate = self.stage_estimate(STAGES[stage], digits, strict=strict)
 
-    def _detect(self, stage: int, digits: int) -> FloatArray:
-        """Give the chance a stage finds a factor of each size bin of a composite of a size.
+            return math.inf if estimate is None else estimate.cost
 
-        A level of ECM is taken to run the curves planned_work gives.
+        key = (stage, digits, strict)
 
-        Returns:
-            FloatArray: The chances.
-        """
         with self._lock:
-            cached = self._detects.get((stage, digits))
+            cached = self._following.get(key)
 
         if cached is not None:
             return cached
 
+        if (work := self._ladder(digits)[level]) is None:
+            cost = 0.0
+        else:
+            estimate = self._work_estimate(work, digits, strict=strict and not self._found(STAGES[stage], digits))
+            cost = math.inf if estimate is None else estimate.cost
+
+        with self._lock:
+            self._following[key] = cost
+
+        return cost
+
+    def _detect(self, stage: int, digits: int, *, following: bool = False) -> FloatArray:
+        """Give the chance a stage finds a factor of each size bin of a composite of a size.
+
+        A level of ECM is taken to run the curves planned_work gives, its own, or where it follows the level below it,
+        those left once the levels below have run in turn (_ladder), none if they have reached it already.
+
+        Returns:
+            FloatArray: The chances.
+        """
         stage_info = STAGES[stage]
+        following = following and stage_info.level is not None
+
+        with self._lock:
+            cached = self._detects.get((stage, digits, following))
+
+        if cached is not None:
+            return cached
 
         if stage_info.level is None:
             detect = pretest_chance(cast("PretestMethod", stage_info.method), self._pretests)
-        else:
+        elif not following:
             detect = self._work_chance(self.planned_work(stage_info.level, digits))
+        elif (work := self._ladder(digits)[stage_info.level]) is None:
+            detect = np.zeros(MAX_FACTOR_DIGITS, dtype=np.float64)
+        else:
+            detect = self._work_chance(work)
 
         with self._lock:
-            self._detects[stage, digits] = detect
+            self._detects[stage, digits, following] = detect
 
         return detect
+
+    def _ladder(self, digits: int) -> dict[int, EcmWork | None]:
+        """Give the curves each level of ECM runs on a fresh composite of a size that runs every level in turn.
+
+        Each runs the curves left to reach its t-level (curves_left), as YAFU rounds them (planned_work), so that a
+        level the rounded curves below it have reached already runs none.
+
+        Returns:
+            dict[int, EcmWork | None]: The curves of each level, or None for one that runs none.
+        """
+        with self._lock:
+            cached = self._ladders.get(digits)
+
+        if cached is not None:
+            return cached
+
+        progress = _fresh_progress(digits)
+        ladder: dict[int, EcmWork | None] = {}
+
+        for level in ECM_CURVES:
+            if progress.ecm_level >= level:
+                ladder[level] = None
+            else:
+                work = ladder[level] = self.planned_work(level, digits, self.curves_left(progress, level, digits))
+                progress = progress.after_ecm(work)
+
+        with self._lock:
+            self._ladders[digits] = ladder
+
+        return ladder
+
+    def following_estimate(self, level: int, digits: int) -> Estimate | None:
+        """Estimate the cost of a level of ECM on a composite of a size that ran each level below it in turn (_ladder).
+
+        Returns:
+            Estimate | None: The estimate, zero for a level the levels below have reached already, or None if there is
+                none.
+        """
+        if (work := self._ladder(digits)[level]) is None:
+            return Estimate(0.0)
+
+        return self._work_estimate(work, digits, strict=not self._found(Stage("ecm", level), digits))
+
+    def curves_after(self, plan: FreshPlan, level: int, digits: int) -> int:
+        """Give the curves of a level of ECM left to reach its t-level once a fresh composite's plan has run.
+
+        Returns:
+            int: The curves (curves_left).
+        """
+        return self.curves_left(_fresh_progress(digits).model_copy(update={"ecm_work": plan.ecm_work}), level, digits)
+
+    def curves_left(self, progress: CompositeProgress, level: int, digits: int) -> int:
+        """Give the curves of a level of ECM that bring a composite's work up to the level's t-level.
+
+        They run with the B2 the composite's last run of the level's B1 had, as YAFU chooses the same again, or failing
+        one, the B2 planned at the size (planned_work), so that a level whose runs fell short of it on a smaller B2 than
+        planned runs the rest in one go.
+
+        Returns:
+            int: The curves, or those that alone reach the level if the composite has already reached it.
+        """
+        b1 = ECM_CURVES[level][1]
+        b2 = next(
+            (work.b2 for work in reversed(progress.ecm_work) if work.b1 == b1 and work.b2 is not None),
+            self.planned_work(level, digits).b2,
+        )
+
+        return level_curves_left(progress, level, b2)
 
     def planned_work(self, level: int, digits: int, curves: int | None = None) -> EcmWork:
         """Give the curves a level of ECM is taken to run on a composite of a size, as production would record them.
 
-        They are the level's curves, or those given, as YAFU rounds them for its engine of stage 1
-        (costs.ecm_at_once), with the B2 and engines the runs of its B1 nearest the size had. Failing any, they have
-        GMP-ECM's default B2 and the engines of the runs of ECM nearest the B1 and size (costs.EcmFit.engines_near), or
-        with none near either, unknown engines, whose efficiency is that of every engine.
+        They are those given, or by default those that alone reach the level's t-level with the B2 planned
+        (progress.level_curves), as YAFU rounds them for its engine of stage 1 (costs.ecm_at_once), with the B2 and
+        engines the runs of its B1 nearest the size had. Failing any, they have GMP-ECM's default B2 and the engines of
+        the runs of ECM nearest the B1 and size (costs.EcmFit.engines_near), or with none near either, unknown engines,
+        whose efficiency is that of every engine.
 
         Returns:
             EcmWork: The curves.
         """
-        level_curves, b1 = ECM_CURVES[level]
-        curves = level_curves if curves is None else curves
+        b1 = ECM_CURVES[level][1]
         engines: Engines = (None, None)
         b2: int | None = None
 
@@ -1837,6 +1968,8 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             b2, engines = bound.b2, bound.engines
         elif (fit := ecm_level_fit(self._costs.fits, b1)) is not None:
             engines = fit.ecm.engines_near(b1, digits) or engines
+
+        curves = level_curves(level, b2) if curves is None else curves
 
         return EcmWork(
             b1=b1,
@@ -1931,9 +2064,10 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         mostly makes good. A pretest finds factors the levels of ECM don't all find, so a cofactor's chain doesn't skip
         one, and runs instead each subset of its pretests (children_values).
 
-        A stage partial gives takes its cost and chances from there, as a level of ECM run in part does
-        (_partial_stages). The cofactors a plan's steps leave have run the pretests the composite ran before the plans
-        (ran, as pretests_run gives it) as well as the plan's.
+        The first level of ECM a plan runs takes its cost and chances from partial where it has them, as a level the
+        composite's work has gone partway to does (_partial_stages), and each level after it from the curves left once
+        the levels below have run in turn (_plan_steps). The cofactors a plan's steps leave have run the pretests the
+        composite ran before the plans (ran, as pretests_run gives it) as well as the plan's.
 
         The plans are valued together, each shorter one padded at its end with points that cost nothing and find
         nothing, which leave the final method's cost there as it is.
@@ -1982,7 +2116,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
     ) -> tuple[FloatArray, FloatArray, npt.NDArray[np.intp], npt.NDArray[np.intp]]:
         """Lay out the steps of some plans for _chain_values, each padded to a length with steps that do nothing.
 
-        The pretests run by each step count those the composite ran before the plans (ran, as pretests_run gives it).
+        The pretests run by each step count those the composite ran before the plans (ran, as pretests_run gives it). A
+        level of ECM that follows another in its plan runs the curves left once the levels below have run in turn, and
+        the first runs its curves left on the composite (partial), or its own.
 
         Returns:
             tuple[FloatArray, FloatArray, npt.NDArray[np.intp], npt.NDArray[np.intp]]: By plan and step, the cost, the
@@ -1997,10 +2133,13 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         for p, plan in enumerate(plans):
             for i, stage in enumerate(plan):
-                if stage in partial:
+                following = i > 0 and plan[i - 1] >= FIRST_ECM_STAGE
+
+                if stage in partial and not following:
                     costs[p, i], detect = partial[stage]
                 else:
-                    costs[p, i], detect = self._stage_cost(stage, digits, strict=strict), self._detect(stage, digits)
+                    costs[p, i] = self._stage_cost(stage, digits, strict=strict, following=following)
+                    detect = self._detect(stage, digits, following=following)
 
                 detects[p, i] = detect[: detects.shape[-1]]
                 pretests[p, i] = ran | pretests_run(plan[: i + 1])

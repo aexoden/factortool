@@ -17,15 +17,16 @@ from unittest.mock import Mock
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from factortool.chances import PretestMethod
     from factortool.config import Config
-    from factortool.progress import PretestMethod
 
 import pytest
 
 from loguru import logger
 
-from factortool.constants import ECM_CURVES, MAX_CONSECUTIVE_TOOL_FAILURES
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.costs import Step
+from factortool.ecm import gmp_ecm_default_b2
 from factortool.explore import explorer_for
 from factortool.interrupt import Interrupted
 from factortool.jobs import CpuPool, job_cpus
@@ -65,6 +66,7 @@ from .helpers import (
     ecm_to,
     fake_time,
     flat_costs,
+    ladder_curves,
     make_config,
     make_model,
     make_number,
@@ -78,6 +80,9 @@ THEORY = tuple(cast("list[float]", theoretical_weights().tolist()))
 RHO = 1
 PM1 = 2
 
+# The pretests run before ECM.
+PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
+
 # A composite below the CADO-NFS minimum.
 C56 = 10**55 + 1
 
@@ -86,6 +91,26 @@ C84 = 10**83 + 1
 C84_SPLIT = [11, C84 // 11]
 C90 = 10**89 + 7 * 13
 C90_SPLIT = [101, C90 // 101]
+
+
+def ecm_stage(level: int) -> int:
+    """Give the stage of a level of ECM.
+
+    Returns:
+        int: The stage.
+    """
+    return FIRST_ECM_STAGE + level - ECM_MIN_LEVEL
+
+
+def ecm_asked(factors: list[int], level: int, curves: int | None) -> EcmRun:
+    """Build the outcome of a run of ECM at a level that ran the curves asked for, or the level's own if none were.
+
+    Returns:
+        EcmRun: The outcome.
+    """
+    level_curves, b1 = ECM_CURVES[level]
+
+    return EcmRun(factors, EcmWork(b1=b1, curves=curves or level_curves))
 
 
 def is_prime_unless_c90(n: int) -> bool:
@@ -215,11 +240,11 @@ def test_each_composite_follows_its_own_decisions() -> None:
     """Test that a number needs a stage while any composite's model chooses it, or one before it."""
     small, large = 10**30 + 1, 10**50 + 1
     number = make_number(small * large)
-    number._model = ecm_to(lambda digits: 3 if digits < 40 else 5)
+    number._model = ecm_to(lambda digits: ECM_MIN_LEVEL + 1 if digits < 40 else ECM_MIN_LEVEL + 3)
     number.composite_factors = [small, large]
     number._progress = {
-        small: CompositeProgress(n=small, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(3)),
-        large: CompositeProgress(n=large, completed=frozenset({"tf", "rho", "pm1"}), ecm_work=schedule_work(4)),
+        small: CompositeProgress(n=small, completed=PRETESTED, ecm_work=schedule_work(ECM_MIN_LEVEL + 1)),
+        large: CompositeProgress(n=large, completed=PRETESTED, ecm_work=schedule_work(ECM_MIN_LEVEL + 2)),
     }
 
     assert not number.needs(FIRST_ECM_STAGE + 2)
@@ -231,12 +256,12 @@ def test_a_level_ecm_left_incomplete_is_not_run_again() -> None:
     """Test that a composite whose next level already ran on it, cut short, is finished instead of running it again."""
     n = 10**40 + 1
     number = make_number(n)
-    number._model = ecm_to(5)
-    number._progress = {n: CompositeProgress(n=n, completed=frozenset({"tf", "rho", "pm1"}))}
+    number._model = ecm_to(ECM_MIN_LEVEL + 3)
+    number._progress = {n: CompositeProgress(n=n, completed=PRETESTED)}
 
     assert number._decision(n).stage == FIRST_ECM_STAGE
 
-    number._ecm_runs.add((n, 2))
+    number._ecm_runs.add((n, ECM_MIN_LEVEL))
 
     assert number._decision(n) == Decision(final_method="siqs")
 
@@ -413,7 +438,7 @@ def test_tools_are_given_the_threads_their_method_can_use(
 
     with CpuPool(4).job(4):
         if tool == "ecm":
-            _ = factor_ecm(C90, 2, yafu, curves=ECM_CURVES[2][0])
+            _ = factor_ecm(C90, ECM_MIN_LEVEL, yafu, curves=ECM_CURVES[ECM_MIN_LEVEL][0])
         elif tool == "yafu_direct":
             _ = factor_yafu_direct(C90, yafu)
         elif tool == "nfs_cado":
@@ -429,8 +454,8 @@ def test_tools_are_given_the_threads_their_method_can_use(
     assert run_tool.call_args.args[2] == threads
 
     if tool == "ecm":
-        assert cmd[1] == f"ecm({C90}, {ECM_CURVES[2][0]})"
-        assert cmd[cmd.index("-B1ecm") + 1] == str(ECM_CURVES[2][1])
+        assert cmd[1] == f"ecm({C90}, {ECM_CURVES[ECM_MIN_LEVEL][0]})"
+        assert cmd[cmd.index("-B1ecm") + 1] == str(ECM_CURVES[ECM_MIN_LEVEL][1])
 
 
 def failing_tools(tmp_path: Path) -> dict[str, tuple[Callable[[], object], type[ToolError]]]:
@@ -443,7 +468,7 @@ def failing_tools(tmp_path: Path) -> dict[str, tuple[Callable[[], object], type[
     yafu = config.yafu_paths
 
     return {
-        "ecm": (lambda: factor_ecm(C90, 2, yafu, curves=ECM_CURVES[2][0]), YafuError),
+        "ecm": (lambda: factor_ecm(C90, ECM_MIN_LEVEL, yafu, curves=ECM_CURVES[ECM_MIN_LEVEL][0]), YafuError),
         "rho": (lambda: factor_yafu(C90, "rho", yafu), YafuError),
         "siqs": (lambda: factor_yafu(C90, "siqs", yafu), YafuError),
         "yafu_direct": (lambda: factor_yafu_direct(C90, yafu), YafuError),
@@ -894,43 +919,40 @@ def test_factors_found_by_yafu_inherit_the_progress(monkeypatch: pytest.MonkeyPa
     assert [number._progress_of(n) for n in (a, b)] == [progress.for_factor(a), progress.for_factor(b)]
 
 
-PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
-
-
-def ecm_stage(level: int) -> int:
-    """Give the stage of a level of ECM.
-
-    Returns:
-        int: The stage.
-    """
-    return FIRST_ECM_STAGE + level - min(ECM_CURVES)
-
-
 def test_ecm_runs_each_composite_up_to_its_own_level(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a small composite stops ECM where its model says rather than following the largest one."""
     small, large = 10**30 + 1, 10**50 + 1
     number = make_number(small * large)
     number.composite_factors = [small, large]
     number._progress = {n: CompositeProgress(n=n, completed=PRETESTED) for n in (small, large)}
-    number._model = ecm_to(lambda digits: 3 if digits < 40 else 5)
+    number._model = ecm_to(lambda digits: ECM_MIN_LEVEL + 1 if digits < 40 else ECM_MIN_LEVEL + 3)
     calls: list[tuple[int, int]] = []
 
-    def factor_ecm(n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
+    def factor_ecm(n: int, level: int, *_args: object, curves: int | None = None) -> EcmRun:
         calls.append((n, level))
-        return ecm_run([n], level)
+        return ecm_asked([n], level, curves)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
     needed: list[bool] = []
 
-    for level in range(2, 7):
+    first = ECM_MIN_LEVEL
+
+    for level in range(first, first + 5):
         needed.append(number.needs(ecm_stage(level)))
         assert number.factor_stage(ecm_stage(level)) is None
 
     assert needed == [True, True, True, True, False]
-    assert calls == [(small, 2), (large, 2), (small, 3), (large, 3), (large, 4), (large, 5)]
+    assert calls == [
+        (small, first),
+        (large, first),
+        (small, first + 1),
+        (large, first + 1),
+        (large, first + 2),
+        (large, first + 3),
+    ]
     assert number.needs_final()
-    assert [number._progress_of(n).ecm_level for n in (small, large)] == [3, 5]
+    assert [number._progress_of(n).ecm_level for n in (small, large)] == [first + 1, first + 3]
 
 
 def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -948,39 +970,40 @@ def test_factors_of_a_composite_inherit_its_progress(monkeypatch: pytest.MonkeyP
         calls.append((method, n))
         return [n] if method == "pm1" else splits[n]
 
-    def factor_ecm(n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
+    def factor_ecm(n: int, level: int, *_args: object, curves: int | None = None) -> EcmRun:
         calls.append((f"ecm{level}", n))
-        return ecm_run(splits.get(n, [n]), level)
+        return ecm_asked(splits.get(n, [n]), level, curves)
 
     def script(progress: CompositeProgress) -> Decision:
         if "rho" not in progress.completed:
             return Decision(stage=RHO)
 
-        return Decision(stage=max(PM1, stage_position(progress))) if progress.ecm_level < 3 else Decision()
+        return Decision(stage=max(PM1, stage_position(progress))) if progress.ecm_level <= ECM_MIN_LEVEL else Decision()
 
     monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
     number._model = ScriptedModel(script)
 
-    for stage in (RHO, RHO, PM1, ecm_stage(2), ecm_stage(3)):
+    for stage in (RHO, RHO, PM1, ecm_stage(ECM_MIN_LEVEL), ecm_stage(ECM_MIN_LEVEL + 1)):
         assert number.factor_stage(stage) is None
 
     assert calls == [
         ("rho", a * b * c),
         ("pm1", a),
         ("pm1", b * c),
-        ("ecm2", a),
-        ("ecm2", b * c),
-        ("ecm2", b),
-        ("ecm3", a),
-        ("ecm3", c),
-        ("ecm3", b),
+        (f"ecm{ECM_MIN_LEVEL}", a),
+        (f"ecm{ECM_MIN_LEVEL}", b * c),
+        (f"ecm{ECM_MIN_LEVEL}", b),
+        (f"ecm{ECM_MIN_LEVEL + 1}", a),
+        (f"ecm{ECM_MIN_LEVEL + 1}", c),
+        (f"ecm{ECM_MIN_LEVEL + 1}", b),
     ]
+    work = schedule_work(ECM_MIN_LEVEL + 1)
     assert {n: number._progress_of(n) for n in number.composite_factors} == {
-        a: CompositeProgress(n=a, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3), depth_weights=THEORY),
-        b: CompositeProgress(n=b, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3), depth_weights=THEORY),
-        c: CompositeProgress(n=c, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(3), depth_weights=THEORY),
+        a: CompositeProgress(n=a, completed=frozenset({"rho", "pm1"}), ecm_work=work, depth_weights=THEORY),
+        b: CompositeProgress(n=b, completed=frozenset({"rho", "pm1"}), ecm_work=work, depth_weights=THEORY),
+        c: CompositeProgress(n=c, completed=frozenset({"rho", "pm1"}), ecm_work=work, depth_weights=THEORY),
     }
 
 
@@ -1129,22 +1152,32 @@ def test_progress_without_a_new_factor_is_checkpointed(monkeypatch: pytest.Monke
     assert number.progress == (CompositeProgress(n=1001, completed=frozenset({"rho"})),)
 
 
+# The curves and B1 of the first level of ECM.
+FIRST_CURVES, FIRST_B1 = ECM_CURVES[ECM_MIN_LEVEL]
+
+
 @pytest.mark.parametrize(
     ("report", "expected"),
     [
         (
-            "ecm: 32/5 curves on C90 @ B1=340, B2=34000\n",
-            EcmWork(b1=340, curves=32, b2=34000, stage1_engine="avx-ecm", stage2_engine="avx-ecm"),
+            f"ecm: 32/{FIRST_CURVES} curves on C90 @ B1={FIRST_B1}, B2={FIRST_B1 * 100}\n",
+            EcmWork(b1=FIRST_B1, curves=32, b2=FIRST_B1 * 100, stage1_engine="avx-ecm", stage2_engine="avx-ecm"),
         ),
         (
-            "ecm: 3/5 curves on C90 @ B1=340, B2=34000\n",
-            EcmWork(b1=340, curves=3, b2=34000, stage1_engine="avx-ecm", stage2_engine="avx-ecm"),
+            f"ecm: 3/{FIRST_CURVES} curves on C90 @ B1={FIRST_B1}, B2={FIRST_B1 * 100}\n",
+            EcmWork(b1=FIRST_B1, curves=3, b2=FIRST_B1 * 100, stage1_engine="avx-ecm", stage2_engine="avx-ecm"),
         ),
         (
-            "ecm: 5/5 curves on C90, B1=340, B2=gmp-ecm default\n",
-            EcmWork(b1=340, curves=5, b2=12126, stage1_engine="gmp-ecm", stage2_engine="gmp-ecm"),
+            f"ecm: {FIRST_CURVES}/{FIRST_CURVES} curves on C90, B1={FIRST_B1}, B2=gmp-ecm default\n",
+            EcmWork(
+                b1=FIRST_B1,
+                curves=FIRST_CURVES,
+                b2=gmp_ecm_default_b2(FIRST_B1),
+                stage1_engine="gmp-ecm",
+                stage2_engine="gmp-ecm",
+            ),
         ),
-        ("", EcmWork(b1=340, curves=5)),
+        ("", EcmWork(b1=FIRST_B1, curves=FIRST_CURVES)),
     ],
     ids=["avx-ecm", "stopped-early", "gmp-ecm-default-b2", "unreported"],
 )
@@ -1159,7 +1192,7 @@ def test_ecm_records_the_work_as_it_ran(
     monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "")), raising=True)
     config = make_config(work_path=tmp_path)
 
-    run = factor_ecm(C90, 2, config.yafu_paths, curves=ECM_CURVES[2][0])
+    run = factor_ecm(C90, ECM_MIN_LEVEL, config.yafu_paths, curves=FIRST_CURVES)
 
     assert run == EcmRun([C90], expected)
 
@@ -1167,40 +1200,40 @@ def test_ecm_records_the_work_as_it_ran(
 def test_a_composite_left_partway_through_a_level_catches_up(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a composite whose work stops short of a level runs the curves left of it, then the one asked for."""
     number = make_number(10**40 + 1)
-    curves, b1 = ECM_CURVES[13]
-    partial = (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))
+    level = ECM_MIN_LEVEL + 2
+    partial = (*schedule_work(level - 1), EcmWork(b1=ECM_CURVES[level][1], curves=ladder_curves(level) - 1))
     number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=partial)}
-    number._model = ecm_to(15)
+    number._model = ecm_to(level + 2)
     runs: list[tuple[int, int | None]] = []
 
     def factor_ecm(n: int, level: int, *_args: object, curves: int | None = None) -> EcmRun:
         runs.append((level, curves))
-        return EcmRun([n], EcmWork(b1=ECM_CURVES[level][1], curves=curves or ECM_CURVES[level][0]))
+        return ecm_asked([n], level, curves)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
-    assert number.factor_stage(ecm_stage(14)) is None
+    assert number.factor_stage(ecm_stage(level + 1)) is None
 
-    assert runs == [(13, 1), (14, ECM_CURVES[14][0])]
-    assert number._progress_of(number.n).ecm_level == 14
+    assert runs == [(level, 1), (level + 1, ladder_curves(level + 1))]
+    assert number._progress_of(number.n).ecm_level == level + 1
 
 
 def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a cofactor left by ECM stopping at a factor completes the level in the same pass."""
     p, cofactor = 1009, 10**40 + 1
     number = make_number(p * cofactor)
-    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
-    number._model = ecm_to(15)
+    level = ECM_MIN_LEVEL + 2
+    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(level - 1))}
+    number._model = ecm_to(level + 2)
     calls: list[tuple[int, int, int | None]] = []
 
     def factor_ecm(n: int, level: int, *_args: object, curves: int | None = None) -> EcmRun:
         calls.append((n, level, curves))
-        level_curves, b1 = ECM_CURVES[level]
 
         if n == number.n:
-            return EcmRun([p, cofactor], EcmWork(b1=b1, curves=level_curves - 1))
+            return EcmRun([p, cofactor], EcmWork(b1=ECM_CURVES[level][1], curves=ladder_curves(level) - 1))
 
-        return EcmRun([n], EcmWork(b1=b1, curves=curves or level_curves))
+        return ecm_asked([n], level, curves)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
@@ -1209,27 +1242,55 @@ def test_a_cofactor_of_a_factor_found_partway_through_a_level_completes_it(monke
 
     monkeypatch.setattr("factortool.number.is_prime", is_prime, raising=True)
 
-    assert number.factor_stage(ecm_stage(13)) is None
+    assert number.factor_stage(ecm_stage(level)) is None
 
     # The cofactor inherits the curves run before the factor was found, and runs only those left.
-    assert calls == [(number.n, 13, ECM_CURVES[13][0]), (cofactor, 13, 1)]
-    assert number._progress_of(cofactor).ecm_level == 13
+    assert calls == [(number.n, level, ladder_curves(level)), (cofactor, level, 1)]
+    assert number._progress_of(cofactor).ecm_level == level
 
 
 def test_a_level_that_ran_short_without_a_factor_is_not_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a level ECM ran too few curves of without a factor isn't run again: the composite is finished."""
     number = make_number(10**40 + 1)
-    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
-    number._model = ecm_to(15)
-    curves, b1 = ECM_CURVES[13]
-    factor_ecm = Mock(return_value=EcmRun([number.n], EcmWork(b1=b1, curves=curves - 1)))
+    level = ECM_MIN_LEVEL + 2
+    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(level - 1))}
+    number._model = ecm_to(level + 2)
+    short = EcmWork(b1=ECM_CURVES[level][1], curves=ladder_curves(level) - 1)
+    factor_ecm = Mock(return_value=EcmRun([number.n], short))
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
 
-    assert number.factor_stage(ecm_stage(13)) is None
-    assert number.factor_stage(ecm_stage(14)) is None
+    assert number.factor_stage(ecm_stage(level)) is None
+    assert number.factor_stage(ecm_stage(level + 1)) is None
 
     factor_ecm.assert_called_once()
-    assert number._progress_of(number.n).ecm_work == (*schedule_work(12), EcmWork(b1=b1, curves=curves - 1))
+    assert number._progress_of(number.n).ecm_work == (*schedule_work(level - 1), short)
+    assert number.needs_final()
+
+
+def test_a_level_that_ran_every_curve_but_fell_short_on_b2_runs_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a level whose curves all ran with a smaller B2 than planned, short of its t-level, runs the rest.
+
+    It isn't cut short, so the composite isn't finished, and goes on to the levels after it.
+    """
+    number = make_number(10**40 + 1)
+    level = ECM_MIN_LEVEL + 2
+    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(level - 1))}
+    number._model = ecm_to(level + 1)
+    calls: list[tuple[int, int]] = []
+
+    def factor_ecm(n: int, level: int, *_args: object, curves: int, **_kwargs: object) -> EcmRun:
+        calls.append((level, curves))
+        b1 = ECM_CURVES[level][1]
+        return EcmRun([n], EcmWork(b1=b1, curves=curves, b2=gmp_ecm_default_b2(b1) // 2))
+
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+
+    assert number.factor_stage(ecm_stage(level + 1)) is None
+
+    assert [x for x, _ in calls] == [level, level, level + 1, level + 1]
+    assert calls[1][1] < calls[0][1]
+    assert calls[3][1] < calls[2][1]
+    assert number._progress_of(number.n).ecm_level >= level + 1
     assert number.needs_final()
 
 
@@ -1458,23 +1519,23 @@ def test_the_factors_ecm_reports_finding_tell_them_from_the_cofactor(monkeypatch
     """
     found, cofactor = 1009 * 1013 * 1019, 1001
     number = make_number(found * cofactor)
-    number._model = ecm_to(15)
-    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(12))}
-    curves, b1 = ECM_CURVES[13]
+    level = ECM_MIN_LEVEL + 2
+    number._model = ecm_to(level + 2)
+    number._progress = {number.n: CompositeProgress(n=number.n, completed=PRETESTED, ecm_work=schedule_work(level - 1))}
 
-    def factor_ecm(n: int, level: int, *_args: object, **_kwargs: object) -> EcmRun:
+    def factor_ecm(n: int, level: int, *_args: object, curves: int | None = None) -> EcmRun:
         if n == number.n:
-            return EcmRun([cofactor, found], EcmWork(b1=b1, curves=curves), (found,))
+            return EcmRun([cofactor, found], EcmWork(b1=ECM_CURVES[level][1], curves=ladder_curves(level)), (found,))
 
-        return ecm_run([n], level)
+        return ecm_asked([n], level, curves)
 
     monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
     monkeypatch.setattr("factortool.number.is_prime", never_prime, raising=True)
 
-    number._run_stage(number.n, ecm_stage(13))
+    number._run_stage(number.n, ecm_stage(level))
 
-    assert number._progress_of(found).ecm_level == 12
-    assert number._progress_of(cofactor).ecm_level == 13
+    assert number._progress_of(found).ecm_level == level - 1
+    assert number._progress_of(cofactor).ecm_level == level
 
 
 def test_a_failed_method_doesnt_fall_back_to_one_far_dearer(monkeypatch: pytest.MonkeyPatch) -> None:

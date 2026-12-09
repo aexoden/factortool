@@ -4,14 +4,22 @@
 
 from __future__ import annotations
 
-from typing import ClassVar, Literal
+import math
+
+from functools import lru_cache
+from typing import TYPE_CHECKING, ClassVar
+
+import numpy as np
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, PositiveInt
 
+from factortool.chances import MAX_FACTOR_DIGITS, PretestMethod, ecm_curve_chance
 from factortool.constants import ECM_CURVES, MIN_FACTORABLE
+from factortool.ecm import gmp_ecm_default_b2
+from factortool.pretesting import t_level_expected
 
-# The methods run once on each composite before ECM.
-PretestMethod = Literal["tf", "rho", "pm1"]
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 class EcmWork(BaseModel):
@@ -26,34 +34,122 @@ class EcmWork(BaseModel):
     stage2_engine: str | None = None
 
 
-def ecm_level_reached(work: tuple[EcmWork, ...]) -> int:
-    """The highest level of the ECM schedule the given work completes.
+# A level's expected factors short of one by no more than this count as one, as sums of chances aren't exact.
+_REACHED_TOLERANCE = 1e-9
 
-    A level is complete when the curves run with at least its B1 number at least as many as the schedule asks for. The
-    levels below it need not be, as the model may skip levels.
+
+@lru_cache(maxsize=4096)
+def ecm_expected(work: tuple[EcmWork, ...], reported_t_level: float | None = None) -> tuple[float, ...]:
+    """Give the factors of each size bin that ECM work is expected to find, as t-levels count them.
+
+    Each curve is expected to find its chance of each (chances.ecm_curve_chance), with GMP-ECM's default B2 where its
+    B2 isn't known, and a t-level a backend reported as many as its own curves would, one of its size.
 
     Returns:
-        int: The level, or zero if the work completes none.
+        tuple[float, ...]: The expected factors, by size bin.
     """
-    return max(
-        (level for level, (curves, b1) in ECM_CURVES.items() if sum(x.curves for x in work if x.b1 >= b1) >= curves),
-        default=0,
-    )
+    expected = np.zeros(MAX_FACTOR_DIGITS, dtype=np.float64)
+
+    for x in work:
+        expected += x.curves * ecm_curve_chance(x.b1, x.b2 or gmp_ecm_default_b2(x.b1))
+
+    if reported_t_level is not None:
+        expected += t_level_expected(reported_t_level)
+
+    return tuple(expected.tolist())
 
 
-def level_curves_left(progress: CompositeProgress, level: int) -> int:
-    """Give the curves of a level of ECM left to run on a composite, as a run interrupted may have run some.
+def t_level(expected: Sequence[float]) -> float:
+    """Give the t-level ECM's expected factors (ecm_expected) amount to: the size whose expected factors number one.
 
-    They are the level's curves less those run on it with at least the level's B1, as ecm_level_reached counts them,
-    or all of the level's if that leaves none.
+    Between size bins, the log of the expected factors is interpolated.
+
+    Returns:
+        float: The t-level, zero if not even the smallest factors are expected once.
+    """
+    if expected[0] < 1:
+        return 0.0
+
+    if (i := next((i for i, x in enumerate(expected) if x < 1), None)) is None:
+        return float(len(expected))
+
+    high, low = math.log(expected[i - 1]), math.log(expected[i])
+
+    # The bin of factors of t digits is at index t - 1.
+    return i + high / (high - low)
+
+
+def level_reached(expected: Sequence[float]) -> int:
+    """Give the highest level of the ECM schedule, a t-level, that ECM's expected factors (ecm_expected) reach.
+
+    Returns:
+        int: The level, or zero if they reach none.
+    """
+    return max((level for level in ECM_CURVES if expected[level - 1] >= 1 - _REACHED_TOLERANCE), default=0)
+
+
+def ecm_level_reached(work: tuple[EcmWork, ...]) -> int:
+    """Give the highest level of the ECM schedule, a t-level, the given work reaches.
+
+    Returns:
+        int: The level, or zero if the work reaches none.
+    """
+    return level_reached(ecm_expected(work))
+
+
+def curves_to_reach(expected: Sequence[float], level: int, b2: int | None = None) -> int:
+    """Give the curves of a level of ECM that bring ECM's expected factors (ecm_expected) up to the level's t-level.
+
+    Args:
+        expected: The expected factors, by size bin.
+        level: The level.
+        b2: The B2 the curves are to run with, or None for GMP-ECM's default.
+
+    Returns:
+        int: The curves, or those that alone reach the level (level_curves) if the expected factors already reach it.
+    """
+    short = 1 - expected[level - 1]
+
+    if short <= _REACHED_TOLERANCE:
+        short = 1.0
+
+    return math.ceil(short / _level_chance(level, b2) - _REACHED_TOLERANCE)
+
+
+def level_curves(level: int, b2: int | None = None) -> int:
+    """Give the curves of a level of ECM that alone reach its t-level with a B2, its own (ECM_CURVES) with the default.
 
     Returns:
         int: The curves.
     """
-    curves, b1 = ECM_CURVES[level]
-    done = sum(x.curves for x in progress.ecm_work if x.b1 >= b1)
+    return math.ceil(1 / _level_chance(level, b2) - _REACHED_TOLERANCE)
 
-    return curves - done if done < curves else curves
+
+def _level_chance(level: int, b2: int | None) -> float:
+    """Give the chance a curve of a level of ECM with a B2, by default GMP-ECM's, finds a factor of the level's size.
+
+    Returns:
+        float: The chance.
+    """
+    b1 = ECM_CURVES[level][1]
+
+    return float(np.interp(level - 1, np.arange(MAX_FACTOR_DIGITS), ecm_curve_chance(b1, b2 or gmp_ecm_default_b2(b1))))
+
+
+def level_curves_left(progress: CompositeProgress, level: int, b2: int | None = None) -> int:
+    """Give the curves of a level of ECM left to run on a composite, which bring its work up to the level's t-level.
+
+    The work run on it and a t-level the backend reported both count (CompositeProgress.ecm_expected).
+
+    Args:
+        progress: The composite's progress.
+        level: The level.
+        b2: The B2 the curves are to run with, or None for GMP-ECM's default.
+
+    Returns:
+        int: The curves, or those that alone reach the level (level_curves) if the composite has already reached it.
+    """
+    return curves_to_reach(progress.ecm_expected, level, b2)
 
 
 class CompositeProgress(BaseModel):
@@ -82,9 +178,19 @@ class CompositeProgress(BaseModel):
     reported_t_level: PositiveFloat | None = None
 
     @property
+    def ecm_expected(self) -> tuple[float, ...]:
+        """The factors of each size bin the ECM work run on the composite and any reported are expected to find."""
+        return ecm_expected(self.ecm_work, self.reported_t_level)
+
+    @property
+    def t_level(self) -> float:
+        """The t-level the ECM work run on the composite and any reported amount to."""
+        return t_level(self.ecm_expected)
+
+    @property
     def ecm_level(self) -> int:
-        """The highest ECM level the work run on the composite completes, or zero if it completes none."""
-        return ecm_level_reached(self.ecm_work)
+        """The highest level of the ECM schedule the work run on the composite and any reported reach, or zero."""
+        return level_reached(self.ecm_expected)
 
     def after(self, method: PretestMethod) -> CompositeProgress:
         """The progress once the given method has also been run.
@@ -114,13 +220,13 @@ class CompositeProgress(BaseModel):
         """The combined progress of two records for the same composite.
 
         The ECM work of the two may be largely the same work, inherited from a common composite, so it is not added
-        together. The record whose work reaches the higher level is kept, or the one with more curves on a tie.
+        together. The record whose work reaches the higher t-level is kept, or the one with more curves on a tie.
 
         Returns:
             CompositeProgress: The progress with the methods of both, and the greater ECM work and reported t-level.
         """
         ecm_work = max(
-            self.ecm_work, other.ecm_work, key=lambda work: (ecm_level_reached(work), sum(x.curves for x in work))
+            self.ecm_work, other.ecm_work, key=lambda work: (t_level(ecm_expected(work)), sum(x.curves for x in work))
         )
 
         return self.model_copy(
