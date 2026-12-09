@@ -91,7 +91,15 @@ piece together from them.
   work then fetches, `start_exploring` attaches an `Explorer` in `standard`
   mode, then `FactorEngine.run`. Cleanup steps (`Cleanup.run`) are each
   attempted even if another fails, and `backend.close()` runs last, as it
-  flushes pending submissions.
+  flushes pending submissions. With `--continuous`, the engine gets more
+  numbers from `Refills`, its `NumberSource`, which `engine._Refills` asks as
+  the pool's `jobs.Supply` once fewer chains than CPUs are left. Each refill
+  does a batch's end-of-run accounting for the numbers ended since the last,
+  leaves out the numbers still held, and refits the model and assesses its
+  sizes in `refresh.py`'s helper process, never in the run's own. A number
+  whose assignment expired isn't held, and mersenne.ca may hand it back as a
+  new `Number` equal to the old, so the engine keeps expiry by object, not by
+  value.
 - **Engine** (`engine.py`, `jobs.py`): `yafu` mode runs YAFU's `factor()` per
   number; `standard` mode trial factors each number, then runs each later step
   (rho, P-1, each ECM level, a final method) as a job in a `CpuPool` of
@@ -124,12 +132,13 @@ piece together from them.
   measure uncertain costs, valued as `tune`'s planner values its runs.
 - **Tuning** (`tune/`): runs generated semiprimes as `CpuPool` jobs and records
   them as tuning runs. The planner and refits run in separate low-priority
-  processes (`start_worker`, `PlanSession`, `refit_pickled`) so that tune's own
-  work never shares a CPU with a run it times; keep heavy work out of the main
-  process. Its status (`tune/status.py`) is kept from events the tuner gives
-  (`Tuner._emit`), which `--dashboard` sends with the log to a process of its
-  own that draws them (`tune/dashboard.py`), nice but not idle, as an idle
-  one would freeze while runs hold every CPU.
+  processes (`processes.start_worker`, `PlanSession`, `refit_pickled`) so that
+  tune's own work never shares a CPU with a run it times; keep heavy work out
+  of the main process, as a continuous run does too. Its status
+  (`tune/status.py`) is kept from events the tuner gives (`Tuner._emit`), which
+  `--dashboard` sends with the log to a process of its own that draws them
+  (`tune/dashboard.py`), nice but not idle, as an idle one would freeze while
+  runs hold every CPU.
 - **External tools** (`tools.py`): every YAFU and CADO-NFS run goes through
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive

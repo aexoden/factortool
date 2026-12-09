@@ -9,9 +9,9 @@ of two modes:
   measured cost and chance of finding a factor.
 - `yafu` runs YAFU's `factor()` on each number.
 
-Each invocation works one batch of numbers and exits; run it in a loop to keep
-going. `tune` measures the steps' costs ahead of time, and `analyzer` shows the
-steps chosen for a size.
+Each invocation works one batch of numbers and exits, to be run in a loop, or
+with `--continuous` keeps going by itself. `tune` measures the steps' costs
+ahead of time, and `analyzer` shows the steps chosen for a size.
 
 Version numbers follow Semantic Versioning and cover the command line options,
 the settings, the exit statuses and the state files. `CHANGELOG.md` marks the
@@ -42,6 +42,13 @@ while uv run factortool --min-digits 60 --max-digits 120; do
 done
 ```
 
+With `--continuous`, a run instead fetches more numbers as the CPUs come free,
+so that they aren't left idle or shared out among the last numbers as each
+batch ends. It refits its costs from the runs recorded every hour, so `tune`
+can run beside it on other CPUs without a restart. It stops only when
+interrupted, at its time limit or on an error, so keep it in the loop above to
+have it started again after its time limit.
+
 To pin it and the tools it runs to certain CPUs, prefix the command with
 something like `taskset -c 12-15`.
 
@@ -58,12 +65,17 @@ Options (`--help` lists them too):
   costs, starts from them, and is learned separately for each
   backend, mode, thread count, digit range, skip count and fetch order. On
   `mersenne_ca` a batch is sized for at most half an assignment's hour.
+- `--continuous`: Keep fetching numbers as the CPUs come free, rather than
+  working one batch.
 - `--time-limit`: Seconds after which no new factorizations start; the run ends
   once those running finish. By default, a `factordb` run with an automatic
-  batch size is limited to twice the target duration, and others aren't.
+  batch size is limited to twice the target duration, and others, continuous
+  ones included, aren't. A continuous run's limits count from its start.
 - `--hard-time-limit`: Seconds after which running factorizations are abandoned.
   On `factordb` this is the only protection against a hung tool, but it also
   kills a slow factorization, so set it to suit the largest numbers you work on.
+  A continuous `factordb` run has no such protection unless it is set, and then
+  it ends the whole run, so run it in a loop that starts it again.
 - `--sequential`: On `factordb`, fetch the smallest composites rather than a
   random sample of the smallest size.
 - `--skip-count`: On `factordb`, skip this many of the smallest composites, to
@@ -79,8 +91,9 @@ request and submitted factorization to `INFO`'s summary.
 Press Ctrl-C. Each press stops it sooner, and any of them ends the loop above
 (status 130):
 
-1. Stops fetching; the batch finishes as normal. Usually all that's needed.
-2. Gives up the rest of the batch once each number's current step ends.
+1. Stops fetching; the numbers in hand finish as normal. Usually all that's
+   needed.
+2. Gives up the numbers in hand once each one's current step ends.
 3. Kills the running tools. On systems other than Linux and Windows, this misses
    CADO-NFS's workers, which must then be killed by hand.
 4. Exits at once, without saving or submitting anything further.
@@ -164,10 +177,12 @@ jobs that run out may fail often enough to end the run with status 4.
 
 Results not submitted when a run ends are submitted at the start of the next run
 with the same backend, and discarded after 30 days on `factordb`, or when the
-assignment expires on `mersenne_ca`. A `factordb_api_token` FactorDB refuses
-ends the run with status 5 as it starts. If a backend refuses a request
-outright later, as for a ban, `factortool` stops fetching and submitting, keeps
-the results, and exits with status 5 after the batch.
+assignment expires on `mersenne_ca`. A continuous run retries a result that
+failed to submit each time it fetches more numbers. A `factordb_api_token`
+FactorDB refuses ends the run with status 5 as it starts. If a backend refuses
+a request outright later, as for a ban, `factortool` stops fetching and
+submitting, keeps the results, and exits with status 5 once the numbers in hand
+are done.
 
 ## Tuning
 

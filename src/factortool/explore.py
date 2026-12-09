@@ -79,7 +79,7 @@ from factortool.tune.planner import (
 from factortool.util import format_count
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
     from factortool.config import Config
     from factortool.costs import Versions
@@ -200,6 +200,9 @@ class Explorer:
         self._failed: set[str] = set()
         self._unknown: set[tuple[str, int]] = set()
 
+        # The explorer this one was handed over to (carry_over), if any, which it passes on what it is asked.
+        self._successor: Explorer | None = None
+
         # Each exploration claimed, in order, those still running, and the runs counted as made: those that succeeded
         # or are still running.
         self.made: list[Exploration] = []
@@ -223,6 +226,34 @@ class Explorer:
                 and sample.step not in model.fits
             ):
                 self._probes.setdefault(sample.digits, []).append((candidate, candidate.rough))
+
+    def carry_over(self, previous: Explorer) -> None:
+        """Take over what an explorer of the same model has done, as a continuous run's refill replaces it.
+
+        Its budget is added to this one's, and what it spent, the explorations it made and has running, so that they are
+        finished here, and the methods that failed, which aren't explored again, are kept.
+        """
+        with previous._lock:
+            # From now on, what the previous one is asked is passed on here, so that nothing claimed or finished on it
+            # before the model takes this one up is lost.
+            previous._successor = self
+            budget, spent = previous.budget, previous.spent
+            made, running, counted = list(previous.made), list(previous._running), list(previous._counted)
+            explored, probed = set(previous._explored), set(previous._probed)
+            failed, unknown = set(previous._failed), set(previous._unknown)
+
+        with self._lock:
+            self.budget += budget
+            self.spent += spent
+            self.made[:0] = made
+            self._running[:0] = running
+            self._counted[:0] = counted
+            self._explored |= explored
+            self._probed |= probed
+            self._failed |= failed
+            self._unknown |= unknown
+            self._options.clear()
+            self._state = self._planner.state(self._counted)
 
     def next_level(self, digits: int) -> int | None:
         """Give the level of ECM explored at a size: the next beyond those a fresh composite's plan runs, if any.
@@ -476,35 +507,56 @@ class Explorer:
         level = level if level is not None and position == FIRST_ECM_STAGE + level - ECM_MIN_LEVEL else None
 
         with self._lock:
-            drawn = False
+            if (successor := self._successor) is None:
+                return self._choose(digits, chosen, level, claim=claim, time_left=time_left, only=only, job=job)
 
-            for exploration in self.options(digits, chosen, level):
-                stage = exploration.sample.level is not None
+        # Handed over (carry_over) since the model gave out this explorer, so that the claim counts in the new one.
+        return successor.explore(progress, digits, decision, claim=claim, time_left=time_left, only=only, job=job)
 
-                if (only == "final" and stage) or not (
-                    self._in_time(exploration, digits, time_left)
-                    and self._fits_job(exploration, digits, time_left, job)
-                ):
+    def _choose(  # ruff: ignore[too-many-arguments] (The composite's size, its method and level, and how it may explore)
+        self,
+        digits: int,
+        chosen: str,
+        level: int | None,
+        *,
+        claim: bool,
+        time_left: float | None,
+        only: ExploreKind,
+        job: tuple[int, str | None] | None,
+    ) -> Decision | None:
+        """Choose what a composite explores, under the lock, as explore describes.
+
+        Returns:
+            Decision | None: The decision, or None to keep the model's.
+        """
+        drawn = False
+
+        for exploration in self.options(digits, chosen, level):
+            stage = exploration.sample.level is not None
+
+            if (only == "final" and stage) or not (
+                self._in_time(exploration, digits, time_left) and self._fits_job(exploration, digits, time_left, job)
+            ):
+                continue
+
+            left = self.budget - self.spent
+
+            if exploration.surplus > left and not self._cold_start(exploration):
+                if drawn:
                     continue
 
-                left = self.budget - self.spent
+                drawn = True
 
-                if exploration.surplus > left and not self._cold_start(exploration):
-                    if drawn:
-                        continue
+                if not self.draw < left / exploration.surplus:
+                    continue
 
-                    drawn = True
+            if only == "stage" and not stage:
+                return None
 
-                    if not self.draw < left / exploration.surplus:
-                        continue
+            if claim:
+                self._claim(exploration)
 
-                if only == "stage" and not stage:
-                    return None
-
-                if claim:
-                    self._claim(exploration)
-
-                return exploration.decision()
+            return exploration.decision()
 
         return None
 
@@ -543,21 +595,30 @@ class Explorer:
             )
 
         with self._lock:
-            if (exploration := next((x for x in self._running if matches(x)), None)) is None:
+            if (successor := self._successor) is None:
+                self._finish(matches, succeeded=succeeded)
                 return
 
-            self._running.remove(exploration)
-            sample = exploration.sample
+        # Handed over (carry_over), with the explorations running.
+        successor.finished(decision, digits, succeeded=succeeded)
 
-            if succeeded:
-                return
+    def _finish(self, matches: Callable[[Exploration], bool], *, succeeded: bool) -> None:
+        """Note that the running exploration that matches ended, if any, under the lock, as finished describes."""
+        if (exploration := next((x for x in self._running if matches(x)), None)) is None:
+            return
 
-            self._failed.add(exploration.method)
-            self._options.clear()
+        self._running.remove(exploration)
+        sample = exploration.sample
 
-            if sample in self._counted:
-                self._counted.remove(sample)
-                self._state = self._planner.state(self._counted)
+        if succeeded:
+            return
+
+        self._failed.add(exploration.method)
+        self._options.clear()
+
+        if sample in self._counted:
+            self._counted.remove(sample)
+            self._state = self._planner.state(self._counted)
 
     def explain(self, digits: int) -> Exploration | None:
         """Give what a fresh composite of a size would explore first, its steps having found nothing, budget aside.
@@ -687,6 +748,7 @@ def explorer_from(  # ruff: ignore[too-many-arguments] (The batch, its assessmen
     *,
     troubled: Mapping[str, Collection[int]] | None = None,
     seed: int | str | None = None,
+    previous: Explorer | None = None,
 ) -> Explorer | None:
     """Build what a batch explores from the assessment of its sizes (assess_sizes), and attach it to the model.
 
@@ -702,6 +764,9 @@ def explorer_from(  # ruff: ignore[too-many-arguments] (The batch, its assessmen
         troubled: The sizes of each final method's recent production runs that failed or were contended.
         seed: What the explorer's one draw is seeded by, the session's id (and for a continuous run, its refill), or
             None for a draw that never makes a measurement beyond the budget left.
+        previous: The explorer this one replaces, as a continuous run's refill does, which it takes over
+            (Explorer.carry_over), the sizes then being only those the refill adds to the budget, while the
+            assessment covers every size the model decides for.
 
     Returns:
         Explorer | None: The explorer, or None if nothing is explored.
@@ -715,6 +780,10 @@ def explorer_from(  # ruff: ignore[too-many-arguments] (The batch, its assessmen
     # ruff: ignore[suspicious-non-cryptographic-random-usage] (A repeatable draw, not a secret)
     draw = 1.0 if seed is None else random.Random(f"explore:{seed}").random()
     explorer = Explorer(model, assessment, budget, draw=draw, troubled=troubled)
+
+    if previous is not None:
+        explorer.carry_over(previous)
+
     model.explore_with(explorer)
 
     return explorer

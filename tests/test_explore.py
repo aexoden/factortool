@@ -493,7 +493,7 @@ def test_a_batch_logs_the_notice_once(tmp_path: Path) -> None:
     sink = logger.add(messages.append, format="{level} {message}")
 
     try:
-        start_exploring(session, numbers)
+        _ = start_exploring(session, numbers)
     finally:
         logger.remove(sink)
 
@@ -592,7 +592,7 @@ def test_a_batch_that_cant_be_assessed_is_factored_without_exploring(tmp_path: P
     session = Session(config, model, database, Mock(), Mock(), session_id=1)
     numbers = [Number(composite(DIGITS) + 2 * i, config, model, None) for i in range(1, 4)]
 
-    start_exploring(session, numbers)
+    _ = start_exploring(session, numbers)
 
     assert model._explorer is None
 
@@ -816,3 +816,32 @@ def test_no_assessment_leaves_the_model_exploring_nothing() -> None:
     assert assess_sizes(model, make_config(factoring_mode="yafu", **CADO), [DIGITS]) is None
     assert explorer_from(model, config, [DIGITS], None) is None
     assert model._explorer is None
+
+
+def test_an_explorer_taking_over_another_keeps_its_budget_spending_and_explorations() -> None:
+    """Test that a continuous run's refill explorer adds to the last one's budget, and finishes what it has running.
+
+    An exploration claimed before the refill that then fails is found by the new explorer, which doesn't explore its
+    method again, even when the failure is reported to the old one.
+    """
+    model = cado_model(0.5, cado_sizes=range(84, 85), count=3, spread=0.05)
+    progress = finishing(model)
+    config = make_config(**CADO)
+    first = explorer(model, config)
+    decision = model.decide(progress, claim=True, only="final")
+
+    assert decision.explore
+    assert first.spent > 0
+
+    second = explorer_from(model, config, [DIGITS], assess_sizes(model, config, [DIGITS]), previous=first)
+
+    assert second is not None
+    assert model._explorer is second
+    assert second.budget == pytest.approx(first.budget + config.explore_share * second.assessment.sizes[0].unsplit)
+    assert second.spent == pytest.approx(first.spent)
+
+    # A job that got the first explorer before the hand-over finishes on it, which passes it on.
+    first.finished(decision, DIGITS, succeeded=False)
+
+    assert not second._running
+    assert not model.decide(progress, claim=True, only="final").explore

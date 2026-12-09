@@ -31,14 +31,15 @@ from factortool.config import BackendName, FactoringMode, load_config
 from factortool.constants import DEFAULT_TARGET_DURATION
 from factortool.costs import Versions, session_versions
 from factortool.database import StateDatabase, UnusableDatabaseError
-from factortool.engine import EngineStatus, FactorEngine, TimeLimits
+from factortool.engine import EngineStatus, FactorEngine, Refill, TimeLimits
 from factortool.exit_status import ExitStatus
-from factortool.explore import explorer_for, load_troubled, notice
+from factortool.explore import Explorer, explorer_for, explorer_from, load_troubled, notice
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel, latest_pretests
 from factortool.number import Number, Outcome
+from factortool.refresh import ModelRefresher, fit_model
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import ToolError, probe_yafu, tool_failures
 from factortool.tune.planner import unsplit_cost
@@ -71,6 +72,7 @@ class Arguments(ConfigArguments):
     skip_count: int
     sequential: bool
     no_new_work: bool
+    continuous: bool
 
     @property
     def fetch_sequentially(self) -> bool:
@@ -158,6 +160,11 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
                 is_flag=True,
                 help="Do not fetch new work from the backend. Only supported by mersenne.ca.",
             ),
+            click.Option(
+                ["--continuous"],
+                is_flag=True,
+                help="Keep fetching more numbers as the CPUs come free, until interrupted or the time limit passes",
+            ),
         ],
     )
 )
@@ -196,7 +203,11 @@ class Session:
     """State that lasts for a factoring session, rather than a single batch."""
 
     config: Config
+
+    # The model the session started with. A continuous run takes up the models it refits (Refills), leaving this one to
+    # the numbers it started with, so use Refills' own while it runs.
     model: FactoringModel
+
     database: StateDatabase
     backend: Backend
     interrupts: InterruptState
@@ -212,6 +223,10 @@ def validate_arguments(args: Arguments, backend_name: str) -> None:
     """
     if 0 < args.max_digits < args.min_digits:
         logger.error("--max-digits ({}) is below --min-digits ({})", args.max_digits, args.min_digits)
+        sys.exit(ExitStatus.INVALID_INPUT)
+
+    if args.continuous and args.no_new_work:
+        logger.error("--continuous can't be combined with --no-new-work, which fetches nothing")
         sys.exit(ExitStatus.INVALID_INPUT)
 
     if backend_name == "mersenne_ca":
@@ -430,7 +445,8 @@ def get_time_limits(args: Arguments, backend: Backend) -> TimeLimits:
     """Determine how long the factoring may run before the run is cut short.
 
     Unless a time limit is given, an automatically sized batch stops starting factorizations at a multiple of its target
-    duration. A backend that assigns work needs no such limit.
+    duration. A backend that assigns work needs no such limit, nor does a continuous run, whose limits are the whole
+    run's, as a batch's are.
 
     Returns:
         TimeLimits: The time limits for the factoring run, including the soft and hard limits.
@@ -440,7 +456,7 @@ def get_time_limits(args: Arguments, backend: Backend) -> TimeLimits:
     if args.time_limit is not None:
         return TimeLimits(soft=args.time_limit or None, hard=hard)
 
-    if args.batch_size > 0 or backend.assigns_work:
+    if args.batch_size > 0 or backend.assigns_work or args.continuous:
         return TimeLimits(hard=hard)
 
     return TimeLimits(soft=TIME_LIMIT_FACTOR * args.target_duration, hard=hard)
@@ -561,15 +577,293 @@ def report_unfinished(backend: Backend, numbers: Collection[Number]) -> None:
             )
 
 
+def account(
+    args: Arguments, session: Session, batch_controller: BatchController, numbers: Collection[Number], duration: float
+) -> None:
+    """Record and report the numbers of a batch (record_throughput, report).
+
+    Args:
+        args: The arguments.
+        session: The session.
+        batch_controller: What records the throughput.
+        numbers: The numbers.
+        duration: The seconds they took.
+    """
+    record_throughput(args, session, batch_controller, len([x for x in numbers if x.factored]), duration)
+    report(session, numbers)
+
+
+def record_throughput(
+    args: Arguments, session: Session, batch_controller: BatchController, factored: int, duration: float
+) -> None:
+    """Log the numbers factored in a time and record the throughput, unless nothing was to be fetched (Cleanup.run).
+
+    Args:
+        args: The arguments.
+        session: The session.
+        batch_controller: What records the throughput.
+        factored: The numbers factored.
+        duration: The seconds they took.
+    """
+    logger.info("Factored {} in {:.2f} seconds", format_count(factored, "number"), duration)
+
+    # Record the batch only if new work was fetched.
+    if not args.no_new_work:
+        session.cleanup.run("record the batch", batch_controller.record_batch, factored, duration)
+
+
+def report(session: Session, numbers: Collection[Number]) -> None:
+    """Report the numbers of a batch, or those that ended since a continuous run's last refill.
+
+    Each step is attempted even if another fails (Cleanup.run): unfinished work is reported, the numbers summarized,
+    and the tool state saved.
+    """
+    cleanup = session.cleanup
+
+    if numbers:
+        cleanup.run("report unfinished work", report_unfinished, session.backend, numbers)
+        cleanup.run("report summary", report_summary, numbers)
+
+    cleanup.run("save tool state", tool_failures.save, session.database)
+
+    if session.runs is not None:
+        cleanup.run("record the runs", session.runs.raise_if_failed)
+
+
+class Refills:
+    """Fetches more numbers for a continuous run as the CPUs come free (engine.NumberSource).
+
+    Each refill first reports the numbers that ended since the last, those the engine gave up on as their assignments
+    expired among them, as a batch does at its end (report), and queues again the results set aside after failing
+    (Backend.retry_set_aside), as the next run would. The throughput is recorded once as many numbers have been
+    factored as the last refill fetched, over the time since it was last recorded less the time spent fetching, so
+    that it is measured as a batch's is. A refill takes up the model refitted if one is due (ModelRefresher), then
+    fetches as many numbers as a batch would have, leaving out those already held and giving up at the run's time
+    limit or once the run fails, and has the model explore what the refill adds, taking over its explorer. It stops
+    fetching once an interrupt asks it to, the backend has refused a request or stopped sending results, or the state
+    couldn't be saved, leaving the numbers in hand to be finished.
+
+    The model it takes up isn't the session's (Session.model), which stays the one the run started with.
+    """
+
+    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The run and its parts)
+        self,
+        args: Arguments,
+        session: Session,
+        batch_controller: BatchController,
+        refresher: ModelRefresher,
+        numbers: Collection[Number],
+        explorer: Explorer | None,
+    ) -> None:
+        """Refill a session's run from its first numbers, and the explorer they explore with, if any."""
+        self._args: Arguments = args
+        self._session: Session = session
+        self._batch_controller: BatchController = batch_controller
+        self._refresher: ModelRefresher = refresher
+        self._model: FactoringModel = session.model
+        self._explorer: Explorer | None = explorer
+        self._notice: str | None = None if explorer is None else notice(explorer)
+        self._refills: int = 0
+
+        # When the throughput was last recorded, the numbers factored since, the seconds spent fetching since, and the
+        # numbers last fetched.
+        self._since: float = time.monotonic()
+        self._factored: int = 0
+        self._fetching: float = 0.0
+        self._fetched: int = len(numbers)
+
+        # The numbers in hand, not yet accounted for, and those of them fetched since the model was taken up.
+        self.in_hand: set[Number] = set(numbers)
+        self._modelled: set[Number] = set(numbers)
+
+        # Whether the backend refused to hand out more work.
+        self.refused: bool = False
+
+    def more(self, refill: Refill) -> Collection[Number] | None:
+        """Fetch more numbers, once the numbers ended since the last refill are accounted for.
+
+        Returns:
+            Collection[Number] | None: The numbers not already held, or None once no more are to be fetched.
+        """
+        session = self._session
+        backend = session.backend
+
+        if session.interrupts.stop_fetching or self.refused or not self._account(refill.held):
+            return None
+
+        if backend.submissions_refused or not backend.sending:
+            logger.error("Not fetching more numbers, as results are no longer being sent")
+            return None
+
+        backend.retry_set_aside()
+
+        def give_up() -> bool:
+            return (
+                session.interrupts.stop_fetching
+                or refill.abandoned.is_set()
+                or (refill.until is not None and time.monotonic() >= refill.until)
+            )
+
+        if (model := self._refresher.refit_if_due(give_up)) is not None:
+            self._model = model
+            self._modelled = set()
+            self._explorer = None
+            backend.use_model(model)
+
+        args = self._args
+        batch_size = args.batch_size if args.batch_size > 0 else self._batch_controller.batch_size
+
+        fetch_started = time.monotonic()
+
+        try:
+            numbers = backend.fetch(
+                FetchCriteria(
+                    count=batch_size,
+                    min_digits=args.min_digits,
+                    max_digits=args.max_digits if args.max_digits > 0 else None,
+                    skip_count=args.skip_count,
+                    sequential=args.fetch_sequentially,
+                    exclude=frozenset(x.n for x in refill.held),
+                    until=refill.until,
+                    stop=refill.abandoned,
+                )
+            )
+        except PermanentHttpError as e:
+            logger.error("Unable to fetch more numbers, so finishing those in hand: {}", e)
+            self.refused = True
+            return None
+
+        # Fetching, which may wait long for work, isn't counted in the throughput, as a batch's isn't.
+        self._fetching += time.monotonic() - fetch_started
+
+        if not numbers:
+            # The fetch returns nothing only when it is abandoned, as fetching stopped (BaseBackend.fetch).
+            return None
+
+        # The backend leaves out the numbers held, but the engine leaves out any that come back all the same.
+        fresh = numbers - refill.held
+        self._refills += 1
+        self._fetched = len(numbers)
+        self.in_hand |= fresh
+        self._modelled = {x for x in self._modelled if x in refill.held} | fresh
+        self._explore(fresh, give_up)
+
+        return fresh
+
+    def _account(self, held: Collection[Number]) -> bool:
+        """Account for the numbers that ended since the last refill, unless the state couldn't be saved before.
+
+        Args:
+            held: The numbers the engine is still factoring, so that the rest in hand have ended.
+
+        Returns:
+            bool: Whether the state has been saved, so that the run may go on fetching.
+        """
+        if not self._state_saved():
+            return False
+
+        ended = {number for number in self.in_hand if number not in held}
+        self.in_hand -= ended
+        self._factored += len([x for x in ended if x.factored])
+
+        if self._factored >= max(1, self._fetched):
+            self._record()
+
+        report(self._session, ended)
+
+        if not self._state_saved():
+            logger.error("Not fetching more numbers, as the state couldn't be saved")
+            return False
+
+        return True
+
+    def _state_saved(self) -> bool:
+        """Whether every step of accounting for the numbers so far has succeeded (Cleanup.failed).
+
+        Returns:
+            bool: True if so.
+        """
+        return not self._session.cleanup.failed
+
+    def _record(self) -> None:
+        """Record the throughput since it was last recorded (record_throughput), leaving out the time spent fetching."""
+        now = time.monotonic()
+        duration = max(0.0, now - self._since - self._fetching)
+        record_throughput(self._args, self._session, self._batch_controller, self._factored, duration)
+        self._since = now
+        self._factored = 0
+        self._fetching = 0.0
+
+    def finish(self) -> None:
+        """Account for every number left in hand, as the run ends, and end the helper process."""
+        self._factored += len([x for x in self.in_hand if x.factored])
+        self._record()
+        report(self._session, self.in_hand)
+        self.in_hand = set()
+        self._session.cleanup.run("end the helper process", self._refresher.close)
+
+    def _explore(self, fresh: Collection[Number], give_up: Callable[[], bool]) -> None:
+        """Have the model explore what a refill's numbers add, taking over the explorer of the numbers it decides for.
+
+        The sizes assessed are those of every number in hand fetched since the model was taken up, while only the
+        refill's add to the budget, the explorer taking over what the last one of the same model spent and has running
+        (explore.explorer_from). If they couldn't be assessed, the last one is kept. The notice of what they lack is
+        logged only when it differs from the last one logged.
+        """
+        session = self._session
+        config = session.config
+
+        if config.factoring_mode != "standard" or config.explore_share <= 0:
+            return
+
+        sizes = [len(str(n)) for number in self._modelled for n in number.composite_factors]
+
+        if (assessment := self._refresher.assess(sizes, give_up)) is None:
+            return
+
+        added = [len(str(n)) for number in fresh for n in number.composite_factors]
+        seed = None if session.session_id is None else f"{session.session_id}:{self._refills}"
+
+        try:
+            troubled = load_troubled(session.database, session_versions_of(session))
+            explorer = explorer_from(
+                self._model, config, added, assessment, troubled=troubled, seed=seed, previous=self._explorer
+            )
+        except (OSError, ValueError) as e:
+            logger.warning("Not exploring the costs of the numbers fetched, as they couldn't be assessed: {}", e)
+            return
+
+        self._explorer = explorer
+
+        if explorer is not None and (text := notice(explorer)) is not None and text != self._notice:
+            logger.info("{}", text)
+            self._notice = text
+
+
+def session_versions_of(session: Session) -> Versions:
+    """Give the CPU and tools whose runs a session's model is fitted from.
+
+    Returns:
+        Versions: The versions, none known for a session that wasn't recorded.
+
+    Raises:
+        DatabaseError: If the session cannot be read.
+    """
+    if session.session_id is None:
+        return Versions(None, None, None)
+
+    return session_versions(session.database, session.session_id)
+
+
 def run_batch(args: Arguments, session: Session) -> ExitStatus:
     """Acquire a batch of numbers, factor them, and save state and results.
+
+    In a continuous run, more numbers are fetched as the CPUs come free (Refills), until no more are to be.
 
     Returns:
         ExitStatus: The exit status for the batch, not counting any cleanup failure.
     """
     config, backend = session.config, session.backend
-    limits = get_time_limits(args, backend)
-
     max_digits = args.max_digits if args.max_digits > 0 else None
     key = BatchKey(
         backend=config.backend,
@@ -595,6 +889,13 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
 
     warn_if_assignments_may_expire(backend, args, batch_controller)
 
+    # Read before any work is fetched, so that a failure leaves no assignment taken.
+    try:
+        versions = session_versions_of(session) if args.continuous else None
+    except OSError as e:
+        logger.error("Unable to read the session in {}: {}", config.state_path, e)
+        return ExitStatus.INVALID_INPUT
+
     try:
         numbers = acquire_numbers(
             backend,
@@ -616,8 +917,47 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
         logger.warning("No numbers to factor")
         return ExitStatus.SUCCESS
 
-    start_exploring(session, numbers)
+    explorer = start_exploring(session, numbers)
+    refills = None
 
+    if versions is not None:
+        refills = start_refills(args, session, batch_controller, numbers, explorer, versions=versions)
+
+    return factor_numbers(args, session, batch_controller, numbers, refills)
+
+
+def start_refills(  # ruff: ignore[too-many-arguments] (The run, its first numbers, and its model's versions)
+    args: Arguments,
+    session: Session,
+    batch_controller: BatchController,
+    numbers: Collection[Number],
+    explorer: Explorer | None,
+    *,
+    versions: Versions,
+) -> Refills:
+    """Prepare to refill a continuous run, with its helper process refitting the model from the given versions' runs.
+
+    Returns:
+        Refills: The refills.
+    """
+    config = session.config
+    refresher = ModelRefresher(config.database_path, config, versions)
+
+    return Refills(args, session, batch_controller, refresher, numbers, explorer)
+
+
+def factor_numbers(
+    args: Arguments,
+    session: Session,
+    batch_controller: BatchController,
+    numbers: Collection[Number],
+    refills: Refills | None,
+) -> ExitStatus:
+    """Factor a batch's numbers, or a continuous run's from its first, and account for them as they end.
+
+    Returns:
+        ExitStatus: The exit status for the factoring, not counting any cleanup failure.
+    """
     status = EngineStatus.SUCCESS
     tool_failed = False
     start_time = time.monotonic()
@@ -625,31 +965,26 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
     # Each number retains its own state, so we can safely process them independently, regardless of what happens in the
     # engine.
     try:
-        status = FactorEngine(config, session.interrupts).run(sorted(numbers), limits)
+        engine = FactorEngine(session.config, session.interrupts)
+        limits = get_time_limits(args, session.backend)
+        status = (
+            engine.run(sorted(numbers), limits) if refills is None else engine.run(sorted(numbers), limits, refills)
+        )
     except ToolError as e:
         logger.critical("{}", e)
         tool_failed = True
     finally:
-        duration = time.monotonic() - start_time
-        factored_count = len([number for number in numbers if number.factored])
-
-        logger.info("Factored {} in {:.2f} seconds", format_count(factored_count, "number"), duration)
-
-        cleanup = session.cleanup
-
-        # Record the batch only if new work was fetched.
-        if not args.no_new_work:
-            cleanup.run("record the batch", batch_controller.record_batch, factored_count, duration)
-
-        cleanup.run("report unfinished work", report_unfinished, backend, numbers)
-        cleanup.run("report summary", report_summary, numbers)
-        cleanup.run("save tool state", tool_failures.save, session.database)
-
-        if session.runs is not None:
-            cleanup.run("record the runs", session.runs.raise_if_failed)
+        if refills is None:
+            account(args, session, batch_controller, numbers, time.monotonic() - start_time)
+        else:
+            refills.finish()
 
     if tool_failed:
         return ExitStatus.TOOL_FAILURE
+
+    # The backend's refusal needs attention first, as a refused submission does (run_session_with_state).
+    if refills is not None and refills.refused:
+        return ExitStatus.PERMANENT_HTTP_ERROR
 
     if status == EngineStatus.INTERRUPTED or session.interrupts.interrupted:
         return ExitStatus.INTERRUPTED
@@ -658,26 +993,25 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
     return ExitStatus.SUCCESS
 
 
-def start_exploring(session: Session, numbers: Collection[Number]) -> None:
+def start_exploring(session: Session, numbers: Collection[Number]) -> Explorer | None:
     """Assess the sizes of a batch's composites and have the model explore what they lack (explore.explorer_for).
 
     Where its sizes aren't settled, it says so once, with what they lack and the tune command that would measure it.
     If tuning's runs can't be read or the costs assessed, the batch is factored without exploring.
+
+    Returns:
+        Explorer | None: The explorer, or None if nothing is explored.
     """
     config = session.config
 
     if config.factoring_mode != "standard" or config.explore_share <= 0:
-        return
+        return None
 
     sizes = [len(str(n)) for number in numbers for n in number.composite_factors]
     start = time.monotonic()
 
     try:
-        versions = (
-            Versions(None, None, None)
-            if session.session_id is None
-            else session_versions(session.database, session.session_id)
-        )
+        versions = session_versions_of(session)
         explorer = explorer_for(
             session.model,
             config,
@@ -687,12 +1021,14 @@ def start_exploring(session: Session, numbers: Collection[Number]) -> None:
         )
     except (OSError, ValueError) as e:
         logger.warning("Not exploring costs, as they couldn't be assessed: {}", e)
-        return
+        return None
 
     logger.debug("Assessed the costs at the batch's sizes in {:.2f}s", time.monotonic() - start)
 
     if explorer is not None and (text := notice(explorer)) is not None:
         logger.info("{}", text)
+
+    return explorer
 
 
 def record_session(args: Arguments, config: Config, database: StateDatabase) -> int:
@@ -738,9 +1074,7 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
         versions = session_versions(database, session_id)
         pretests = latest_pretests(database, versions)
 
-        return FactoringModel.load(
-            config, database, versions, job_limit=config.job_limit, chances=config.factoring_mode == "standard"
-        )
+        return fit_model(config, database, versions)
     except OSError as e:
         logger.error("Unable to read the runs in {}: {}", config.state_path, e)
         sys.exit(ExitStatus.INVALID_INPUT)

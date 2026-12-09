@@ -8,6 +8,7 @@ import contextlib
 import json
 import signal
 import sys
+import threading
 import time
 
 from typing import TYPE_CHECKING, cast
@@ -17,7 +18,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
     from pathlib import Path
 
+    from factortool.backends.base import Backend
     from factortool.config import Config
+    from factortool.refresh import ModelRefresher
+    from factortool.tune.planner import Assessment
 
 import pytest
 
@@ -30,6 +34,8 @@ from factortool.chances import Pm1Method
 from factortool.cli.main import (
     COMMAND,
     Cleanup,
+    Refills,
+    Session,
     acquire_numbers,
     fit_seeded_batch,
     get_sizing_duration,
@@ -45,8 +51,9 @@ from factortool.cli.main import (
 )
 from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.database import DatabaseError, StateDatabase
-from factortool.engine import EngineStatus, FactorEngine, TimeLimits
+from factortool.engine import EngineStatus, FactorEngine, Refill, TimeLimits
 from factortool.exit_status import ExitStatus
+from factortool.explore import Explorer, assess_sizes
 from factortool.http import PermanentHttpError
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.lock import lock_directories
@@ -57,7 +64,7 @@ from factortool.runs import RunLog
 from factortool.tools import CadoNfsError, ToolError, ToolFailure, YafuBuild, YafuError, tool_failures
 from factortool.util import WORK_DIR_MARKER
 
-from .helpers import make_config, make_model, make_number, state_database
+from .helpers import fake_time, make_config, make_model, make_number, state_database
 
 # The stage that runs trial factoring.
 TF = 0
@@ -126,8 +133,9 @@ class FakeBackend:
         self.criteria.append(criteria)
         config = make_config()
         model = make_model()
+        fetched = [n for n in self.fetched if n not in criteria.exclude]
 
-        return {Number(n, config, model, None) for n in self.fetched[: criteria.count]}
+        return {Number(n, config, model, None) for n in fetched[: criteria.count]}
 
     def submit(self, numbers: Collection[Number]) -> None:
         """Record a factorization instead of reporting it anywhere."""
@@ -567,6 +575,8 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
         (["--hard-time-limit", "7200"], False, TimeLimits(soft=1200.0, hard=7200.0)),
         (["--hard-time-limit", "7200"], True, TimeLimits(hard=7200.0)),
         (["--time-limit", "0", "--hard-time-limit", "7200"], False, TimeLimits(hard=7200.0)),
+        (["--continuous"], False, TimeLimits()),
+        (["--continuous", "--time-limit", "900", "--hard-time-limit", "7200"], False, TimeLimits(900.0, 7200.0)),
     ],
     ids=[
         "automatic-batch",
@@ -578,6 +588,8 @@ def test_a_termination_signal_still_saves_state_before_exiting_as_interrupted(
         "hard-limit",
         "hard-limit-on-assigned-work",
         "hard-limit-only",
+        "continuous",
+        "continuous-with-limits",
     ],
 )
 def test_the_time_limits_follow_the_arguments_and_the_backend(
@@ -1557,3 +1569,354 @@ def test_yafu_mode_loads_the_costs_to_size_its_jobs(
     _ = load_model(make_config(state_path=tmp_path, factoring_mode=mode, max_job_duration=300.0), database, 1)
 
     assert load.call_args.kwargs == {"job_limit": 300.0, "chances": chances}
+
+
+def test_continuous_operation_is_rejected_without_new_work() -> None:
+    """Test that a continuous run, which keeps fetching, can't be asked to fetch nothing."""
+    with pytest.raises(SystemExit) as raised:
+        validate_arguments(parse_arguments(["--continuous", "--no-new-work", "--max-digits", "100"]), "mersenne_ca")
+
+    assert raised.value.code == ExitStatus.INVALID_INPUT
+
+
+class StubRefresher:
+    """Stands in for the helper process refitting the model, giving the models it is given, then none."""
+
+    def __init__(self, *models: FactoringModel, assessing: FactoringModel | None = None) -> None:
+        """Give the models in turn, one each refit due, assessing with a model if one is given."""
+        self.models: list[FactoringModel] = list(models)
+        self.assessing: FactoringModel | None = assessing
+        self.assessed: list[list[int]] = []
+        self.closed: bool = False
+
+    def refit_if_due(self, _give_up: Callable[[], bool]) -> FactoringModel | None:
+        """Give the next model, if any.
+
+        Returns:
+            FactoringModel | None: The model, or None.
+        """
+        return self.models.pop(0) if self.models else None
+
+    def assess(self, sizes: Collection[int], _give_up: Callable[[], bool]) -> Assessment | None:
+        """Record the sizes, and assess them if a model to assess with was given.
+
+        Returns:
+            Assessment | None: The assessment, or None.
+        """
+        self.assessed.append(sorted(sizes))
+
+        return None if self.assessing is None else assess_sizes(self.assessing, make_config(), sizes)
+
+    def close(self) -> None:
+        """Record that the process was ended."""
+        self.closed = True
+
+
+def make_refills(
+    tmp_path: Path,
+    backend: FakeBackend,
+    numbers: Collection[Number] = (),
+    *,
+    refresher: StubRefresher | None = None,
+    interrupts: InterruptState | None = None,
+    batch_size: int = 0,
+) -> Refills:
+    """Build the refills of a continuous run on a fake backend, from the numbers given.
+
+    Returns:
+        Refills: The refills.
+    """
+    config = make_config(state_path=str(tmp_path / "state"))
+    config.state_path.mkdir(exist_ok=True)
+    database = state_database(config)
+    session = Session(config, make_model(), database, cast("Backend", backend), interrupts or InterruptState())
+    key = BatchKey(factoring_mode="standard", max_threads=1, min_digits=1)
+    controller = BatchController(600.0, key, database)
+    stub = cast("ModelRefresher", cast("object", refresher or StubRefresher()))
+
+    arguments = ["--continuous", *(["--batch-size", str(batch_size)] if batch_size else [])]
+
+    return Refills(parse_arguments(arguments), session, controller, stub, numbers, None)
+
+
+def holding(*numbers: Number, until: float | None = None) -> Refill:
+    """Describe a run to its refills, with the numbers it is still factoring, and its time limit.
+
+    Returns:
+        Refill: The description.
+    """
+    return Refill(frozenset(numbers), until, threading.Event())
+
+
+def test_a_refill_accounts_for_the_numbers_ended_and_fetches_more(tmp_path: Path) -> None:
+    """Test that a refill reports the numbers that ended, retries the results set aside and fetches a batch."""
+    backend = FakeBackend(assigns_work=False)
+    done, going, expired = make_number(4), make_number(102), make_number(110)
+    done.prime_factors = [2, 2]
+    done.composite_factors = []
+    refills = make_refills(tmp_path, backend, [done, going, expired])
+    refill = holding(going, until=123.0)
+
+    fetched = refills.more(refill)
+
+    assert fetched
+    assert {x.n for x in fetched} <= set(FETCHED)
+    assert refills.in_hand == {going, *fetched}
+    assert backend.retried == 1
+    assert backend.criteria[0].until == pytest.approx(123.0)
+    assert backend.criteria[0].stop is refill.abandoned
+
+
+def test_a_refill_leaves_out_the_numbers_held_but_not_one_given_up_on(tmp_path: Path) -> None:
+    """Test that a refill has the backend leave out the numbers still factored, but not one whose assignment expired.
+
+    The expired one is accounted for, and one fetched again under a new assignment is taken on in its place.
+    """
+    backend = FakeBackend(assigns_work=False)
+    going, expired = make_number(FETCHED[0]), make_number(FETCHED[1])
+    expired.expires_at = 0.0
+    refills = make_refills(tmp_path, backend, [going, expired], batch_size=2)
+
+    fetched = refills.more(holding(going)) or set()
+
+    assert backend.criteria[0].exclude == {FETCHED[0]}
+    assert {x.n for x in fetched} == {FETCHED[1], FETCHED[2]}
+    assert {id(x) for x in refills.in_hand} == {id(going), *(id(x) for x in fetched)}
+
+
+def test_the_throughput_is_recorded_once_a_refills_worth_is_factored(tmp_path: Path) -> None:
+    """Test that refills with too few numbers factored record nothing, keeping the first batch's size, until enough are.
+
+    The throughput is then over the time since it was last recorded, as a batch's would be.
+    """
+    backend = FakeBackend(assigns_work=False)
+    numbers = [make_number(n) for n in (4, 6, 8)]
+    refills = make_refills(tmp_path, backend, numbers, batch_size=3)
+
+    _ = refills.more(holding(*numbers))
+
+    assert not batch_recorded(tmp_path)
+
+    numbers[0].prime_factors = [2, 2]
+    numbers[0].composite_factors = []
+    _ = refills.more(holding(*numbers[1:]))
+
+    assert not batch_recorded(tmp_path)
+
+    for number, factors in zip(numbers[1:], ([2, 3], [2, 2, 2]), strict=True):
+        number.prime_factors = factors
+        number.composite_factors = []
+
+    _ = refills.more(holding())
+
+    assert batch_recorded(tmp_path)
+
+
+def test_the_throughput_leaves_out_the_time_spent_fetching(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a refill's wait for work isn't counted in the throughput, as a batch's fetch isn't."""
+    now = 1000.0
+    monkeypatch.setattr("factortool.cli.main.time", fake_time(monotonic=lambda: now))
+    backend = FakeBackend(assigns_work=False)
+    fetch = backend.fetch
+
+    def slow_fetch(criteria: FetchCriteria) -> set[Number]:
+        nonlocal now
+        now += 3600.0
+        return fetch(criteria)
+
+    monkeypatch.setattr(backend, "fetch", slow_fetch)
+    number = make_number(4)
+    refills = make_refills(tmp_path, backend, [number], batch_size=1)
+
+    _ = refills.more(holding(number))
+    now += 10.0
+    number.prime_factors = [2, 2]
+    number.composite_factors = []
+    _ = refills.more(holding())
+
+    database = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            (measurement,) = load_measurements(db)
+    finally:
+        database.close()
+
+    assert measurement.numbers == pytest.approx(1.0)
+    assert measurement.seconds == pytest.approx(10.0)
+
+
+def test_a_refill_explores_what_it_adds_taking_over_the_last_explorer(tmp_path: Path) -> None:
+    """Test that a refill's explorer adds only its numbers' budget to what the last one had, keeping what it spent.
+
+    The sizes assessed are those of every number the model decides for, and after a refit, only the refill's.
+    """
+    backend = FakeBackend(assigns_work=False)
+    going = make_number(1000003 * 1000033)
+    refitted = make_model()
+    refresher = StubRefresher(assessing=make_model())
+    refills = make_refills(tmp_path, backend, [going], refresher=refresher)
+
+    first = refills.more(holding(going)) or set()
+    explorer = refills._model._explorer
+
+    assert refresher.assessed[-1] == sorted(len(str(n)) for x in (going, *first) for n in x.composite_factors)
+    assert isinstance(explorer, Explorer)
+
+    explorer.spent = 1.0
+    backend.fetched = [110]
+    second = refills.more(holding(going, *first)) or set()
+    carried = refills._model._explorer
+
+    assert isinstance(carried, Explorer)
+    assert carried is not explorer
+    assert carried.spent == pytest.approx(1.0)
+    assert carried.budget >= explorer.budget
+
+    refresher.models.append(refitted)
+    backend.fetched = [112]
+    third = refills.more(holding(going, *first, *second)) or set()
+
+    assert refresher.assessed[-1] == sorted(len(str(n)) for x in third for n in x.composite_factors)
+    assert isinstance(refitted._explorer, Explorer)
+    assert not refitted._explorer.spent
+    assert refills._model is refitted
+
+
+def test_a_refill_that_cant_be_assessed_keeps_the_explorer(tmp_path: Path) -> None:
+    """Test that the numbers in hand keep exploring as they were when a refill's sizes couldn't be assessed."""
+    backend = FakeBackend(assigns_work=False)
+    refills = make_refills(tmp_path, backend)
+    explorer = cast("Explorer", Mock())
+    refills._model.explore_with(explorer)
+
+    _ = refills.more(holding())
+
+    assert refills._model._explorer is explorer
+
+
+def test_results_no_longer_sent_stop_the_refills(tmp_path: Path) -> None:
+    """Test that a continuous run fetches nothing more once its results are no longer being sent."""
+    backend = FakeBackend(assigns_work=False)
+    backend.sending = False
+    refills = make_refills(tmp_path, backend)
+
+    assert refills.more(holding()) is None
+    assert backend.requested == []
+    assert backend.retried == 0
+
+
+def test_a_refill_takes_up_a_refitted_model(tmp_path: Path) -> None:
+    """Test that the numbers fetched after a refit decide with the model refitted."""
+    backend = FakeBackend(assigns_work=False)
+    refitted = make_model()
+    refills = make_refills(tmp_path, backend, refresher=StubRefresher(refitted))
+
+    _ = refills.more(holding())
+    _ = refills.more(holding())
+
+    assert backend.models == [refitted]
+
+
+def test_an_interrupt_stops_the_refills(tmp_path: Path) -> None:
+    """Test that a continuous run fetches nothing more once interrupted."""
+    backend = FakeBackend(assigns_work=False)
+    interrupts = InterruptState()
+    interrupts._level = 1
+    refills = make_refills(tmp_path, backend, interrupts=interrupts)
+
+    assert refills.more(holding()) is None
+    assert backend.requested == []
+
+
+def test_a_refused_fetch_stops_the_refills(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a fetch the backend refuses stops the refills, leaving the numbers in hand to finish."""
+    backend = FakeBackend(assigns_work=False)
+    fetch = Mock(side_effect=PermanentHttpError("forbidden"))
+    monkeypatch.setattr(backend, "fetch", fetch)
+    refills = make_refills(tmp_path, backend)
+
+    assert refills.more(holding()) is None
+    assert refills.more(holding()) is None
+    assert refills.refused
+    fetch.assert_called_once()
+
+
+def test_state_that_cant_be_saved_stops_the_refills(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a refill whose accounting fails fetches nothing, as the run's results may not be kept."""
+    backend = FakeBackend(assigns_work=False)
+    monkeypatch.setattr("factortool.cli.main.tool_failures.save", Mock(side_effect=OSError("disk full")))
+    refills = make_refills(tmp_path, backend)
+
+    assert refills.more(holding()) is None
+    assert backend.requested == []
+
+
+def test_the_end_of_a_continuous_run_accounts_for_every_number_in_hand(tmp_path: Path) -> None:
+    """Test that the numbers left as a continuous run ends are summarized and reported, and the process ended."""
+    backend = FakeBackend(assigns_work=False)
+    refresher = StubRefresher()
+    partial = Number(30, make_config(), make_model(), backend)
+    partial.prime_factors = [2]
+    partial.composite_factors = [15]
+    refills = make_refills(tmp_path, backend, [partial], refresher=refresher)
+
+    refills.finish()
+
+    assert refills.in_hand == set()
+    assert backend.submitted == [30]
+    assert refresher.closed
+
+
+def test_an_engine_refilled_factors_and_accounts_for_every_number(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that an engine refilled by a continuous run's refills factors each number fetched, and accounts for all."""
+    backend = FakeBackend(assigns_work=False)
+    interrupts = InterruptState()
+    fetch = backend.fetch
+    factored: list[int] = []
+
+    def fetch_then_stop(criteria: FetchCriteria) -> set[Number]:
+        if len(backend.requested) == len(FETCHED) - 1:
+            interrupts._level = 1
+
+        backend.fetched = [FETCHED[len(backend.requested)]]
+        return fetch(criteria)
+
+    def factor_yafu_direct(self: Number) -> None:
+        factored.append(self.n)
+        self.prime_factors = [self.n]
+        self.composite_factors = []
+
+    monkeypatch.setattr(backend, "fetch", fetch_then_stop)
+    monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    given = make_number(102)
+    refills = make_refills(tmp_path, backend, [given], interrupts=interrupts)
+    engine = FactorEngine(make_config(factoring_mode="yafu", max_threads=2), interrupts)
+
+    try:
+        assert engine.run([given], source=refills) == EngineStatus.SUCCESS
+    finally:
+        refills.finish()
+
+    assert sorted(factored) == [102, *FETCHED]
+    assert refills.in_hand == set()
+
+
+def test_a_continuous_run_gives_the_engine_its_refills(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a continuous run hands the engine a source to refill from, ending with the status a refusal gives."""
+    backend = FakeBackend(assigns_work=False)
+    fetch = Mock(side_effect=[{make_number(104)}, PermanentHttpError("forbidden")])
+    monkeypatch.setattr(backend, "fetch", fetch)
+    monkeypatch.setattr("factortool.cli.main.ModelRefresher", Mock(return_value=StubRefresher()), raising=True)
+
+    def run(_numbers: Collection[Number], _limits: TimeLimits, source: Refills) -> EngineStatus:
+        assert source.more(holding()) is None
+        return EngineStatus.SUCCESS
+
+    status, close = run_main(monkeypatch, tmp_path, Mock(side_effect=run), backend=backend, arguments=["--continuous"])
+
+    assert status == ExitStatus.PERMANENT_HTTP_ERROR
+    assert fetch.call_count == 2
+    close.assert_called_once_with()

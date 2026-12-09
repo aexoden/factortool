@@ -123,7 +123,8 @@ def start_worker() -> None:
     """Prepare a process that works for a command beside its timed runs, as a ProcessPoolExecutor's initializer.
 
     It leaves the signals that end the command to the command, ends with it, and takes the lowest priority, as a second
-    line of defence: the command keeps a CPU free for it while it works (tune.main.Tuner).
+    line of defence: the command keeps a CPU free for it while it works (tune.main.Tuner, and a continuous run's
+    refills).
     """
     leave_signals_to_parent()
     end_with_parent()

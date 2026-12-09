@@ -27,7 +27,7 @@ from factortool.exit_status import ExitStatus
 # How often an interruptible wait checks for an interrupt signal.
 POLL_INTERVAL = 0.25
 
-# One interrupt asks for the current batch to be finished and no more work to be fetched.
+# One interrupt asks for the numbers in hand (a batch's, or a continuous run's) to be finished and no more fetched.
 FINISH_BATCH = 1
 
 # A second interrupt finishes only the factorizations running.
@@ -229,7 +229,7 @@ class InterruptState:
         elif level == FINISH_BATCH:
             if abortable:
                 logger.critical(
-                    "Interrupt received. Finishing the current batch, then stopping. Interrupt again to stop sooner"
+                    "Interrupt received. Finishing the numbers in hand, then stopping. Interrupt again to stop sooner"
                 )
             else:
                 logger.critical("Interrupt received. Not fetching any more work")

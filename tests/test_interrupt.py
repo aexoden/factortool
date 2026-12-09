@@ -362,7 +362,7 @@ def test_interrupted_is_not_mistaken_for_a_transport_error() -> None:
 @pytest.mark.parametrize(
     ("level", "signum", "abortable", "message"),
     [
-        (1, signal.SIGINT, True, "Finishing the current batch"),
+        (1, signal.SIGINT, True, "Finishing the numbers in hand"),
         (1, signal.SIGINT, False, "Not fetching any more work"),
         (2, signal.SIGINT, True, "Stopping after the running factorizations"),
         (2, signal.SIGINT, False, "Not starting any more factorizations"),

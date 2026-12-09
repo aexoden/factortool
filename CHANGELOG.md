@@ -10,6 +10,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `--continuous` keeps a run going rather than ending it after one batch: as
+  the numbers in hand run short of the CPUs, it fetches as many more as a batch
+  would have, so the CPUs neither idle nor are shared out among the last
+  numbers as a batch's end would have them. It runs until interrupted, its
+  `--time-limit` passes or a backend refuses it, and the first Ctrl-C finishes
+  the numbers in hand. Each refill retries the results that failed to submit,
+  and once an hour the run refits its costs from the runs recorded since, its
+  own and `tune`'s, in a low-priority process of its own.
 - A mersenne.ca backend, which works composites assigned by the mersenne.ca
   Aliquot composite service. Choose it with the new `backend` setting (or
   `--backend`), set `gimps_login`, and pace its requests with
