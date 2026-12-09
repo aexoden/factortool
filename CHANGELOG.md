@@ -23,9 +23,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   their sizes, those factored and how fast, each method's runs, splits, share
   split, failures and CPU time, the results waiting to be sent, the backend's
   assignments and rate limit, the tools failing in a row and the latest splits,
-  side by side on a wide terminal, with the latest log lines below. As it ends,
-  it prints the warnings and errors logged and the last lines of the log. The
-  state database records the numbers each run takes on and how each ends,
+  side by side on a wide terminal, with the latest log lines below; the jobs go
+  in two columns where the terminal is too short for a row for each CPU. As it
+  ends, it prints the warnings and errors logged and the last lines of the log.
+  The state database records the numbers each run takes on and how each ends,
   which the dashboard reads.
 - A mersenne.ca backend, which works composites assigned by the mersenne.ca
   Aliquot composite service. Choose it with the new `backend` setting (or

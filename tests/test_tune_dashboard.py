@@ -59,7 +59,7 @@ def tune_display() -> Display[StatusEvent]:
     return Display(partial(draw, header=HEADER, start=1000.0, time_limit=None))
 
 
-def text(status: TuneStatus, now: float, width: int = 120, layout: Layout | None = None) -> str:
+def text(status: TuneStatus, now: float, width: int = 120, layout: Layout | None = None, height: int = 40) -> str:
     """Draw the panel as plain text, with what it kept from earlier redraws, if given.
 
     The console is never a legacy Windows one, which Rich makes a column narrower than asked, so that the panel is drawn
@@ -68,7 +68,7 @@ def text(status: TuneStatus, now: float, width: int = 120, layout: Layout | None
     Returns:
         str: The panel's text.
     """
-    console = Console(width=width, height=40, color_system=None, file=io.StringIO(), legacy_windows=False)
+    console = Console(width=width, height=height, color_system=None, file=io.StringIO(), legacy_windows=False)
     lines = render(console, console.options, status, HEADER, now, layout)
 
     assert all(sum(x.cell_length for x in line) == width for line in lines)
@@ -180,6 +180,22 @@ def test_the_panels_times_never_narrow() -> None:
 
     assert widest == len("3m / ~60s")
     assert layout.jobs.time_width == widest
+
+
+def test_the_panels_jobs_go_in_two_columns_only_where_one_would_leave_the_log_too_little() -> None:
+    """Test that the jobs keep to one column while a row for each CPU leaves the log above LOG_LINES, else go in two."""
+    status = TuneStatus(32, 1000.0)
+
+    for key in range(32):
+        status.apply(RunStarted(key, f"TF at {20 + key} digits", 1, 60.0, 1000.0))
+
+    tall = text(status, 1010.0, width=200, height=60).splitlines()
+    short = text(status, 1010.0, width=200, height=40).splitlines()
+
+    assert tall[1].count("CPU") == 1
+    assert len(tall) == 1 + 33 + 2
+    assert short[1].count("CPU") == 2
+    assert len(short) == 1 + 17 + 2
 
 
 def test_the_panels_foot_never_takes_fewer_lines_than_it_has() -> None:

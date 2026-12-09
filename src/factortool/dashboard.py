@@ -40,6 +40,7 @@ from factortool.display import (
     Screen,
     Stop,
     encode,
+    job_columns,
     render_lines,
     showing,
     stderr_console,
@@ -70,6 +71,11 @@ SPLITS_KEPT = 12
 
 # The lines the log's pane keeps, at least, once more splits than SPLITS_SHOWN take what it would otherwise have.
 ROOMY_LOG_LINES = 10
+
+# The lines the numbers, methods, backlog and splits are taken to need beside each other, in working out whether the
+# jobs fit in one column and leave the log ROOMY_LOG_LINES (job_columns), so that this depends on the terminal's size
+# alone.
+SUMMARY_LINES = 10
 
 # The fewest columns on which the numbers and methods are laid out beside the backlog and splits, not above them, and
 # the columns between the two.
@@ -488,10 +494,13 @@ class Board:
         free = [x for x in range(cpus) if x not in held]
         rows = self._job_rows.get(jobs, lambda: self._rows(jobs))
         busy = f"Jobs · {len(held)} of {format_count(cpus, 'CPU')} busy"
+        # The heading, the jobs' rule, the summaries, and the log's rule and its lines leave the jobs' table its room.
+        room = options.max_height - 3 - SUMMARY_LINES - ROOMY_LOG_LINES
+        columns = job_columns(cpus, options.max_width, room)
 
         return [
             self._rule(console, options, busy, options.max_width),
-            *self.jobs.lines(console, options, rows, free, None, cpus, now),
+            *self.jobs.lines(console, options, rows, free, None, cpus, now, columns=columns),
         ]
 
     def _summaries(

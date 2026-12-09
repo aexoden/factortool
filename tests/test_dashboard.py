@@ -700,3 +700,45 @@ def test_each_part_is_rendered_again_only_once_what_it_shows_changes(monkeypatch
     _ = board.lines(console(width=100), 1702.0)
 
     assert {"_log_pane", "_methods", "_splits", "label"} <= set(made)
+
+
+def test_the_jobs_go_in_two_columns_only_where_one_would_leave_the_log_too_little() -> None:
+    """Test that the jobs keep to one column while they fit, their composites whole, and go in two only where not.
+
+    In two, the jobs on the first half of the CPUs go on the left, the others on the right, each in the order of its
+    CPUs, those free last, and each column keeps the most rows it has had. The columns change only as the terminal is
+    resized, not as a job holding a long list of CPUs starts, and a terminal too narrow for two keeps to one.
+    """
+    header = dataclasses.replace(HEADER, cpus=8)
+    running = tuple(Job(f"ECM t{30 + x}", int(C95), (x,), 1650.0, 100.0) for x in (6, 0, 5, 1, 3))
+    board = Board(header)
+    board.running = running
+    short = plain(board.lines(console(174, 30), 1700.0)).splitlines()
+    board.running = running[:1]
+    fewer = plain(board.lines(console(174, 30), 1700.0)).splitlines()
+    board.running = (*running, Job("CADO-NFS", int(C110), (2, 4, 7), 1650.0, None))
+    spread = plain(board.lines(console(174, 30), 1700.0)).splitlines()
+    tall = plain(board.lines(console(174, 60), 1700.0)).splitlines()
+    narrow = Board(header)
+    narrow.running = running
+    single = plain(narrow.lines(console(160, 30), 1700.0)).splitlines()
+
+    # The right column starts past the left's half of the width and the gap between them.
+    left, right = [x[:85] for x in short[2:7]], [x[89:] for x in short[2:7]]
+
+    assert [x.split()[0] for x in left] == ["CPU", "1", "2", "4", "3"]
+    assert "ECM t31" in left[2]
+    assert "free" in left[4]
+    assert [x.split()[0] for x in right[:3]] == ["CPU", "6", "7"]
+    assert "CPUs 5, 8: free" in right[3]
+    assert not right[4].strip()
+    assert short[7].startswith("Numbers")
+    assert fewer[7].startswith("Numbers")
+    assert spread[2].count("CPU") == 2
+    assert any(x.startswith("3, 5, 8  CADO-NFS") for x in spread)
+    assert tall[2].count("CPU") == 1
+    assert [x.split()[0] for x in tall[3:9]] == ["1", "2", "3,", "4", "6", "7"]
+    assert any(C95 in x for x in tall)
+    assert single[2].count("CPU") == 1
+    assert [x.split()[0] for x in single[3:8]] == ["1", "2", "4", "6", "7"]
+    assert "CPUs 3, 5, 8: free" in single[8]

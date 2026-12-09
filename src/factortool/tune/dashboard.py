@@ -31,6 +31,7 @@ from factortool.display import (
     Memo,
     Stop,
     encode,
+    job_columns,
     render_lines,
     showing,
     stderr_console,
@@ -63,6 +64,11 @@ class Header:
 
 type Message = StatusEvent | LogLine | Stop
 
+# The lines the progress and sizes are taken to need, and the fewest the panel leaves the log above it, in working out
+# whether its jobs fit in one column (job_columns), so that this depends on the terminal's size alone.
+FOOT_LINES = 2
+LOG_LINES = 10
+
 
 @dataclass
 class Layout:
@@ -91,6 +97,9 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
 ) -> Lines:
     """Draw the panel: a heading, each CPU's job and its time against the time expected, the progress and the sizes.
 
+    The jobs go in two columns where a row for each CPU would leave the log above the panel fewer than LOG_LINES of the
+    terminal's (job_columns).
+
     Args:
         console: The console drawn on.
         options: Its options, giving the width the panel spans and the most lines it takes, its height.
@@ -113,7 +122,8 @@ def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (
         (title, width), lambda: render_lines(console, options, Rule(title, align="left"), width)
     )
     rows = [JobRow(x.cpus, x.label, x.began, x.expected, quiet=x is status.refit) for x in status.held()]
-    jobs = layout.jobs.lines(console, options, rows, status.free(), status.waiting, status.cpus, now)
+    columns = job_columns(status.cpus, width, options.max_height - 1 - FOOT_LINES - LOG_LINES)
+    jobs = layout.jobs.lines(console, options, rows, status.free(), status.waiting, status.cpus, now, columns=columns)
     text = _progress(status, now)
     foot = [
         *layout.progress.get((text, width), lambda: render_lines(console, options, text, width)),

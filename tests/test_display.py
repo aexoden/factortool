@@ -50,6 +50,7 @@ from factortool.display import (
     capturing_stderr,
     enable_escapes,
     encode,
+    job_columns,
     log_line,
     middle_ellipsis,
     stderr_console,
@@ -326,6 +327,52 @@ def test_what_would_be_written_to_standard_error_is_logged() -> None:
     assert ("ERROR", "Uncaught exception in failing") in logged
     assert any(level == "WARNING" and "UserWarning: careful" in text for level, text in logged)
     assert threading.excepthook is excepthook
+
+
+@pytest.mark.parametrize(
+    ("cpus", "width", "room", "expected"),
+    [
+        (32, 200, 33, 1),
+        (32, 200, 32, 2),
+        (32, 176, 20, 1),
+        (32, 177, 20, 2),
+        (1, 400, 1, 1),
+    ],
+    ids=["fits", "too-many-cpus", "too-narrow", "wide-enough", "one-cpu"],
+)
+def test_the_jobs_go_in_two_columns_only_where_one_has_too_little_room(
+    cpus: int, width: int, room: int, expected: int
+) -> None:
+    """Test that a table of jobs keeps to one column while a heading and a row for each CPU fit in its room.
+
+    It goes in two only where each leaves its labels MIN_LABEL_WIDTH, and a single CPU never does.
+    """
+    assert job_columns(cpus, width, room) == expected
+
+
+def test_a_table_of_jobs_in_two_columns_places_each_job_by_its_first_cpu() -> None:
+    """Test that in two columns a job goes by its first CPU, one holding none on the right, and each line is whole.
+
+    A job whose CPUs span both halves goes where its first is, and why the CPUs free in both halves wait is given once,
+    with the first of them. An odd width leaves the right column the narrower.
+    """
+    jobs = [
+        JobRow([2, 3, 4, 5], "spanning", 0.0, quiet=True),
+        JobRow([], "nowhere", 0.0, quiet=True),
+        JobRow([6], "right", 0.0, quiet=True),
+    ]
+    console = Console(width=201, file=io.StringIO())
+    lines = JobsTable().lines(console, console.options, jobs, [0, 1, 7], "waiting for work", 8, 60.0, columns=2)
+    text = ["".join(x.text for x in line) for line in lines]
+    left, right = [x[:99] for x in text], [x[103:] for x in text]
+
+    assert all(sum(x.cell_length for x in line) == 201 for line in lines)
+    assert all(not x[99:103].strip() for x in text)
+    assert left[0].split() == right[0].split() == ["CPU", "Job", "Time"]
+    assert [x.split()[:2] for x in left[1:3]] == [["3\u20136", "spanning"], ["1\u20132", "free,"]]
+    assert "waiting for work" in left[2]
+    assert [x.split()[:2] for x in right[1:4]] == [["7", "right"], ["\u2013", "nowhere"], ["8", "free"]]
+    assert "waiting" not in right[3]
 
 
 def test_a_job_past_its_time_has_its_time_and_bar_in_red() -> None:
