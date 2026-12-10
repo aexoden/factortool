@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import math
 import signal
 import subprocess
 import threading
@@ -1929,3 +1930,83 @@ def test_an_expiry_is_forgotten_once_nothing_refers_to_its_number() -> None:
 
     assert len(engine._expired) == 0
     assert not engine._numbers
+
+
+# A 72-digit product of thirteen primes below a million, on which YAFU's SIQS loops forever, and its factors.
+SMALL_PRIMES_C72 = 549112852528239084894130334774549871836905356879332197976477346884148863
+SMALL_PRIMES_C72_FACTORS = [
+    113437,
+    168713,
+    198589,
+    208609,
+    219293,
+    219937,
+    285613,
+    331231,
+    566437,
+    587033,
+    647641,
+    770557,
+    914713,
+]
+
+# Costs at which trial factoring costs far more than finishing a composite with SIQS, so that a choice would skip it.
+DEAR_TF = {"tf": 5.0, "rho": 5.0, "pm1": 5.0, "siqs": 0.1}
+
+
+def test_trial_factoring_finishes_a_composite_of_small_primes_without_a_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite of small primes is trial factored in full, no tool running, though costs would skip it."""
+
+    def run_tool(*_args: object, **_kwargs: object) -> CompletedTool:
+        msg = "No tool should run"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("factortool.tools.run_tool", run_tool, raising=True)
+    config = make_config()
+    model = FactoringModel(config, flat_costs(DEAR_TF))
+    number = Number(SMALL_PRIMES_C72, config, model, None)
+
+    assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert number.factored
+    assert sorted(number.prime_factors) == SMALL_PRIMES_C72_FACTORS
+    assert number.methods == ["TF"]
+
+
+@pytest.mark.parametrize("path", ["given", "resumed", "refill"])
+def test_trial_factoring_precedes_every_tool_whatever_the_costs(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    """Test that a number given to run, resumed with later steps run, or brought by a refill is trial factored first.
+
+    The costs would skip trial factoring and finish each number at once with SIQS.
+    """
+    config = make_config(max_threads=2)
+    model = FactoringModel(config, flat_costs(DEAR_TF))
+    composite = math.prod(C41_FACTORS)
+    progress = (
+        [CompositeProgress(n=composite, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(20))]
+        if path == "resumed"
+        else []
+    )
+    number = Number(composite, config, model, None, progress=progress)
+    other = Number(math.prod(C41_FACTORS[:1]) * 400000000000000000067, config, model, None)
+    order: list[tuple[str, int]] = []
+
+    def factor_tf(n: int, _runs: object = None) -> list[int]:
+        order.append(("tf", n))
+        return [n]
+
+    def factor_yafu(n: int, method: str, *_args: object) -> list[int]:
+        order.append((method, n))
+        return [n // C41_FACTORS[0], C41_FACTORS[0]] if n % C41_FACTORS[0] == 0 else [n]
+
+    monkeypatch.setattr("factortool.number.factor_tf", factor_tf, raising=True)
+    monkeypatch.setattr("factortool.number.factor_yafu", factor_yafu, raising=True)
+    engine = FactorEngine(config, InterruptState())
+
+    if path == "refill":
+        assert engine.run([other], source=ListSource([[number]])) == EngineStatus.SUCCESS
+    else:
+        assert engine.run([number]) == EngineStatus.SUCCESS
+
+    steps = [method for method, n in order if n == composite]
+    assert steps == ["tf", "siqs"]
+    assert number.factored

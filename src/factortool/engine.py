@@ -614,6 +614,10 @@ class FactorEngine:
         shortest jobs to fill the CPUs at the end, but for those of a later refill. A number sure to outlast its
         assignment is skipped (_skip_final).
 
+        Numbers aren't trial factored first, as they are in standard mode (_trial_factor): factor() trial divides a
+        number and runs rho itself before SIQS or NFS, as its own choices have it, though nothing guarantees that these
+        find every small prime.
+
         Returns:
             EngineStatus: The ending status of the factorization run.
 
@@ -718,6 +722,9 @@ class FactorEngine:
 
     def _trial_factor(self, numbers: Collection[Number]) -> bool:
         """Trial factor each number in turn that needs it, unless factoring stops first.
+
+        Each composite not yet trial factored needs it, whatever the model's costs say (model.tf_due), so that no tool
+        runs on one before it is.
 
         Returns:
             bool: False if factoring stopped before every number was trial factored.

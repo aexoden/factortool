@@ -119,7 +119,10 @@ piece together from them.
   same CPU model and tool versions, and chances from theory fitted to each
   backend's outcomes. Where a cost is missing it defers to a built-in policy
   (`_default_decision`). Production, `analyzer` and `tune` must decide by the
-  same rules, so put a rule in the model rather than in one of them.
+  same rules, so put a rule in the model rather than in one of them. Trial
+  factoring isn't a choice: a composite not yet trial factored runs it before
+  any tool (`tf_due`), as YAFU's SIQS can loop forever on a product of small
+  primes, so a new path to a tool must not bypass the model's decisions.
 - **ECM levels** (`constants.py`, `progress.py`): each level is a t-level, and
   `ECM_CURVES` gives the curves that reach it alone. A composite's level is the
   t-level its recorded work and any reported t-level amount to, and a level

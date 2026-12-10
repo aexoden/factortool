@@ -43,7 +43,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   expected to take longer than the hour is warned about. `--no-new-work` works
   only the retained assignments without fetching more. The ECM pretesting the
   service reports for a composite isn't repeated: `standard` mode skips the ECM
-  levels it covers, and trial factoring, rho and P-1 with them, and `yafu` mode
+  levels it covers, and rho and P-1 with them, and `yafu` mode
   passes YAFU as `-work` the t-level it amounts to with any ECM a `standard`-mode
   run left on the composite.
 - YAFU's built-in NFS as a final factoring method, enabled with `use_nfs_yafu`.
@@ -166,10 +166,12 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs
   measured and the chance, from theory, that the step finds a factor of each
-  size. Trial factoring, rho, P-1 and each level of ECM are skipped where they
-  aren't worth their cost, so that ECM may start above its lowest levels and
-  skip some between those it runs, ECM stops where finishing the composite costs
-  less, and the final method is the cheapest. A step's cost at a size is
+  size. Rho, P-1 and each level of ECM are skipped where they aren't worth
+  their cost, so that ECM may start above its lowest levels and skip some
+  between those it runs, ECM stops where finishing the composite costs less,
+  and the final method is the cheapest. Trial factoring always runs first: it
+  costs next to nothing, and YAFU's SIQS can loop forever on a composite of the
+  small primes it finds. A step's cost at a size is
   estimated from the runs within a few digits of it, `tune`'s and `factortool`'s
   own alike, each costing its wall time times its threads, and those that other
   work slowed down left out. How a final method scales with threads is fitted

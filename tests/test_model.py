@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import numpy.typing as npt
 
     from factortool.chances import PretestMethod
@@ -52,6 +54,7 @@ from factortool.model import (
     load_ecm_bounds,
     pretests_run,
     stage_position,
+    tf_due,
 )
 from factortool.pretesting import DEPTHS, FactorPosterior, t_level_miss, theoretical_weights
 from factortool.progress import CompositeProgress, EcmWork, level_curves
@@ -227,6 +230,84 @@ def test_without_costs_the_built_in_policy_decides() -> None:
     assert model.decide(CompositeProgress(n=n, completed=PRETESTED, ecm_work=schedule_work(33))) == Decision(
         final_method="nfs_yafu"
     )
+
+
+# Costs at which trial factoring costs far more than finishing a composite with SIQS, so that a choice would skip it.
+DEAR_TF = {"tf": 5.0, "rho": 5.0, "pm1": 5.0, "siqs": 0.1}
+
+
+def test_trial_factoring_runs_first_whatever_it_costs() -> None:
+    """Test that a composite not yet trial factored runs it first, though finishing it would cost less.
+
+    Rho and P-1, which cost as much, are still skipped, and once trial factoring has run, the composite is finished.
+    """
+    model = FactoringModel(make_config(), flat_costs(DEAR_TF))
+    fresh = CompositeProgress(n=10**69 + 1)
+
+    assert model.decide(fresh) == Decision(stage=0)
+    assert model.decide(fresh.after("tf")) == Decision(final_method="siqs")
+    assert [x.stage for x in model.fresh_plan(70).stages] == [0]
+    assert model.report(70).stages[0].run
+    assert model.report(70).cost is not None
+
+
+def test_trial_factoring_comes_first_wherever_a_composite_stands() -> None:
+    """Test that a composite resumed with later steps run, but not trial factoring, runs it next, by costs or policy.
+
+    Such a composite comes from work saved before trial factoring always ran, or with a t-level its backend reported.
+    """
+    costed = FactoringModel(make_config(), flat_costs(DEAR_TF))
+    policy = FactoringModel(make_config())
+    n = 10**69 + 1
+    resumed = [
+        CompositeProgress(n=n, completed=frozenset({"rho", "pm1"}), ecm_work=schedule_work(20)),
+        CompositeProgress(n=n, reported_t_level=25.0),
+    ]
+
+    for progress in resumed:
+        assert stage_position(progress) > 0
+        assert tf_due(progress)
+        assert costed.decide(progress) == Decision(stage=0)
+        assert policy.decide(progress) == Decision(stage=0)
+        assert costed.decide(progress.after("tf")).stage != 0
+
+
+def test_a_factor_of_a_trial_factored_composite_is_not_trial_factored_again() -> None:
+    """Test that a composite split from one trial factored inherits it, as it has no small factor left to find."""
+    progress = CompositeProgress(n=10**69 + 1).after("tf").after_ecm(schedule_work(20)[0])
+
+    assert not tf_due(progress.for_factor(10**39 + 3))
+
+
+def test_trial_factoring_is_not_explored_past() -> None:
+    """Test that an explorer, which may replace a decision to finish, isn't asked while trial factoring is due."""
+    model = FactoringModel(make_config(), flat_costs(DEAR_TF))
+    explore = Mock(return_value=Decision(final_method="siqs", explore=True))
+    model.explore_with(Mock(explore=explore))
+
+    assert model.decide(CompositeProgress(n=10**69 + 1)) == Decision(stage=0)
+    explore.assert_not_called()
+    assert model.decide(CompositeProgress(n=10**69 + 1).after("tf")) == Decision(final_method="siqs", explore=True)
+
+
+def test_trial_factoring_runs_first_where_no_plan_can_be_valued(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that trial factoring due runs though every plan costs too much to be chosen, rather than the final method.
+
+    The plans that begin with it, which alone are valued with it forced, are each made to cost without end.
+    """
+    model = FactoringModel(make_config(), flat_costs(DEAR_TF))
+    values = cast("Callable[..., FloatArray]", model._chain_values)
+
+    def unaffordable(*args: object, **kwargs: object) -> FloatArray:
+        chains = values(*args, **kwargs)
+
+        return np.full_like(chains, math.inf) if kwargs.get("forced") else chains
+
+    monkeypatch.setattr(model, "_chain_values", unaffordable, raising=True)
+    fresh = CompositeProgress(n=10**69 + 1)
+
+    assert model._best_plan(fresh, 70, 0) == (Decision(stage=0), None, None)
+    assert model.decide(fresh) == Decision(stage=0)
 
 
 def test_the_built_in_final_method_is_nfs_above_its_size() -> None:
@@ -593,7 +674,7 @@ def test_a_fresh_plan_says_which_step_lacking_a_cost_has_the_built_in_policy_dec
     model = FactoringModel(make_config(), CostSource.from_runs(runs))
 
     assert model.final_order(70)[0] == "siqs"
-    assert model._lacking(70, position) == lacking
+    assert model._lacking(70, position, tf_due=position == 0) == lacking
     assert model.fresh_plan(70).lacking == (lacking,)
 
 
@@ -792,7 +873,10 @@ def test_the_fresh_plan_follows_the_built_in_policy_where_a_stage_has_no_cost() 
 
 
 def test_the_report_starts_after_a_reported_pretest(costs: CostSource) -> None:
-    """Test that a report for a composite with a reported pretest starts after the levels it covers, knowing it ran."""
+    """Test that a report for a composite with a reported pretest starts after the levels it covers, knowing it ran.
+
+    Trial factoring, which the backend doesn't report, comes first all the same.
+    """
     model = FactoringModel(make_config(), costs)
     pretested = model.report(70, 17.5)
     start = stage_position(CompositeProgress(n=10**69 + 1, reported_t_level=17.5))
@@ -800,8 +884,10 @@ def test_the_report_starts_after_a_reported_pretest(costs: CostSource) -> None:
     chance = unknown.split_chance(model._detect(start, 70))
 
     assert start == FIRST_ECM_STAGE + 18 - ECM_MIN_LEVEL
-    assert pretested.stages[0].stage == start
-    assert pretested.stages[0].chance < chance
+    assert pretested.stages[0].stage == 0
+    assert pretested.stages[0].run
+    assert pretested.stages[1].stage == start
+    assert pretested.stages[1].chance < chance
     assert pretested.cost is not None
 
 

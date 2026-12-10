@@ -9,7 +9,7 @@ cofactor it leaves, which inherits its work, and otherwise the cost of going on 
 finding a factor comes from what is known of the composite's factors (pretesting.FactorPosterior). The step chosen is
 the first of the plan with the lowest expected cost: the remaining pretests, each run or skipped, then ECM level by
 level, from the next level or any above it, until a final method is cheaper. Deciding again after a step may skip
-further levels.
+further levels. Trial factoring is never skipped: a composite not yet trial factored runs it first (tf_due).
 
 Costs come from the runs near a size, tuning and production runs alike (costs.CostFit), and for a level of ECM, from the
 runs of ECM near its B1 and the size (costs.EcmFit). A step that stops once it finds a factor, where tuning's runs show
@@ -251,6 +251,19 @@ def _fresh_progress(digits: int, reported_t_level: float | None = None) -> Compo
     return CompositeProgress(
         n=int("1" + "0" * (digits - 2) + "1") if digits > 1 else 2, reported_t_level=reported_t_level
     )
+
+
+def tf_due(progress: CompositeProgress) -> bool:
+    """Whether a composite is still to be trial factored, which runs before any other step, whatever it costs.
+
+    It costs milliseconds, and a composite made of small primes can stall a tool: SIQS has been seen to loop forever on
+    a product of primes below SMALL_PRIME_LIMIT that trial factoring splits at once. A composite inherits its work, so
+    the factors of one trial factored have no small factor to find.
+
+    Returns:
+        bool: True if it is.
+    """
+    return "tf" not in progress.completed
 
 
 def stage_position(progress: CompositeProgress) -> int:
@@ -1493,26 +1506,29 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         """
         final = self.final_order(digits)[0]
         final_cost = self.final_estimate(final, digits)
-        default = self._default_decision(digits, position, final)
+        due = tf_due(progress)
+        default = self._default_decision(digits, position, final, tf_due=due)
 
         # Without a final cost, or where the built-in policy runs the next stage and it has no cost, the built-in
         # policy decides, as nothing can be compared with it.
-        if final_cost is None or self._lacking(digits, position) is not None:
+        if final_cost is None or self._lacking(digits, position, tf_due=due) is not None:
             return default, None, None
 
         posterior = self.posterior(progress, digits)
         ran = pretests_run(_STAGE_INDEX[Stage(method)] for method in progress.completed)
-        best_cost, best_plan = final_cost.cost, list[int]()
+
+        # Where trial factoring is due, every plan begins with it, run whatever finishing the composite would cost.
+        best_cost, best_plan = (math.inf if due else final_cost.cost), list[int]()
         limit = final_cost.cost * (1 - _RUN_MARGIN)
 
         partial = self._partial_stages(progress, digits, position)
 
-        plans = self._plans(digits, position, final_cost.cost, partial)
+        plans = self._plans(digits, position, final_cost.cost, partial, tf_due=due)
 
         for start in range(0, len(plans), _PLAN_BATCH):
             batch = plans[start : start + _PLAN_BATCH]
             chains = self._chain_values(
-                posterior, batch, final_cost.cost, digits, strict=True, partial=partial, ran=ran
+                posterior, batch, final_cost.cost, digits, strict=True, partial=partial, ran=ran, forced=due
             )
 
             # A cofactor a stage of a plan may leave has no final method's cost near its size, so finding a factor
@@ -1522,9 +1538,17 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
             for plan, values in zip(batch, cast("list[list[float]]", chains.tolist()), strict=True):
                 if (cost := values[0]) < best_cost * (1 - _RUN_MARGIN):
-                    # Each point of the plan runs its stage while that costs less than finishing the composite there.
+                    # Each point of the plan runs its stage while that costs less than finishing the composite there,
+                    # but for trial factoring, run first in any case.
                     best_cost = cost
-                    best_plan = plan[: next((i for i, value in enumerate(values) if not value < limit), len(plan))]
+                    best_plan = plan[
+                        : next((i for i in range(int(due), len(plan)) if not values[i] < limit), len(plan))
+                    ]
+
+        # Trial factoring due runs whatever the plans cost, so that it doesn't rest on one being chosen, as none is
+        # where every plan costs too much to value.
+        if due and not best_plan:
+            return default, None, None
 
         stage = best_plan[0] if best_plan else None
 
@@ -1558,7 +1582,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             if plan is None:
                 plan = [] if decision.stage is None else [decision.stage]
 
-                if (step := self._lacking(digits, position)) is None:
+                if (step := self._lacking(digits, position, tf_due=tf_due(progress))) is None:
                     cofactors = max(cofactors, self.cofactor_gap(digits))
                 elif step not in lacking:
                     lacking.append(step)
@@ -1655,7 +1679,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return StageReport(stage, estimate, posterior.split_chance(detect), run, None if work is None else work.curves)
 
-    def _lacking(self, digits: int, position: int) -> Step | None:
+    def _lacking(self, digits: int, position: int, *, tf_due: bool) -> Step | None:
         """Give the step whose lack of a cost has the built-in policy decide for a composite of a size at a position.
 
         It is the final method, where none has a cost near the size, or else the stage the policy runs next, where that
@@ -1670,7 +1694,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         if self.final_estimate(final, digits) is None:
             return Step(final)
 
-        default = self._default_decision(digits, position, final)
+        default = self._default_decision(digits, position, final, tf_due=tf_due)
 
         if default.stage is not None and self.stage_estimate(STAGES[default.stage], digits) is None:
             return STAGES[default.stage].step
@@ -1690,12 +1714,17 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         return 0
 
     @staticmethod
-    def _default_decision(digits: int, position: int, final: str) -> Decision:
+    def _default_decision(digits: int, position: int, final: str, *, tf_due: bool) -> Decision:
         """Decide by the built-in policy: every pretest, then ECM up to default_ecm_level, then the final method.
+
+        Trial factoring, where due (tf_due), comes first wherever the composite stands.
 
         Returns:
             Decision: The decision.
         """
+        if tf_due:
+            return Decision(stage=0)
+
         if position < FIRST_ECM_STAGE:
             return Decision(stage=position)
 
@@ -1785,9 +1814,17 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         return pretest_chance(run, self._pretests)
 
     def _plans(
-        self, digits: int, position: int, final_cost: float, partial: Mapping[int, tuple[float, FloatArray]]
+        self,
+        digits: int,
+        position: int,
+        final_cost: float,
+        partial: Mapping[int, tuple[float, FloatArray]],
+        *,
+        tf_due: bool,
     ) -> list[list[int]]:
         """List the plans from a position: each subset of the remaining pretests, then ECM from the next level or above.
+
+        Where trial factoring is due (tf_due), every plan begins with it, and the subsets are of the other pretests.
 
         A plan may skip the levels of ECM below the one it starts at, which pretesting elsewhere may have made worth
         less than they cost, to run those above. Only stages with a cost near the size are planned, as one without can't
@@ -1800,7 +1837,12 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         Returns:
             list[list[int]]: The plans, each a list of stages.
         """
-        pretests = [x for x in range(position, FIRST_ECM_STAGE) if self.stage_estimate(STAGES[x], digits) is not None]
+        first = [0] if tf_due else []
+        pretests = [
+            x
+            for x in range(max(position, len(first)), FIRST_ECM_STAGE)
+            if self.stage_estimate(STAGES[x], digits) is not None
+        ]
         ecm: list[int] = []
         dear: list[bool] = []
         dear_following: list[bool] = []
@@ -1822,7 +1864,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
                 runs.append(ecm[start:end])
 
         plans = [
-            [*subset, *levels]
+            [*first, *subset, *levels]
             for count in range(len(pretests), -1, -1)
             for subset in itertools.combinations(pretests, count)
             for levels in runs or [[]]
@@ -2067,6 +2109,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         strict: bool,
         partial: Mapping[int, tuple[float, FloatArray]] | None = None,
         ran: int = 0,
+        forced: bool = False,
     ) -> FloatArray:
         """Give the expected cost of completing a composite from each point of each of some plans.
 
@@ -2088,7 +2131,8 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         composite ran before the plans (ran, as pretests_run gives it) as well as the plan's.
 
         The plans are valued together, each shorter one padded at its end with points that cost nothing and find
-        nothing, which leave the final method's cost there as it is.
+        nothing, which leave the final method's cost there as it is. With forced, each plan's first stage runs whatever
+        finishing the composite would cost, as trial factoring does where it is due.
 
         Returns:
             FloatArray: The cost from each point of each plan, the last of a plan's being the final method's, the same
@@ -2113,7 +2157,9 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
                 unknown = np.isnan(run)
                 known = np.minimum(final_cost, run)
 
-                if strict:
+                if forced and i == 0:
+                    values[:, i] = run
+                elif strict:
                     values[:, i] = np.where(unknown, math.nan, known)
                 else:
                     skips = next_stages[:, i] > FIRST_ECM_STAGE

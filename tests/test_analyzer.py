@@ -306,7 +306,8 @@ def test_a_composite_with_a_reported_pretest_can_be_analyzed(
 ) -> None:
     """Test that --pretest-ratio analyzes a composite the backend reports pretested, from the first stage it leaves.
 
-    A ratio of 0.25 is t15 at 60 digits, which reaches the schedule's first level of ECM, t15, so it starts at t16.
+    A ratio of 0.25 is t15 at 60 digits, which reaches the schedule's first level of ECM, t15, so it starts at t16,
+    after trial factoring, which always runs first.
     """
     record_tuning(tmp_path)
 
@@ -314,7 +315,8 @@ def test_a_composite_with_a_reported_pretest_can_be_analyzed(
 
     assert lines[0] == f"Factoring a {DIGITS}-digit composite from factordb, reported pretested to t15.0:"
     steps = lines[lines.index("Steps, for a composite pretested as reported whose earlier steps found nothing:") + 2 :]
-    assert steps[0].startswith(f"ECM t{ECM_MIN_LEVEL + 1} ")
+    assert steps[0].startswith("TF ")
+    assert steps[1].startswith(f"ECM t{ECM_MIN_LEVEL + 1} ")
     assert any(line.startswith("Expected cost of completing a composite pretested as reported:") for line in lines)
 
 
