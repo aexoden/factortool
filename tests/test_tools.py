@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from factortool.tools import (
     ToolDeadlineExceeded,
     ToolFailure,
     ToolFailures,
+    ToolRunaway,
     YafuBuild,
     YafuError,
     parse_yafu_ecm_found,
@@ -39,6 +41,7 @@ from factortool.tools import (
     run_tool,
     run_yafu,
     time_left,
+    tool_cpu_limit,
     tool_deadline,
     tool_failures,
 )
@@ -388,6 +391,205 @@ def test_a_tool_reports_the_cpu_time_of_itself_and_the_helpers_it_waited_for(tmp
 
     assert result.cpu_time is not None
     assert result.cpu_time >= 0.55
+
+
+# The CPU time limit the tests of it set, in seconds: above the few hundredths of a second Python takes to start, and
+# soon reached by a tool that keeps a CPU busy.
+TEST_CPU_LIMIT = 0.5
+
+# Code that keeps a CPU busy until it is killed.
+SPIN = "while True:\n    pass\n"
+
+
+@pytest.fixture
+def frequent_readings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read a tool's CPU time against its limit every tenth of a second at most, rather than every second."""
+    monkeypatch.setattr(tools, "CPU_TIME_READING_INTERVAL", 0.1, raising=True)
+
+
+@pytest.mark.usefixtures("frequent_readings")
+def test_a_tool_using_its_cpu_time_limit_is_killed(tmp_path: Path) -> None:
+    """Test that a tool that keeps a CPU busy is killed once it has used the CPU time its limit allows."""
+    start = time.monotonic()
+
+    with tool_cpu_limit(TEST_CPU_LIMIT), pytest.raises(ToolRunaway) as raised:
+        _ = run_tool([sys.executable, "-c", SPIN], tmp_path, 1, description="the tool")
+
+    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+    assert raised.value.used >= TEST_CPU_LIMIT
+    assert raised.value.limit == TEST_CPU_LIMIT
+    assert raised.value.description == "the tool"
+    assert "the tool" in str(raised.value)
+
+
+@pytest.mark.usefixtures("frequent_readings")
+def test_a_tool_idling_past_its_cpu_time_limit_is_not_killed(tmp_path: Path) -> None:
+    """Test that the limit is on CPU time, not wall time: a tool that sleeps past it finishes."""
+    script = f"import time\ntime.sleep({3 * TEST_CPU_LIMIT})\nprint('done')"
+
+    with tool_cpu_limit(TEST_CPU_LIMIT):
+        result = run_tool([sys.executable, "-c", script], tmp_path, 1)
+
+    assert result.stdout.strip() == "done"
+
+
+@pytest.mark.usefixtures("frequent_readings")
+def test_a_helper_using_a_tools_cpu_time_limit_is_counted(tmp_path: Path) -> None:
+    """Test that the CPU time of a helper process the tool is waiting for counts toward the tool's limit."""
+    script = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {SPIN!r}], check=True)\n"
+
+    with tool_cpu_limit(TEST_CPU_LIMIT), pytest.raises(ToolRunaway):
+        _ = run_tool([sys.executable, "-c", script], tmp_path, 1)
+
+
+@pytest.mark.usefixtures("frequent_readings")
+def test_a_helper_that_ended_counts_toward_a_tools_cpu_time_limit(tmp_path: Path) -> None:
+    """Test that the CPU time of a helper process that has exited and been waited for still counts toward the limit.
+
+    The helper and then the tool each use most of the limit, the tool creating a file once the helper has exited,
+    and then it sleeps, so that only both together reach it. The file shows that the tool was killed only after the
+    helper had exited, rather than while it ran, as it could be on a slow machine if the helper alone reached it.
+    """
+    limit = 2 * TEST_CPU_LIMIT
+    ready = tmp_path / "ready"
+    helper = BURN_CPU.format(seconds=0.6 * limit)
+    script = f"import subprocess, sys, time\nsubprocess.run([sys.executable, '-c', {helper!r}], check=True)\n"
+    script += f"open({str(ready)!r}, 'w').close()\n" + BURN_CPU.format(seconds=0.6 * limit) + "time.sleep(60)\n"
+    start = time.monotonic()
+
+    with tool_cpu_limit(limit), pytest.raises(ToolRunaway):
+        _ = run_tool([sys.executable, "-c", script], tmp_path, 1)
+
+    assert ready.exists()
+    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+
+
+def test_a_cpu_time_limit_only_applies_inside_its_block(tmp_path: Path) -> None:
+    """Test that a tool started after the block has ended is not held to the block's limit."""
+    with tool_cpu_limit(0.0):
+        pass
+
+    result = run_tool([sys.executable, "-c", BURN_CPU.format(seconds=0.1) + "print(1)"], tmp_path, 1)
+
+    assert result.stdout.strip() == "1"
+
+
+def test_a_tools_cpu_time_is_read_rarely_while_far_from_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the CPU time is read no sooner than it could reach the limit on every CPU, nor within a second.
+
+    Wall time can only pass at one second a second.
+    """
+    monkeypatch.setattr("factortool.tools.os.process_cpu_count", lambda: 4, raising=True)
+
+    assert tools._next_reading(100.0, 20.0) == pytest.approx(20.0)
+    assert tools._next_reading(100.0, 20.0, wall=True) == pytest.approx(80.0)
+    assert tools._next_reading(100.0, 99.0) == tools.CPU_TIME_READING_INTERVAL
+
+
+def readings_meter(readings: list[float | None], *, exited: bool = False) -> tools._CpuMeter:
+    """Make a meter whose tool, limited to 5 seconds, gives the readings in turn, and has exited or not.
+
+    Returns:
+        tools._CpuMeter: The meter.
+    """
+    values = iter(readings)
+
+    return tools._CpuMeter("tool", "the run", lambda: next(values), 5.0, lambda: exited)
+
+
+def test_a_reading_past_the_limit_is_confirmed_before_the_tool_is_killed() -> None:
+    """Test that a reading that may have counted a helper twice is read again, and the tool killed only if it holds."""
+    meter = readings_meter([10.0, 4.0, 10.0, 11.0])
+
+    assert meter.check(0.0) == pytest.approx(tools.CPU_TIME_READING_INTERVAL)
+
+    with pytest.raises(ToolRunaway) as raised:
+        _ = meter.check(0.0)
+
+    assert raised.value.cpu_time == pytest.approx(11.0)
+    assert not raised.value.wall
+
+
+def test_a_failed_reading_is_made_again_until_the_tool_exits() -> None:
+    """Test that a reading that fails while the tool runs leaves it limited, its next reading made soon after.
+
+    Only once its process has exited do the readings end.
+    """
+    meter = readings_meter([1.0, None, 10.0, 10.0])
+
+    assert meter.check(0.0) is not None
+    assert meter.check(5.0) == pytest.approx(5.0 + tools.CPU_TIME_READING_INTERVAL)
+
+    with pytest.raises(ToolRunaway):
+        _ = meter.check(6.0)
+
+    assert readings_meter([None], exited=True).check(0.0) is None
+
+
+def test_a_tool_that_has_exited_is_not_killed_past_its_limit() -> None:
+    """Test that a tool whose process has exited, perhaps having done its work, isn't taken to have run away."""
+    assert readings_meter([10.0, 11.0], exited=True).check(0.0) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "waitid"), reason="Windows doesn't wait for a tool")
+def test_a_tool_found_to_have_exited_still_gives_its_cpu_time(tmp_path: Path) -> None:
+    """Test that finding a tool's process has exited doesn't wait for it, which would lose the CPU time it used."""
+    with tools._ToolProcess([sys.executable, "-c", BURN_CPU.format(seconds=0.1)], cwd=tmp_path, text=True) as process:
+        deadline = time.monotonic() + TOOL_STOP_TIMEOUT
+
+        while not tools._exited(process) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert tools._exited(process)
+        _ = process.communicate()
+
+    assert process.cpu_time is not None
+    assert process.cpu_time >= 0.1
+
+
+@pytest.mark.parametrize(
+    ("platform", "detached_helpers", "in_job", "measured"),
+    [
+        ("linux", False, False, True),
+        ("linux", True, False, True),
+        ("darwin", False, False, True),
+        ("darwin", True, False, False),
+        ("freebsd14", True, False, False),
+        ("win32", True, True, True),
+        ("win32", False, False, False),
+    ],
+)
+def test_a_tools_cpu_time_is_measured_where_its_whole_tree_can_be(
+    platform: str, *, detached_helpers: bool, in_job: bool, measured: bool
+) -> None:
+    """Test that a tool's CPU time is measured, but not where helpers leave its tree off Linux, nor without a job."""
+    assert tools._measures_cpu(platform, detached_helpers=detached_helpers, in_job=in_job) == measured
+
+
+@pytest.mark.usefixtures("frequent_readings")
+def test_a_tool_whose_cpu_time_cant_be_measured_is_killed_by_its_wall_time(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a tool whose CPU time can't be measured is killed once it has run for its limit's share of a thread.
+
+    It sleeps, so only wall time passes, and has two threads, so it may run for half the limit.
+    """
+
+    def unmeasured(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    monkeypatch.setattr(tools, "_measures_cpu", unmeasured, raising=True)
+    start = time.monotonic()
+
+    with tool_cpu_limit(TEST_CPU_LIMIT), pytest.raises(ToolRunaway) as raised:
+        _ = run_tool([sys.executable, "-c", "import time\ntime.sleep(60)"], tmp_path, 2, description="the tool")
+
+    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+    assert raised.value.wall
+    assert raised.value.limit == pytest.approx(TEST_CPU_LIMIT / 2)
+    assert raised.value.used >= TEST_CPU_LIMIT / 2
+    assert raised.value.cpu_time is None
+    assert "of wall time" in str(raised.value)
 
 
 def test_the_cpu_time_of_a_run_of_yafu_or_cado_nfs_is_returned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

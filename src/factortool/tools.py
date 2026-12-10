@@ -19,7 +19,7 @@ import time
 import weakref
 
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, NamedTuple, NoReturn, cast
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, NoReturn, cast, override
 
 if TYPE_CHECKING:
     import sqlite3
@@ -37,8 +37,15 @@ from factortool.constants import (
     RHO_GCDS,
     SERIAL_RHO_POLYNOMIALS,
 )
+from factortool.cpu_time import tree_cpu_time
 from factortool.interrupt import Interrupted
-from factortool.util import CADO_NFS_WORK_DIR_PREFIX, YAFU_WORK_DIR_PREFIX, format_number, get_work_dir
+from factortool.util import (
+    CADO_NFS_WORK_DIR_PREFIX,
+    YAFU_WORK_DIR_PREFIX,
+    format_duration,
+    format_number,
+    get_work_dir,
+)
 
 if TYPE_CHECKING:
     from factortool.config import YafuPaths
@@ -51,6 +58,49 @@ class ToolFailure(Exception):
 
 class ToolDeadlineExceeded(Exception):
     """Exception raised when an external tool is killed for still running at its deadline."""
+
+
+class ToolRunaway(Exception):
+    """Exception raised when an external tool is killed for using more CPU time than its limit (tool_cpu_limit).
+
+    It isn't a failure of the tool, which may have stalled on its input, and doesn't count toward its failures.
+    """
+
+    def __init__(self, tool: str, description: str, used: float, limit: float, *, wall: bool = False) -> None:
+        """Describe the run that was killed.
+
+        Args:
+            tool: The tool's name.
+            description: What it was running, as the log describes it.
+            used: The CPU time its process tree had used, in seconds, or with wall, the time it had run for.
+            limit: Its limit, in seconds of CPU time, or with wall, of wall time.
+            wall: Whether its limit was on wall time, as its CPU time couldn't be measured.
+        """
+        super().__init__(tool, description, used, limit, wall)
+        self.tool: str = tool
+        self.description: str = description
+        self.used: float = used
+        self.limit: float = limit
+        self.wall: bool = wall
+
+    @property
+    def cpu_time(self) -> float | None:
+        """The CPU time its process tree had used, in seconds, or None where its limit was on wall time."""
+        return None if self.wall else self.used
+
+    @override
+    def __str__(self) -> str:
+        """Describe the run, and the time it used against its limit, on the clock it was limited by.
+
+        Returns:
+            str: The description.
+        """
+        clock = "wall time, as its CPU time can't be measured here," if self.wall else "CPU time"
+
+        return (
+            f"{self.tool} ran away running {self.description}, using {format_duration(self.used)} of {clock} "
+            f"against its limit of {format_duration(self.limit)}"
+        )
 
 
 class ToolError(Exception):
@@ -448,6 +498,79 @@ def _tool_cpu_time(process: _ToolProcess, job: int | None) -> float | None:
     return process.cpu_time
 
 
+def _measures_cpu(platform: str, *, detached_helpers: bool, in_job: bool) -> bool:
+    """Whether a running tool's CPU time can be measured on a platform, as sys.platform names it.
+
+    Windows measures a tool's job, which it may have failed to place the tool in. Linux reads the tool's process tree,
+    and runs a tool with detached_helpers under the reaper script, which keeps them in it. Other POSIX systems read the
+    tree too, which the helpers of a tool with detached_helpers, such as CADO-NFS's workers, leave.
+
+    Returns:
+        bool: True if it can be.
+    """
+    if platform == "win32":
+        return in_job
+
+    return platform == "linux" or not detached_helpers
+
+
+def _exited(process: _ToolProcess) -> bool:
+    """Whether a tool's process has exited, without waiting for it, as that would lose its CPU time on POSIX.
+
+    A POSIX system without waitid can't tell without waiting for it, so the process is taken to be running.
+
+    Returns:
+        bool: True if it has.
+    """
+    if process.returncode is not None:
+        return True
+
+    if sys.platform == "win32":
+        return process.poll() is not None
+
+    if not hasattr(os, "waitid"):
+        return False
+
+    try:
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+
+
+def _meter(  # ruff: ignore[too-many-arguments] (The tool, its threads, and whether its helpers leave its tree)
+    cmd: list[str], description: str, process: _ToolProcess, job: int | None, threads: int, *, detached_helpers: bool
+) -> _CpuMeter | None:
+    """Give how a tool's time is read against the limit tool_cpu_limit set for the current thread, if any.
+
+    Where its CPU time can't be measured (_measures_cpu), its wall time is, against as many seconds for each of its
+    threads as its CPU time would have been allowed.
+
+    Returns:
+        _CpuMeter | None: The meter, or None if there is no limit.
+    """
+    if (limit := _cpu_limit.get()) is None:
+        return None
+
+    tool = Path(cmd[0]).name
+
+    if not _measures_cpu(sys.platform, detached_helpers=detached_helpers, in_job=job is not None):
+        start = time.monotonic()
+        wall_limit = limit / max(threads, 1)
+        logger.debug(
+            "The CPU time of {} can't be measured, so it is limited to {} of wall time", description, wall_limit
+        )
+
+        return _CpuMeter(tool, description, lambda: time.monotonic() - start, wall_limit, lambda: False, wall=True)
+
+    def read() -> float | None:
+        if sys.platform == "win32":
+            return None if job is None else _job_cpu_time(job)
+
+        return tree_cpu_time(process.pid)
+
+    return _CpuMeter(tool, description, read, limit, lambda: _exited(process))
+
+
 def _kill_tool(process: _ToolProcess, job: int | None) -> None:
     """Kill a tool along with every helper process it may have started."""
     if sys.platform == "win32":
@@ -489,8 +612,16 @@ def abandon_tools() -> None:
 # How long a tool runs between warnings that it is still running.
 STILL_RUNNING_INTERVAL = 1800.0
 
+# The least time between readings of a tool's CPU time against its limit, in seconds, and the time until a reading that
+# failed is made again. A tool far from its limit is read no sooner than it could reach it on every CPU this process
+# may use (_next_reading).
+CPU_TIME_READING_INTERVAL = 1.0
+
 # When the tools started by the current thread are to be killed.
 _deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar("tool_deadline", default=None)
+
+# The CPU time, in seconds, the tools started by the current thread may each use before they are killed.
+_cpu_limit: contextvars.ContextVar[float | None] = contextvars.ContextVar("tool_cpu_limit", default=None)
 
 
 @contextlib.contextmanager
@@ -511,6 +642,26 @@ def tool_deadline(deadline: float | None) -> Generator[None]:
         _deadline.reset(token)
 
 
+@contextlib.contextmanager
+def tool_cpu_limit(limit: float | None) -> Generator[None]:
+    """Kill any tool the current thread runs inside this block once its process tree has used some CPU time.
+
+    The limit is in seconds of CPU time, or None for none. It is CPU time rather than wall time, so that a tool on a
+    busy or suspended machine isn't killed for being slow, but only one that runs on far past what it should take, as
+    when it stalls in a loop. A tool whose CPU time can't be measured (_measures_cpu) is limited by its wall time
+    instead, to the limit's share of each of its threads. The run of a killed tool raises ToolRunaway.
+
+    Yields:
+        None: Control, for the duration of the work the limit applies to.
+    """
+    token = _cpu_limit.set(limit)
+
+    try:
+        yield
+    finally:
+        _cpu_limit.reset(token)
+
+
 def time_left() -> float | None:
     """Give the seconds left before the deadline tool_deadline set for the current thread's tools, if any.
 
@@ -522,18 +673,91 @@ def time_left() -> float | None:
     return None if deadline is None else deadline - time.monotonic()
 
 
-def _communicate(process: subprocess.Popen[str], stdin: str | None, description: str) -> tuple[str, str]:
-    """Wait for a tool to finish, warning periodically that it is still running.
+class _CpuMeter(NamedTuple):
+    """How a running tool's CPU time, or where that can't be measured, its wall time, is read against its limit."""
+
+    # The tool's name, and what it is running, as the log describes it.
+    tool: str
+    description: str
+
+    # Reads the time the tool has used so far, in seconds, or None if it can't be read this time.
+    read: Callable[[], float | None]
+
+    # The time it may use, in seconds.
+    limit: float
+
+    # Whether the tool's process has exited (_exited).
+    exited: Callable[[], bool]
+
+    # Whether the time is wall time (tool_cpu_limit).
+    wall: bool = False
+
+    def check(self, now: float) -> float | None:
+        """Read the tool's time, and raise if it has reached its limit.
+
+        A reading that fails, as ps may, is made again after CPU_TIME_READING_INTERVAL, until the tool's process has
+        exited, which ends the readings. A tool that has exited isn't killed, however much time it used, as it may have
+        finished its work.
+
+        Returns:
+            float | None: The monotonic time to read it next by (_next_reading), or None once it has exited.
+
+        Raises:
+            ToolRunaway: If the tool has reached its limit.
+        """
+        if (used := self.read()) is None:
+            if self.exited():
+                return None
+
+            logger.debug("The CPU time of {} couldn't be read, so it is read again soon", self.description)
+            return now + CPU_TIME_READING_INTERVAL
+
+        if used >= self.limit:
+            # A process that exits between the readings of its parent and itself may be counted by both, so a second
+            # reading confirms the first.
+            if (confirmed := self.read()) is None or confirmed < self.limit:
+                return now + CPU_TIME_READING_INTERVAL
+
+            if self.exited():
+                return None
+
+            raise ToolRunaway(self.tool, self.description, confirmed, self.limit, wall=self.wall)
+
+        return now + _next_reading(self.limit, used, wall=self.wall)
+
+
+def _next_reading(limit: float, used: float, *, wall: bool = False) -> float:
+    """Give the seconds until a tool's time is next read: as long as it could take to reach its limit.
+
+    For CPU time, that is on every CPU this process may use, which a tool's process tree can't outrun, but no sooner
+    than CPU_TIME_READING_INTERVAL, so that a tool is read rarely while far from its limit. One near it is read every
+    interval, so that it is killed at most an interval past its limit on each CPU it uses, as well as the time a
+    reading takes, which for ps (cpu_time.PS_TIMEOUT) may be seconds.
+
+    Returns:
+        float: The seconds.
+    """
+    rate = 1 if wall else os.process_cpu_count() or 1
+
+    return max(CPU_TIME_READING_INTERVAL, (limit - used) / rate)
+
+
+def _communicate(
+    process: subprocess.Popen[str], stdin: str | None, description: str, meter: _CpuMeter | None
+) -> tuple[str, str]:
+    """Wait for a tool to finish, warning periodically that it is still running, and reading its CPU time, if metered.
 
     Returns:
         tuple[str, str]: The tool's standard output and standard error.
 
     Raises:
         ToolDeadlineExceeded: If the tool is still running when the deadline is reached.
+        ToolRunaway: If the tool's time reaches its limit.
     """
     deadline = _deadline.get()
     start_time = time.monotonic()
     next_warning = start_time + STILL_RUNNING_INTERVAL
+    next_reading = None if meter is None else start_time + _next_reading(meter.limit, 0.0, wall=meter.wall)
 
     while True:
         now = time.monotonic()
@@ -541,14 +765,17 @@ def _communicate(process: subprocess.Popen[str], stdin: str | None, description:
         if deadline is not None and now >= deadline:
             raise ToolDeadlineExceeded(description)
 
+        if meter is not None and next_reading is not None and now >= next_reading:
+            next_reading = meter.check(now)
+
         if now >= next_warning:
             logger.warning("{} has been running for {}", description, dt.timedelta(seconds=round(now - start_time)))
             next_warning += STILL_RUNNING_INTERVAL
 
-        wake = next_warning if deadline is None else min(next_warning, deadline)
+        wake = min(x for x in (next_warning, deadline, next_reading) if x is not None)
 
         try:
-            return process.communicate(stdin, timeout=wake - now)
+            return process.communicate(stdin, timeout=max(0.0, wake - now))
         except subprocess.TimeoutExpired:
             # The input has already been sent, so we can't send it again.
             stdin = None
@@ -600,6 +827,10 @@ def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keywor
     if the tool couldn't be placed in a job, and for a tool with detached_helpers on POSIX systems other than Linux,
     which can't count them.
 
+    Under tool_cpu_limit, the tool is killed once its process tree has used the CPU time given, read as it runs from
+    the job on Windows and otherwise as cpu_time.tree_cpu_time reads it, or where that can't be measured, as for the
+    CPU time above, once it has run for that time's share of each of its threads.
+
     Returns:
         CompletedTool: The finished process, its output and the CPU time it used.
 
@@ -609,6 +840,7 @@ def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keywor
             started, when the status is 127 and its error output says why.
         Interrupted: If abandon_tools killed the tool while it was running.
         ToolDeadlineExceeded: If the tool was killed for still running at the deadline set by tool_deadline.
+        ToolRunaway: If the tool was killed for using the time set by tool_cpu_limit.
     """
     if sys.platform == "win32":
         creationflags, process_group = subprocess.CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED, None
@@ -654,7 +886,12 @@ def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keywor
             with _tools_lock:
                 _running_tools[process] = job
 
-            stdout, stderr = _communicate(process, stdin, description)
+            stdout, stderr = _communicate(
+                process,
+                stdin,
+                description,
+                _meter(cmd, description, process, job, threads, detached_helpers=detached_helpers),
+            )
         except BaseException:
             _kill_tool(process, job)
             raise
