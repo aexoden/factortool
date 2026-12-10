@@ -92,6 +92,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   runs away in `yafu` mode, is left unfactored and its assignment given up.
   `tune` replaces such a run with another, and stops with an error once a
   method has run away three times in a row.
+- A composite on which AVX-ECM reports a zero result without splitting it, as
+  it does when every factor is small, is finished with YAFU's `factor()` in the
+  same way, rather than run through further levels of ECM. The run is recorded
+  as having found it smooth, isn't a timing for the costs, and the composite
+  is left out of the chances of finding factors; `tune` makes another run in
+  place of such a run. GMP-ECM reports no such thing, so this applies only
+  where YAFU runs ECM with AVX-ECM.
 - A final factoring method, or YAFU's `factor()` in `yafu` mode, that leaves a
   composite factor is warned about, as it may point to a problem with the tool
   or how it is run.
@@ -101,10 +108,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   and the CPU time it used (including that of its helper processes, among them
   CADO-NFS's workers, which leave its process tree, though a CADO-NFS run's is
   left unrecorded on systems other than Linux and Windows), how it ended (a
-  split, no factor, a tool failure, run away or abandoned) and the factors it
-  found. ECM records B1, B2, the curves run and the engine of each stage
-  (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM chooses it where it runs
-  stage 2 to its default, which YAFU doesn't report.
+  split, no factor, found smooth, a tool failure, run away or abandoned) and
+  the factors it found. ECM records B1, B2, the curves run and the engine of
+  each stage (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM chooses it
+  where it runs stage 2 to its default, which YAFU doesn't report.
   The pretests record the parameters they're given, YAFU's NFS the large prime
   bounds it chose, and CADO-NFS its parameter file. Each invocation records its
   backend, fetch options, the CPU it ran on, and the versions of YAFU (with the

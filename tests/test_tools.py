@@ -33,6 +33,7 @@ from factortool.tools import (
     ToolStopped,
     YafuBuild,
     YafuError,
+    parse_avx_ecm_zero_result,
     parse_yafu_ecm_found,
     parse_yafu_factors,
     parse_yafu_pm1,
@@ -1071,6 +1072,20 @@ def test_the_factors_ecm_found_are_read_apart_from_the_cofactor() -> None:
 
     assert parse_yafu_ecm_found(output) == (10007, 1000300009)
     assert parse_yafu_ecm_found("") is None
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("something failed: tid = 1, vec = 7 has zero result\n", True),
+        ("ecm: 8/16 curves on C49 @ B1=250000, B2=116268589something failed: tid = 0, vec = 3 has zero result\n", True),
+        ("ecm: 16/16 curves on C49 @ B1=250000, B2=116268589\n", False),
+    ],
+    ids=["alone", "after-progress", "none"],
+)
+def test_avx_ecm_reporting_a_zero_result_is_read_wherever_it_is_printed(output: str, *, expected: bool) -> None:
+    """Test that AVX-ECM's report of a curve with a zero result is read, even run on from its progress."""
+    assert parse_avx_ecm_zero_result(output) is expected
 
 
 def test_the_time_left_is_until_the_current_deadline() -> None:

@@ -1083,6 +1083,30 @@ def parse_yafu_ecm_found(output: str) -> tuple[int, ...] | None:
     return tuple(int(match["factor"]) for match in YAFU_ECM_FOUND_PATTERN.finditer(output)) or None
 
 
+# AVX-ECM's report of a curve whose point's Z coordinate is zero modulo the composite, as happens where the curve's
+# order is smooth modulo every prime factor at once, so that its gcd is the composite itself and no factor is found.
+# YAFU prints it whatever its verbosity, at times right after its progress, without a newline between them. GMP-ECM
+# reports no such thing, so a composite whose curves run on it (as ECM's stage 1 does in builds without AVX-512) gives
+# no sign of it.
+AVX_ECM_ZERO_RESULT_PATTERN = re.compile(r"something failed: tid = [0-9]+, vec = [0-9]+ has zero result")
+
+
+def parse_avx_ecm_zero_result(output: str) -> bool:
+    """Read whether AVX-ECM reported a curve with a zero result, as on a composite whose every factor is small.
+
+    AVX-ECM prints it for a curve whose point at the end of stage 1, or whose product at the end of stage 2, is zero
+    modulo the whole composite: every one of its prime factors was found at once, so that the gcd is the composite
+    itself. That depends on the size of the factors, not of the composite, so it needs no guard by size: a composite
+    of large factors almost never gives it, and one that does, or a fault in AVX-ECM that gave a zero anyway, is still
+    factored by YAFU's factor() (number.EcmSmooth). A run that split the composite all the same, as another curve
+    found a factor, isn't smooth, which the caller checks.
+
+    Returns:
+        bool: True if it did.
+    """
+    return AVX_ECM_ZERO_RESULT_PATTERN.search(output) is not None
+
+
 # YAFU's report of its progress through the curves of ECM, which it rewrites in place as each batch finishes.
 YAFU_ECM_CURVES_PATTERN = re.compile(r"ecm: (?P<curves>[0-9]+)/[0-9]+ curves")
 

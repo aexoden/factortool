@@ -32,7 +32,7 @@ from factortool.engine import EngineStatus, FactorEngine, PendingStep, Refill, T
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
 from factortool.jobs import Duration, job_cpus, run_failed
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
-from factortool.number import ChunkedLevel, EcmChunk, EcmRun, Number, Outcome
+from factortool.number import ChunkedLevel, EcmChunk, EcmRun, EcmSmooth, Number, Outcome
 from factortool.progress import CompositeProgress, EcmWork, level_curves_left
 from factortool.tools import (
     CompletedTool,
@@ -2279,10 +2279,11 @@ def test_an_explored_level_of_ecm_that_ran_away_is_not_a_measurement(monkeypatch
 CHUNKED_PRIMES = [17, 5070721, 5882353, 19721061166646717498359681]
 
 
+@pytest.mark.parametrize("smooth", [False, True], ids=["runaway", "smooth"])
 def test_a_chunk_running_away_stops_its_level_and_has_its_composite_finished_by_factor(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, *, smooth: bool
 ) -> None:
-    """Test that a chunk of ECM running away stops the level's other chunks, its composite going to factor() once.
+    """Test that a chunk of ECM running away, or finding its composite smooth, stops the level's other chunks.
 
     Of two chunks running at once, the one still running when the other runs away is stopped, as its tool would be,
     rather than left to run its own limit out. The warning that the composite is finished by factor() is given once,
@@ -2299,8 +2300,7 @@ def test_a_chunk_running_away_stops_its_level_and_has_its_composite_finished_by_
         _ = both_started.wait()
 
         if part == 0:
-            runaway = ToolRunaway("yafu", f"ECM on {n}", 2.0, 1.0)
-            raise runaway
+            raise EcmSmooth(n) if smooth else ToolRunaway("yafu", f"ECM on {n}", 2.0, 1.0)
 
         deadline = time.monotonic() + TOOL_STOP_TIMEOUT
 
@@ -2382,11 +2382,14 @@ def test_a_chunk_running_away_after_another_split_its_composite_only_warns(monke
     assert all(not x.rescue for x in number.progress)
 
 
-def test_a_composite_split_while_a_chunk_stops_its_level_is_warned_about_once(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("smooth", [False, True], ids=["runaway", "smooth"])
+def test_a_composite_split_while_a_chunk_stops_its_level_is_warned_about_once(
+    monkeypatch: pytest.MonkeyPatch, *, smooth: bool
+) -> None:
     """Test that a composite another chunk splits while the first to run away stops the level's runs is warned about.
 
-    The split lands after the chunk that ran away saw the composite remain, but before it was to be finished by
-    factor(), so it isn't, and that is warned about once, rather than nothing being said.
+    The split lands after the chunk that ran away, or found the composite smooth, saw the composite remain, but before
+    it was to be finished by factor(), so it isn't, and that is warned about once, rather than nothing being said.
     """
     both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
     runaway_seen = threading.Event()
@@ -2408,8 +2411,7 @@ def test_a_composite_split_while_a_chunk_stops_its_level_is_warned_about_once(mo
         _ = both_started.wait()
 
         if part == 0:
-            runaway = ToolRunaway("yafu", f"ECM on {n}", 2.0, 1.0)
-            raise runaway
+            raise EcmSmooth(n) if smooth else ToolRunaway("yafu", f"ECM on {n}", 2.0, 1.0)
 
         _ = runaway_seen.wait(TOOL_STOP_TIMEOUT)
         return EcmRun([17, n // 17], chunk_work(curves), (17,))
@@ -2430,3 +2432,41 @@ def test_a_composite_split_while_a_chunk_stops_its_level_is_warned_about_once(mo
     assert sum("which another chunk had already split" in x for x in messages) == 1
     assert not any("Finishing it with YAFU's factor()" in x for x in messages)
     assert all(not x.rescue for x in number.progress)
+
+
+def test_a_composite_ecm_finds_smooth_is_finished_by_factor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite AVX-ECM finds smooth goes straight to YAFU's factor(), as a rescue, saying so.
+
+    The curves that found it smooth aren't added to its progress, which is checkpointed with the mark, and the run
+    isn't counted as a failure of its tool.
+    """
+    stand_ins = RunawayTools(monkeypatch, [])
+
+    def factor_ecm(n: int, _level: int, *_args: object, curves: int, part: int | None = None) -> EcmRun:
+        del curves, part
+        stand_ins.runs.append(("ecm", n, tools._cpu_limit.get()))
+        raise EcmSmooth(n)
+
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+    saved: list[tuple[CompositeProgress, ...]] = []
+
+    def checkpoint(number: Number) -> None:
+        saved.append(number.progress)
+
+    progress = CompositeProgress(n=RUNAWAY_COMPOSITE, completed=PRETESTED)
+    backend = Mock(checkpoint=checkpoint)
+    number = Number(RUNAWAY_COMPOSITE, make_config(), ecm_to(ECM_MIN_LEVEL), backend, progress=[progress])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        assert FactorEngine(make_config(), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    finally:
+        logger.remove(sink)
+
+    assert number.factored
+    assert stand_ins.methods(RUNAWAY_COMPOSITE) == ["ecm", "yafu"]
+    assert stand_ins.rescues == [True]
+    assert saved[0] == (progress.model_copy(update={"rescue": True}),)
+    assert any("zero result" in x and "Finishing it with YAFU's factor() instead" in x for x in messages)
+    assert tool_failures.streaks() == {}

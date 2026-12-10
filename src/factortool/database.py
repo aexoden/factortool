@@ -276,8 +276,9 @@ SCHEMA: tuple[str, ...] = (
     DROP TABLE active_jobs;
     """,
     """
-    -- A run may also have run away, killed for using more CPU time than its limit, and a run of YAFU's factor() may be
-    -- standard mode's rescue of a composite another tool ran away on, which isn't fitted. SQLite can't change a CHECK,
+    -- A run may also have run away, killed for using more CPU time than its limit, or, as a run of ECM, found its
+    -- composite smooth, and a run of YAFU's factor() may be standard mode's rescue of a composite another tool ran away
+    -- on or found smooth, which isn't fitted. SQLite can't change a CHECK,
     -- so the runs are copied to a new table, and their factors with them, as dropping the old table would delete them.
     CREATE TABLE runs_new (
         id INTEGER PRIMARY KEY,
@@ -290,7 +291,8 @@ SCHEMA: tuple[str, ...] = (
         cpu_time REAL,
         threads INTEGER NOT NULL,
         tuning INTEGER NOT NULL DEFAULT 0 CHECK (tuning IN (0, 1)),
-        outcome TEXT NOT NULL CHECK (outcome IN ('split', 'no_factor', 'tool_failure', 'runaway', 'abandoned')),
+        outcome TEXT NOT NULL
+            CHECK (outcome IN ('split', 'no_factor', 'smooth', 'tool_failure', 'runaway', 'abandoned')),
         ecm_b1 INTEGER,
         ecm_b2 INTEGER,
         ecm_curves INTEGER,

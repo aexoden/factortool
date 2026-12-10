@@ -50,7 +50,7 @@ from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool
 from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel, stops_on_factor
-from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
+from factortool.number import EcmSmooth, MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
 from factortool.processes import helper_pool
 from factortool.runaway import cpu_limit
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
@@ -451,8 +451,8 @@ class Tuner:
         self._assessment: Assessment | None = None
 
         # The runs that ended since the assessment's refit began, which count as being made until the next, each with
-        # its place among the runs started and the CPU time it held, None for one that measured nothing, as it ran away,
-        # and those of them the refit running began after.
+        # its place among the runs started and the CPU time it held, None for one that measured nothing, as it ran away
+        # or found its composite smooth, and those of them the refit running began after.
         self._unassessed: list[tuple[int, Sample, float | None]] = []
         self._submitted: int = 0
 
@@ -743,6 +743,7 @@ class Tuner:
             ToolFailure: If the tool fails.
             ToolError: If the tool has now failed too many times in a row.
             ToolRunaway: If the tool ran away.
+            EcmSmooth: If AVX-ECM found the composite smooth, as when one curve finds both its factors.
             Interrupted: If the tool was abandoned.
         """
         with self._pool.job(sample.threads), tool_cpu_limit(limit):
@@ -751,10 +752,13 @@ class Tuner:
     def _run_method(self, sample: Sample, n: int) -> MethodRun:
         """Run a sample's method on a composite with the current job's threads, recording it as a tuning run.
 
+        A run of ECM that finds its composite smooth is recorded as such (run_ecm), which isn't a timing for the costs.
+
         Returns:
             MethodRun: How the run ended.
 
         Raises:
+            EcmSmooth: If AVX-ECM found the composite smooth.
             ToolFailure: If the tool fails.
             ToolError: If the tool has now failed too many times in a row.
             Interrupted: If the tool was abandoned.
@@ -767,7 +771,12 @@ class Tuner:
 
         if method == "ecm":
             b1 = cast("int", sample.step.b1)
-            return run_ecm(n, sample.curves, b1, yafu, self._runs, check=sample.check_curves is not None)[0]
+            run, _, _, smooth = run_ecm(n, sample.curves, b1, yafu, self._runs, check=sample.check_curves is not None)
+
+            if smooth:
+                raise EcmSmooth(n)
+
+            return run
 
         if method == "nfs_cado":
             if self._config.cado_nfs_path is None:  # pragma: no cover (validate_arguments requires it)
@@ -1166,6 +1175,12 @@ class Tuner:
 
             # It counts as made until the next refit, which it adds nothing to, so that the stall guard sees the runs
             # aimed at a term that keep running away narrow it no more than any other, but not toward when that is due.
+            self._unassessed.append((started, sample, None))
+        except EcmSmooth as e:
+            # It ran in full, but measured nothing, as its run isn't a timing, so it counts as one that ran away does.
+            self._emit(RunEnded(started, "made"))
+            _ = self._runaways.pop(sample.step.method, None)
+            logger.info("{}. It measured nothing, and the run is chosen anew", e)
             self._unassessed.append((started, sample, None))
         except ToolError as e:
             self._emit(RunEnded(started, "failed"))

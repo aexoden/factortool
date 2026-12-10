@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import time
 
@@ -22,7 +23,7 @@ from factortool import runs as runs_module
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
 from factortool.database import DatabaseError
 from factortool.interrupt import Interrupted
-from factortool.number import Number
+from factortool.number import EcmSmooth, Number
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import RunEntry, RunLog, SessionInfo, format_cpu_set, logged_run, start_session
 from factortool.tools import CompletedTool, ToolDeadlineExceeded, ToolFailure, ToolResult, ToolRunaway, YafuError
@@ -408,6 +409,44 @@ def test_trial_factoring_too_quick_for_the_thread_clock_leaves_its_cpu_time_unkn
         assert db.execute("SELECT wall_time, cpu_time FROM runs").fetchone() == (pytest.approx(0.004), None)
 
 
+# A composite of eight primes just above 10**6, on which AVX-ECM was seen to report zero results, with (at B1 = 50000)
+# and without (at B1 = 240000) splitting it.
+SMOOTH_C49 = 1000530116123587165860876017278995346512988496431
+SMOOTH_C49_SPLIT = [1000201010071028431, 1000329039912222607805779428001]
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["unsplit", "split"])
+def test_ecm_that_avx_ecm_finds_smooth_is_recorded_as_such(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog, *, split: bool
+) -> None:
+    """Test that a run of ECM with a zero result that doesn't split its composite is recorded and raised as smooth.
+
+    One that splits it all the same is a split like any other.
+    """
+    assert math.prod(SMOOTH_C49_SPLIT) == SMOOTH_C49
+    curves, b1 = ECM_CURVES[29]
+    found = f"***factors found***\nP19 = {SMOOTH_C49_SPLIT[0]}\nP31 = {SMOOTH_C49_SPLIT[1]}\n"
+    output = (
+        f"ecm: {curves}/{curves} curves on C49 @ B1={b1}, B2=116268589something failed: tid = 0, vec = 1 has zero "
+        f"result\nsomething failed: tid = 0, vec = 2 has zero result\n"
+        + (found if split else f"***factors found***\nC49 = {SMOOTH_C49}\n")
+    )
+    monkeypatch.setattr(
+        "factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "", 0.5)), raising=True
+    )
+    config = make_config(work_path=tmp_path)
+
+    if split:
+        run = number_module.factor_ecm(SMOOTH_C49, 29, config.yafu_paths, run_log, curves=curves)
+        assert run.factors == SMOOTH_C49_SPLIT
+    else:
+        with pytest.raises(EcmSmooth, match="zero result"):
+            _ = number_module.factor_ecm(SMOOTH_C49, 29, config.yafu_paths, run_log, curves=curves)
+
+    assert [row[5] for row in stored_runs(database)] == ["split" if split else "smooth"]
+    assert len(stored_factors(database)) == (2 if split else 0)
+
+
 def test_a_failed_run_of_ecm_records_the_curves_it_was_asked_for(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase, run_log: RunLog
 ) -> None:
@@ -483,7 +522,7 @@ def test_each_run_function_records_its_run(
 
     tf = number_module.run_tf(2 * 1000003, run_log)
     rho = number_module.run_yafu_method(C90, "rho", config.yafu_paths, run_log)
-    ecm, work, _ = number_module.run_ecm(C90, curves, b1, config.yafu_paths, run_log)
+    ecm, work, _, _ = number_module.run_ecm(C90, curves, b1, config.yafu_paths, run_log)
     cado = number_module.run_nfs_cado(C90, tmp_path / "cado-nfs.py", tmp_path, run_log)
 
     assert tf.factors == [2, 1000003]

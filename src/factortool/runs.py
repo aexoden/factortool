@@ -30,9 +30,9 @@ from factortool.database import DatabaseError, encode_factors
 from factortool.interrupt import Interrupted
 from factortool.tools import ToolDeadlineExceeded, ToolError, ToolFailure, ToolRunaway, ToolStopped
 
-# How a run ended: it split the composite, found no factor, failed, was killed for running away (tools.ToolRunaway), or
-# was abandoned before it finished.
-RunOutcome = Literal["split", "no_factor", "tool_failure", "runaway", "abandoned"]
+# How a run ended: it split the composite, found no factor, found it smooth (an ECM run with a zero result and no split,
+# number.EcmSmooth), failed, was killed for running away (tools.ToolRunaway), or was abandoned before it finished.
+RunOutcome = Literal["split", "no_factor", "smooth", "tool_failure", "runaway", "abandoned"]
 
 
 # How long to wait for macOS to name the CPU, in seconds.

@@ -340,7 +340,7 @@ def test_upgrading_keeps_every_run_and_its_factors_and_allows_runaways(tmp_path:
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
             _ = db.execute(
                 "INSERT INTO runs (method, n, digits, started_at, threads, outcome, rescue) "
-                "VALUES ('siqs', '21', 2, 0.0, 1, 'runaway', 1)"
+                "VALUES ('siqs', '21', 2, 0.0, 1, 'runaway', 1), ('ecm', '21', 2, 0.0, 1, 'smooth', 0)"
             )
             _ = db.execute("DELETE FROM sessions WHERE id = 1")
             assert db.execute("SELECT session_id FROM runs WHERE id = 1").fetchall() == [(None,)]

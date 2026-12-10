@@ -369,7 +369,11 @@ def load_cost_runs(database: StateDatabase, versions: Versions) -> list[CostRun]
 # The runs load_cost_runs reads: those that finished, of a method with a cost, on the CPU and with the tools whose
 # versions are given, and of ECM, those of a B1 with curves or a factor found, but for LEGACY_ECM_STARTUP_B1. Standard
 # mode's runs of YAFU's factor() on a composite another tool ran away on (RunEntry.rescue) are left out, as they are of
-# composites unlike others, with other options than yafu mode's.
+# composites unlike others, with other options than yafu mode's. So are runs of ECM that found their composite smooth
+# (number.EcmSmooth), though AVX-ECM runs every curve through both its stages as for a run that found nothing: where
+# GMP-ECM runs stage 2 from AVX-ECM's residues, it can't resume a curve whose point is zero, so what it runs for that
+# curve isn't the curve's stage 2, and such runs are too rare for the timings the rest would give to be worth telling
+# them apart.
 _COST_RUNS_QUERY = (
     "SELECT runs.method, runs.n, runs.digits, runs.wall_time, runs.cpu_time, runs.threads, runs.outcome, "  # ruff: ignore[hardcoded-sql-expression] (Only placeholders are interpolated)
     "CASE runs.method WHEN 'ecm' THEN runs.ecm_b1 END, runs.ecm_curves, runs.ecm_stage1_engine, "

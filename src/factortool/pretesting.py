@@ -699,8 +699,9 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
 
     Only standard mode's runs that finished count, after any pretesting the backend reported (record_reported_pretests).
     A composite's work runs until it splits, and work since then, on a composite fetched again, starts anew. A
-    composite YAFU's factor() was run on, as a tool ran away on it (RunEntry.rescue), is left out, as it is unlike
-    others. Only the latest MAX_OUTCOMES composites are read, as older ones weigh too little to be fitted.
+    composite YAFU's factor() was run on, as a tool ran away on it (RunEntry.rescue), or that ECM found smooth
+    (number.EcmSmooth), is left out, as it is unlike others. Only the latest MAX_OUTCOMES composites are read, as
+    older ones weigh too little to be fitted.
 
     Args:
         database: The state database.
@@ -721,7 +722,7 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
                 "sessions.pm1_stage2_bases, sessions.pm1_b2 FROM runs "
                 "JOIN sessions ON sessions.id = runs.session_id "
                 "WHERE runs.tuning = 0 AND sessions.backend = ? AND sessions.factoring_mode = 'standard' "
-                "AND runs.n NOT IN (SELECT n FROM runs WHERE rescue = 1)), "
+                "AND runs.n NOT IN (SELECT n FROM runs WHERE rescue = 1 OR outcome = 'smooth')), "
                 "recent AS (SELECT n FROM production WHERE fresh = 1 "
                 "GROUP BY n ORDER BY MIN(id) DESC LIMIT ?) "
                 "SELECT production.n, method, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, "

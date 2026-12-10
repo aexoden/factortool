@@ -42,6 +42,7 @@ from factortool.tools import (
     ToolGroup,
     ToolRunaway,
     ToolStopped,
+    parse_avx_ecm_zero_result,
     parse_yafu_ecm_curves,
     parse_yafu_ecm_found,
     parse_yafu_ecm_stages,
@@ -177,6 +178,20 @@ def ecm_work_run(output: str, b1: int, curves: int) -> EcmWork:
     )
 
 
+class EcmSmooth(Exception):
+    """A run of ECM that found its composite smooth: AVX-ECM had a curve with a zero result, and nothing split it.
+
+    The curve's order was smooth modulo every prime factor of the composite at once, as happens where the factors are
+    all small, so that its gcd was the composite itself. A composite on which this happens may well have it happen
+    again at the next level, and so is finished by YAFU's factor() instead (Number._rescue). Only AVX-ECM reports it,
+    so where GMP-ECM runs the curves, such a composite goes on to its next step as one in which nothing was found.
+    """
+
+    def __init__(self, n: int) -> None:
+        """Initialize the exception for the composite found smooth."""
+        super().__init__(f"AVX-ECM had a zero result on {format_number(n)} without splitting it, as for small factors")
+
+
 class EcmRun(NamedTuple):
     """The outcome of a run of ECM on a composite."""
 
@@ -214,10 +229,14 @@ def factor_ecm(  # ruff: ignore[too-many-arguments] (The curves and which chunk 
         EcmRun: The factors found and the curves run.
 
     Raises:
+        EcmSmooth: If AVX-ECM found the composite smooth.
         ToolFailure: If YAFU fails.
         YafuError: If ECM has now failed too many times in a row.
     """
-    (factors, _, _), work, found = run_ecm(n, curves, ECM_CURVES[level][1], yafu, runs)
+    (factors, _, _), work, found, smooth = run_ecm(n, curves, ECM_CURVES[level][1], yafu, runs)
+
+    if smooth:
+        raise EcmSmooth(n)
 
     if len(factors) > 1 and part is None:
         log_factor_result(["ECM"], n, factors)
@@ -245,14 +264,16 @@ class MethodRun(NamedTuple):
 
 def run_ecm(  # ruff: ignore[too-many-arguments] (The curves, where they run, and whether tuning checks with them)
     n: int, curves: int, b1: int, yafu: YafuPaths, runs: RunLog | None, *, check: bool = False
-) -> tuple[MethodRun, EcmWork, tuple[int, ...] | None]:
+) -> tuple[MethodRun, EcmWork, tuple[int, ...] | None, bool]:
     """Run curves of ECM with a B1 on a number via YAFU, with as many threads as the current job's CPUs.
 
-    The run is recorded in the run log, if any, as tuning's check of ECM's estimate if it is one.
+    The run is recorded in the run log, if any, as tuning's check of ECM's estimate if it is one, and as having found
+    the number smooth (EcmSmooth) if AVX-ECM had a zero result and the number didn't split.
 
     Returns:
-        tuple[MethodRun, EcmWork, tuple[int, ...] | None]: The factors found, the time taken and the threads used, the
-            curves run, as they ran, and the factors YAFU reports the curves found, apart from the cofactor, if it does.
+        tuple[MethodRun, EcmWork, tuple[int, ...] | None, bool]: The factors found, the time taken and the threads
+            used, the curves run, as they ran, the factors YAFU reports the curves found, apart from the cofactor, if
+            it does, and whether the number was found smooth.
 
     Raises:
         ToolFailure: If YAFU fails.
@@ -269,8 +290,14 @@ def run_ecm(  # ruff: ignore[too-many-arguments] (The curves, where they run, an
         result = run_yafu("ECM", n, expression, threads, yafu, *options)
         work = ecm_work_run(result.output, b1, curves)
         run.finish(result.factors, result.execution_time, result.cpu_time, work)
+        smooth = len(result.factors) == 1 and parse_avx_ecm_zero_result(result.output)
 
-    return MethodRun(result.factors, result.execution_time, threads), work, parse_yafu_ecm_found(result.output)
+        if smooth:
+            run.outcome = "smooth"
+
+    found = parse_yafu_ecm_found(result.output)
+
+    return MethodRun(result.factors, result.execution_time, threads), work, found, smooth
 
 
 # YAFU methods that use a single thread, so the engine runs several of them at once instead.
@@ -1128,7 +1155,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             runaway: The run that ran away.
             factor: Whether it was YAFU's factor(), which in yafu mode every run is.
         """
-        parent = "" if n == self.n else f", a factor of {format_number(self.n)}"
+        parent = self._parent(n)
 
         if self._config.factoring_mode != "yafu" and not factor:
             _ = self._rescue(n, f"{runaway}{parent}")
@@ -1137,6 +1164,22 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         description = f"{runaway.description}{parent}"
         self._set_aside(ToolRunaway(runaway.tool, description, runaway.used, runaway.limit, wall=runaway.wall))
         self.drop_assignment()
+
+    def _parent(self, n: int) -> str:
+        """Give what to add to a message about a composite to say which number it is a factor of, if any.
+
+        Returns:
+            str: The addition, empty for the number itself.
+        """
+        return "" if n == self.n else f", a factor of {format_number(self.n)}"
+
+    def _found_smooth(self, n: int, smooth: EcmSmooth) -> None:
+        """Have a composite ECM found smooth finished by YAFU's factor(), as one a tool ran away on is (_rescue).
+
+        The curves that found it smooth aren't added to its progress, as they say nothing of the size of its factors
+        that its next step should go by.
+        """
+        _ = self._rescue(n, f"{smooth}{self._parent(n)}")
 
     def _rescue(self, n: int, reason: str) -> bool:
         """Have a remaining composite finished by YAFU's factor() (CompositeProgress.rescue), saying why.
@@ -1446,7 +1489,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
     ) -> list[int]:
         """Run a method on a remaining composite, setting the number aside if its tool fails.
 
-        Its tool is killed once it has used the CPU time given, if any, as having run away (_ran_away).
+        Its tool is killed once it has used the CPU time given, if any, as having run away (_ran_away). A composite ECM
+        finds smooth is finished by YAFU's factor() (_found_smooth).
 
         The run function factors the composite given its progress, returning the factors found, the composite's
         progress once the method has run on it, which goes to the cofactor only if cofactor_only is set, and the factors
@@ -1455,7 +1499,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         Returns:
             list[int]: The factors found that are themselves composite, as the method left them (_replace_composite),
-                none if the tool failed or ran away.
+                none if the tool failed or ran away, or ECM found the composite smooth.
         """
         self.started = True
 
@@ -1467,6 +1511,9 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             return []
         except ToolRunaway as e:
             self._ran_away(n, e)
+            return []
+        except EcmSmooth as e:
+            self._found_smooth(n, e)
             return []
 
         return self._replace_composite(
@@ -1654,7 +1701,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         Its curves run on the level's composite, and its work, or the factors it finds, go to whichever of the
         composites the level's work goes to remain (_apply_ecm_chunk). The number is set aside if its tool fails, and
         the level's composite finished by YAFU's factor() if its tool runs away (_chunk_ran_away,
-        FactoringModel.chunk_cpu_limit), and either drops the level's chunks not yet started. Of the failures of a
+        FactoringModel.chunk_cpu_limit) or it finds the composite smooth, and either drops the level's chunks not yet
+        started. Of the failures of a
         level's chunks, only the first counts toward its tool's streak of failures (ToolFailures.counted_once), as they
         may all be of one bad composite, and only the first sets the number aside, saying so. A chunk stopped as
         another ran away ends as dropped.
@@ -1675,7 +1723,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         try:
             with tool_failures.counted_once(level), tool_cpu_limit(limit), tool_group(level.tools):
                 run = factor_ecm(level.n, level.level, *self._yafu_args, curves=curves, part=index)
-        except ToolRunaway as e:
+        except (ToolRunaway, EcmSmooth) as e:
             self._chunk_ran_away(level, e)
             return
         except ToolStopped:
@@ -1696,13 +1744,13 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             level.curves_run += run.work.curves
             self._apply_ecm_chunk(level, run)
 
-    def _chunk_ran_away(self, level: ChunkedLevel, runaway: ToolRunaway) -> None:
-        """Handle a chunk of a level of ECM whose tool ran away, the first of its level stopping the rest.
+    def _chunk_ran_away(self, level: ChunkedLevel, runaway: ToolRunaway | EcmSmooth) -> None:
+        """Handle a chunk of a level of ECM that ran away or found its composite smooth, the first stopping the rest.
 
         The level's chunks not yet started are dropped, those running are stopped (tools.stop_tools), and the level's
         composite is finished by YAFU's factor() (_rescue), unless another chunk has split it already, even while the
-        rest were being stopped, which is warned about instead. A chunk that ran away at the same time as the first is
-        only logged.
+        rest were being stopped, which is warned about instead. A chunk that ran away or found it smooth after the first
+        did is only logged.
         """
         with self._lock:
             level.outstanding &= level.started
@@ -1714,10 +1762,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         stop_tools(level.tools)
 
-        # Chunks run only in standard mode, where a runaway is rescued (_ran_away).
-        parent = "" if level.n == self.n else f", a factor of {format_number(self.n)}"
-
-        if not self._rescue(level.n, f"{runaway}{parent}"):
+        # Chunks run only in standard mode, where a runaway is rescued as a composite found smooth is (_ran_away).
+        if not self._rescue(level.n, f"{runaway}{self._parent(level.n)}"):
             logger.warning("{}, which another chunk had already split", runaway)
 
     def _apply_ecm_chunk(self, level: ChunkedLevel, run: EcmRun) -> None:

@@ -65,7 +65,7 @@ from factortool.model import (
     PlannedStage,
     ecm_batches,
 )
-from factortool.number import MethodRun
+from factortool.number import EcmSmooth, MethodRun
 from factortool.progress import EcmWork, ecm_level_reached
 from factortool.runaway import RUNAWAY_MULTIPLE, cpu_limit
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
@@ -77,7 +77,7 @@ from factortool.scaling import (
     log_overhead_slope,
     share_observation_precision,
 )
-from factortool.tools import CadoNfsError, ToolError, ToolFailure, ToolRunaway, YafuBuild, YafuError
+from factortool.tools import CadoNfsError, CompletedTool, ToolError, ToolFailure, ToolRunaway, YafuBuild, YafuError
 from factortool.tune import main as tune_main
 from factortool.tune import report as tune_report
 from factortool.tune.main import (
@@ -2753,7 +2753,11 @@ def test_each_method_is_run_with_its_cpus(
             if name == "ecm":
                 ecm_calls.append((*args[:2], check))
 
-            return (MethodRun([1], 0.0, 1), EcmWork(b1=11000, curves=8)) if name == "ecm" else MethodRun([1], 0.0, 1)
+            return (
+                (MethodRun([1], 0.0, 1), EcmWork(b1=11000, curves=8), None, False)
+                if name == "ecm"
+                else MethodRun([1], 0.0, 1)
+            )
 
         return run
 
@@ -2915,6 +2919,48 @@ def test_a_run_that_ran_away_is_logged_and_counted_as_measuring_nothing(
     assert not tuner._interrupted
     assert tuner._tool_error is None
     assert "ran away" in str(cast("tuple[object, ...]", warning.call_args.args)[1])
+
+
+# A semiprime of two 10-digit primes, both of which one curve of ECM may find at once.
+SMOOTH_SEMIPRIME = 1000000007 * 1000000009
+
+
+def test_a_tuning_run_of_ecm_finding_its_semiprime_smooth_measures_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a run of ECM on which AVX-ECM finds both factors of its semiprime at once is no timing.
+
+    It is recorded as having found the composite smooth, which the costs don't read, and counts as made until the next
+    refit, as a run that ran away does, ending neither tuning nor a run of runaways' count as a failure would.
+    """
+    curves, b1 = ECM_CURVES[20]
+    digits = len(str(SMOOTH_SEMIPRIME))
+    output = (
+        f"ecm: {curves}/{curves} curves on C{digits} @ B1={b1}, B2={100 * b1}\n"
+        "something failed: tid = 0, vec = 1 has zero result\n"
+        f"***factors found***\nC{digits} = {SMOOTH_SEMIPRIME}\n"
+    )
+    monkeypatch.setattr(
+        "factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, output, "", 0.5)), raising=True
+    )
+    tuner = make_tuner(tmp_path, database, arguments())
+    choice = Candidate(Sample(ecm_step(20), digits, level=20), "run", 1.0, 1.2)
+
+    with pytest.raises(EcmSmooth):
+        _ = tuner._run_method(choice.sample, SMOOTH_SEMIPRIME)
+
+    with database.transaction() as db:
+        assert db.execute("SELECT method, outcome, tuning FROM runs").fetchall() == [("ecm", "smooth", 1)]
+
+    assert load_cost_runs(database, Versions(cpu_model=cpu_model(), yafu="1", cado_nfs=None)) == []
+
+    tuner._runaways["ecm"] = 1
+    finish_with(tuner, choice, EcmSmooth(SMOOTH_SEMIPRIME))
+
+    assert tuner._unassessed == [(-1, choice.sample, None)]
+    assert "ecm" not in tuner._runaways
+    assert tuner._tool_error is None
+    assert not tuner._interrupted
 
 
 def test_a_method_running_away_again_and_again_ends_tuning_as_a_tool_failing_does(
