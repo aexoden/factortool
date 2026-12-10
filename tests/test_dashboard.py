@@ -383,7 +383,10 @@ def session_id(database: StateDatabase) -> int:
 
 
 def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabase, session_id: int) -> None:
-    """Test that a snapshot reads the session's numbers, runs and splits, and its backend's backlog."""
+    """Test that a snapshot reads the session's numbers, runs and splits, and its backend's backlog.
+
+    A run that failed or ran away counts as a failure of its method.
+    """
     live = LiveState(database, session_id)
     factored, going, larger = make_number(1001), make_number(1003), make_number(123459)
     live.take_on([factored, going, larger])
@@ -394,8 +397,12 @@ def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabas
     split = RunEntry(method="ecm", n=1001, threads=1, started_at=2000.0)
     split.finish([7, 143], 2.0, 1.5)
     failed = RunEntry(method="siqs", n=1003, threads=2, started_at=100.0, wall_time=3.0, outcome="tool_failure")
+    ran_away = RunEntry(
+        method="yafu", n=1003, threads=1, started_at=200.0, wall_time=5.0, cpu_time=4.0, outcome="runaway"
+    )
     runs.record(split)
     runs.record(failed)
+    runs.record(ran_away)
 
     with database.transaction() as db:
         _ = db.execute("INSERT INTO submissions (backend, n, expires_at) VALUES ('factordb', '1001', 9e9)")
@@ -419,6 +426,7 @@ def test_the_state_is_read_from_what_the_session_recorded(database: StateDatabas
     assert snapshot.methods == (
         MethodSummary("ecm", 1, 1, 0, 1.5, 1),
         MethodSummary("siqs", 1, 0, 1, 6.0, 0),
+        MethodSummary("yafu", 1, 0, 1, 4.0, 0),
     )
     assert snapshot.splits == (Split(2002.0, "ecm", 4, (1, 3)),)
     assert snapshot.backlog == Backlog(1, 2, 6000.0, 2500.0, (("siqs", 2),))

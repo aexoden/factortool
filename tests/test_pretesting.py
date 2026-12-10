@@ -200,13 +200,25 @@ def add_run(
     b1: int | None = None,
     curves: int | None = None,
     engine: str | None = None,
+    rescue: bool = False,
 ) -> None:
     """Record a production run that split its composite into the given factors, or found none."""
     with database.transaction() as db:
         cursor = db.execute(
             "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, outcome, ecm_b1, "
-            "ecm_curves, ecm_stage1_engine, fresh) VALUES (?, ?, ?, ?, 0, 1, 1, ?, ?, ?, ?, ?)",
-            (session, method, str(n), len(str(n)), "split" if factors else "no_factor", b1, curves, engine, fresh),
+            "ecm_curves, ecm_stage1_engine, fresh, rescue) VALUES (?, ?, ?, ?, 0, 1, 1, ?, ?, ?, ?, ?, ?)",
+            (
+                session,
+                method,
+                str(n),
+                len(str(n)),
+                "split" if factors else "no_factor",
+                b1,
+                curves,
+                engine,
+                fresh,
+                int(rescue),
+            ),
         )
         _ = db.executemany(
             "INSERT INTO run_factors (run_id, factor, multiplicity) VALUES (?, ?, 1)",
@@ -264,6 +276,26 @@ def test_outcomes_are_read_for_each_fresh_composite_of_the_backend(database: Sta
         (41, 1, None, 20),
     ]
     assert outcomes[1].misses[1] == pytest.approx(1 - ecm_chance(b1, None, curves))
+
+
+def test_a_composite_finished_by_factor_after_a_runaway_has_no_outcome(database: StateDatabase) -> None:
+    """Test that a composite standard mode finished with YAFU's factor(), as a tool ran away on it, is left out.
+
+    Its work is unlike other composites', which neither its pretests nor factor()'s split should be taken to show.
+    """
+    session = add_session(database, "factordb")
+    a, b = 10**20 + 1, 10**30 + 3
+    curves, b1 = ECM_CURVES[ECM_MIN_LEVEL]
+
+    add_run(database, session, "tf", a)
+    add_run(database, session, "ecm", a, b1=b1, curves=curves)
+    add_run(database, session, "yafu", a, factors=(10**5 + 3, a // (10**5 + 3)), rescue=True)
+    add_run(database, session, "tf", b)
+    add_run(database, session, "siqs", b, factors=(10**15 + 37, b // (10**15 + 37)))
+
+    outcomes = load_outcomes(database, "factordb", EcmEfficiency())
+
+    assert [(x.digits, len(x.misses), x.smallest_digits) for x in outcomes] == [(31, 1, 15)]
 
 
 def test_outcomes_likelihoods_together_are_each_ones_own() -> None:

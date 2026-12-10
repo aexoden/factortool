@@ -700,12 +700,13 @@ def test_a_method_troubled_near_the_size_gets_no_cold_start(troubled: dict[str, 
 
 
 def test_troubled_runs_are_each_methods_recent_failed_or_contended_production_runs(tmp_path: Path) -> None:
-    """Test that the troubled runs are production's failed or contended runs among each method's latest."""
+    """Test that the troubled runs are production's failed, runaway or contended runs among each method's latest."""
     config = make_config(state_path=tmp_path)
     database = state_database(config)
     runs = [
         ("nfs_cado", 90, 100.0, 100.0, 1, "tool_failure", 0),
         ("nfs_cado", 91, 100.0, 100.0, 1, "split", 0),
+        ("nfs_cado", 92, 100.0, 100.0, 1, "runaway", 0),
         ("siqs", 80, 100.0, 10.0, 1, "split", 0),
         ("siqs", 81, 100.0, 100.0, 1, "abandoned", 0),
         ("siqs", 82, 100.0, 10.0, 1, "split", 1),
@@ -723,7 +724,7 @@ def test_troubled_runs_are_each_methods_recent_failed_or_contended_production_ru
             runs,
         )
 
-    assert load_troubled(database, Versions("cpu", None, None)) == {"nfs_cado": [90], "siqs": [80]}
+    assert load_troubled(database, Versions("cpu", None, None)) == {"nfs_cado": [92, 90], "siqs": [80]}
     assert load_troubled(database, Versions("other", None, None)) == {}
 
 

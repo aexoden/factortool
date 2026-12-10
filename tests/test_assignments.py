@@ -70,11 +70,16 @@ def test_factors_found_so_far_round_trip(database: StateDatabase) -> None:
 
 
 def test_progress_on_each_composite_round_trips(database: StateDatabase) -> None:
-    """Test that the work done on each unfinished composite is carried over with its assignment, in order."""
+    """Test that the work done on each unfinished composite is carried over with its assignment, in order.
+
+    That includes a tool running away on one, which has it finished by YAFU's factor().
+    """
     avx = EcmWork(b1=11000, curves=16, b2=1784474)
     progress = (
         CompositeProgress(n=1001, completed=frozenset({"tf", "rho"}), ecm_work=(*schedule_work(12), avx)),
-        CompositeProgress(n=1003, completed=frozenset({"tf"}), depth_weights=(0.25, 0.75), reported_t_level=24.8),
+        CompositeProgress(
+            n=1003, completed=frozenset({"tf"}), depth_weights=(0.25, 0.75), reported_t_level=24.8, rescue=True
+        ),
     )
     assignment = Assignment(
         n=15015 * 1003, expires_at=time.time() + LIFETIME, factors=(3, 5, 1001, 1003), progress=progress

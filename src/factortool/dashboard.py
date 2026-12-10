@@ -306,7 +306,7 @@ class StateReader:
             totals = self._totals.setdefault(method, _Totals())
             totals.runs += 1
             totals.splits += outcome == "split"
-            totals.failures += outcome == "tool_failure"
+            totals.failures += outcome in {"tool_failure", "runaway"}
             totals.cpu_time += cpu_time
 
             if started_at >= since:

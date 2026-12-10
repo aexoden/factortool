@@ -72,10 +72,16 @@ Options (`--help` lists them too):
   batch size is limited to twice the target duration, and others, continuous
   ones included, aren't. A continuous run's limits count from its start.
 - `--hard-time-limit`: Seconds after which running factorizations are abandoned.
-  On `factordb` this is the only protection against a hung tool, but it also
-  kills a slow factorization, so set it to suit the largest numbers you work on.
-  A continuous `factordb` run has no such protection unless it is set, and then
-  it ends the whole run, so run it in a loop that starts it again.
+  It kills a slow factorization too, so set it to suit the largest numbers you
+  work on. A continuous `factordb` run ends at it, so run it in a loop that
+  starts it again. Apart from it, any run of YAFU or CADO-NFS that uses ten
+  times the CPU time its measured runs near its size suggest is killed as hung.
+  Where none were measured (by `tune` or earlier runs on this CPU and these
+  tools), the bound is fifty times a rough guess, which is loose: run `tune`
+  for a tight one. In `standard` mode a hung run's composite is then finished
+  with YAFU's `factor()`. A number on which that fails or is killed too, or
+  whose run is killed in `yafu` mode, is left unfactored and its assignment
+  given up.
 - `--sequential`: On `factordb`, fetch the smallest composites rather than a
   random sample of the smallest size.
 - `--skip-count`: On `factordb`, skip this many of the smallest composites, to

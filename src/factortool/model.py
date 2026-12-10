@@ -81,6 +81,7 @@ from factortool.pretesting import (
     theoretical_weights,
 )
 from factortool.progress import CompositeProgress, EcmWork, level_curves, level_curves_left
+from factortool.runaway import cpu_limit
 from factortool.scaling import JobSizing, ThreadScaling
 
 if TYPE_CHECKING:
@@ -1326,6 +1327,62 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
             return None
 
         return estimate.cost * self._run_bounds(fit, _clamp(fits, (step,), digits))[1]
+
+    def stage_cpu_limit(self, stage: Stage, digits: int, progress: CompositeProgress | None = None) -> float | None:
+        """Give the CPU time a stage's run on a composite of a size may use before it runs away (runaway.cpu_limit).
+
+        It is from the longest the run is likely to take (stage_duration), a level of ECM running the curves left to
+        reach its t-level given the composite's progress, or failing that, from the curves it runs. A stage's job holds
+        one CPU, so the run is taken to have one thread.
+
+        Returns:
+            float | None: The CPU time, in seconds, or None for trial factoring, which runs no tool.
+        """
+        if stage.method == "tf":
+            return None
+
+        duration = self.stage_duration(stage, digits, progress)
+
+        if stage.level is None:
+            return cpu_limit(stage.method, digits, None if duration is None else duration.longest)
+
+        curves = ECM_CURVES[stage.level][0] if progress is None else self.curves_left(progress, stage.level, digits)
+
+        return self._ecm_cpu_limit(stage.level, digits, curves, duration)
+
+    def chunk_cpu_limit(self, level: int, digits: int, curves: int) -> float:
+        """Give the CPU time a chunk of curves of a level of ECM may use before it runs away (runaway.cpu_limit).
+
+        It is from the longest the chunk is likely to take (ecm_chunks_duration), or failing that, from its curves.
+
+        Returns:
+            float: The CPU time, in seconds.
+        """
+        return self._ecm_cpu_limit(level, digits, curves, self.ecm_chunks_duration(level, digits, [curves]))
+
+    @staticmethod
+    def _ecm_cpu_limit(level: int, digits: int, curves: int, duration: Duration | None) -> float:
+        """Give the CPU time a run of curves of a level of ECM may use, from its duration if it has one.
+
+        Returns:
+            float: The CPU time, in seconds.
+        """
+        longest = None if duration is None else duration.longest
+
+        return cpu_limit("ecm", digits, longest, b1=ECM_CURVES[level][1], curves=curves, threads=1)
+
+    def final_cpu_limit(self, method: str, digits: int, threads: int) -> float:
+        """Give the CPU time a final method's run may use before it runs away (runaway.cpu_limit).
+
+        Args:
+            method: The method, or "yafu" for YAFU's factor().
+            digits: The composite's size.
+            threads: The threads the run has.
+
+        Returns:
+            float: The CPU time, in seconds.
+        """
+        return cpu_limit(method, digits, self.longest_cpu_time(method, digits, threads), threads=threads)
 
     def cannot_finish(self, method: str, digits: int, time_left: float) -> bool:
         """Whether a final method's run on a composite of a size is sure to take longer than the time left on any CPUs.

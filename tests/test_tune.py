@@ -31,9 +31,9 @@ from pathlib import Path
 
 import pytest
 
-from factortool import processes
+from factortool import processes, tools
 from factortool.chances import GMP_ECM_PM1
-from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL
+from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.costs import (
     CONTENDED_MIN_TIME,
     ECM_B1_WINDOW,
@@ -67,6 +67,7 @@ from factortool.model import (
 )
 from factortool.number import MethodRun
 from factortool.progress import EcmWork, ecm_level_reached
+from factortool.runaway import RUNAWAY_MULTIPLE, cpu_limit
 from factortool.runs import RunLog, SessionInfo, cpu_model, logged_run, start_session
 from factortool.scaling import (
     CPU_SERIAL_SD,
@@ -76,7 +77,7 @@ from factortool.scaling import (
     log_overhead_slope,
     share_observation_precision,
 )
-from factortool.tools import ToolFailure, YafuBuild, YafuError
+from factortool.tools import CadoNfsError, ToolError, ToolFailure, ToolRunaway, YafuBuild, YafuError
 from factortool.tune import main as tune_main
 from factortool.tune import report as tune_report
 from factortool.tune.main import (
@@ -2872,6 +2873,125 @@ def test_an_interrupted_run_ends_tuning_as_interrupted(tmp_path: Path, database:
     assert tuner._interrupted
 
 
+def finish_with(tuner: Tuner, choice: Candidate, outcome: MethodRun | BaseException) -> None:
+    """End a run of a choice as given, as the tuner would once its future is done."""
+    future: concurrent.futures.Future[MethodRun] = concurrent.futures.Future()
+
+    if isinstance(outcome, BaseException):
+        future.set_exception(outcome)
+    else:
+        future.set_result(outcome)
+
+    tuner._running[future] = choice
+    tuner._finish_run(future)
+
+
+SIQS_CHOICE = Candidate(Sample(Step("siqs"), 60), "run", 10.0, 12.0)
+
+
+def tool_error(tuner: Tuner) -> ToolError | None:
+    """Give the error that is to end tuning, read anew rather than narrowed by an earlier check.
+
+    Returns:
+        ToolError | None: The error, if any.
+    """
+    return tuner._tool_error
+
+
+def test_a_run_that_ran_away_is_logged_and_counted_as_measuring_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a run killed for running away ends as failed, with a warning, counted as made until the next refit.
+
+    Its run records no timing, so the refit is given nothing by it, and the stall guard sees the term it was aimed at
+    narrowed no more than by a run that measured nothing.
+    """
+    warning = Mock()
+    monkeypatch.setattr("factortool.tune.main.logger.warning", warning, raising=True)
+    tuner = make_tuner(tmp_path, database, arguments())
+    finish_with(tuner, SIQS_CHOICE, ToolRunaway("yafu", "SIQS on 15", 120.0, 100.0))
+
+    assert [sample for _, sample, _ in tuner._unassessed] == [SIQS_CHOICE.sample]
+    assert not tuner._interrupted
+    assert tuner._tool_error is None
+    assert "ran away" in str(cast("tuple[object, ...]", warning.call_args.args)[1])
+
+
+def test_a_method_running_away_again_and_again_ends_tuning_as_a_tool_failing_does(
+    tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that runs of a method running away MAX_CONSECUTIVE_TOOL_FAILURES times in a row end tuning with an error.
+
+    A run of the method that doesn't run away, or that fails, begins the count anew, and another method's runs don't
+    count toward it. The error names the method and the size.
+    """
+    tuner = make_tuner(tmp_path, database, arguments())
+    runaway = ToolRunaway("yafu", "SIQS on 15", 120.0, 100.0)
+    made = MethodRun([3, 5], 1.0, 1)
+    ecm = Candidate(Sample(ecm_step(25), 60, level=25), "run", 10.0, 12.0)
+
+    for outcome in (runaway, runaway, made, runaway, ToolFailure("failed"), runaway, runaway):
+        finish_with(tuner, SIQS_CHOICE, outcome)
+
+    finish_with(tuner, ecm, runaway)
+    assert tool_error(tuner) is None
+
+    finish_with(tuner, SIQS_CHOICE, runaway)
+    error = tool_error(tuner)
+    assert isinstance(error, YafuError)
+    assert f"siqs has run away {MAX_CONSECUTIVE_TOOL_FAILURES} times in a row, at last at 60 digits" in str(error)
+    assert tuner.failure == str(error)
+
+    cado = make_tuner(tmp_path, database, arguments())
+
+    for _ in range(MAX_CONSECUTIVE_TOOL_FAILURES):
+        finish_with(cado, Candidate(Sample(Step("nfs_cado"), 90, 4), "run", 10.0, 12.0), runaway)
+
+    assert isinstance(tool_error(cado), CadoNfsError)
+
+
+def test_a_tuning_run_is_made_under_its_cpu_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
+) -> None:
+    """Test that a run tuning makes runs its tool under the CPU limit given, and no other run does."""
+    tuner = make_tuner(tmp_path, database, arguments())
+    limits: list[float | None] = []
+
+    def run_method(_sample: Sample, n: int) -> MethodRun:
+        limits.append(tools._cpu_limit.get())
+        return MethodRun([n], 1.0, 1)
+
+    monkeypatch.setattr(tuner, "_run_method", run_method, raising=True)
+    _ = tuner._run(SIQS_CHOICE.sample, 15, 123.0)
+    _ = tuner._run(SIQS_CHOICE.sample, 15)
+
+    assert limits == [123.0, None]
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected"),
+    [
+        (Candidate(Sample(Step("siqs"), 60, 4), "run", 10.0, 12.0), RUNAWAY_MULTIPLE * 12.0 * 4),
+        (Candidate(Sample(Step("siqs"), 60, 4), "run", 10.0, 12.0, projected=True), None),
+        (Candidate(Sample(Step("siqs"), 60), "probe", None, None), None),
+        (Candidate(Sample(ecm_step(25), 60, level=25), "run", None, None), None),
+    ],
+    ids=["near", "projected", "probe", "ecm"],
+)
+def test_a_tuning_run_is_limited_from_its_longest_time_only_where_runs_are_near(
+    candidate: Candidate, expected: float | None
+) -> None:
+    """Test that a run's CPU limit is from its longest time on its threads only where runs are near its size.
+
+    Otherwise it is from the built-in curve of its step, and trial factoring, which runs no tool, has none.
+    """
+    sample = candidate.sample
+    fallback = cpu_limit(sample.step.method, sample.digits, None, b1=sample.step.b1, curves=sample.curves)
+
+    assert tune_main.run_cpu_limit(candidate) == pytest.approx(fallback if expected is None else expected)
+    assert tune_main.run_cpu_limit(Candidate(Sample(Step("tf"), 60), "run", 1.0, 1.0)) is None
+
+
 def test_a_check_that_finds_the_factor_is_logged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, database: StateDatabase
 ) -> None:
@@ -3050,6 +3170,31 @@ def test_a_refit_is_due_once_the_runs_since_the_last_have_cost_enough_or_are_man
     tuner._pending = concurrent.futures.Future()
 
     assert not tuner._refit_due()
+
+
+def test_runs_that_ran_away_bring_no_refit_due_however_long_they_ran(tmp_path: Path, database: StateDatabase) -> None:
+    """Test that runs that ran away don't count toward a refit being due, as they give it nothing to fit.
+
+    They still count as made until it, for the stall guard (_counted), and a refit is due once nothing else runs.
+    """
+    tuner = make_tuner(tmp_path, database, arguments())
+    tuner._refit_time = 1.0
+    running(tuner, 1)
+    finish_with(tuner, SIQS_CHOICE, ToolRunaway("yafu", "SIQS on 15", 1e6, 1e5))
+    tuner._unassessed.extend([(0, SIQS_CHOICE.sample, None)] * tuner._refit_runs)
+
+    assert tuner._unassessed[0][2] is None
+    assert not tuner._refit_due()
+    assert tuner._counted().count(SIQS_CHOICE.sample) == tuner._refit_runs + 1
+
+    tuner._unassessed.append((0, SIQS_CHOICE.sample, tune_main.REFIT_SPACING))
+
+    assert tuner._refit_due()
+
+    _ = tuner._unassessed.pop()
+    tuner._running.clear()
+
+    assert tuner._refit_due()
 
 
 def test_a_refit_holds_a_cpu_that_no_run_is_chosen_for(

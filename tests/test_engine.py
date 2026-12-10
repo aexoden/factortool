@@ -26,6 +26,7 @@ import pytest
 
 from loguru import logger
 
+from factortool import tools
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
 from factortool.engine import EngineStatus, FactorEngine, PendingStep, Refill, TimeLimits
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
@@ -37,6 +38,8 @@ from factortool.tools import (
     CompletedTool,
     ToolDeadlineExceeded,
     ToolFailure,
+    ToolRunaway,
+    ToolStopped,
     YafuError,
     run_tool,
     tool_failures,
@@ -2010,3 +2013,420 @@ def test_trial_factoring_precedes_every_tool_whatever_the_costs(monkeypatch: pyt
     steps = [method for method, n in order if n == composite]
     assert steps == ["tf", "siqs"]
     assert number.factored
+
+
+class RunawayTools:
+    """Stand-ins for the tools Number runs, each recording the CPU limit it ran under, some running away.
+
+    The methods given run away, as a stalled tool would.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, runaways: Sequence[str], on: int | None = None) -> None:
+        """Make every tool a stand-in, factor() and SIQS splitting a composite of C41_FACTORS unless they run away.
+
+        Args:
+            monkeypatch: The monkeypatch fixture.
+            runaways: The methods that run away: "tf", "rho", "pm1", "ecm", "siqs", "nfs_cado" or "yafu" for factor().
+            on: The only composite they run away on, if not every one.
+        """
+        self.runaways: frozenset[str] = frozenset(runaways)
+        self.on: int | None = on
+        self.runs: list[tuple[str, int, float | None]] = []
+
+        # The CPUs each method's runs had, and whether each run of factor() was a rescue.
+        self.cpus: dict[str, list[int]] = {}
+        self.rescues: list[bool] = []
+        monkeypatch.setattr("factortool.number.factor_tf", self.factor_tf, raising=True)
+        monkeypatch.setattr("factortool.number.factor_yafu", self.factor_yafu, raising=True)
+        monkeypatch.setattr("factortool.number.factor_ecm", self.factor_ecm, raising=True)
+        monkeypatch.setattr("factortool.number.factor_yafu_direct", self.factor_yafu_direct, raising=True)
+        monkeypatch.setattr("factortool.number.factor_nfs_cado", self.factor_nfs_cado, raising=True)
+
+    def _run(self, method: str, n: int) -> list[int]:
+        limit = tools._cpu_limit.get()
+        self.runs.append((method, n, limit))
+        self.cpus.setdefault(method, []).append(job_cpus())
+
+        if method in self.runaways and self.on in {None, n}:
+            runaway = ToolRunaway("yafu", f"{method} on {n}", (limit or 0.0) + 1.0, limit or 0.0)
+            raise runaway
+
+        if method in {"siqs", "yafu", "nfs_cado"} and n % C41_FACTORS[0] == 0:
+            return [C41_FACTORS[0], n // C41_FACTORS[0]]
+
+        return [n]
+
+    def factor_tf(self, n: int, _runs: object = None) -> list[int]:
+        """Stand in for trial factoring, which runs no tool, so has no limit.
+
+        Returns:
+            list[int]: The factors found.
+        """
+        return self._run("tf", n)
+
+    def factor_yafu(self, n: int, method: str, *_args: object) -> list[int]:
+        """Stand in for a pretest or a final method run by YAFU.
+
+        Returns:
+            list[int]: The factors found.
+        """
+        return self._run(method, n)
+
+    def factor_ecm(self, n: int, level: int, *_args: object, curves: int, part: int | None = None) -> EcmRun:
+        """Stand in for a level of ECM, or a chunk of one.
+
+        Returns:
+            EcmRun: The factors found and the curves run.
+        """
+        del part
+        return EcmRun(self._run("ecm", n), EcmWork(b1=ECM_CURVES[level][1], curves=curves))
+
+    def factor_yafu_direct(self, n: int, *_args: object, work: float | None = None, rescue: bool = False) -> list[int]:
+        """Stand in for YAFU's factor().
+
+        Returns:
+            list[int]: The factors found.
+        """
+        del work
+        self.rescues.append(rescue)
+        return self._run("yafu", n)
+
+    def factor_nfs_cado(self, n: int, *_args: object) -> list[int]:
+        """Stand in for CADO-NFS.
+
+        Returns:
+            list[int]: The factors found.
+        """
+        return self._run("nfs_cado", n)
+
+    def methods(self, n: int) -> list[str]:
+        """Give the methods run on a composite, in order.
+
+        Returns:
+            list[str]: The methods.
+        """
+        return [method for method, x, _ in self.runs if x == n]
+
+
+# A composite of C41_FACTORS, and a number that is one of them times a prime the stand-ins never find.
+RUNAWAY_COMPOSITE = math.prod(C41_FACTORS)
+RUNAWAY_OTHER = C41_FACTORS[0] * 400000000000000000031
+
+
+@pytest.mark.parametrize("method", ["siqs", "rho", "ecm"])
+def test_a_tool_running_away_is_followed_by_factor(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    """Test that a composite a pretest, a level of ECM or a final method ran away on is finished by YAFU's factor().
+
+    Nothing else runs on it in between, and every tool runs under a CPU limit, though trial factoring has none. The
+    run of factor() is recorded as a rescue.
+    """
+    config = make_config(max_threads=2)
+    costs = DEAR_TF if method == "siqs" else {"tf": 0.001, "rho": 0.001, "siqs": 1e6}
+    model = FactoringModel(config, flat_costs(costs)) if method != "ecm" else ecm_to(ECM_MIN_LEVEL)
+    stand_ins = RunawayTools(monkeypatch, [method])
+    number = Number(RUNAWAY_COMPOSITE, config, model, None)
+
+    assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert number.factored
+    assert sorted(number.prime_factors) == C41_FACTORS
+
+    methods = stand_ins.methods(RUNAWAY_COMPOSITE)
+    assert methods[methods.index(method) :] == [method, "yafu"]
+    assert all((limit is None) == (x == "tf") for x, _, limit in stand_ins.runs)
+    assert stand_ins.rescues == [True]
+    assert tool_failures.streaks() == {}
+
+
+@pytest.mark.parametrize("mode", ["standard", "yafu"])
+def test_factor_running_away_fails_its_number_and_the_run_goes_on(
+    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"]
+) -> None:
+    """Test that a number fails if factor() runs away, after SIQS did in standard mode, and its assignment is dropped.
+
+    The other number of the batch is still factored. Only standard mode's run of factor() is a rescue.
+    """
+    config = make_config(max_threads=2, factoring_mode=mode)
+    model = FactoringModel(config, flat_costs(DEAR_TF))
+    stand_ins = RunawayTools(monkeypatch, ["siqs", "yafu"], on=RUNAWAY_COMPOSITE)
+    drop = Mock()
+    number = Number(RUNAWAY_COMPOSITE, config, model, Mock(drop=drop))
+    other = Number(RUNAWAY_OTHER, config, model, None)
+
+    assert FactorEngine(config, InterruptState()).run([number, other]) == EngineStatus.SUCCESS
+    assert number.outcome is Outcome.FAILED
+    assert number.composite_factors == [RUNAWAY_COMPOSITE]
+    assert stand_ins.methods(RUNAWAY_COMPOSITE) == (["tf", "siqs", "yafu"] if mode == "standard" else ["yafu"])
+    assert set(stand_ins.rescues) == {mode == "standard"}
+    drop.assert_called_once_with(number)
+    assert other.factored
+    assert tool_failures.streaks() == {}
+
+
+def test_factor_failing_on_a_rescue_fails_its_number_and_drops_its_assignment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a number fails if factor() fails on a composite SIQS ran away on, and its assignment is dropped.
+
+    Resumed, the composite would only go straight back to factor(). The failure counts toward YAFU's streak of
+    failures once, as a final method's failure does.
+    """
+    config = make_config(max_threads=2)
+    model = FactoringModel(config, flat_costs(DEAR_TF))
+    stand_ins = RunawayTools(monkeypatch, ["siqs"])
+
+    def factor_yafu_direct(n: int, *_args: object, work: float | None = None, rescue: bool = False) -> list[int]:
+        del work
+        stand_ins.rescues.append(rescue)
+        stand_ins.runs.append(("yafu", n, tools._cpu_limit.get()))
+        tool_failures.failed(YafuError, "YAFU", "YAFU failed")
+
+    monkeypatch.setattr("factortool.number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    drop = Mock()
+    number = Number(RUNAWAY_COMPOSITE, config, model, Mock(drop=drop))
+
+    assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert number.outcome is Outcome.FAILED
+    assert stand_ins.methods(RUNAWAY_COMPOSITE) == ["tf", "siqs", "yafu"]
+    assert stand_ins.rescues == [True]
+    drop.assert_called_once_with(number)
+    assert tool_failures.streaks() == {"YAFU": 1}
+
+
+def test_factor_after_a_final_method_ran_away_runs_on_every_cpu_of_its_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that factor() run after SIQS ran away has the CPUs SIQS's job held, and a CPU limit for them.
+
+    SIQS's cost needs several CPUs to finish within the job limit.
+    """
+    config = make_config(max_threads=8)
+    model = FactoringModel(config, flat_costs({**DEAR_TF, "siqs": 1000.0}), job_limit=300.0)
+    stand_ins = RunawayTools(monkeypatch, ["siqs"])
+    number = Number(RUNAWAY_COMPOSITE, config, model, None)
+
+    assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert number.factored
+    (cpus,) = stand_ins.cpus["siqs"]
+    assert cpus > 1
+    assert stand_ins.cpus["yafu"] == [cpus]
+    assert stand_ins.runs[-1][2] == pytest.approx(model.final_cpu_limit("yafu", len(str(RUNAWAY_COMPOSITE)), cpus))
+
+
+# A 61-digit composite, at which CADO-NFS may fall back from SIQS.
+NFS_SIZED = C41_FACTORS[0] * 1000000000000000000000000000000000000003
+
+
+def test_a_final_method_that_ran_away_is_followed_by_factor_rather_than_its_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that SIQS running away where CADO-NFS would be its fallback, had it failed, runs factor() instead."""
+    config = make_config(max_threads=2, cado_nfs_path="cado-nfs.py", use_nfs_cado=True)
+    model = FactoringModel(config, flat_costs({**DEAR_TF, "siqs": 10.0, "nfs_cado": 15.0}))
+    digits = len(str(NFS_SIZED))
+    assert model.final_order(digits)[0] == "siqs"
+    assert model.fallbacks(digits, "siqs") == ["nfs_cado"]
+    stand_ins = RunawayTools(monkeypatch, ["siqs"])
+    number = Number(NFS_SIZED, config, model, None)
+
+    assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert number.factored
+    assert stand_ins.methods(NFS_SIZED)[-2:] == ["siqs", "yafu"]
+    assert "nfs_cado" not in stand_ins.cpus
+
+
+def test_a_composite_a_tool_ran_away_on_is_resumed_by_factor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a runaway is checkpointed with the composite's progress, so that a later run goes straight to factor().
+
+    Resumed, nothing else runs on the composite, not even trial factoring, which factor() does itself.
+    """
+    config = make_config(max_threads=2)
+    model = FactoringModel(config, flat_costs(DEAR_TF))
+    _ = RunawayTools(monkeypatch, ["siqs", "yafu"])
+    saved: list[tuple[CompositeProgress, ...]] = []
+
+    def checkpoint(number: Number) -> None:
+        saved.append(number.progress)
+
+    backend = Mock(checkpoint=checkpoint)
+    number = Number(RUNAWAY_COMPOSITE, config, model, backend)
+
+    assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert number.outcome is Outcome.FAILED
+    assert saved[-1] == (CompositeProgress(n=RUNAWAY_COMPOSITE, completed=frozenset({"tf"}), rescue=True),)
+
+    resumed = RunawayTools(monkeypatch, [])
+    number = Number(RUNAWAY_COMPOSITE, config, model, None, progress=saved[-1])
+
+    assert FactorEngine(config, InterruptState()).run([number]) == EngineStatus.SUCCESS
+    assert number.factored
+    assert resumed.methods(RUNAWAY_COMPOSITE) == ["yafu"]
+    assert resumed.rescues == [True]
+
+
+def test_an_explored_level_of_ecm_that_ran_away_is_not_a_measurement(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a level of ECM explored whose tool ran away is told to the model as not having run."""
+    model = FactoringModel(make_config())
+    finished = Mock()
+    model.explore_with(Mock(finished=finished))
+    _ = RunawayTools(monkeypatch, ["ecm"])
+    progress = CompositeProgress(n=RUNAWAY_COMPOSITE, completed=PRETESTED)
+    number = Number(RUNAWAY_COMPOSITE, make_config(), model, None, progress=[progress])
+    decision = Decision(stage=FIRST_ECM_STAGE, explore=True)
+
+    number._run_explored_stage(RUNAWAY_COMPOSITE, decision)
+
+    finished.assert_called_once_with(decision, len(str(RUNAWAY_COMPOSITE)), succeeded=False)
+    assert number.progress[0].rescue
+
+
+# The primes of CHUNKED.
+CHUNKED_PRIMES = [17, 5070721, 5882353, 19721061166646717498359681]
+
+
+def test_a_chunk_running_away_stops_its_level_and_has_its_composite_finished_by_factor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a chunk of ECM running away stops the level's other chunks, its composite going to factor() once.
+
+    Of two chunks running at once, the one still running when the other runs away is stopped, as its tool would be,
+    rather than left to run its own limit out. The warning that the composite is finished by factor() is given once,
+    and the composite runs factor(), on its own job, under a CPU limit, as a rescue.
+    """
+    assert math.prod(CHUNKED_PRIMES) == CHUNKED
+    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+    stopped: list[bool] = []
+
+    def factor_ecm(n: int, _level: int, *_args: object, curves: int, part: int) -> EcmRun:
+        del curves
+        group = tools._tool_group.get()
+        assert group is not None
+        _ = both_started.wait()
+
+        if part == 0:
+            runaway = ToolRunaway("yafu", f"ECM on {n}", 2.0, 1.0)
+            raise runaway
+
+        deadline = time.monotonic() + TOOL_STOP_TIMEOUT
+
+        while not group.stopped and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        stopped.append(group.stopped)
+        stop = ToolStopped(f"ECM on {n}")
+        raise stop
+
+    stand_ins = RunawayTools(monkeypatch, [])
+    monkeypatch.setattr("factortool.number.factor_ecm", factor_ecm, raising=True)
+
+    def factor_yafu_direct(n: int, *_args: object, work: float | None = None, rescue: bool = False) -> list[int]:
+        del work
+        stand_ins.rescues.append(rescue)
+        stand_ins.runs.append(("yafu", n, tools._cpu_limit.get()))
+        return CHUNKED_PRIMES
+
+    monkeypatch.setattr("factortool.number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+    number = chunked_number(monkeypatch, CHUNKED, 2)
+
+    try:
+        assert FactorEngine(make_config(max_threads=2), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    finally:
+        logger.remove(sink)
+
+    assert stopped == [True]
+    assert number.factored
+    assert sorted(number.prime_factors) == CHUNKED_PRIMES
+    assert [(method, n) for method, n, _ in stand_ins.runs] == [("yafu", CHUNKED)]
+    assert stand_ins.runs[0][2] is not None
+    assert stand_ins.rescues == [True]
+    assert sum("Finishing it with YAFU's factor() instead" in x for x in messages) == 1
+    assert tool_failures.streaks() == {}
+
+
+def test_a_chunk_running_away_after_another_split_its_composite_only_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a chunk running away on a composite another chunk of its level split leaves the factors to their steps.
+
+    The factors are other composites, so neither is finished by factor() for it, nor is it said that one is.
+    """
+    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        if n != CHUNKED:
+            return finding_nothing(n, curves, part)
+
+        _ = both_started.wait()
+
+        if part == 0:
+            return EcmRun([17, n // 17], chunk_work(curves), (17,))
+
+        deadline = time.monotonic() + TOOL_STOP_TIMEOUT
+
+        while CHUNKED in number.composite_factors and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        runaway = ToolRunaway("yafu", f"ECM on {n}", 2.0, 1.0)
+        raise runaway
+
+    runs = chunked_ecm(monkeypatch, script)
+    monkeypatch.setattr("factortool.number.is_prime", frozenset({17, PRIME}).__contains__, raising=True)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+    number = chunked_number(monkeypatch, CHUNKED, 2)
+
+    try:
+        assert FactorEngine(make_config(max_threads=2), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    finally:
+        logger.remove(sink)
+
+    assert runs.parts(CHUNKED) == [0, 1]
+    assert number.factored
+    assert not any("Finishing it with YAFU's factor()" in x for x in messages)
+    assert any("which another chunk had already split" in x for x in messages)
+    assert all(not x.rescue for x in number.progress)
+
+
+def test_a_composite_split_while_a_chunk_stops_its_level_is_warned_about_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a composite another chunk splits while the first to run away stops the level's runs is warned about.
+
+    The split lands after the chunk that ran away saw the composite remain, but before it was to be finished by
+    factor(), so it isn't, and that is warned about once, rather than nothing being said.
+    """
+    both_started = threading.Barrier(2, timeout=TOOL_STOP_TIMEOUT)
+    runaway_seen = threading.Event()
+    stop_tools = tools.stop_tools
+
+    def stop_once_split(group: tools.ToolGroup) -> None:
+        runaway_seen.set()
+        deadline = time.monotonic() + TOOL_STOP_TIMEOUT
+
+        while CHUNKED in number.composite_factors and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        stop_tools(group)
+
+    def script(n: int, curves: int, part: int) -> EcmRun:
+        if n != CHUNKED:
+            return finding_nothing(n, curves, part)
+
+        _ = both_started.wait()
+
+        if part == 0:
+            runaway = ToolRunaway("yafu", f"ECM on {n}", 2.0, 1.0)
+            raise runaway
+
+        _ = runaway_seen.wait(TOOL_STOP_TIMEOUT)
+        return EcmRun([17, n // 17], chunk_work(curves), (17,))
+
+    _ = chunked_ecm(monkeypatch, script)
+    monkeypatch.setattr("factortool.number.stop_tools", stop_once_split, raising=True)
+    monkeypatch.setattr("factortool.number.is_prime", frozenset({17, PRIME}).__contains__, raising=True)
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+    number = chunked_number(monkeypatch, CHUNKED, 2)
+
+    try:
+        assert FactorEngine(make_config(max_threads=2), InterruptState()).run([number]) == EngineStatus.SUCCESS
+    finally:
+        logger.remove(sink)
+
+    assert number.factored
+    assert sum("which another chunk had already split" in x for x in messages) == 1
+    assert not any("Finishing it with YAFU's factor()" in x for x in messages)
+    assert all(not x.rescue for x in number.progress)

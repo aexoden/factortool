@@ -40,10 +40,10 @@ CI does.
   `# ruff: ignore[too-many-arguments] (reason)`.
 - Docstrings use Google style, and also document exceptions that callees raise
   through a function.
-- CI runs the tests on Linux, Windows and macOS. Signal handling, file locking
-  and killing external processes differ between them: see `interrupt.py`,
-  `lock.py`, the Windows job-object code in `tools.py`, and the Linux-only
-  `reaper.py`.
+- CI runs the tests on Linux, Windows and macOS. Signal handling, file locking,
+  measuring and killing external processes differ between them: see
+  `interrupt.py`, `lock.py`, `cpu_time.py`, the Windows job-object code in
+  `tools.py`, and the Linux-only `reaper.py`.
 - Settings are a closed set: an unknown key is an error, and a removed setting
   is rejected with a message saying what to do instead
   (`Config.reject_removed_settings`). `config.dist.json` holds the defaults.
@@ -157,7 +157,15 @@ piece together from them.
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive
   failures across runs (three raise `ToolError`, exit 4);
-  `tests/conftest.py` resets it for every test.
+  `tests/conftest.py` resets it for every test. Every run is also held to a
+  CPU-time limit (`tool_cpu_limit`), past which it is killed as having run
+  away (`ToolRunaway`, not a `ToolFailure` and not counted in
+  `tool_failures`), so a new call site sets one, from the model's
+  `*_cpu_limit` methods or, in `tune`, `run_cpu_limit` (both by `runaway.py`).
+  A tool left unlimited could stall for ever, as YAFU's SIQS did on a product
+  of small primes. A composite a tool ran away on is marked
+  (`CompositeProgress.rescue`, persisted) and finished by `factor()`, whose run
+  is marked too (`runs.rescue`) and kept out of the costs and outcomes.
 - **Backends** (`backends/`): `BaseBackend` implements fetching, resuming and a
   background submission thread; concrete backends mostly set class attributes.
   All HTTP goes through `http.HttpClient`.

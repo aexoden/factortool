@@ -58,6 +58,7 @@ from factortool.model import (
 )
 from factortool.pretesting import DEPTHS, FactorPosterior, t_level_miss, theoretical_weights
 from factortool.progress import CompositeProgress, EcmWork, level_curves
+from factortool.runaway import RUNAWAY_MULTIPLE, cpu_limit
 from factortool.scaling import JobSizing, ThreadScaling
 
 from .helpers import FLAT_COST_SIZES, flat_costs, ladder_curves, make_config, scaled_costs, schedule_work
@@ -1623,3 +1624,32 @@ def test_the_longest_cpu_time_of_a_run_is_the_high_end_of_its_interval_or_a_safe
     assert model.longest_cpu_time("siqs", 100, threads=2) == pytest.approx(inside.cost * spread[1])
     assert model.longest_cpu_time("siqs", beyond) == pytest.approx(outside.cost * ESTIMATE_SAFETY)
     assert model.longest_cpu_time("siqs", smallest - 3) == pytest.approx(model.longest_cpu_time("siqs", smallest))
+
+
+def test_a_runs_cpu_limit_is_from_its_longest_time_where_runs_are_near_and_the_curve_elsewhere() -> None:
+    """Test that each kind of run is limited to a multiple of the longest it should take, from the runs near its size.
+
+    Where none are, it is limited by the built-in curve, an ECM run's by the curves it runs and a final method's by its
+    threads, and trial factoring, which runs no tool, isn't limited.
+    """
+    model = threaded_model(flat_costs({"rho": 10.0, "siqs": 1000.0}), None)
+    rho, ecm = STAGES[1], STAGES[FIRST_ECM_STAGE]
+    duration = model.stage_duration(rho, 60)
+    longest = model.longest_cpu_time("siqs", 60, threads=2)
+    assert duration is not None
+    assert longest is not None
+    level = cast("int", ecm.level)
+    progress = CompositeProgress(n=10**59 + 1, ecm_work=(EcmWork(b1=ECM_CURVES[level][1], curves=5),))
+    curves = model.curves_left(progress, level, 60)
+
+    assert model.stage_cpu_limit(STAGES[0], 60) is None
+    assert model.stage_cpu_limit(rho, 60) == pytest.approx(RUNAWAY_MULTIPLE * duration.longest)
+    assert model.stage_cpu_limit(rho, 200) == pytest.approx(cpu_limit("rho", 200, None))
+    assert model.final_cpu_limit("siqs", 60, 2) == pytest.approx(RUNAWAY_MULTIPLE * longest)
+    assert model.final_cpu_limit("nfs_cado", 60, 2) == pytest.approx(cpu_limit("nfs_cado", 60, None, threads=2))
+    assert model.stage_cpu_limit(ecm, 60, progress) == pytest.approx(
+        cpu_limit("ecm", 60, None, b1=ECM_CURVES[level][1], curves=curves)
+    )
+    assert model.chunk_cpu_limit(level, 60, 7) == pytest.approx(
+        cpu_limit("ecm", 60, None, b1=ECM_CURVES[level][1], curves=7)
+    )

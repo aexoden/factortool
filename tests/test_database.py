@@ -302,3 +302,92 @@ def test_a_database_opened_to_read_only_is_not_changed(tmp_path: Path) -> None:
             _ = db.execute("INSERT INTO rate_limits (backend, until) VALUES ('x', 0)")
     finally:
         reader.close()
+
+
+def test_upgrading_keeps_every_run_and_its_factors_and_allows_runaways(tmp_path: Path) -> None:
+    """Test that the upgrade letting a run be recorded as run away keeps the runs, their factors, and their columns.
+
+    The runs' columns keep their constraints, a run's session being unset when the session is deleted, and gain whether
+    a run is a rescue, as the composites' progress does, none being one.
+    """
+    path = tmp_path / "factortool.db"
+    version = next(i for i, script in enumerate(SCHEMA) if "'runaway'" in script)
+
+    with contextlib.closing(sqlite3.connect(path, autocommit=True)) as connection:
+        _ = connection.executescript("".join(SCHEMA[:version]) + f"PRAGMA user_version = {version};")
+        _ = connection.execute(
+            "INSERT INTO sessions (started_at, backend, factoring_mode) VALUES (0.0, 'factordb', 'standard')"
+        )
+        _ = connection.execute(
+            "INSERT INTO runs (session_id, method, n, digits, started_at, cpu_time, threads, outcome, ecm_b1, fresh, "
+            "ecm_check) VALUES (1, 'ecm', '15', 2, 0.0, 2.0, 1, 'split', 11000, 1, 0)"
+        )
+        _ = connection.execute("INSERT INTO run_factors (run_id, factor, multiplicity) VALUES (1, '3', 1), (1, '5', 1)")
+        _ = connection.execute("INSERT INTO assignments (backend, n, expires_at) VALUES ('mersenne_ca', '1001', 0.0)")
+        _ = connection.execute("INSERT INTO composite_progress (assignment_id, n) VALUES (1, '1001')")
+        columns = connection.execute("SELECT name FROM pragma_table_info('runs')").fetchall()
+
+    upgraded = StateDatabase(path)
+
+    try:
+        with upgraded.transaction() as db:
+            assert db.execute("SELECT name FROM pragma_table_info('runs')").fetchall() == [*columns, ("rescue",)]
+            assert db.execute("SELECT method, cpu_time, ecm_b1, fresh, rescue FROM runs").fetchall() == [
+                ("ecm", 2.0, 11000, 1, 0)
+            ]
+            assert db.execute("SELECT factor FROM run_factors ORDER BY factor").fetchall() == [("3",), ("5",)]
+            assert db.execute("SELECT rescue FROM composite_progress").fetchall() == [(0,)]
+            assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+            _ = db.execute(
+                "INSERT INTO runs (method, n, digits, started_at, threads, outcome, rescue) "
+                "VALUES ('siqs', '21', 2, 0.0, 1, 'runaway', 1)"
+            )
+            _ = db.execute("DELETE FROM sessions WHERE id = 1")
+            assert db.execute("SELECT session_id FROM runs WHERE id = 1").fetchall() == [(None,)]
+            _ = db.execute("DELETE FROM runs WHERE id = 1")
+            assert db.execute("SELECT COUNT(*) FROM run_factors").fetchone() == (0,)
+            indexes = cast(
+                "list[tuple[str]]", db.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+            )
+            assert {x for (x,) in indexes} >= {"runs_method_digits", "runs_n"}
+    finally:
+        upgraded.close()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT INTO runs (method, n, digits, started_at, threads, outcome) VALUES ('siqs', '21', 2, 0, 1, 'other')",
+        (
+            "INSERT INTO runs (method, n, digits, started_at, threads, outcome, tuning) "
+            "VALUES ('siqs', '21', 2, 0, 1, 'split', 2)"
+        ),
+        (
+            "INSERT INTO runs (method, n, digits, started_at, threads, outcome, fresh) "
+            "VALUES ('siqs', '21', 2, 0, 1, 'split', 2)"
+        ),
+        (
+            "INSERT INTO runs (method, n, digits, started_at, threads, outcome, ecm_check) "
+            "VALUES ('siqs', '21', 2, 0, 1, 'split', 2)"
+        ),
+        (
+            "INSERT INTO runs (method, n, digits, started_at, threads, outcome, rescue) "
+            "VALUES ('siqs', '21', 2, 0, 1, 'split', 2)"
+        ),
+        "INSERT INTO runs (method, n, digits, started_at, outcome) VALUES ('siqs', '21', 2, 0, 'split')",
+        "INSERT INTO run_factors (run_id, factor, multiplicity) VALUES (1, '3', 0)",
+        "INSERT INTO run_factors (run_id, factor, multiplicity) VALUES (99, '3', 1)",
+        "INSERT INTO composite_progress (assignment_id, n, rescue) VALUES (1, '1003', 2)",
+    ],
+    ids=["outcome", "tuning", "fresh", "ecm_check", "rescue", "threads", "multiplicity", "run", "progress"],
+)
+def test_the_upgraded_runs_keep_their_constraints(database: StateDatabase, statement: str) -> None:
+    """Test that the runs, their factors and the composites' progress refuse what they refused before the upgrade."""
+    with database.transaction() as db:
+        _ = db.execute(
+            "INSERT INTO runs (method, n, digits, started_at, threads, outcome) VALUES ('ecm', '15', 2, 0, 1, 'split')"
+        )
+        _ = db.execute("INSERT INTO assignments (backend, n, expires_at) VALUES ('mersenne_ca', '1001', 0.0)")
+
+    with pytest.raises(DatabaseError, match="constraint failed"), database.transaction() as db:
+        _ = db.execute(statement)

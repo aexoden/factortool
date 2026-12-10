@@ -1045,7 +1045,7 @@ def test_yafu_mode_passes_on_the_t_level_of_the_ecm_recorded(
 
     number.factor_yafu_direct()
 
-    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=work)
+    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=work, rescue=False)
     assert number.factored
 
 
@@ -1146,7 +1146,7 @@ def test_yafu_mode_ignores_but_keeps_the_saved_progress(monkeypatch: pytest.Monk
 
     number.factor_yafu_direct()
 
-    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=None)
+    factor_yafu_direct.assert_called_once_with(1001, *number._yafu_args, work=None, rescue=False)
     assert number.progress == progress
 
 

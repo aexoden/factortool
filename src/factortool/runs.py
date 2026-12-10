@@ -28,10 +28,11 @@ from loguru import logger
 
 from factortool.database import DatabaseError, encode_factors
 from factortool.interrupt import Interrupted
-from factortool.tools import ToolDeadlineExceeded, ToolError, ToolFailure
+from factortool.tools import ToolDeadlineExceeded, ToolError, ToolFailure, ToolRunaway, ToolStopped
 
-# How a run ended: it split the composite, found no factor, failed, or was abandoned before it finished.
-RunOutcome = Literal["split", "no_factor", "tool_failure", "abandoned"]
+# How a run ended: it split the composite, found no factor, failed, was killed for running away (tools.ToolRunaway), or
+# was abandoned before it finished.
+RunOutcome = Literal["split", "no_factor", "tool_failure", "runaway", "abandoned"]
 
 
 # How long to wait for macOS to name the CPU, in seconds.
@@ -179,6 +180,9 @@ class RunEntry:
     # Whether it is tuning's check of ECM's estimate, a level run as factortool runs it.
     ecm_check: bool = False
 
+    # Whether it is standard mode's run of YAFU's factor() on a composite another tool ran away on, which isn't fitted.
+    rescue: bool = False
+
     def finish(
         self, factors: list[int], wall_time: float, cpu_time: float | None, ecm_work: EcmWork | None = None
     ) -> None:
@@ -265,8 +269,8 @@ class RunLog:
                 run_id = db.execute(
                     "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, "
                     "tuning, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, ecm_stage2_engine, parameters, "
-                    "parameter_set, fresh, ecm_check) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "parameter_set, fresh, ecm_check, rescue) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         self._session_id,
                         entry.method,
@@ -287,6 +291,7 @@ class RunLog:
                         entry.parameter_set,
                         None if fresh is None else int(fresh),
                         int(self._tuning and entry.ecm_check),
+                        int(entry.rescue),
                     ),
                 ).lastrowid
                 _ = db.executemany(
@@ -305,8 +310,9 @@ def logged_run(runs: RunLog | None, method: str, n: int, threads: int) -> Genera
     """Record a run of a method on a composite once it ends, however it ends.
 
     The block calls finish on the entry once the run has finished. A run that raises a tool failure is recorded as
-    one, and a run that is interrupted or reaches its deadline as abandoned, with the time it ran for. Any other
-    exception, which is a bug rather than a run, leaves no record.
+    one, a run killed for running away as such, with the CPU time it had used where that was measured, and a run that
+    is interrupted, reaches its deadline, or is stopped with its group of runs (tools.stop_tools) as abandoned, with
+    the time it ran for. Any other exception, which is a bug rather than a run, leaves no record.
 
     Yields:
         RunEntry: The run, to finish.
@@ -316,6 +322,8 @@ def logged_run(runs: RunLog | None, method: str, n: int, threads: int) -> Genera
         ToolError: If the run failed, and its tool has failed too many times in a row.
         Interrupted: If the run was abandoned.
         ToolDeadlineExceeded: If the run was killed at its deadline.
+        ToolRunaway: If the run was killed for running away.
+        ToolStopped: If the run was killed with its group of runs.
     """
     entry = RunEntry(method=method, n=n, threads=threads)
 
@@ -324,7 +332,11 @@ def logged_run(runs: RunLog | None, method: str, n: int, threads: int) -> Genera
     except ToolFailure, ToolError:
         entry.outcome = "tool_failure"
         raise
-    except Interrupted, ToolDeadlineExceeded:
+    except ToolRunaway as e:
+        entry.outcome = "runaway"
+        entry.cpu_time = e.cpu_time
+        raise
+    except Interrupted, ToolDeadlineExceeded, ToolStopped:
         entry.outcome = "abandoned"
         raise
     finally:

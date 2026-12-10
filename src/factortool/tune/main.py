@@ -34,7 +34,7 @@ from loguru import logger
 from factortool.arguments import CONTEXT_SETTINGS, CommaSeparated, ConfigArguments, config_options, parse_command
 from factortool.cli.main import validate_tools
 from factortool.config import load_config
-from factortool.constants import METHOD_NAMES
+from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES, METHOD_NAMES
 from factortool.costs import (
     CONTENDED_MIN_TIME,
     CONTENDED_SERIAL_SHARE,
@@ -52,8 +52,18 @@ from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel, stops_on_factor
 from factortool.number import MethodRun, run_ecm, run_nfs_cado, run_tf, run_yafu_method
 from factortool.processes import helper_pool
+from factortool.runaway import cpu_limit
 from factortool.runs import RunLog, SessionInfo, cpu_model, start_session
-from factortool.tools import ToolError, ToolFailure, abandon_tools, probe_yafu
+from factortool.tools import (
+    CadoNfsError,
+    ToolError,
+    ToolFailure,
+    ToolRunaway,
+    YafuError,
+    abandon_tools,
+    probe_yafu,
+    tool_cpu_limit,
+)
 from factortool.tune.composites import balanced_semiprime
 from factortool.tune.dashboard import Header, dashboard
 from factortool.tune.planner import (
@@ -407,6 +417,9 @@ class Tuner:
         # When each running run started, by the clock, so that its CPU time held is known as it ends (_refit_due).
         self._began: dict[concurrent.futures.Future[MethodRun], float] = {}
         self._tool_error: ToolError | None = None
+
+        # The runs of each method that ran away in a row (_ran_away).
+        self._runaways: dict[str, int] = {}
         self._interrupted: bool = False
         self._unversioned: bool = False
         self._timed_out: bool = False
@@ -438,8 +451,9 @@ class Tuner:
         self._assessment: Assessment | None = None
 
         # The runs that ended since the assessment's refit began, which count as being made until the next, each with
-        # its place among the runs started and the CPU time it held, and those of them the refit running began after.
-        self._unassessed: list[tuple[int, Sample, float]] = []
+        # its place among the runs started and the CPU time it held, None for one that measured nothing, as it ran away,
+        # and those of them the refit running began after.
+        self._unassessed: list[tuple[int, Sample, float | None]] = []
         self._submitted: int = 0
 
         # Where planning ended, once tuning has: the terms given up on as runs didn't narrow them, and whether any run
@@ -538,7 +552,8 @@ class Tuner:
 
         One is due once nothing is running or the planner chooses no run, as only a refit can give it more to run, or
         once the runs ended since the last began have held REFIT_SPACING times the CPU time it took, or numbered
-        REFIT_RUNS_PER_CPU a CPU (at least REFIT_MIN_RUNS). None is due while one runs, or no run has ended.
+        REFIT_RUNS_PER_CPU a CPU (at least REFIT_MIN_RUNS), counting only those that measured something, as the others
+        give a refit nothing to fit. None is due while one runs, or no run has ended.
 
         Returns:
             str | None: Why, for the log, or None if none is due.
@@ -552,10 +567,12 @@ class Tuner:
         if self._exhausted:
             return "the planner has nothing to run until it refits"
 
-        if len(self._unassessed) >= self._refit_runs:
+        measured = [x[2] for x in self._unassessed if x[2] is not None]
+
+        if len(measured) >= self._refit_runs:
             return "enough runs have ended"
 
-        if sum(x[2] for x in self._unassessed) >= REFIT_SPACING * self._refit_time:
+        if sum(measured) >= REFIT_SPACING * self._refit_time:
             return "the runs ended have held enough CPU time"
 
         return None
@@ -713,8 +730,11 @@ class Tuner:
 
         return composite(digits, index)
 
-    def _run(self, sample: Sample, n: int) -> MethodRun:
+    def _run(self, sample: Sample, n: int, limit: float | None = None) -> MethodRun:
         """Make a run as a job of its own holding its CPUs, recording it as a tuning run.
+
+        Its tool is killed once it has used the CPU time given, if any (run_cpu_limit), and the run recorded as having
+        run away, which isn't a timing.
 
         Returns:
             MethodRun: How the run ended.
@@ -722,9 +742,10 @@ class Tuner:
         Raises:
             ToolFailure: If the tool fails.
             ToolError: If the tool has now failed too many times in a row.
+            ToolRunaway: If the tool ran away.
             Interrupted: If the tool was abandoned.
         """
-        with self._pool.job(sample.threads):
+        with self._pool.job(sample.threads), tool_cpu_limit(limit):
             return self._run_method(sample, n)
 
     def _run_method(self, sample: Sample, n: int) -> MethodRun:
@@ -1073,7 +1094,7 @@ class Tuner:
             else:
                 logger.info("Running {}", sample)
 
-            future = executor.submit(self._run, sample, n)
+            future = executor.submit(self._run, sample, n, run_cpu_limit(choice))
             self._running[future] = choice
             self._started_at[future] = self._started
             self._began[future] = time.monotonic()
@@ -1137,7 +1158,15 @@ class Tuner:
             run = future.result()
         except ToolFailure as e:
             self._emit(RunEnded(started, "failed"))
+            _ = self._runaways.pop(sample.step.method, None)
             logger.error("{}. Another composite will be run in its place", e)
+        except ToolRunaway as e:
+            self._emit(RunEnded(started, "failed"))
+            self._ran_away(sample, e)
+
+            # It counts as made until the next refit, which it adds nothing to, so that the stall guard sees the runs
+            # aimed at a term that keep running away narrow it no more than any other, but not toward when that is due.
+            self._unassessed.append((started, sample, None))
         except ToolError as e:
             self._emit(RunEnded(started, "failed"))
             self._tool_error = self._tool_error or e
@@ -1146,6 +1175,7 @@ class Tuner:
             self._interrupted = True
         else:
             self._emit(RunEnded(started, "made"))
+            _ = self._runaways.pop(sample.step.method, None)
             self._unassessed.append((started, sample, held))
 
             # A check's own line gives its time, beside the estimate it checks.
@@ -1153,6 +1183,46 @@ class Tuner:
                 log_check(choice, run)
             else:
                 log_finished(choice, run)
+
+    def _ran_away(self, sample: Sample, runaway: ToolRunaway) -> None:
+        """Note a run that ran away, ending tuning once runs of its method have run away too many times in a row.
+
+        That is MAX_CONSECUTIVE_TOOL_FAILURES, as for a tool's failures: each run that runs away burns the whole of its
+        limit, so a method that keeps running away, as on a size its tool can't handle, ends tuning with the error a
+        tool's failures end it with, rather than burn more. A run of the method that doesn't run away begins the count
+        anew.
+        """
+        method = sample.step.method
+        count = self._runaways[method] = self._runaways.get(method, 0) + 1
+
+        if count < MAX_CONSECUTIVE_TOOL_FAILURES:
+            logger.warning("{}. It measured nothing, and the run is chosen anew", runaway)
+            return
+
+        error = CadoNfsError if method == "nfs_cado" else YafuError
+        message = f"{runaway} ({method} has run away {count} times in a row, at last at {sample.digits} digits)"
+        self._tool_error = self._tool_error or error(message)
+
+
+def run_cpu_limit(choice: Candidate) -> float | None:
+    """Give the CPU time a run tuning makes may use before it has run away (runaway.cpu_limit), as production's may.
+
+    It is from the longest the run is predicted to take on its threads where that is from runs near its size, and
+    otherwise, for a probe or a time projected from other sizes, from the run's step alone.
+
+    Returns:
+        float | None: The CPU time, in seconds, or None for trial factoring, which runs no tool.
+    """
+    sample = choice.sample
+    step = sample.step
+
+    if step.method == "tf":
+        return None
+
+    trusted = choice.kind != "probe" and not choice.projected and choice.longest is not None
+    longest = choice.longest * sample.threads if trusted and choice.longest is not None else None
+
+    return cpu_limit(step.method, sample.digits, longest, b1=step.b1, curves=sample.curves, threads=sample.threads)
 
 
 def log_finished(choice: Candidate, run: MethodRun) -> None:

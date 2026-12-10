@@ -275,6 +275,65 @@ SCHEMA: tuple[str, ...] = (
     -- The jobs factoring sessions were running, which are now sent to their dashboards rather than written here.
     DROP TABLE active_jobs;
     """,
+    """
+    -- A run may also have run away, killed for using more CPU time than its limit, and a run of YAFU's factor() may be
+    -- standard mode's rescue of a composite another tool ran away on, which isn't fitted. SQLite can't change a CHECK,
+    -- so the runs are copied to a new table, and their factors with them, as dropping the old table would delete them.
+    CREATE TABLE runs_new (
+        id INTEGER PRIMARY KEY,
+        session_id INTEGER REFERENCES sessions (id) ON DELETE SET NULL,
+        method TEXT NOT NULL,
+        n TEXT NOT NULL,
+        digits INTEGER NOT NULL,
+        started_at REAL NOT NULL,
+        wall_time REAL,
+        cpu_time REAL,
+        threads INTEGER NOT NULL,
+        tuning INTEGER NOT NULL DEFAULT 0 CHECK (tuning IN (0, 1)),
+        outcome TEXT NOT NULL CHECK (outcome IN ('split', 'no_factor', 'tool_failure', 'runaway', 'abandoned')),
+        ecm_b1 INTEGER,
+        ecm_b2 INTEGER,
+        ecm_curves INTEGER,
+        ecm_stage1_engine TEXT,
+        ecm_stage2_engine TEXT,
+        parameters TEXT,
+        parameter_set TEXT,
+        fresh INTEGER CHECK (fresh IN (0, 1)),
+        ecm_check INTEGER NOT NULL DEFAULT 0 CHECK (ecm_check IN (0, 1)),
+        rescue INTEGER NOT NULL DEFAULT 0 CHECK (rescue IN (0, 1))
+    ) STRICT;
+
+    INSERT INTO runs_new (
+        id, session_id, method, n, digits, started_at, wall_time, cpu_time, threads, tuning, outcome, ecm_b1, ecm_b2,
+        ecm_curves, ecm_stage1_engine, ecm_stage2_engine, parameters, parameter_set, fresh, ecm_check
+    )
+    SELECT
+        id, session_id, method, n, digits, started_at, wall_time, cpu_time, threads, tuning, outcome, ecm_b1, ecm_b2,
+        ecm_curves, ecm_stage1_engine, ecm_stage2_engine, parameters, parameter_set, fresh, ecm_check
+    FROM runs;
+
+    CREATE TABLE run_factors_new (
+        run_id INTEGER NOT NULL REFERENCES runs_new (id) ON DELETE CASCADE,
+        factor TEXT NOT NULL,
+        multiplicity INTEGER NOT NULL CHECK (multiplicity > 0),
+        PRIMARY KEY (run_id, factor)
+    ) STRICT;
+
+    INSERT INTO run_factors_new (run_id, factor, multiplicity) SELECT run_id, factor, multiplicity FROM run_factors;
+
+    DROP TABLE run_factors;
+    DROP TABLE runs;
+
+    -- Renaming the runs renames the reference to them in their factors' table too.
+    ALTER TABLE runs_new RENAME TO runs;
+    ALTER TABLE run_factors_new RENAME TO run_factors;
+
+    CREATE INDEX runs_method_digits ON runs (method, digits);
+    CREATE INDEX runs_n ON runs (n);
+
+    -- A composite a tool ran away on is finished by YAFU's factor(), which a later run resuming it goes straight to.
+    ALTER TABLE composite_progress ADD COLUMN rescue INTEGER NOT NULL DEFAULT 0 CHECK (rescue IN (0, 1));
+    """,
 )
 
 SCHEMA_VERSION = len(SCHEMA)

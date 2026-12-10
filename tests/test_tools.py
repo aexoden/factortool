@@ -21,13 +21,16 @@ from factortool import tools
 from factortool.chances import GMP_ECM_PM1, Pm1Method
 from factortool.constants import MAX_CONSECUTIVE_TOOL_FAILURES, PP1_EFFECTIVE_B2
 from factortool.interrupt import Interrupted
+from factortool.runaway import MIN_CPU_LIMIT
 from factortool.tools import (
     CadoNfsError,
     CompletedTool,
     ToolDeadlineExceeded,
     ToolFailure,
     ToolFailures,
+    ToolGroup,
     ToolRunaway,
+    ToolStopped,
     YafuBuild,
     YafuError,
     parse_yafu_ecm_found,
@@ -40,10 +43,12 @@ from factortool.tools import (
     run_cado_nfs,
     run_tool,
     run_yafu,
+    stop_tools,
     time_left,
     tool_cpu_limit,
     tool_deadline,
     tool_failures,
+    tool_group,
 )
 
 if TYPE_CHECKING:
@@ -572,13 +577,15 @@ def test_a_tool_whose_cpu_time_cant_be_measured_is_killed_by_its_wall_time(
 ) -> None:
     """Test that a tool whose CPU time can't be measured is killed once it has run for its limit's share of a thread.
 
-    It sleeps, so only wall time passes, and has two threads, so it may run for half the limit.
+    It sleeps, so only wall time passes, and has two threads, so it may run for half the limit. The floor on the wall
+    time is lowered below that, so that the test needn't wait for it.
     """
 
     def unmeasured(*_args: object, **_kwargs: object) -> bool:
         return False
 
     monkeypatch.setattr(tools, "_measures_cpu", unmeasured, raising=True)
+    monkeypatch.setattr(tools, "MIN_CPU_LIMIT", 0.0, raising=True)
     start = time.monotonic()
 
     with tool_cpu_limit(TEST_CPU_LIMIT), pytest.raises(ToolRunaway) as raised:
@@ -590,6 +597,46 @@ def test_a_tool_whose_cpu_time_cant_be_measured_is_killed_by_its_wall_time(
     assert raised.value.used >= TEST_CPU_LIMIT / 2
     assert raised.value.cpu_time is None
     assert "of wall time" in str(raised.value)
+
+
+@pytest.mark.parametrize(("limit", "threads", "expected"), [(120.0, 32, MIN_CPU_LIMIT), (3200.0, 32, 100.0)])
+def test_a_wall_time_limit_is_never_under_the_least_cpu_time_limit(
+    monkeypatch: pytest.MonkeyPatch, limit: float, threads: int, expected: float
+) -> None:
+    """Test that a tool's wall time limit, where its CPU time can't be measured, is no less than any run's CPU time.
+
+    Its CPU time limit's share of each of its many threads would be under it.
+    """
+
+    def unmeasured(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    monkeypatch.setattr(tools, "_measures_cpu", unmeasured, raising=True)
+
+    with tool_cpu_limit(limit):
+        meter = tools._meter(["cado-nfs.py"], "CADO-NFS", Mock(), None, threads, detached_helpers=True)
+
+    assert meter is not None
+    assert meter.wall
+    assert meter.limit == pytest.approx(expected)
+
+
+def test_a_tool_running_away_is_not_a_failure_of_it(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a run of YAFU killed for running away neither adds to nor clears its method's streak of failures."""
+    yafu = make_config(work_path=tmp_path).yafu_paths
+    failing = Mock(side_effect=subprocess.CalledProcessError(1, "yafu"))
+    monkeypatch.setattr("factortool.tools.run_tool", failing, raising=True)
+
+    with pytest.raises(ToolFailure):
+        _ = run_yafu("SIQS", 15, "siqs(15)", 1, yafu)
+
+    runaway = Mock(side_effect=ToolRunaway("yafu", "SIQS on 15", 120.0, 100.0))
+    monkeypatch.setattr("factortool.tools.run_tool", runaway, raising=True)
+
+    with pytest.raises(ToolRunaway, match="against its limit of"):
+        _ = run_yafu("SIQS", 15, "siqs(15)", 1, yafu)
+
+    assert tool_failures.streaks() == {"SIQS": 1}
 
 
 def test_the_cpu_time_of_a_run_of_yafu_or_cado_nfs_is_returned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -680,6 +727,84 @@ def test_an_abandoned_tools_detached_helpers_are_killed(tmp_path: Path) -> None:
     thread.join()
     assert time.monotonic() - start < TOOL_STOP_TIMEOUT
     assert heartbeat_stopped(heartbeat)
+
+
+def test_stopping_a_group_of_runs_kills_its_tools_and_those_started_in_it_later(tmp_path: Path) -> None:
+    """Test that stopping a group kills its running tool and any it starts later, each raising ToolStopped.
+
+    A tool run outside the group isn't stopped with it, and the stopped runs aren't counted as failing.
+    """
+    heartbeat = tmp_path / "heartbeat"
+    group = ToolGroup()
+
+    def stop() -> None:
+        wait_for_heartbeat(heartbeat)
+        stop_tools(group)
+
+    thread = threading.Thread(target=stop)
+    thread.start()
+    start = time.monotonic()
+
+    with tool_group(group), pytest.raises(ToolStopped):
+        _ = run_tool(make_tool_with_helper(heartbeat), tmp_path, 1)
+
+    thread.join()
+    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+    assert heartbeat_stopped(heartbeat)
+
+    with tool_group(group), pytest.raises(ToolStopped):
+        _ = run_tool([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path, 1)
+
+    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+    assert run_tool([sys.executable, "-c", "print('ok')"], tmp_path, 1).stdout.strip() == "ok"
+    assert not group.processes or all(x.poll() is not None for x in group.processes)
+    assert tool_failures.streaks() == {}
+
+
+@pytest.mark.parametrize("seen_running", [False, True], ids=["seen-exited", "seen-running"])
+def test_a_tool_that_finished_before_its_group_was_stopped_keeps_its_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, seen_running: bool
+) -> None:
+    """Test that a run whose tool exited successfully before its group was stopped keeps its result.
+
+    The group is stopped once the tool has exited and been waited for, but before its run has left the group. Whether
+    stop_tools sees that it has exited or, as it would just before the tool exits, takes it to be running, the run
+    gives the tool's output rather than raising ToolStopped.
+    """
+    exited = threading.Event()
+    stopped = threading.Event()
+    untrack = tools._untrack
+
+    def untrack_once_stopped(process: tools._ToolProcess, description: str) -> Interrupted | ToolStopped | None:
+        exited.set()
+        _ = stopped.wait(TOOL_STOP_TIMEOUT)
+        return untrack(process, description)
+
+    def exited_as_seen(process: tools._ToolProcess) -> bool:
+        return False if seen_running else process.returncode is not None
+
+    monkeypatch.setattr(tools, "_untrack", untrack_once_stopped, raising=True)
+    monkeypatch.setattr(tools, "_exited", exited_as_seen, raising=True)
+    group = ToolGroup()
+    results: list[CompletedTool | BaseException] = []
+
+    def run() -> None:
+        with tool_group(group):
+            try:
+                results.append(run_tool([sys.executable, "-c", "print('found')"], tmp_path, 1))
+            except BaseException as e:  # ruff: ignore[blind-except] (The test checks what the run raised)
+                results.append(e)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert exited.wait(TOOL_STOP_TIMEOUT)
+    stop_tools(group)
+    stopped.set()
+    thread.join()
+
+    assert len(results) == 1
+    assert isinstance(results[0], CompletedTool)
+    assert results[0].stdout.strip() == "found"
 
 
 @linux_only
@@ -850,6 +975,24 @@ def test_a_yafu_that_reports_no_rho_or_p_1_leaves_them_unknown(monkeypatch: pyte
     monkeypatch.setattr("factortool.tools.run_tool", Mock(return_value=CompletedTool([], 0, YAFU_BANNER, "")))
 
     assert probe_yafu(make_config(work_path=tmp_path).yafu_paths) == YafuBuild("3.1.9 (GMP-ECM 7.0.6, GMP 6.3.0)")
+
+
+def test_yafu_is_probed_under_a_cpu_limit_and_running_away_leaves_its_build_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that YAFU's probe runs under PROBE_CPU_LIMIT, and that its running away leaves its build unknown."""
+    limits: list[float | None] = []
+
+    def runaway(*_args: object, **_kwargs: object) -> CompletedTool:
+        limits.append(tools._cpu_limit.get())
+        runaway = ToolRunaway("yafu", "probe", tools.PROBE_CPU_LIMIT + 1.0, tools.PROBE_CPU_LIMIT)
+        raise runaway
+
+    monkeypatch.setattr("factortool.tools.run_tool", runaway, raising=True)
+
+    assert probe_yafu(make_config(work_path=tmp_path).yafu_paths) == YafuBuild()
+    assert limits == [tools.PROBE_CPU_LIMIT]
+    assert tool_failures._streaks == {}
 
 
 def test_a_yafu_that_cannot_give_its_version_is_not_counted_as_failing(

@@ -25,7 +25,7 @@ from factortool.interrupt import Interrupted
 from factortool.number import Number
 from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import RunEntry, RunLog, SessionInfo, format_cpu_set, logged_run, start_session
-from factortool.tools import CompletedTool, ToolDeadlineExceeded, ToolFailure, ToolResult, YafuError
+from factortool.tools import CompletedTool, ToolDeadlineExceeded, ToolFailure, ToolResult, ToolRunaway, YafuError
 
 from .helpers import fake_time, make_config, make_model
 
@@ -193,6 +193,21 @@ def test_a_run_that_does_not_finish_is_recorded_with_its_time(
         (wall_time,) = cast("tuple[float]", db.execute("SELECT wall_time FROM runs").fetchone())
 
     assert wall_time >= 0
+
+
+def test_a_run_that_ran_away_is_recorded_with_the_cpu_time_it_used(database: StateDatabase, run_log: RunLog) -> None:
+    """Test that a run killed for running away is recorded as such, with its CPU time, and the error goes on."""
+
+    def run_away() -> None:
+        with logged_run(run_log, "siqs", 1001, 2):
+            runaway = ToolRunaway("yafu", "SIQS on 1001", 120.5, 100.0)
+            raise runaway
+
+    with pytest.raises(ToolRunaway):
+        run_away()
+
+    with database.transaction() as db:
+        assert db.execute("SELECT outcome, cpu_time FROM runs").fetchall() == [("runaway", 120.5)]
 
 
 def test_a_bug_in_a_run_leaves_no_record(database: StateDatabase, run_log: RunLog) -> None:

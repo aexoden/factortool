@@ -19,11 +19,11 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
-from factortool.constants import ECM_CURVES, FINAL_METHOD_NAMES
+from factortool.constants import ECM_CURVES
 from factortool.interrupt import Interrupted, InterruptState
 from factortool.jobs import CpuPool, Duration, Several, Successors, job_cpus, run_failed
 from factortool.model import STAGES
-from factortool.number import PRETEST_METHOD_NAMES, ChunkedLevel, EcmChunk, Number
+from factortool.number import FINISHING_NAMES, PRETEST_METHOD_NAMES, ChunkedLevel, EcmChunk, Number
 from factortool.tools import ToolDeadlineExceeded, abandon_tools, tool_deadline
 from factortool.util import format_count, format_number
 
@@ -249,7 +249,7 @@ def describe_step(pending: PendingStep) -> tuple[str, int | None]:
         return f"ECM t{level.level} ({chunk.part + 1}/{len(level.curves)})", level.n
 
     if (stage := STEPS[step].stage) is None:
-        methods = ", ".join(FINAL_METHOD_NAMES.get(x, x) for x in number.final_methods) or "final factoring"
+        methods = ", ".join(FINISHING_NAMES.get(x, x) for x in number.final_methods) or "final factoring"
         return methods, _largest_composite(number)
 
     info = STAGES[stage]

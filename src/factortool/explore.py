@@ -675,8 +675,8 @@ def _label_order(label: str) -> tuple[int, int, str]:
 def load_troubled(database: StateDatabase, versions: Versions) -> dict[str, list[int]]:
     """Read the sizes at which each final method's recent production runs on the CPU failed or were contended.
 
-    The runs are each method's latest TROUBLE_RUNS, a failed one being one whose tool failed (an abandoned one may only
-    have run out of time), and a contended one one that costs.contended leaves out of the costs.
+    The runs are each method's latest TROUBLE_RUNS, a failed one being one whose tool failed or ran away (an abandoned
+    one may only have run out of time), and a contended one one that costs.contended leaves out of the costs.
 
     Returns:
         dict[str, list[int]]: The sizes, by method.
@@ -704,7 +704,7 @@ def load_troubled(database: StateDatabase, versions: Versions) -> dict[str, list
 
         seen[method] += 1
 
-        if outcome == "tool_failure" or (
+        if outcome in {"tool_failure", "runaway"} or (
             outcome in {"split", "no_factor"} and contended(method, wall_time, cpu_time, threads)
         ):
             troubled.setdefault(method, []).append(digits)

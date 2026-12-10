@@ -120,6 +120,17 @@ def test_merging_keeps_the_greater_ecm_work_rather_than_adding_it() -> None:
     assert lower.merged(lower).ecm_work == shared
 
 
+def test_a_tool_running_away_on_a_composite_is_kept_when_merged_but_not_passed_to_its_factors() -> None:
+    """Test that a composite either record says a tool ran away on stays so, while its factors are other composites."""
+    rescued = CompositeProgress(n=1001, completed=frozenset({"tf"}), rescue=True)
+    plain = CompositeProgress(n=1001)
+
+    assert rescued.merged(plain).rescue
+    assert plain.merged(rescued).rescue
+    assert not plain.merged(plain).rescue
+    assert not rescued.for_factor(77).rescue
+
+
 def test_merging_keeps_the_depth_weights_either_has() -> None:
     """Test that merged progress keeps the depth weights a split gave either record."""
     weighted = CompositeProgress(n=77, depth_weights=(0.5, 0.5))

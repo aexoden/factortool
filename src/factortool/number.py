@@ -39,13 +39,19 @@ from factortool.progress import CompositeProgress, EcmWork
 from factortool.runs import logged_run
 from factortool.tools import (
     ToolFailure,
+    ToolGroup,
+    ToolRunaway,
+    ToolStopped,
     parse_yafu_ecm_curves,
     parse_yafu_ecm_found,
     parse_yafu_ecm_stages,
     run_cado_nfs,
     run_yafu,
+    stop_tools,
     time_left,
+    tool_cpu_limit,
     tool_failures,
+    tool_group,
 )
 from factortool.util import (
     SMALL_PRIME_LIMIT,
@@ -76,6 +82,10 @@ YAFU_METHOD_NAMES: dict[str, str] = {
     "siqs": FINAL_METHOD_NAMES["siqs"],
     "nfs": FINAL_METHOD_NAMES["nfs_yafu"],
 }
+
+# What the log calls each method a composite may be finished by: the final methods, and YAFU's factor(), which finishes
+# a composite a tool ran away on in standard mode (Number._ran_away).
+FINISHING_NAMES: dict[str, str] = {**FINAL_METHOD_NAMES, "yafu": "YAFU"}
 
 
 # YAFU's reports that it ran SIQS instead of NFS, with what they mean. The first two are printed however quiet yafu.ini
@@ -402,7 +412,9 @@ def run_yafu_method(n: int, method: str, yafu: YafuPaths, runs: RunLog | None) -
     return MethodRun(result.factors, result.execution_time, threads)
 
 
-def factor_yafu_direct(n: int, yafu: YafuPaths, runs: RunLog | None = None, *, work: float | None = None) -> list[int]:
+def factor_yafu_direct(
+    n: int, yafu: YafuPaths, runs: RunLog | None = None, *, work: float | None = None, rescue: bool = False
+) -> list[int]:
     """Factor a number using YAFU's automatic method selection, with as many threads as the current job's CPUs.
 
     Args:
@@ -411,6 +423,7 @@ def factor_yafu_direct(n: int, yafu: YafuPaths, runs: RunLog | None = None, *, w
         runs: Where to record the run, or None not to record it.
         work: The t-level of ECM already run on the number, which YAFU skips, or None if none is known. One below 1,
             which YAFU would read as a share of the number's digits, is left out.
+        rescue: Whether it is standard mode's run on a composite another tool ran away on (RunEntry.rescue).
 
     Returns:
         list[int]: List of factors found.
@@ -422,6 +435,7 @@ def factor_yafu_direct(n: int, yafu: YafuPaths, runs: RunLog | None = None, *, w
         options.extend(["-work", f"{work:.1f}"])
 
     with logged_run(runs, "yafu", n, threads) as run:
+        run.rescue = rescue
         result = run_yafu("YAFU", n, f"factor({n})", threads, yafu, *options, must_split=True)
         factors = result.factors
         run.finish(factors, result.execution_time, result.cpu_time)
@@ -551,6 +565,7 @@ class ChunkedLevel:
     Its number runs each chunk (Number.run_ecm_chunk) and counts it as ended (Number.end_ecm_chunk), from as many
     threads at once as there are chunks, under its lock, which guards this state too. The level ends once every chunk
     has ended or been dropped, and the chunks not yet started are dropped once one finds a factor or its tool fails.
+    Once one's tool runs away, those running are stopped too (tools.stop_tools).
     """
 
     # The composite.
@@ -584,6 +599,10 @@ class ChunkedLevel:
 
     # Whether a chunk that was to run didn't run to the end, as it was dropped, its tool failed or it was abandoned.
     incomplete: bool = False
+
+    # Whether a chunk's tool ran away, which stops the rest (tools.stop_tools), and the group of the chunks' runs.
+    ran_away: bool = False
+    tools: ToolGroup = field(default_factory=ToolGroup)
 
     def __post_init__(self) -> None:
         """Count every chunk as outstanding, and the composite as the only one the work goes to."""
@@ -694,6 +713,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
     # The final method each composite's job was last sized for (final_cpus), so that one that runs another instead is
     # limited to the threads that one needs.
     _sized: dict[int, str]
+
     _model: FactoringModel
     _config: Config
     _backend: ResultSink | None
@@ -846,7 +866,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         """Decide what a remaining composite should run next.
 
         A composite whose next level of ECM has already run on it, which YAFU cut short without finding a factor, is
-        finished instead.
+        finished instead, and one a tool ran away on (CompositeProgress.rescue) is finished by YAFU's factor(), with
+        nothing explored.
 
         Args:
             n: The composite.
@@ -858,7 +879,10 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         Returns:
             Decision: The decision.
         """
-        decision = self._model.decide(self._progress_of(n), claim=claim, time_left=time_left, only=only, job=job)
+        if (progress := self._progress_of(n)).rescue:
+            return Decision(final_method="yafu")
+
+        decision = self._model.decide(progress, claim=claim, time_left=time_left, only=only, job=job)
 
         if (
             decision.stage is not None
@@ -1043,31 +1067,98 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         return (cado_nfs_path, self._config.work_path, self._runs)
 
     def _run_final(self, n: int, method: str, *, limit: bool) -> list[int]:
-        """Factor a composite using the final method with the given key.
+        """Factor a composite using the final method with the given key, "yafu" for YAFU's factor().
 
         A method its job wasn't sized for, if limited, runs on no more threads than the job limit and its deadline have
         it need (FactoringModel.job_threads), rather than on every CPU its job holds for another, so that its cost is
-        measured on the threads it would have had.
+        measured on the threads it would have had. Its tool is killed if it runs away (FactoringModel.final_cpu_limit),
+        its limit being for the threads it runs on.
 
         Returns:
             list[int]: List of factors found.
         """
-        threads = self._model.job_threads([(method, len(str(n)))], time_left()) if limit else None
+        digits = len(str(n))
+        threads = self._model.job_threads([(method, digits)], time_left()) if limit else None
 
-        with limit_threads(threads) if threads is not None else contextlib.nullcontext():
+        cpus = job_cpus() if threads is None else max(1, min(job_cpus(), threads))
+        cpu_limit = self._model.final_cpu_limit(method, digits, cpus)
+
+        with limit_threads(threads) if threads is not None else contextlib.nullcontext(), tool_cpu_limit(cpu_limit):
             if method == "siqs":
                 return factor_yafu(n, "siqs", *self._yafu_args)
 
             if method == "nfs_yafu":
                 return factor_yafu(n, "nfs", *self._yafu_args)
 
+            if method == "yafu":
+                return self._factor_yafu_direct(n, self._progress_of(n), rescue=True)
+
             return factor_nfs_cado(n, *self._nfs_cado_args)
 
-    def _set_aside(self, failure: ToolFailure) -> None:
-        """Give up on this number for the rest of the run, after a tool failed on it."""
+    def _factor_yafu_direct(self, n: int, progress: CompositeProgress, *, rescue: bool = False) -> list[int]:
+        """Factor a composite with YAFU's factor(), passing on the t-level of ECM its progress amounts to.
+
+        Args:
+            n: The composite.
+            progress: Its progress.
+            rescue: Whether it is standard mode's run on a composite another tool ran away on (RunEntry.rescue).
+
+        Returns:
+            list[int]: List of factors found.
+        """
+        work = progress.t_level if progress.ecm_work else progress.reported_t_level
+
+        return factor_yafu_direct(n, *self._yafu_args, work=work, rescue=rescue)
+
+    def _set_aside(self, failure: Exception) -> None:
+        """Give up on this number for the rest of the run, after a tool failed or ran away on it."""
         with self._lock:
             logger.warning("{}. Leaving {} unfactored", failure, format_number(self.n))
             self.tool_failed = True
+
+    def _ran_away(self, n: int, runaway: ToolRunaway, *, factor: bool = False) -> None:
+        """Handle a tool's run that ran away on a composite (tools.ToolRunaway).
+
+        In standard mode, the composite is finished by YAFU's factor() instead (_rescue), unless that is what ran away.
+        The number fails otherwise, and its assignment is dropped, so that no later run resumes it only for it to run
+        away again.
+
+        Args:
+            n: The composite.
+            runaway: The run that ran away.
+            factor: Whether it was YAFU's factor(), which in yafu mode every run is.
+        """
+        parent = "" if n == self.n else f", a factor of {format_number(self.n)}"
+
+        if self._config.factoring_mode != "yafu" and not factor:
+            _ = self._rescue(n, f"{runaway}{parent}")
+            return
+
+        description = f"{runaway.description}{parent}"
+        self._set_aside(ToolRunaway(runaway.tool, description, runaway.used, runaway.limit, wall=runaway.wall))
+        self.drop_assignment()
+
+    def _rescue(self, n: int, reason: str) -> bool:
+        """Have a remaining composite finished by YAFU's factor() (CompositeProgress.rescue), saying why.
+
+        The mark is checkpointed, so that a later run resuming the composite goes straight to factor(), rather than
+        run the step again only for it to run away again.
+
+        Returns:
+            bool: True if it was marked, or False, saying nothing, if it no longer remains, as another chunk of its
+                level split it.
+        """
+        with self._lock:
+            if n not in self.composite_factors:
+                return False
+
+            self._progress[n] = self._progress_of(n).model_copy(update={"rescue": True})
+            logger.warning("{}. Finishing it with YAFU's factor() instead", reason)
+
+            if self._backend is not None:
+                self._backend.checkpoint(self)
+
+        return True
 
     def _replace_composite(  # ruff: ignore[too-many-arguments] (The run's outcome, and whose work it is)
         self,
@@ -1249,12 +1340,31 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         A method other than the one the composite's job was sized for (final_cpus), as a fallback, or the method chosen
         where the exploration this one was sized for was no longer to be made, is limited to the threads it needs
         itself. A composite whose job wasn't sized for it is taken to have been sized for the first method.
+
+        A method that runs away (_ran_away) is followed by YAFU's factor() rather than its fallbacks, and the number
+        fails if that runs away too. YAFU's factor(), which only a composite that ran away runs here, has no fallbacks,
+        and runs on every CPU of the job, whatever it was sized for. Where it fails or runs away, the number's
+        assignment is dropped, as no later run could do anything else with the composite. Its failure counts toward
+        YAFU's streak of failures, as any other tool's does.
         """
-        methods = [first_method, *self._model.fallbacks(len(str(n)), first_method, explored=explored)]
+        if first_method == "yafu":
+            methods = [first_method]
+        else:
+            methods = [first_method, *self._model.fallbacks(len(str(n)), first_method, explored=explored)]
+
         sized = self._sized.get(n, first_method)
 
         for index, method in enumerate(methods):
-            outcome = self._try_final(n, method, limit=method != sized, explored=explored and index == 0)
+            limit = method not in {sized, "yafu"}
+            outcome = self._try_final(n, method, limit=limit, explored=explored and index == 0)
+
+            if isinstance(outcome, ToolRunaway):
+                self._ran_away(n, outcome, factor=method == "yafu")
+
+                if self.active:
+                    self._factor_final(n, "yafu")
+
+                return
 
             if isinstance(outcome, ToolFailure):
                 failure = outcome
@@ -1264,15 +1374,21 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 if len(factors) > 1:
                     progress = self._progress_of(n)
 
-                    composites = self._replace_composite(n, FINAL_METHOD_NAMES[method], factors, progress, run="final")
-                    self._warn_composites_left(FINAL_METHOD_NAMES[method], n, composites)
+                    composites = self._replace_composite(n, FINISHING_NAMES[method], factors, progress, run="final")
+                    self._warn_composites_left(FINISHING_NAMES[method], n, composites)
 
                     return
 
-                failure = ToolFailure(f"{FINAL_METHOD_NAMES[method]} did not find a factor of {format_number(n)}")
+                failure = ToolFailure(f"{FINISHING_NAMES[method]} did not find a factor of {format_number(n)}")
 
             if index == len(methods) - 1:
                 self._set_aside(failure)
+
+                # Resumed, a rescue would go straight back to factor(), which failed on it, so that a composite it
+                # can't factor would fail every run until YAFU's streak of failures ended them.
+                if method == "yafu":
+                    self.drop_assignment()
+
                 return
 
             logger.warning("{}. Trying another method", failure)
@@ -1296,21 +1412,21 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 parent,
             )
 
-    def _try_final(self, n: int, method: str, *, limit: bool, explored: bool) -> list[int] | ToolFailure:
+    def _try_final(self, n: int, method: str, *, limit: bool, explored: bool) -> list[int] | ToolFailure | ToolRunaway:
         """Run a final method on a composite, telling the model how a run exploring it ended.
 
-        A run exploring a method succeeds only if it splits the composite; one that fails, finds nothing or is
-        abandoned doesn't count as a measurement (FactoringModel.explored).
+        A run exploring a method succeeds only if it splits the composite; one that fails, runs away, finds nothing or
+        is abandoned doesn't count as a measurement (FactoringModel.explored).
 
         Returns:
-            list[int] | ToolFailure: The factors found, or how the method's tool failed.
+            list[int] | ToolFailure | ToolRunaway: The factors found, or how the method's tool failed or ran away.
         """
         succeeded = False
 
         try:
             factors = self._run_final(n, method, limit=limit)
             succeeded = len(factors) > 1
-        except ToolFailure as e:
+        except (ToolFailure, ToolRunaway) as e:
             return e
         finally:
             if explored:
@@ -1318,7 +1434,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         return factors
 
-    def _run_method(
+    def _run_method(  # ruff: ignore[too-many-arguments] (How the run's outcome is applied, and its tool limited)
         self,
         n: int,
         method: str,
@@ -1326,8 +1442,11 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         *,
         cofactor_only: bool = False,
         split_run: Callable[[CompositeProgress], SplitRun] | None = None,
+        cpu_limit: float | None = None,
     ) -> list[int]:
         """Run a method on a remaining composite, setting the number aside if its tool fails.
+
+        Its tool is killed once it has used the CPU time given, if any, as having run away (_ran_away).
 
         The run function factors the composite given its progress, returning the factors found, the composite's
         progress once the method has run on it, which goes to the cofactor only if cofactor_only is set, and the factors
@@ -1336,14 +1455,18 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         Returns:
             list[int]: The factors found that are themselves composite, as the method left them (_replace_composite),
-                none if the tool failed.
+                none if the tool failed or ran away.
         """
         self.started = True
 
         try:
-            factors, after, found = run(n, self._progress_of(n))
+            with tool_cpu_limit(cpu_limit):
+                factors, after, found = run(n, self._progress_of(n))
         except ToolFailure as e:
             self._set_aside(e)
+            return []
+        except ToolRunaway as e:
+            self._ran_away(n, e)
             return []
 
         return self._replace_composite(
@@ -1357,8 +1480,9 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
         )
 
     def _run_stage(self, n: int, stage: int) -> None:
-        """Run a stage on a remaining composite."""
+        """Run a stage on a remaining composite, its tool killed if it runs away (FactoringModel.stage_cpu_limit)."""
         info = STAGES[stage]
+        limit = self._model.stage_cpu_limit(info, len(str(n)), self._progress_of(n))
 
         if info.level is None:
             method = cast("PretestMethod", info.method)
@@ -1367,6 +1491,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
                 PRETEST_METHOD_NAMES[method],
                 lambda n, progress: (self._pretest(n, method), progress.after(method), None),
                 split_run=lambda _: method,
+                cpu_limit=limit,
             )
             return
 
@@ -1386,7 +1511,9 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
             return factors, after, found
 
-        _ = self._run_method(n, "ECM", run, cofactor_only=True, split_run=lambda after: after.ecm_work[-1])
+        _ = self._run_method(
+            n, "ECM", run, cofactor_only=True, split_run=lambda after: after.ecm_work[-1], cpu_limit=limit
+        )
 
     def _run_explored_stage(self, n: int, decision: Decision) -> None:
         """Run a level of ECM explored on a composite, telling the model whether it ran, as a measurement."""
@@ -1395,7 +1522,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         try:
             self._run_stage(n, stage)
-            succeeded = not self.tool_failed
+            succeeded = not self.tool_failed and not self._progress_of(n).rescue
         finally:
             self._model.explored(decision, len(str(n)), succeeded=succeeded)
 
@@ -1526,9 +1653,11 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         Its curves run on the level's composite, and its work, or the factors it finds, go to whichever of the
         composites the level's work goes to remain (_apply_ecm_chunk). The number is set aside if its tool fails, and
-        either drops the level's chunks not yet started. Of the failures of a level's chunks, only the first counts
-        toward its tool's streak of failures (ToolFailures.counted_once), as they may all be of one bad composite, and
-        only the first sets the number aside, saying so.
+        the level's composite finished by YAFU's factor() if its tool runs away (_chunk_ran_away,
+        FactoringModel.chunk_cpu_limit), and either drops the level's chunks not yet started. Of the failures of a
+        level's chunks, only the first counts toward its tool's streak of failures (ToolFailures.counted_once), as they
+        may all be of one bad composite, and only the first sets the number aside, saying so. A chunk stopped as
+        another ran away ends as dropped.
 
         Args:
             chunk: The chunk.
@@ -1540,9 +1669,17 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             if not claimed and not self._start_chunk(level, index):
                 return
 
+        curves = level.curves[index]
+        limit = self._model.chunk_cpu_limit(level.level, len(str(level.n)), curves)
+
         try:
-            with tool_failures.counted_once(level):
-                run = factor_ecm(level.n, level.level, *self._yafu_args, curves=level.curves[index], part=index)
+            with tool_failures.counted_once(level), tool_cpu_limit(limit), tool_group(level.tools):
+                run = factor_ecm(level.n, level.level, *self._yafu_args, curves=curves, part=index)
+        except ToolRunaway as e:
+            self._chunk_ran_away(level, e)
+            return
+        except ToolStopped:
+            return
         except ToolFailure as e:
             with self._lock:
                 level.outstanding &= level.started
@@ -1558,6 +1695,30 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             level.ran.add(index)
             level.curves_run += run.work.curves
             self._apply_ecm_chunk(level, run)
+
+    def _chunk_ran_away(self, level: ChunkedLevel, runaway: ToolRunaway) -> None:
+        """Handle a chunk of a level of ECM whose tool ran away, the first of its level stopping the rest.
+
+        The level's chunks not yet started are dropped, those running are stopped (tools.stop_tools), and the level's
+        composite is finished by YAFU's factor() (_rescue), unless another chunk has split it already, even while the
+        rest were being stopped, which is warned about instead. A chunk that ran away at the same time as the first is
+        only logged.
+        """
+        with self._lock:
+            level.outstanding &= level.started
+            first, level.ran_away = not level.ran_away, True
+
+        if not first:
+            logger.debug("{}, as another chunk of its level did", runaway)
+            return
+
+        stop_tools(level.tools)
+
+        # Chunks run only in standard mode, where a runaway is rescued (_ran_away).
+        parent = "" if level.n == self.n else f", a factor of {format_number(self.n)}"
+
+        if not self._rescue(level.n, f"{runaway}{parent}"):
+            logger.warning("{}, which another chunk had already split", runaway)
 
     def _apply_ecm_chunk(self, level: ChunkedLevel, run: EcmRun) -> None:
         """Give a chunk's outcome to the composites the level's work goes to that remain, checkpointing any change.
@@ -1673,13 +1834,8 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
             composites = self._run_method(
                 n,
                 "YAFU",
-                lambda n, progress: (
-                    factor_yafu_direct(
-                        n, *self._yafu_args, work=progress.t_level if progress.ecm_work else progress.reported_t_level
-                    ),
-                    progress,
-                    None,
-                ),
+                lambda n, progress: (self._factor_yafu_direct(n, progress), progress, None),
+                cpu_limit=self._model.final_cpu_limit("yafu", len(str(n)), job_cpus()),
             )
             self._warn_composites_left("YAFU", n, composites)
 

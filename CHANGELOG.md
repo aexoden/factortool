@@ -77,6 +77,21 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - When the backend has no work to hand out, the fetch is retried with backoff.
 - A YAFU or CADO-NFS run lasting more than half an hour is noted in the log,
   and again every half hour until it ends.
+- A YAFU or CADO-NFS run that uses ten times the CPU time its measured runs
+  near its size suggest, or without them fifty times a rough guess, and at
+  least a minute either way, is killed as having run away, as YAFU's SIQS can
+  stall for ever. The CPU time is its whole process tree's, so a busy or
+  suspended machine doesn't trigger it; where it can't be measured (CADO-NFS
+  on systems other than Linux and Windows), wall time is held to the limit
+  divided by the run's threads, and at least a minute, instead. A run that
+  runs away is warned about, doesn't count as a failure of its tool, and isn't
+  a timing for the costs. In `standard` mode its composite is finished with
+  YAFU's `factor()` on the same CPUs, even after a restart; that run isn't a
+  timing for the costs either, and the composite is left out of the chances of
+  finding factors. A number on which `factor()` then fails or runs away too, or
+  runs away in `yafu` mode, is left unfactored and its assignment given up.
+  `tune` replaces such a run with another, and stops with an error once a
+  method has run away three times in a row.
 - A final factoring method, or YAFU's `factor()` in `yafu` mode, that leaves a
   composite factor is warned about, as it may point to a problem with the tool
   or how it is run.
@@ -86,10 +101,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   and the CPU time it used (including that of its helper processes, among them
   CADO-NFS's workers, which leave its process tree, though a CADO-NFS run's is
   left unrecorded on systems other than Linux and Windows), how it ended (a
-  split, no factor, a tool failure or abandoned) and the factors it found. ECM
-  records B1, B2, the curves run and the engine of each stage (AVX-ECM or
-  GMP-ECM), with B2 worked out as GMP-ECM chooses it where it runs stage 2 to
-  its default, which YAFU doesn't report.
+  split, no factor, a tool failure, run away or abandoned) and the factors it
+  found. ECM records B1, B2, the curves run and the engine of each stage
+  (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM chooses it where it runs
+  stage 2 to its default, which YAFU doesn't report.
   The pretests record the parameters they're given, YAFU's NFS the large prime
   bounds it chose, and CADO-NFS its parameter file. Each invocation records its
   backend, fetch options, the CPU it ran on, and the versions of YAFU (with the

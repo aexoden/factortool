@@ -564,13 +564,14 @@ def add_run(
     curves: int | None = None,
     cpu_time: float | None = None,
     engines: Engines = (None, None),
+    rescue: bool = False,
 ) -> None:
     """Record a run of a 60-digit composite, single-threaded and of unknown CPU time unless given."""
     with database.transaction() as db:
         _ = db.execute(
             "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, cpu_time, threads, tuning, "
-            "outcome, ecm_b1, ecm_curves, ecm_stage1_engine, ecm_stage2_engine) "
-            "VALUES (?, ?, ?, 60, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "outcome, ecm_b1, ecm_curves, ecm_stage1_engine, ecm_stage2_engine, rescue) "
+            "VALUES (?, ?, ?, 60, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 session_id,
                 method,
@@ -583,6 +584,7 @@ def add_run(
                 b1,
                 curves,
                 *engines,
+                int(rescue),
             ),
         )
 
@@ -593,7 +595,8 @@ def test_only_finished_runs_on_this_machine_and_these_tools_are_costs(database: 
     A run's cost is its wall time times its threads, whatever CPUs its job held. A run of rho, P-1 or ECM that found a
     factor is marked as having stopped early, as it ran only in part, and ECM's runs at LEGACY_ECM_STARTUP_B1, earlier
     versions' runs of YAFU's start-up, are left out, as are its runs of no curves that found nothing, and runs of a
-    method that has no cost. A B1 recorded on another method's run plays no part in its step.
+    method that has no cost. A B1 recorded on another method's run plays no part in its step. Standard mode's runs of
+    YAFU's factor() on a composite another tool ran away on are left out, unlike yafu mode's.
     """
     versions = Versions(cpu_model="CPU", yafu="3.1.9", cado_nfs="abc")
     current = add_session(database, "CPU", "3.1.9", None)
@@ -617,6 +620,8 @@ def test_only_finished_runs_on_this_machine_and_these_tools_are_costs(database: 
     add_run(database, current, "rho", 0.125, outcome="split", b1=11000)
     add_run(database, current, "prp", 0.5)
     add_run(database, current, "nfs_cado", 5.0)
+    add_run(database, current, "yafu", 0.75, tuning=False)
+    add_run(database, current, "yafu", 0.875, tuning=False, rescue=True)
     add_run(database, earlier_cado, "nfs_cado", 6.0)
     add_run(database, earlier_cado, "tf", 0.5)
     add_run(database, other_yafu, "siqs", 7.0)
@@ -639,6 +644,7 @@ def test_only_finished_runs_on_this_machine_and_these_tools_are_costs(database: 
         (Step("ecm", 11000), 2.0, 2, True, 1, True),
         (Step("ecm", 11000), 1.0, 0, True, 1, True),
         (Step("rho"), 0.125, 1, True, 1, True),
+        (Step("yafu"), 0.75, 1, False, 1, False),
         (CADO, 6.0, 1, False, 1, True),
         (Step("tf"), 0.5, 1, False, 1, True),
         (Step("tf"), 0.25, 1, False, 1, True),

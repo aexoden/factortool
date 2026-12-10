@@ -177,6 +177,10 @@ class CompositeProgress(BaseModel):
     # before it was fetched, or None if none was reported.
     reported_t_level: PositiveFloat | None = None
 
+    # Whether a tool ran away on the composite, so that it is to be finished by YAFU's factor() (Number._decision).
+    # Its factors don't inherit it, as they are other composites.
+    rescue: bool = False
+
     @property
     def ecm_expected(self) -> tuple[float, ...]:
         """The factors of each size bin the ECM work run on the composite and any reported are expected to find."""
@@ -212,9 +216,9 @@ class CompositeProgress(BaseModel):
         """The progress inherited by a factor of this composite.
 
         Returns:
-            CompositeProgress: The same progress, for the given factor.
+            CompositeProgress: The same progress, for the given factor, without the composite's rescue.
         """
-        return self.model_copy(update={"n": n})
+        return self.model_copy(update={"n": n, "rescue": False})
 
     def merged(self, other: CompositeProgress) -> CompositeProgress:
         """The combined progress of two records for the same composite.
@@ -223,7 +227,8 @@ class CompositeProgress(BaseModel):
         together. The record whose work reaches the higher t-level is kept, or the one with more curves on a tie.
 
         Returns:
-            CompositeProgress: The progress with the methods of both, and the greater ECM work and reported t-level.
+            CompositeProgress: The progress with the methods of both, the greater ECM work and reported t-level, and a
+                rescue if either has one.
         """
         ecm_work = max(
             self.ecm_work, other.ecm_work, key=lambda work: (t_level(ecm_expected(work)), sum(x.curves for x in work))
@@ -237,5 +242,6 @@ class CompositeProgress(BaseModel):
                 "reported_t_level": max(
                     (x for x in (self.reported_t_level, other.reported_t_level) if x is not None), default=None
                 ),
+                "rescue": self.rescue or other.rescue,
             }
         )

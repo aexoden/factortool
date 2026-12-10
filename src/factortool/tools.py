@@ -39,6 +39,7 @@ from factortool.constants import (
 )
 from factortool.cpu_time import tree_cpu_time
 from factortool.interrupt import Interrupted
+from factortool.runaway import MIN_CPU_LIMIT
 from factortool.util import (
     CADO_NFS_WORK_DIR_PREFIX,
     YAFU_WORK_DIR_PREFIX,
@@ -58,6 +59,22 @@ class ToolFailure(Exception):
 
 class ToolDeadlineExceeded(Exception):
     """Exception raised when an external tool is killed for still running at its deadline."""
+
+
+class ToolStopped(Exception):
+    """Exception raised when an external tool is killed as the group of runs it belongs to was stopped (stop_tools)."""
+
+
+class ToolGroup:
+    """Runs of tools made as parts of the same work, such as the chunks of a level of ECM, which stop_tools stops.
+
+    Its processes are guarded by the lock of the running tools.
+    """
+
+    def __init__(self) -> None:
+        """Start with no runs, and not stopped."""
+        self.stopped: bool = False
+        self.processes: set[_ToolProcess] = set()
 
 
 class ToolRunaway(Exception):
@@ -299,6 +316,9 @@ _running_tools: dict[_ToolProcess, int | None] = {}
 # External tools that abandon_tools has killed.
 _abandoned_tools: set[_ToolProcess] = set()
 
+# External tools that stop_tools has killed.
+_stopped_tools: set[_ToolProcess] = set()
+
 # The script that runs a tool whose helpers leave its process tree, on Linux.
 REAPER_PATH = Path(__file__).with_name("reaper.py")
 
@@ -461,6 +481,9 @@ class _ToolProcess(subprocess.Popen[str]):
     # The timer that kills the reaper should it not exit once asked to, armed the first time it is.
     reaper_timer: threading.Timer | None = None
 
+    # The group of runs the tool belongs to (tool_group), if any.
+    group: ToolGroup | None = None
+
     if sys.platform != "win32":
 
         def _try_wait(self, wait_flags: int) -> tuple[int, int]:
@@ -543,7 +566,8 @@ def _meter(  # ruff: ignore[too-many-arguments] (The tool, its threads, and whet
     """Give how a tool's time is read against the limit tool_cpu_limit set for the current thread, if any.
 
     Where its CPU time can't be measured (_measures_cpu), its wall time is, against as many seconds for each of its
-    threads as its CPU time would have been allowed.
+    threads as its CPU time would have been allowed, but no fewer than any run's CPU time is (runaway.MIN_CPU_LIMIT),
+    so that a run on many threads isn't killed by a slow start.
 
     Returns:
         _CpuMeter | None: The meter, or None if there is no limit.
@@ -555,7 +579,7 @@ def _meter(  # ruff: ignore[too-many-arguments] (The tool, its threads, and whet
 
     if not _measures_cpu(sys.platform, detached_helpers=detached_helpers, in_job=job is not None):
         start = time.monotonic()
-        wall_limit = limit / max(threads, 1)
+        wall_limit = max(limit / max(threads, 1), MIN_CPU_LIMIT)
         logger.debug(
             "The CPU time of {} can't be measured, so it is limited to {} of wall time", description, wall_limit
         )
@@ -602,11 +626,95 @@ def _kill_tool(process: _ToolProcess, job: int | None) -> None:
 
 
 def abandon_tools() -> None:
-    """Kill every running external tool."""
+    """Kill every running external tool.
+
+    A tool that has already exited is left alone: it is no longer running, and its process group may be gone.
+    """
     with _tools_lock:
         for process, job in _running_tools.items():
+            if _exited(process):
+                continue
+
             _abandoned_tools.add(process)
             _kill_tool(process, job)
+
+
+@contextlib.contextmanager
+def tool_group(group: ToolGroup | None) -> Generator[None]:
+    """Make the tools the current thread runs inside this block part of a group of runs, which stop_tools stops.
+
+    Yields:
+        None: Control, for the duration of the runs.
+    """
+    token = _tool_group.set(group)
+
+    try:
+        yield
+    finally:
+        _tool_group.reset(token)
+
+
+def stop_tools(group: ToolGroup) -> None:
+    """Kill every tool of a group of runs that is running, and any started in it later, each raising ToolStopped.
+
+    A tool stays in its group until its run has read its output, so one that has already exited is left alone, and its
+    run ends as it would have: it has finished, and its process group may be gone.
+    """
+    with _tools_lock:
+        group.stopped = True
+
+        for process in group.processes:
+            if _exited(process):
+                continue
+
+            _stopped_tools.add(process)
+            _kill_tool(process, _running_tools.get(process))
+
+
+def _track(process: _ToolProcess, job: int | None) -> None:
+    """Note a tool as running, in the current thread's group of runs, if any, killing it at once if that was stopped."""
+    group = _tool_group.get()
+
+    with _tools_lock:
+        _running_tools[process] = job
+
+        if group is None:
+            return
+
+        process.group = group
+        group.processes.add(process)
+
+        if group.stopped:
+            _stopped_tools.add(process)
+            _kill_tool(process, job)
+
+
+def _untrack(process: _ToolProcess, description: str) -> Interrupted | ToolStopped | None:
+    """Note a tool as no longer running, giving what to raise if abandon_tools or stop_tools killed it.
+
+    A tool that exited successfully finished before either could kill it, as being killed never gives that status, so
+    its run stands even if one of them found it running just before it exited.
+
+    Returns:
+        Interrupted | ToolStopped | None: Interrupted if abandon_tools killed it, or else ToolStopped if stop_tools
+            did, or None if neither did.
+    """
+    with _tools_lock:
+        _ = _running_tools.pop(process, None)
+        abandoned, stopped = process in _abandoned_tools, process in _stopped_tools
+        _abandoned_tools.discard(process)
+        _stopped_tools.discard(process)
+
+        if process.group is not None:
+            process.group.processes.discard(process)
+
+    if process.returncode == 0:
+        return None
+
+    if abandoned:
+        return Interrupted()
+
+    return ToolStopped(description) if stopped else None
 
 
 # How long a tool runs between warnings that it is still running.
@@ -622,6 +730,9 @@ _deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar("tool_d
 
 # The CPU time, in seconds, the tools started by the current thread may each use before they are killed.
 _cpu_limit: contextvars.ContextVar[float | None] = contextvars.ContextVar("tool_cpu_limit", default=None)
+
+# The group of runs the tools started by the current thread belong to (tool_group).
+_tool_group: contextvars.ContextVar[ToolGroup | None] = contextvars.ContextVar("tool_group", default=None)
 
 
 @contextlib.contextmanager
@@ -839,6 +950,7 @@ def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keywor
         subprocess.CalledProcessError: If the tool exits with a non-zero status, or, run by the reaper, cannot be
             started, when the status is 127 and its error output says why.
         Interrupted: If abandon_tools killed the tool while it was running.
+        ToolStopped: If stop_tools killed the tool, as it stopped the group of runs set by tool_group.
         ToolDeadlineExceeded: If the tool was killed for still running at the deadline set by tool_deadline.
         ToolRunaway: If the tool was killed for using the time set by tool_cpu_limit.
     """
@@ -883,9 +995,7 @@ def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keywor
             if sys.platform == "win32":
                 job = _start_in_job(process)
 
-            with _tools_lock:
-                _running_tools[process] = job
-
+            _track(process, job)
             stdout, stderr = _communicate(
                 process,
                 stdin,
@@ -899,16 +1009,13 @@ def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keywor
             # On Windows, it is read from the job before its handle is closed.
             cpu_time = None if uncounted else _tool_cpu_time(process, job)
         finally:
-            with _tools_lock:
-                _ = _running_tools.pop(process, None)
-                abandoned = process in _abandoned_tools
-                _abandoned_tools.discard(process)
+            killed = _untrack(process, description)
 
             if sys.platform == "win32" and job is not None:
                 _kernel32.CloseHandle(job)
 
-    if abandoned:
-        raise Interrupted
+    if killed is not None:
+        raise killed
 
     logger.debug(
         "{} exited with status {} after {:.2f}s", description, process.returncode, time.monotonic() - start_time
@@ -1151,12 +1258,17 @@ class YafuBuild(NamedTuple):
     pm1: Pm1Method | None = None
 
 
+# The CPU time probe_yafu's run of YAFU may use, in seconds: far more than the second or so rho and P-1 take on its
+# number, as it has no costs to be limited by, but a bound all the same.
+PROBE_CPU_LIMIT = 600.0
+
+
 def probe_yafu(yafu: YafuPaths) -> YafuBuild:
     """Ask YAFU for its version, which it reports only when verbose, and run rho and P-1, to see how it runs them.
 
     The version tells runs apart, and builds of one version, or yafu.ini, may run rho with different numbers of
-    polynomials, and P-1 as GMP-ECM's or YAFU's vectorized P±1. A failure is logged rather than raised, and doesn't
-    count towards YAFU's failures, as what it reports is only recorded.
+    polynomials, and P-1 as GMP-ECM's or YAFU's vectorized P±1. A failure, or a run past PROBE_CPU_LIMIT, is logged
+    rather than raised, and doesn't count towards YAFU's failures, as what it reports is only recorded.
 
     Returns:
         YafuBuild: The version, as parse_yafu_version gives it, the polynomials, and how P-1 runs, each None if YAFU
@@ -1167,7 +1279,7 @@ def probe_yafu(yafu: YafuPaths) -> YafuBuild:
     options = ["-v", "-rhomax", str(RHO_GCDS), "-B1pm1", str(PM1_B1), "-B2pm1", str(PM1_B2)]
 
     try:
-        with get_work_dir(yafu.work, yafu.ini, YAFU_WORK_DIR_PREFIX) as work_dir:
+        with get_work_dir(yafu.work, yafu.ini, YAFU_WORK_DIR_PREFIX) as work_dir, tool_cpu_limit(PROBE_CPU_LIMIT):
             # As in run_yafu, the expression is given both ways. YAFU only prints its banner with -v.
             result = run_tool(
                 [str(yafu.binary), expression, *options],
@@ -1178,6 +1290,9 @@ def probe_yafu(yafu: YafuPaths) -> YafuBuild:
             )
     except (OSError, subprocess.CalledProcessError) as e:
         logger.warning("Unable to ask YAFU for its version and how it runs rho and P-1: {}", _describe_tool_failure(e))
+        return YafuBuild()
+    except ToolRunaway as e:
+        logger.warning("Unable to ask YAFU for its version and how it runs rho and P-1: {}", e)
         return YafuBuild()
 
     if (version := parse_yafu_version(result.stdout)) is None:
