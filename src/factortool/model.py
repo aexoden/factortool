@@ -1297,6 +1297,36 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return Duration(likely, self._longest_job(estimated, rough, threads, ESTIMATE_SAFETY))
 
+    def longest_cpu_time(self, method: str, digits: int, threads: int = 1) -> float | None:
+        """Give the longest CPU time a final method's run on a composite of a size on some threads is likely to use.
+
+        It is the high end of the interval a run lies in where that can be trusted (_run_spread), and otherwise
+        ESTIMATE_SAFETY times the estimate, as for job_duration, but only from runs near the size: a cost projected
+        from runs far from it, or a rough cost, may be off by orders of magnitude, which a run's limit
+        (runaway.cpu_limit) can't be set from. A size below the smallest run is taken at it (_clamp).
+
+        It is in the model's unit of cost, a run's wall time times its threads, which is no less than the CPU time of
+        a run that keeps to its threads, and often more, as threads wait. That errs on the side of a looser limit,
+        which is what is meant: don't change it to fit CPU time.
+
+        Args:
+            method: The method, or "yafu" for YAFU's factor().
+            digits: The composite's size.
+            threads: The threads the run has.
+
+        Returns:
+            float | None: The CPU time, in seconds, or None if no runs are near the size.
+        """
+        step = Step(method)
+        fits = self._costs.fits
+
+        if (fit := fits.get(step)) is None or (
+            estimate := self._cost_estimate(fits, step, digits, strict=True, threads=threads)
+        ) is None:
+            return None
+
+        return estimate.cost * self._run_bounds(fit, _clamp(fits, (step,), digits))[1]
+
     def cannot_finish(self, method: str, digits: int, time_left: float) -> bool:
         """Whether a final method's run on a composite of a size is sure to take longer than the time left on any CPUs.
 

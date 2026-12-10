@@ -60,7 +60,7 @@ from factortool.pretesting import DEPTHS, FactorPosterior, t_level_miss, theoret
 from factortool.progress import CompositeProgress, EcmWork, level_curves
 from factortool.scaling import JobSizing, ThreadScaling
 
-from .helpers import flat_costs, ladder_curves, make_config, scaled_costs, schedule_work
+from .helpers import FLAT_COST_SIZES, flat_costs, ladder_curves, make_config, scaled_costs, schedule_work
 
 PRETESTED: frozenset[PretestMethod] = frozenset({"tf", "rho", "pm1"})
 
@@ -1580,3 +1580,46 @@ def test_a_pickled_model_decides_as_the_original_without_its_explorer() -> None:
     assert copy._explorer is None
     assert copy._lock is not model._lock
     assert copy.decide(progress) == FactoringModel(config, flat_costs(costs)).decide(progress)
+
+
+def test_the_longest_cpu_time_of_a_run_is_only_from_runs_near_its_size() -> None:
+    """Test that a run's longest likely CPU time is from runs near its size, and only from them.
+
+    It lies above the run's estimate and grows with its threads, and is unknown where no runs are near the size,
+    however its cost might be projected there, or for a method without runs.
+    """
+    model = threaded_model(scaled_costs({"siqs": (1000.0, 0.5)}), None)
+    estimate = model.step_estimate(Step("siqs"), 100)
+    assert estimate is not None
+
+    longest = model.longest_cpu_time("siqs", 100)
+
+    assert longest is not None
+    assert longest > estimate.cost
+    assert (model.longest_cpu_time("siqs", 100, threads=8) or 0.0) > longest
+    assert model.longest_cpu_time("siqs", 140) is None
+    assert model.longest_cpu_time("nfs_cado", 100) is None
+
+
+def test_the_longest_cpu_time_of_a_run_is_the_high_end_of_its_interval_or_a_safety_multiple() -> None:
+    """Test that a run's longest likely CPU time is the high end of its interval, where that can be trusted.
+
+    Beyond the sizes run, where the interval can't be trusted, it is ESTIMATE_SAFETY times the estimate, and below
+    the smallest size run, it is as at that size.
+    """
+    model = threaded_model(scaled_costs({"siqs": (1000.0, 0.5)}), None)
+    fits = model._costs.fits
+    step = Step("siqs")
+    smallest = FLAT_COST_SIZES[0]
+    beyond = FLAT_COST_SIZES[-1] + 3
+    inside = model._cost_estimate(fits, step, 100, strict=True, threads=2)
+    outside = model._cost_estimate(fits, step, beyond, strict=True)
+    spread = model._run_spread(fits[step], 100)
+    assert inside is not None
+    assert outside is not None
+    assert spread is not None
+    assert model._run_spread(fits[step], beyond) is None
+
+    assert model.longest_cpu_time("siqs", 100, threads=2) == pytest.approx(inside.cost * spread[1])
+    assert model.longest_cpu_time("siqs", beyond) == pytest.approx(outside.cost * ESTIMATE_SAFETY)
+    assert model.longest_cpu_time("siqs", smallest - 3) == pytest.approx(model.longest_cpu_time("siqs", smallest))
