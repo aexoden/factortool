@@ -730,6 +730,50 @@ def test_an_abandoned_tools_detached_helpers_are_killed(tmp_path: Path) -> None:
     assert heartbeat_stopped(heartbeat)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends a tool's job instead")
+@pytest.mark.parametrize("killed_by", ["abandonment", "deadline"])
+def test_a_helper_that_escapes_killing_its_tools_group_is_killed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, killed_by: str
+) -> None:
+    """Test that a helper a tool's group kill missed, as macOS's may miss one being forked, is killed by the next.
+
+    It is killed whether the run waits for it, as when the tool is abandoned, or ends without it, at its deadline.
+    """
+    heartbeat = tmp_path / "heartbeat"
+    killpg = os.killpg
+    missed: list[int] = []
+
+    def kill_only_the_tool_first(pgid: int, signum: int) -> None:
+        if not missed:
+            missed.append(pgid)
+            os.kill(pgid, signum)
+        else:
+            killpg(pgid, signum)
+
+    def abandon() -> None:
+        wait_for_heartbeat(heartbeat)
+        tools.abandon_tools()
+
+    monkeypatch.setattr(os, "killpg", kill_only_the_tool_first, raising=True)
+    start = time.monotonic()
+
+    if killed_by == "abandonment":
+        thread = threading.Thread(target=abandon)
+        thread.start()
+
+        with pytest.raises(Interrupted):
+            _ = run_tool(make_tool_with_helper(heartbeat), tmp_path, 1)
+
+        thread.join()
+    else:
+        with tool_deadline(start + 1.0), pytest.raises(ToolDeadlineExceeded):
+            _ = run_tool(make_tool_with_helper(heartbeat), tmp_path, 1)
+
+    assert missed
+    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+    assert heartbeat_stopped(heartbeat)
+
+
 def test_stopping_a_group_of_runs_kills_its_tools_and_those_started_in_it_later(tmp_path: Path) -> None:
     """Test that stopping a group kills its running tool and any it starts later, each raising ToolStopped.
 

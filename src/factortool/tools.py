@@ -330,6 +330,12 @@ _tools_lock = threading.Lock()
 # Guards arming each reaper's timer, as both abandon_tools and run_tool may kill it.
 _reaper_timer_lock = threading.Lock()
 
+# How often a killed tool's process group is killed again, until the tool has been waited for (_kill_group).
+GROUP_KILL_INTERVAL = 0.25
+
+# Guards starting each tool's thread that kills its process group again, as several callers may kill it.
+_group_killer_lock = threading.Lock()
+
 if sys.platform == "win32":
     import ctypes
 
@@ -481,6 +487,10 @@ class _ToolProcess(subprocess.Popen[str]):
     # The timer that kills the reaper should it not exit once asked to, armed the first time it is.
     reaper_timer: threading.Timer | None = None
 
+    # The thread that kills the tool's process group again until it has been waited for, started the first time it is
+    # killed (_kill_group).
+    group_killer: threading.Thread | None = None
+
     # The group of runs the tool belongs to (tool_group), if any.
     group: ToolGroup | None = None
 
@@ -621,8 +631,42 @@ def _kill_tool(process: _ToolProcess, job: int | None) -> None:
                 process.reaper_timer.daemon = True
                 process.reaper_timer.start()
     else:
-        with contextlib.suppress(ProcessLookupError):
+        _kill_group(process)
+
+
+def _kill_group(process: _ToolProcess) -> None:
+    """Kill a tool's process group, and again every GROUP_KILL_INTERVAL until no process is left in it.
+
+    A helper the tool is starting as its group is killed can escape, as macOS's killpg may miss a process being forked
+    (FreeBSD, from which its kernel derives, closed that race only in 2023). The helper would run on, and while it holds
+    the tool's output open, the run waits for it. The group's id isn't reused while the tool is unreaped, nor while any
+    process is left in it, so killing it again kills only what is left of the tool's, unless the group empties and its
+    id is taken by another group within GROUP_KILL_INTERVAL, which would take the ids to wrap around.
+    """
+    # The group may be left with only the tool, which macOS may refuse to signal (_kill_group_again).
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+    with _group_killer_lock:
+        if process.group_killer is None:
+            process.group_killer = threading.Thread(target=_kill_group_again, args=(process,), daemon=True)
+            process.group_killer.start()
+
+
+def _kill_group_again(process: _ToolProcess) -> None:
+    """Kill a killed tool's process group every GROUP_KILL_INTERVAL until no process is left in it."""
+    while True:
+        time.sleep(GROUP_KILL_INTERVAL)
+
+        try:
             os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            # macOS may refuse to signal a group left with only the tool, which has exited but not been reaped. Once it
+            # has been, what is left can't be signalled at all.
+            if process.returncode is not None:
+                return
 
 
 def abandon_tools() -> None:

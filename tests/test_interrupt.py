@@ -254,7 +254,12 @@ def test_uninstalling_releases_everything_install_set_up(monkeypatch: pytest.Mon
     """Test that uninstalling stops both threads, closes both sockets and puts the previous signal handling back."""
     signals = (signal.SIGINT, *TERMINATION_SIGNALS)
     handlers = {signum: signal.getsignal(signum) for signum in signals}
-    threads = threading.active_count()
+
+    # Only its own threads are counted, as others, such as those killing a tool's process group, may end meanwhile.
+    def signal_threads() -> int:
+        return sum(thread.name.startswith("Signal-") for thread in threading.enumerate())
+
+    threads = signal_threads()
     real_socketpair = socket.socketpair
     previous, other = real_socketpair()
     previous.setblocking(False)  # ruff: ignore[boolean-positional-value-in-call] (socket.setblocking takes no keywords)
@@ -269,7 +274,7 @@ def test_uninstalling_releases_everything_install_set_up(monkeypatch: pytest.Mon
 
     try:
         with installed_interrupts() as interrupts:
-            assert threading.active_count() == threads + 2
+            assert signal_threads() == threads + 2
             raise_at_level(interrupts, 0, signal.SIGTERM)
 
         restored = signal.set_wakeup_fd(-1)
@@ -281,7 +286,7 @@ def test_uninstalling_releases_everything_install_set_up(monkeypatch: pytest.Mon
 
     assert restored == expected
     assert [created_socket.fileno() for created_socket in created] == [-1, -1]
-    assert threading.active_count() == threads
+    assert signal_threads() == threads
     assert {signum: signal.getsignal(signum) for signum in signals} == handlers
     assert interrupts.level == ABORT
 
