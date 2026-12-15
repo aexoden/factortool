@@ -847,8 +847,14 @@ class Refills:
             # The fetch returns nothing only when it is abandoned, as fetching stopped (BaseBackend.fetch).
             return None
 
-        # The backend leaves out the numbers held, but the engine leaves out any that come back all the same.
-        fresh = numbers - refill.held
+        # The backend leaves out the numbers held, but the engine leaves out any that come back all the same. One handed
+        # back as its assignment expired while the fetch was underway is another object, equal to the one held as the
+        # refill started, which has ended: it is accounted for, and the new one taken on in its place.
+        held = {id(x) for x in refill.held}
+        fresh = {x for x in numbers if id(x) not in held}
+
+        if replaced := {x for x in self.in_hand if x in fresh}:
+            self._end(replaced)
 
         if session.live is not None:
             session.live.take_on(fresh)
@@ -856,7 +862,7 @@ class Refills:
         self._refills += 1
         self._fetched = len(numbers)
         self.in_hand |= fresh
-        self._modelled = {x for x in self._modelled if x in refill.held} | fresh
+        self._modelled = {x for x in self._modelled if id(x) in held and x not in fresh} | fresh
         self._explore(fresh, give_up)
 
         return fresh
@@ -886,7 +892,16 @@ class Refills:
         if not self._state_saved():
             return False
 
-        ended = {number for number in self.in_hand if number not in held}
+        self._end({number for number in self.in_hand if number not in held})
+
+        if not self._state_saved():
+            logger.error("Not fetching more numbers, as the state couldn't be saved")
+            return False
+
+        return True
+
+    def _end(self, ended: set[Number]) -> None:
+        """Account for numbers in hand that have ended, counting those factored for the throughput, and report them."""
         self.in_hand -= ended
         self._factored += len([x for x in ended if x.factored])
 
@@ -897,12 +912,6 @@ class Refills:
             self._record()
 
         report(self._session, ended)
-
-        if not self._state_saved():
-            logger.error("Not fetching more numbers, as the state couldn't be saved")
-            return False
-
-        return True
 
     def _state_saved(self) -> bool:
         """Whether every step of accounting for the numbers so far has succeeded (Cleanup.failed).

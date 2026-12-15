@@ -1858,6 +1858,19 @@ def test_a_refill_leaves_out_the_numbers_held_but_takes_back_one_given_up_on() -
     assert not engine._is_expired(reassigned)
 
 
+def test_a_number_held_in_place_of_one_given_up_on_isnt_counted_as_it() -> None:
+    """Test that a number taken back in place of one given up on isn't counted as still holding the old one."""
+    engine = FactorEngine(make_config(), InterruptState())
+    going, expired = (make_number(n) for n in COMPOSITES[:2])
+    engine._numbers = (going, expired)
+    engine._mark_expired(expired)
+
+    _ = engine.admit([make_number(expired.n)])
+
+    assert engine.holding() == 2
+    assert engine.still_held([going, expired]) == 1
+
+
 def test_a_number_whose_assignment_expired_is_factored_once_it_comes_back(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a continuous run factors a number given back under a new assignment after its first one expired."""
     config = make_config(factoring_mode="yafu", max_threads=2)

@@ -785,6 +785,43 @@ def test_an_assignment_ended_before_a_fetch_asks_does_not_wake_its_wait(config: 
         backend.close()
 
 
+def test_a_fetch_takes_on_an_excluded_number_whose_assignment_ended_since(config: Config, wait: Mock) -> None:
+    """Test that a number excluded as held is left out only while its assignment holds, and taken on afresh after.
+
+    A continuous run's fetch may wait for work while a number it held as it began has its assignment expire, or is
+    dropped, which the service then hands back.
+    """
+    backend = make_assigning_backend(config, ["15\n21\n33\n", "15\n21\n33\n35\n"])
+
+    try:
+        held = {x.n: x for x in backend.fetch(FetchCriteria(count=3, min_digits=2))}
+        held[15].expires_at = 0.0
+        backend.drop(held[21])
+
+        numbers = backend.fetch(FetchCriteria(count=3, min_digits=2, exclude=frozenset(held)))
+
+        assert {x.n for x in numbers} == {15, 21, 35}
+        assert all(x is not held.get(x.n) for x in numbers)
+        assert backend._held_assignments() == 4
+    finally:
+        backend.close()
+
+    wait.assert_not_called()
+
+
+def test_an_expired_assignment_isnt_counted_as_held(config: Config) -> None:
+    """Test that an assignment that expired isn't counted as held, though kept until the service hands it back."""
+    backend = make_assigning_backend(config, ["15\n21\n"])
+
+    try:
+        numbers = {x.n: x for x in backend.fetch(FetchCriteria(count=2, min_digits=2))}
+        numbers[15].expires_at = 0.0
+
+        assert backend._held_assignments() == 1
+    finally:
+        backend.close()
+
+
 def test_a_result_awaiting_submission_counts_as_a_held_assignment(config: Config) -> None:
     """Test that a result not yet sent keeps its assignment held, as the service still counts it."""
     backend = make_assigning_backend(config)

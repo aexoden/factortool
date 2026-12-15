@@ -1909,6 +1909,35 @@ def test_a_refill_leaves_out_the_numbers_held_but_not_one_given_up_on(tmp_path: 
     assert {id(x) for x in refills.in_hand} == {id(going), *(id(x) for x in fetched)}
 
 
+def test_a_refill_takes_on_a_number_handed_back_as_its_assignment_expired_during_the_fetch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a number held as a refill started, handed back under a new assignment as another, is taken on.
+
+    The one held has ended, and is accounted for in its place.
+    """
+    backend = FakeBackend(assigns_work=False)
+    going, expiring = make_number(102), make_number(110)
+    refills = make_refills(tmp_path, backend, [going, expiring], recorded=True, batch_size=2)
+    again = make_number(110)
+
+    def fetch(_criteria: FetchCriteria) -> set[Number]:
+        expiring.expires_at = 0.0
+        return {again}
+
+    monkeypatch.setattr(backend, "fetch", fetch)
+
+    fetched = refills.more(holding(going, expiring)) or set()
+
+    with refills._session.database.transaction() as db:
+        rows = cast("list[tuple[str, str | None]]", db.execute("SELECT n, outcome FROM session_numbers").fetchall())
+
+    assert [id(x) for x in fetched] == [id(again)]
+    assert {id(x) for x in refills.in_hand} == {id(going), id(again)}
+    assert {id(x) for x in refills._modelled} == {id(going), id(again)}
+    assert sorted(rows, key=str) == sorted([("102", None), ("110", None), ("110", "expired")], key=str)
+
+
 def test_the_throughput_is_recorded_once_a_refills_worth_is_factored(tmp_path: Path) -> None:
     """Test that refills with too few numbers factored record nothing, keeping the first batch's size, until enough are.
 

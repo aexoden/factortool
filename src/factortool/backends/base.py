@@ -431,10 +431,26 @@ class BaseBackend(ABC):
     def _left_out(self, criteria: FetchCriteria) -> frozenset[int]:
         """Give the composites a fetch leaves out: those excluded, and those whose results aren't yet sent.
 
+        A service that assigns work hands out a composite again once its assignment has ended, to whoever asks first, so
+        one excluded is left out only while the run holds it under an assignment that hasn't expired. One whose
+        assignment has ended since the fetch began, as it expired, the run dropped it or its result was resolved, is
+        taken on afresh (_assign) if handed back, rather than held at the service for another assignment's length with
+        nobody working on it.
+
         Returns:
             frozenset[int]: The composites.
         """
-        return criteria.exclude | self._submissions.pending_numbers()
+        exclude = criteria.exclude
+
+        if self._assignments is not None and exclude:
+            with self._assigned_lock:
+                exclude = frozenset(
+                    n
+                    for n in exclude
+                    if (number := self._assigned.get(n)) is not None and not number.assignment_expired
+                )
+
+        return exclude | self._submissions.pending_numbers()
 
     def _fetch_until_found(self, criteria: FetchCriteria, wanted: int) -> set[Number]:
         """Request composites until some are found, the fetch is abandoned, or the time to give up by passes.
@@ -620,6 +636,8 @@ class BaseBackend(ABC):
     def _held_assignments(self) -> int:
         """Count the assignments the run holds: the numbers it works under one, and those whose results aren't sent.
 
+        A number whose assignment expired is kept until the service hands it back (_assign), but isn't counted.
+
         Returns:
             int: The assignments, none if the service doesn't assign work.
         """
@@ -627,7 +645,7 @@ class BaseBackend(ABC):
             return 0
 
         with self._assigned_lock:
-            assigned = set(self._assigned)
+            assigned = {n for n, number in self._assigned.items() if not number.assignment_expired}
 
         return len(assigned | self._submissions.pending_numbers())
 

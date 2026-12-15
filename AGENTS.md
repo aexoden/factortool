@@ -144,8 +144,11 @@ piece together from them.
   a batch's end-of-run accounting for the numbers ended since the last, leaves
   out the numbers still held, and refits the model and assesses its sizes in
   `refresh.py`'s helper process, never in the run's own. A number whose
-  assignment expired isn't held, and mersenne.ca may hand it back as a new
-  `Number` equal to the old, so the engine keeps expiry by object, not by value.
+  assignment expired isn't held, and mersenne.ca hands it back to the first to
+  ask, often the run itself, as a new `Number` equal to the old, even to a fetch
+  that began while the old was held. So the engine keeps expiry by object, not
+  by value, as a refill compares what it fetched with what it held, and the
+  backend leaves out an excluded number only while its assignment lasts.
 - **Engine** (`engine.py`, `jobs.py`): `yafu` mode runs YAFU's `factor()` per
   number; `standard` mode trial factors each number, then runs each later step
   (rho, P-1, each ECM level, a final method) as a job in a `CpuPool` of

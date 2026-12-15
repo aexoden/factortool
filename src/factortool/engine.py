@@ -488,11 +488,16 @@ class FactorEngine:
     def still_held(self, numbers: Collection[Number]) -> int:
         """Count the numbers given that are still being factored (_held).
 
+        They are counted by object, as one given up on as its assignment expired may have come back as another, equal to
+        it, which is held in its place (admit).
+
         Returns:
             int: The numbers.
         """
+        given = {id(number) for number in numbers}
+
         with self._numbers_lock:
-            return sum(1 for number in self._held() if number in numbers)
+            return sum(1 for number in self._held() if id(number) in given)
 
     def holding(self) -> int:
         """Count the numbers in hand still being factored (_held).
