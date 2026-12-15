@@ -17,6 +17,10 @@ Version numbers follow Semantic Versioning and cover the command line options,
 the settings, the exit statuses and the state files. `CHANGELOG.md` marks the
 changes that break any of them and says how to upgrade.
 
+## Platform Support
+
+`factortool` runs on Linux, macOS and Windows, and CI tests it on each.
+
 ## Setup
 
 1. Install [YAFU](https://github.com/bbuhrow/yafu), and for NFS on larger

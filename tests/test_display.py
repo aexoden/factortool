@@ -285,10 +285,23 @@ def test_the_terminal_is_restored_after_a_dashboard_that_failed_by_itself(capsys
     assert capsys.readouterr().err == "<reset>"
 
 
+def scheduling_policy() -> int | None:
+    """Give this process's scheduling policy on Linux, or None elsewhere.
+
+    Returns:
+        int | None: The policy.
+    """
+    policy: int | None = None
+
+    if sys.platform == "linux":
+        policy = os.sched_getscheduler(0)
+
+    return policy
+
+
 def report_priority(path: Path, _messages: object) -> None:
     """Write the niceness of the dashboard's process, and on Linux its scheduling policy, to a file, and end."""
-    policy = os.sched_getscheduler(0) if sys.platform == "linux" else None
-    _ = path.write_text(f"{os.getpriority(os.PRIO_PROCESS, 0)} {policy}", encoding="utf-8")
+    _ = path.write_text(f"{os.getpriority(os.PRIO_PROCESS, 0)} {scheduling_policy()}", encoding="utf-8")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no niceness")
@@ -297,9 +310,8 @@ def test_a_dashboard_is_drawn_at_the_commands_own_priority(tmp_path: Path) -> No
     path = tmp_path / "priority"
     display: Display[object] = Display(partial(report_priority, path))
     display.close()
-    policy = os.sched_getscheduler(0) if sys.platform == "linux" else None
 
-    assert path.read_text(encoding="utf-8") == f"{os.getpriority(os.PRIO_PROCESS, 0)} {policy}"
+    assert path.read_text(encoding="utf-8") == f"{os.getpriority(os.PRIO_PROCESS, 0)} {scheduling_policy()}"
 
 
 def test_what_would_be_written_to_standard_error_is_logged() -> None:

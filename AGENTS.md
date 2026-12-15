@@ -17,7 +17,7 @@ long search, not a description of what the code does.
 ## Checks
 
 Every check is a prek hook (`prek.toml`), and CI runs the same checks, the tests
-on Linux, Windows and macOS. Run each once:
+on Linux, Windows and macOS and mypy on Linux and macOS. Run each once:
 
 - While working, run only what the change touches, e.g.
   `uv run pytest tests/test_engine.py -k <name>`, or one hook as configured with
@@ -61,6 +61,13 @@ CI does.
   measuring and killing external processes differ between them: see
   `interrupt.py`, `lock.py`, `cpu_time.py`, the Windows job-object code in
   `tools.py`, and the Linux-only `reaper.py`.
+- mypy checks only the current platform's side of a `sys.platform` check, and
+  reports the code after a `return` under one as unreachable on that platform.
+  Write such a split as `if`/`else`, with a `superfluous-else-return`
+  suppression, or assign in each branch and return once. Check another platform
+  with `uv run mypy --platform darwin .` (or `win32`). basedpyright checks every
+  platform's side wherever it runs, but as if each platform had every other's
+  functions, so only mypy catches a call to one missing on that platform.
 - Settings are a closed set: an unknown key is an error, and a removed setting
   is rejected with a message saying what to do instead
   (`Config.reject_removed_settings`). `config.dist.json` holds the defaults.

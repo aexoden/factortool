@@ -3,6 +3,18 @@
 Potential improvements, roughly in implementation order. Items may be revised or
 dropped as findings change the priorities.
 
+## Standards
+
+- Type check with mypy on Windows in CI, as the norms standards' Operating
+  Systems section asks. Until then, the mypy job's matrix leaving out Windows is
+  a temporary allowance. `uv run mypy --platform win32 .` lists the code to fix:
+  three early returns in `tools.py` (`_tool_cpu_time`, `_exited` and `_meter`'s
+  `read`), a redundant `cast` in its job-object code, POSIX-only calls in
+  `reaper.py`, `tools.py`'s process group killing and `cpu_time.py`'s `/proc`
+  reader, tests that pytest skips on Windows but mypy still checks, and the
+  early returns in `tests/test_http.py` and `tests/test_util.py` that were meant
+  to work around mypy but leave the rest of their tests unreachable on Windows.
+
 ## Factoring Changes After the Migration
 
 - Compare standard and yafu modes before changing the default. Tune once on a
