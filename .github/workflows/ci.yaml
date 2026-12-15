@@ -204,7 +204,7 @@ jobs:
 
   # mypy skips the code under a sys.platform check for another platform, so it runs on each. basedpyright, whose
   # pythonPlatform defaults to All, checks every platform's branches wherever it runs, though as if every platform's
-  # functions existed on each, so a matrix would add nothing. Windows waits on TODO.md.
+  # functions existed on each, so a matrix would add nothing.
   mypy:
     name: Type check Python code with mypy on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -212,7 +212,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     permissions:
       contents: read
     env:

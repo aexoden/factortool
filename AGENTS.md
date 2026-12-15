@@ -17,7 +17,7 @@ long search, not a description of what the code does.
 ## Checks
 
 Every check is a prek hook (`prek.toml`), and CI runs the same checks, the tests
-on Linux, Windows and macOS and mypy on Linux and macOS. Run each once:
+and mypy on Linux, Windows and macOS. Run each once:
 
 - While working, run only what the change touches, e.g.
   `uv run pytest tests/test_engine.py -k <name>`, or one hook as configured with
