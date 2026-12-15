@@ -439,7 +439,9 @@ and this project adheres to
   the thread count the tool is allowed. factortool's own numerical work runs on
   one thread, so it sets `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
   `BLIS_NUM_THREADS` and `VECLIB_MAXIMUM_THREADS` to 1 where they are unset, and
-  the tools inherit them.
+  sets `NUMPY_MADVISE_HUGEPAGE` to 0, as asking for huge pages could stall its
+  start for minutes on a machine whose memory another program had fragmented.
+  The tools inherit them.
 - FactorDB now receives the largest prime factor even when it occurs more than
   once.
 - In `yafu` mode, an interrupt during the last factorization of a batch no
