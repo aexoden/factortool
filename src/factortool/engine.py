@@ -653,8 +653,7 @@ class FactorEngine:
 
         self._mark_expired(number)
         logger.warning(
-            "Skipping {}, as finishing it would take longer than the {:.0f}s left before its assignment expires, even "
-            "on {}",
+            "Skipping {}, as it can't finish in the {:.0f}s left on its assignment, even on {}",
             format_number(number.n),
             left,
             format_count(self._config.max_threads, "CPU"),
@@ -707,9 +706,9 @@ class FactorEngine:
 
         if self._is_time_limit_exceeded():
             logger.warning(
-                "Time limit exceeded: runtime ({:.1f}s) exceeds ({:.1f}s)",
-                time.monotonic() - self._start_time,
+                "Stopping at the {:.0f}s time limit, after {:.0f}s",
                 self._limits.earliest,
+                time.monotonic() - self._start_time,
             )
 
             if left := self._count_left():

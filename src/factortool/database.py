@@ -437,10 +437,8 @@ class StateDatabase:
         # A filesystem that can't share memory between processes, such as a network share, can't use WAL.
         if journal_mode.lower() != "wal":
             logger.warning(
-                "The state database {} uses the {} journal mode, as its filesystem doesn't support WAL, so a "
-                "reader can hold up factortool",
+                "The state database {} can't use WAL on its filesystem, so a reader can hold up factortool",
                 self.path,
-                journal_mode,
             )
         else:
             # In WAL mode, a commit is synced to disk only at the next checkpoint, so that each one doesn't wait

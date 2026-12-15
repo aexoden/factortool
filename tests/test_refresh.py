@@ -153,7 +153,7 @@ def test_a_failed_refit_keeps_the_model_in_use_until_the_next_is_due(
 
     assert [x.split(",")[0] for x in messages] == [
         "Unable to refit the model",
-        "Unable to fit the model to assess with",
+        "Not exploring the numbers fetched",
     ]
 
 

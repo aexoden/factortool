@@ -168,8 +168,8 @@ def test_a_level_whose_chunks_ran_short_of_their_curves_is_warned_about(monkeypa
 
     assert number._progress_of(COFACTOR).ecm_level < LEVEL
     curves = sum(CHUNKS) - 10 * len(CHUNKS)
-    expected = f"ECM ran only {curves} curves at level {LEVEL} on {format_number(COFACTOR)} without finding a factor"
-    assert messages == [f"{expected}, so the level is left incomplete\n"]
+    expected = f"ECM ran only {curves} curves at level {LEVEL} on {format_number(COFACTOR)} and found no factor"
+    assert messages == [f"{expected}, leaving the level incomplete\n"]
 
 
 def test_a_level_whose_chunks_fell_short_on_b2_runs_again(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3058,7 +3058,7 @@ def test_a_check_that_finds_the_factor_is_logged(
     assert [cast("str", x.args[0]).split(":")[0] for x in info.call_args_list] == [
         "Finished {} in {}{}{}",
         "Checked {}",
-        "{} found the factor, so it checks nothing, and another will be run in its place",
+        "{} found the factor, so another sample is checked instead",
     ]
 
 
@@ -3082,8 +3082,8 @@ def test_sizes_no_run_would_settle_are_warned_about(
     messages = [cast("str", call.args[0]) for call in warning.call_args_list]
 
     assert any("which more runs wouldn't settle" in x for x in messages)
-    assert any("Runs didn't narrow the cost of" in x for x in messages)
-    assert any("among the methods tuned" in cast("str", call.args[0]) for call in info.call_args_list)
+    assert any("Gave up on" in x for x in messages)
+    assert any("tuned, so" in cast("str", call.args[0]) for call in info.call_args_list)
 
     warning.reset_mock()
     settled_summary = dataclasses.replace(summary, uncertainty=0.05, reasons=())

@@ -23,6 +23,7 @@ from loguru import logger
 
 from factortool.__about__ import PROJECT_URL, __version__
 from factortool.interrupt import Interrupted
+from factortool.util import format_duration
 
 # The first backoff between attempts for failures with no specific Retry-After header.
 RETRY_DELAY = 1.0
@@ -353,9 +354,9 @@ class HttpClient:
             self._delayed()
 
             if rate_limit_delay is not None:
-                logger.warning("{}. Retrying in {:.0f} seconds...", reason, rate_limit_delay)
+                logger.warning("{}. Retrying in {}...", reason, format_duration(rate_limit_delay))
                 continue
 
-            logger.warning("{}. Retrying in {} seconds...", reason, delay)
+            logger.warning("{}. Retrying in {}...", reason, format_duration(delay))
             self._pause(delay, wait)
             delay = min(MAX_DELAY, delay * 2)

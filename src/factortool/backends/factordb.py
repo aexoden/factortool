@@ -20,7 +20,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 from factortool.backends.base import BaseBackend, SubmitOutcome
 from factortool.http import MAX_DELAY, RETRY_DELAY, PermanentHttpError
 from factortool.interrupt import Interrupted
-from factortool.util import format_count, format_number
+from factortool.util import format_count, format_duration, format_number
 
 if TYPE_CHECKING:
     from factortool.backends.base import FetchCriteria
@@ -286,7 +286,9 @@ class FactorDB(BaseBackend):
             except PermanentHttpError:
                 raise
             except (requests.RequestException, ValueError) as e:
-                logger.error("Unable to verify the FactorDB API token: {}. Retrying in {} seconds...", e, delay)
+                logger.error(
+                    "Unable to verify the FactorDB API token: {}. Retrying in {}...", e, format_duration(delay)
+                )
             else:
                 if not identity.found:
                     msg = "FactorDB does not recognize the configured API token"
@@ -409,7 +411,7 @@ class FactorDB(BaseBackend):
 
             if 0 < max_length < len(decimal):
                 logger.warning(
-                    "Skipping a {}-digit number from FactorDB, as it is longer than the {} digits Python converts",
+                    "Skipping a {}-digit number from FactorDB, over Python's {}-digit limit",
                     len(decimal),
                     max_length,
                 )
@@ -464,7 +466,7 @@ class FactorDB(BaseBackend):
 
             if len(decimal) != row.digits:
                 logger.warning(
-                    "Skipping FactorDB number {}, as its decimal expansion has {} digits rather than {}",
+                    "Skipping FactorDB number {}, as it has {} digits, not the {} FactorDB listed",
                     row.fid,
                     len(decimal),
                     row.digits,

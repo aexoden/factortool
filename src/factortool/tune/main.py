@@ -910,7 +910,7 @@ class Tuner:
 
         if given_up:
             logger.warning(
-                "Runs didn't narrow the cost of {} enough to settle {}, so tuning stopped making them",
+                "Gave up on {}, as runs didn't narrow it enough to settle {}",
                 ", ".join(sorted({x for _, x in given_up})),
                 format_count(len({d for d, _ in given_up}), "size"),
             )
@@ -922,7 +922,7 @@ class Tuner:
 
         if assessment.unrun:
             logger.info(
-                "{} {} among the methods tuned, so {} cost isn't measured where it is eligible",
+                "{} {} tuned, so {} cost isn't measured",
                 ", ".join(METHOD_NAMES[x] for x in assessment.unrun),
                 pluralize(len(assessment.unrun), "isn't", "aren't"),
                 pluralize(len(assessment.unrun), "its", "their"),
@@ -1046,14 +1046,14 @@ class Tuner:
 
         for _, method, digits, cpu_time, capacity in contended:
             logger.warning(
-                "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for the CPUs",
+                "{} at {} digits spent only {:.0%} of its time on a CPU, so other work may be competing for CPUs",
                 METHOD_NAMES.get(method, method),
                 digits,
                 cpu_time / capacity,
             )
 
         if unversioned and not self._unversioned:
-            logger.error("CADO-NFS's revision couldn't be read, so its costs can't be fitted, and tuning can't go on")
+            logger.error("Stopping tuning, as CADO-NFS's revision couldn't be read to fit its costs")
             self._unversioned = True
 
     def _start_runs(self, executor: concurrent.futures.Executor) -> None:
@@ -1264,7 +1264,7 @@ def log_check(choice: Candidate, run: MethodRun) -> None:
     sample = choice.sample
 
     if len(run.factors) > 1:
-        logger.info("{} found the factor, so it checks nothing, and another will be run in its place", sample)
+        logger.info("{} found the factor, so another sample is checked instead", sample)
         return
 
     held_out = choice.held_out or HeldOutEstimate()
@@ -1285,15 +1285,15 @@ def log_check(choice: Candidate, run: MethodRun) -> None:
 
     if check.within:
         logger.info(
-            "Checked {}: it took {}, {:.2f} times the {} estimated, within the 95% interval of a run, {} to {}",
+            "Checked {}: it took {}, {:.2f} times the {} estimated, within the 95% interval ({} to {})",
             *args,
             low,
             high,
         )
     else:
         logger.warning(
-            "Checked {}: it took {}, {:.2f} times the {} estimated, outside the 95% interval of a run, {} to {}, so "
-            "ECM's costs near this level, extrapolated from tuning's batches of a few curves, may be off about as much",
+            "Checked {}: it took {}, {:.2f} times the {} estimated, outside the 95% interval ({} to {}), so ECM's "
+            "costs near this level may be off as much",
             *args,
             low,
             high,
@@ -1326,7 +1326,7 @@ def show_dashboard(args: Arguments, config: Config, tuner: Tuner) -> contextlib.
         return contextlib.nullcontext()
 
     if not dashboard_available():
-        logger.warning("The dashboard is shown only where standard error is a terminal, so the log is shown alone")
+        logger.warning("Not showing the dashboard, as standard error isn't a terminal")
         return contextlib.nullcontext()
 
     header = Header(args.min_digits, args.max_digits, config.max_threads, args.precision / 100)
@@ -1335,7 +1335,7 @@ def show_dashboard(args: Arguments, config: Config, tuner: Tuner) -> contextlib.
     try:
         board = stack.enter_context(dashboard(header, tuner.status, config.log_level))
     except OSError as e:
-        logger.warning("Unable to start the dashboard's process, so the log is shown alone: {}", e)
+        logger.warning("Not showing the dashboard, as its process couldn't start: {}", e)
         return contextlib.nullcontext()
 
     tuner.listen(board.send)

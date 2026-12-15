@@ -32,7 +32,7 @@ from factortool.number import Number
 from factortool.pretesting import record_reported_pretests
 from factortool.progress import CompositeProgress
 from factortool.submissions import Submission, SubmissionStore
-from factortool.util import format_count, format_number, is_prime, pluralize
+from factortool.util import format_count, format_duration, format_number, is_prime, pluralize
 
 if TYPE_CHECKING:
     from factortool.config import Config
@@ -543,8 +543,8 @@ class BaseBackend(ABC):
 
         if limit is not None and criteria.count > limit:
             logger.info(
-                "Fetching {} composite numbers from {} (reduced from the {} requested, due to the service maximum)",
-                limit,
+                "Fetching {} from {}, its maximum ({} requested)",
+                format_count(limit, "composite number"),
                 self.name,
                 criteria.count,
             )
@@ -572,9 +572,11 @@ class BaseBackend(ABC):
         except PermanentHttpError:
             raise
         except ValueError as e:
-            logger.error("Failed to parse response from {}: {}. Retrying in {} seconds...", self.name, e, delay)
+            logger.error(
+                "Failed to parse response from {}: {}. Retrying in {}...", self.name, e, format_duration(delay)
+            )
         except requests.RequestException as e:
-            logger.error("Failed to fetch numbers from {}: {}. Retrying in {} seconds...", self.name, e, delay)
+            logger.error("Failed to fetch numbers from {}: {}. Retrying in {}...", self.name, e, format_duration(delay))
 
         return None
 
@@ -601,28 +603,28 @@ class BaseBackend(ABC):
 
         if held:
             logger.info(
-                "{} returned only composites in hand or awaiting submission. Retrying in {:.0f} seconds{}...",
+                "{} returned only composites in hand or awaiting submission. Retrying in {}{}...",
                 self.name,
-                NO_WORK_DELAY,
+                format_duration(NO_WORK_DELAY),
                 sooner,
             )
         elif assignments:
             logger.info(
-                "No work available from {} between {} and {} digits ({} held). Retrying in {:.0f} seconds{}...",
+                "No work available from {} between {} and {} digits ({} held). Retrying in {}{}...",
                 self.name,
                 criteria.min_digits,
                 criteria.max_digits if criteria.max_digits is not None else "unlimited",
                 format_count(assignments, "assignment"),
-                NO_WORK_DELAY,
+                format_duration(NO_WORK_DELAY),
                 sooner,
             )
         else:
             logger.info(
-                "No work available from {} between {} and {} digits. Retrying in {:.0f} seconds...",
+                "No work available from {} between {} and {} digits. Retrying in {}...",
                 self.name,
                 criteria.min_digits,
                 criteria.max_digits if criteria.max_digits is not None else "unlimited",
-                NO_WORK_DELAY,
+                format_duration(NO_WORK_DELAY),
             )
 
         # A service that assigns work is asked again once one ends even if none is held now, as the last may have ended
@@ -912,7 +914,7 @@ class BaseBackend(ABC):
 
         if (pending := self._submissions.pending_count) > 0:
             logger.warning(
-                "{} could not be submitted to {}, and will be resubmitted on the next run",
+                "{} could not be submitted to {}, and will be retried next run",
                 format_count(pending, "result"),
                 self.name,
             )
@@ -956,8 +958,8 @@ class BaseBackend(ABC):
                 self._give_up.set()
             elif rate_limit > 0 and not announced:
                 logger.info(
-                    "Waiting {:.0f} seconds for the {} rate limit to end before submitting the remaining results. "
-                    "Interrupt to exit now and submit them on the next run",
+                    "Waiting {:.0f} seconds for the {} rate limit before submitting the rest. Interrupt to exit and "
+                    "submit them next run",
                     rate_limit,
                     self.name,
                 )
@@ -1203,9 +1205,7 @@ class BaseBackend(ABC):
             self._freed.set()
 
         if SubmitOutcome.DEFERRED in outcomes:
-            logger.error(
-                "Not submitting anything further to {} during this run due to a refused submission request", self.name
-            )
+            logger.error("{} refused a submission, so nothing more is submitted this run", self.name)
             self._refused.set()
             self._give_up.set()
 

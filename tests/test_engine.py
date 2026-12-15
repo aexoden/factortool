@@ -1124,7 +1124,7 @@ def test_a_number_sure_to_outlast_its_assignment_is_not_finished(
     assert sorted(finished) == sorted([assigned.n, unassigned.n])
     assert sorted(set(asked)) == sorted([doomed.n, assigned.n])
     assert dropped == [doomed.n]
-    assert len([m for m in messages if "before its assignment expires" in m]) == 1
+    assert len([m for m in messages if "left on its assignment" in m]) == 1
 
 
 def test_a_final_job_is_told_the_time_left_before_the_hard_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:

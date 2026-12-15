@@ -652,7 +652,7 @@ class EcmChunk(NamedTuple):
 def _warn_incomplete_level(n: int, level: int, curves: int) -> None:
     """Warn that a level of ECM ran short of its curves on a composite without finding a factor."""
     logger.warning(
-        "ECM ran only {} at level {} on {} without finding a factor, so the level is left incomplete",
+        "ECM ran only {} at level {} on {} and found no factor, leaving the level incomplete",
         format_count(curves, "curve"),
         level,
         format_number(n),

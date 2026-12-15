@@ -209,7 +209,7 @@ class ModelRefresher:
         except Interrupted:
             return
         except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] (Whatever fails, the run goes on, without exploring)
-            logger.warning("Unable to fit the model to assess with, so the numbers fetched won't explore: {}", e)
+            logger.warning("Not exploring the numbers fetched, as the model couldn't be fitted: {}", e)
             self._fit_failed = True
             return
 

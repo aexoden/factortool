@@ -171,7 +171,7 @@ class BatchController:
         if matching:
             self._measurement = matching[0]
         else:
-            logger.info("No recent batch measurement for this selection, so the batch size is measured afresh")
+            logger.info("No recent batch measurement for this selection, so measuring the batch size afresh")
             self._measurement = BatchMeasurement(key=key, last_update=now, numbers=0, seconds=0, largest_batch=0)
 
     def _save_state(self) -> None:
@@ -206,8 +206,7 @@ class BatchController:
         cpus = self._measurement.key.max_threads
         self._seed = max(1, min(BATCH_SEED_MAX, int(self._target_duration * cpus / cost)))
         logger.info(
-            "Sizing the first batch for this selection at {} from the expected cost of {:.0f} CPU seconds a number "
-            "at {} digits",
+            "Sizing the first batch at {}, expecting {:.0f} CPU seconds a number at {} digits",
             format_count(self._seed, "number"),
             cost,
             digits,

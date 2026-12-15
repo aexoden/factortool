@@ -390,7 +390,7 @@ def fit_seeded_batch(
 
         if len(first) < len(ordered):
             logger.info(
-                "Keeping {} of the {} fetched, as their sizes have no costs to fit the batch to",
+                "Keeping {} of the {} fetched, as no costs are known for their sizes",
                 format_count(len(first), "number"),
                 len(ordered),
             )
@@ -415,8 +415,7 @@ def fit_seeded_batch(
 
     if len(kept) < len(ordered):
         logger.info(
-            "Keeping the smallest {} of the {} fetched, as the costs of the numbers at their sizes fill the batch's "
-            "{:.0f} CPU seconds",
+            "Keeping the smallest {} of the {} fetched, as they fill the batch's {:.0f} CPU seconds",
             format_count(len(kept), "number"),
             len(ordered),
             budget,
@@ -633,8 +632,7 @@ def warn_if_assignments_may_expire(backend: Backend, args: Arguments, batch_cont
 
         if expected is not None and expected > backend.assignment_lifetime:
             logger.warning(
-                "A batch of {} is expected to take {:.0f}s, so assignments may expire before they are completed "
-                "(they last {:.0f}s)",
+                "A batch of {} is expected to take {:.0f}s, so assignments (lasting {:.0f}s) may expire",
                 format_count(args.batch_size, "number"),
                 expected,
                 backend.assignment_lifetime,
@@ -644,8 +642,7 @@ def warn_if_assignments_may_expire(backend: Backend, args: Arguments, batch_cont
 
     if (duration := get_sizing_duration(args, backend)) < args.target_duration:
         logger.warning(
-            "Sizing the batch for {:.0f}s instead of the {:.0f}s target duration, so that it finishes well within the "
-            "{:.0f}s assignment lifetime",
+            "Sizing the batch for {:.0f}s rather than {:.0f}s, to finish within the {:.0f}s assignment lifetime",
             duration,
             args.target_duration,
             backend.assignment_lifetime,
@@ -665,7 +662,7 @@ def report_unfinished(backend: Backend, numbers: Collection[Number]) -> None:
             number.report_partial()
         else:
             logger.warning(
-                "Discarding the partial factorization of {}, as it was not completed before its assignment expired",
+                "Discarding the partial factorization of {}, as its assignment expired",
                 format_number(number.n, truncate=False),
             )
 
@@ -1220,7 +1217,7 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
     except ValueError as e:
         # Numpy's LinAlgError among them, from fitting runs that don't fit.
         logger.error(
-            "Unable to fit the costs of the runs in {}, so the built-in policy decides: {}", config.state_path, e
+            "Unable to fit the costs of the runs in {}, so using the built-in policy: {}", config.state_path, e
         )
         return FactoringModel(config, job_limit=config.job_limit, pretests=pretests)
 
@@ -1275,7 +1272,7 @@ def show_dashboard(args: Arguments, session: Session) -> Generator[JobFeed | Non
         return
 
     if not dashboard_available():
-        logger.warning("The dashboard is shown only where standard error is a terminal, so the log is shown alone")
+        logger.warning("Not showing the dashboard, as standard error isn't a terminal")
         yield None
         return
 
@@ -1299,7 +1296,7 @@ def show_dashboard(args: Arguments, session: Session) -> Generator[JobFeed | Non
         try:
             board = stack.enter_context(dashboard(header, config.database_path, session.session_id, config.log_level))
         except OSError as e:
-            logger.warning("Unable to start the dashboard's process, so the log is shown alone: {}", e)
+            logger.warning("Not showing the dashboard, as its process couldn't start: {}", e)
         else:
             jobs = JobFeed(config.max_threads, board.send)
             jobs.start()

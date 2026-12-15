@@ -1369,12 +1369,10 @@ def probe_yafu(yafu: YafuPaths) -> YafuBuild:
         logger.warning("YAFU didn't report its version, which it doesn't if yafu.ini silences it")
 
     if (polynomials := parse_yafu_rho_polynomials(result.stdout)) is None:
-        logger.warning(
-            "YAFU didn't report the polynomials its rho runs, so it is taken to run what it last reported, or three"
-        )
+        logger.warning("YAFU didn't report its rho polynomials, so assuming those it last reported, or three of them")
 
     if (pm1 := parse_yafu_pm1(result.stdout)) is None:
-        logger.warning("YAFU didn't report how it runs P-1, so it is taken to run it as it last reported, or GMP-ECM's")
+        logger.warning("YAFU didn't report how it runs P-1, so assuming as it last reported, or GMP-ECM")
 
     return YafuBuild(version, polynomials, pm1)
 
