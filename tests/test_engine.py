@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from unittest.mock import Mock
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
 
     from factortool.chances import PretestMethod
@@ -1730,7 +1730,7 @@ class ListSource:
         """Give the batches in turn, calling after, if given, as each is asked for, and fetch early if told to."""
         self.batches: list[list[Number]] = batches
         self.fetches_early: bool = early
-        self.early_asked: list[tuple[int, int]] = []
+        self.early_asked: list[int] = []
         self.asked: int = 0
         self.refills: list[Refill] = []
         self._after: Callable[[], None] | None = after
@@ -1753,13 +1753,13 @@ class ListSource:
 
         return self.batches.pop(0) if self.batches else None
 
-    def early(self, held: int, least: int) -> bool:
+    def early(self, held: int) -> bool:
         """Tell whether a refill may be made before the CPUs run short, as told to, recording what it was asked.
 
         Returns:
             bool: Whether it may.
         """
-        self.early_asked.append((held, least))
+        self.early_asked.append(held)
         return self.fetches_early
 
 
@@ -1922,7 +1922,7 @@ def test_a_refill_is_due_while_the_numbers_expected_to_end_during_one_are_left(m
     # Before the CPUs run short, only if the source would fetch in full then.
     source.fetches_early = False
     assert refills.request(engine.cpus, CpuHold()) is None
-    assert source.early_asked == [(2, 1)]
+    assert source.early_asked == [2]
     source.fetches_early = True
 
     # Taking a request leaves the next refill told the least to fetch.
@@ -1946,7 +1946,8 @@ def test_a_short_interval_between_refills_doesnt_decide_the_rate(monkeypatch: py
     def fetch() -> None:
         clock.now += 1.0
 
-    refills = engine_module._Refills(engine, ListSource([[], []], after=fetch), list)
+    fresh = [make_number(n) for n in (300, 302)]
+    refills = engine_module._Refills(engine, ListSource([[fresh[0]], [fresh[1]]], after=fetch), list)
 
     # Nothing ends in 100 seconds, then one number does just after the refill.
     clock.now += 100.0
@@ -1958,6 +1959,112 @@ def test_a_short_interval_between_refills_doesnt_decide_the_rate(monkeypatch: py
 
     # About one number in 101 seconds: none expected to end during a one-second refill, rather than two hundred.
     assert refills.reserve == 1
+
+    refills.close()
+
+
+def finish(number: Number) -> None:
+    """Have a number end, fully factored, as its run would."""
+    number.prime_factors = [number.n]
+    number.composite_factors = []
+
+
+def test_the_reserve_is_what_ended_while_the_last_refill_was_underway(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the reserve is the numbers that ended during the last refill, if more than the rate gives.
+
+    The last numbers of a fetch, its smallest, end much faster than the rest, which the rate over the time between
+    refills doesn't show. A later refill keeps at least half the last one's, as one may start early enough that fewer
+    end while it is underway.
+    """
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    engine = FactorEngine(make_config(max_threads=2), InterruptState())
+    numbers = [make_number(n) for n in range(200, 260, 2)]
+    engine._numbers = tuple(numbers)
+    ending: list[Number] = []
+
+    def fetch() -> None:
+        clock.now += 1.0
+
+        for number in ending:
+            finish(number)
+
+    source = ListSource([[make_number(n)] for n in (300, 302, 304)], after=fetch)
+    refills = engine_module._Refills(engine, source, list)
+
+    # Nothing ends in 100 seconds, then three numbers do during a one-second refill.
+    clock.now += 100.0
+    ending[:] = numbers[:3]
+    _ = refills._refill(CpuHold())
+
+    assert refills.reserve == REFILL_MARGIN * 3
+
+    # None ends during the next, which keeps half.
+    ending[:] = []
+    clock.now += 1.0
+    _ = refills._refill(CpuHold())
+
+    assert refills.reserve == REFILL_MARGIN * 3 // 2
+
+    # One that fetches nothing, as the run holds enough, leaves it as it was, however fast it was.
+    source.batches = [[]]
+    clock.now += 1.0
+    _ = refills._refill(CpuHold())
+
+    assert refills.reserve == REFILL_MARGIN * 3 // 2
+    assert refills._duration == pytest.approx(1.0)
+
+    refills.close()
+
+
+def test_the_reserve_grows_faster_once_the_numbers_held_ran_short_during_a_refill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a refill during which the numbers held ran short of the CPUs counts twice those that ended.
+
+    More would have ended had there been more, so the reserve grows faster from a refill made too late.
+    """
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    engine = FactorEngine(make_config(max_threads=4), InterruptState())
+    numbers = [make_number(n) for n in range(200, 210, 2)]
+    engine._numbers = tuple(numbers)
+
+    def fetch() -> None:
+        clock.now += 1.0
+
+        # Four of the five end, leaving one, fewer than the CPUs.
+        for number in numbers[:4]:
+            finish(number)
+
+    refills = engine_module._Refills(engine, ListSource([[make_number(300)]], after=fetch), list)
+    clock.now += 100.0
+    _ = refills._refill(CpuHold())
+
+    assert refills.reserve == 2 * REFILL_MARGIN * 4
+
+    refills.close()
+
+
+def test_the_numbers_ending_as_a_refills_items_are_made_count_in_the_reserve(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that the numbers ending while a refill's items are made, as in trial factoring, count as ending in it."""
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    engine = FactorEngine(make_config(max_threads=2), InterruptState())
+    numbers = [make_number(n) for n in range(200, 260, 2)]
+    engine._numbers = tuple(numbers)
+
+    def items(added: Collection[Number]) -> list[Number]:
+        for number in numbers[:3]:
+            finish(number)
+
+        return list(added)
+
+    refills = engine_module._Refills(engine, ListSource([[make_number(300)]]), items)
+    clock.now += 100.0
+    _ = refills._refill(CpuHold())
+
+    assert refills.reserve == REFILL_MARGIN * 3
 
     refills.close()
 
@@ -1988,6 +2095,34 @@ def test_a_refill_tells_its_source_of_the_time_its_hold_idled_and_leaves_out_the
     refills.close()
 
 
+def test_a_refill_that_waited_for_work_is_not_measured(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a refill whose source waited for work leaves the reserve as it was, however long it took."""
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    engine = FactorEngine(make_config(max_threads=2), InterruptState())
+    numbers = [make_number(n) for n in range(200, 260, 2)]
+    engine._numbers = tuple(numbers)
+
+    def fetch() -> None:
+        waited = source.refills[-1].waited
+        assert waited is not None
+        waited.set()
+        clock.now += 65.0
+
+        for number in numbers[:5]:
+            finish(number)
+
+    source = ListSource([[make_number(300)]], after=fetch)
+    refills = engine_module._Refills(engine, source, list)
+    clock.now += 100.0
+    _ = refills._refill(CpuHold())
+
+    assert refills.reserve == 0
+    assert refills._duration is None
+
+    refills.close()
+
+
 def test_a_failed_job_abandons_the_refill_underway(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a run whose job fails has its source abandon the refill underway, rather than wait for its numbers."""
     config = make_config(factoring_mode="yafu", max_threads=2)
@@ -1997,8 +2132,8 @@ def test_a_failed_job_abandons_the_refill_underway(monkeypatch: pytest.MonkeyPat
 
     class WaitingSource:
         @staticmethod
-        def early(held: int, least: int) -> bool:
-            del held, least
+        def early(held: int) -> bool:
+            del held
             return True
 
         @staticmethod

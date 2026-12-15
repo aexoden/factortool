@@ -693,6 +693,69 @@ def test_an_assignment_ending_wakes_a_fetch_waiting_for_work(config: Config, out
         backend.close()
 
 
+def test_a_fetch_that_waits_for_work_says_so(config: Config, wait: Mock) -> None:
+    """Test that a fetch sets the event its criteria give once it has waited for work, and not if it got some first."""
+    backend = make_fake_backend(config, ["15\n", "", "21\n"])
+    prompt, waited = threading.Event(), threading.Event()
+
+    try:
+        _ = backend.fetch(FetchCriteria(count=1, min_digits=1, waited=prompt))
+        _ = backend.fetch(FetchCriteria(count=1, min_digits=1, waited=waited))
+    finally:
+        backend.close()
+
+    assert not prompt.is_set()
+    assert waited.is_set()
+    assert wait.call_args_list == [call(NO_WORK_DELAY)]
+
+
+@pytest.mark.usefixtures("wait")
+def test_a_fetch_that_retries_after_a_failure_says_it_waited(config: Config) -> None:
+    """Test that a fetch sets the event its criteria give once it has waited to ask again after a failed request."""
+    backend = make_fake_backend(config, [requests.RequestException("rejected"), "15\n"])
+    waited = threading.Event()
+
+    try:
+        assert {x.n for x in backend.fetch(FetchCriteria(count=1, min_digits=1, waited=waited))} == {15}
+    finally:
+        backend.close()
+
+    assert waited.is_set()
+
+
+def test_a_fetch_delayed_by_its_http_requests_says_it_waited(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a fetch whose request the HTTP client delayed past its spacing says it waited, unlike another thread.
+
+    The HTTP client tells of a retry or rate limit (HttpClient's on_delay), as a submission's request in another thread
+    may do while the fetch is underway, which leaves the fetch alone.
+    """
+    backend = make_fake_backend(config)
+    waited = threading.Event()
+    from_elsewhere: list[bool] = []
+
+    # The client is the backend's own, telling it of delays.
+    delayed = backend._http_client._on_delay
+    assert delayed is not None
+
+    def request(_criteria: FetchCriteria) -> list[int]:
+        other = threading.Thread(target=delayed)
+        other.start()
+        other.join()
+        from_elsewhere.append(waited.is_set())
+        delayed()
+        return [15]
+
+    monkeypatch.setattr(backend, "_request_composites", request)
+
+    try:
+        _ = backend.fetch(FetchCriteria(count=1, min_digits=1, waited=waited))
+    finally:
+        backend.close()
+
+    assert from_elsewhere == [False]
+    assert waited.is_set()
+
+
 def test_a_fetch_holding_no_assignments_waits_out_the_delay(config: Config, wait: Mock) -> None:
     """Test that a service that assigns work, giving none while no assignment is held, is asked again after a delay.
 

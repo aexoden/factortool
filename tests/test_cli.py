@@ -1729,8 +1729,9 @@ def measured_controller(tmp_path: Path, numbers: int, seconds: float, *, cpus: i
         (60, 0, 0, 8),
         # More expected to end while a refill is underway than a minute's worth.
         (6000, 0, 700, 700),
-        # Within a batch's worth with those held: no more than ten minutes' worth in hand.
+        # Within a batch's worth with those held: no more than ten minutes' worth in hand, whatever is expected to end.
         (6000, 5950, 0, 50),
+        (6000, 5950, 700, 50),
         # Large numbers, a batch being fewer than two a CPU: still one for each CPU left without a number.
         (6, 2, 0, 4),
         (6, 0, 0, 6),
@@ -1748,13 +1749,13 @@ def test_a_continuous_fetch_is_a_minutes_worth_within_the_target_duration(
     assert continuous_fetch_size(controller, 4, held, least) == size
 
 
-@pytest.mark.parametrize(("held", "full"), [(5352, True), (5353, False)])
+@pytest.mark.parametrize(("held", "full"), [(5400, True), (5401, False)])
 def test_a_continuous_fetch_is_full_while_a_batch_has_room_for_it(tmp_path: Path, held: int, *, full: bool) -> None:
     """Test that a fetch is full, and so worth making before the CPUs run short, only while a batch has room for it."""
-    # A batch of 6000, and a minute's worth of 600, but 648 expected to end during a refill.
+    # A batch of 6000, and a minute's worth of 600.
     controller = measured_controller(tmp_path, 6000, 600.0)
 
-    assert continuous_fetch_full(controller, 4, held, 648) is full
+    assert continuous_fetch_full(controller, 4, held) is full
 
 
 def test_a_refill_with_no_room_fetches_nothing(tmp_path: Path) -> None:
@@ -1765,7 +1766,7 @@ def test_a_refill_with_no_room_fetches_nothing(tmp_path: Path) -> None:
 
     assert refills.more(holding(going)) == set()
     assert backend.criteria == []
-    assert not refills.early(1, 0)
+    assert not refills.early(1)
 
 
 def test_an_unmeasured_continuous_fetch_is_a_batch(tmp_path: Path) -> None:
@@ -1814,6 +1815,18 @@ def test_a_refill_accounts_for_the_numbers_ended_and_fetches_more(tmp_path: Path
     assert backend.retried == 1
     assert backend.criteria[0].until == pytest.approx(123.0)
     assert backend.criteria[0].stop is refill.abandoned
+
+
+def test_a_refill_has_its_fetch_say_whether_it_waited(tmp_path: Path) -> None:
+    """Test that a refill's fetch sets the event the engine gives it once it waits on its service (Refill.waited)."""
+    backend = FakeBackend(assigns_work=False)
+    going = make_number(102)
+    refills = make_refills(tmp_path, backend, [going], batch_size=2)
+    refill = Refill(frozenset({going}), None, threading.Event(), waited=threading.Event())
+
+    _ = refills.more(refill)
+
+    assert backend.criteria[0].waited is refill.waited
 
 
 def test_a_refill_gives_its_cpu_back_while_it_fetches(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

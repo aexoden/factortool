@@ -11,17 +11,18 @@ and this project adheres to
 ### Added
 
 - `--continuous` keeps a run going rather than ending it after one batch: before
-  the numbers in hand run short of the CPUs, early enough by the rate they end
-  and how long a fetch takes, it fetches more, giving up a CPU to its work but
-  not while it waits on the backend, so the CPUs neither idle nor are shared out
-  among the last numbers as a batch's end would have them. Each fetch is of
-  about a minute's work, at least two numbers a CPU, and the numbers in hand are
-  kept to `--target-duration`'s work as far as that keeps every CPU busy, so
-  that each is back within about that. It runs until interrupted, its
-  `--time-limit` passes or a backend refuses it, and the first Ctrl-C finishes
-  the numbers in hand. Each refill retries the results that failed to submit,
-  and once an hour the run refits its costs from the runs recorded since, its
-  own and `tune`'s, in a low-priority process of its own.
+  the numbers in hand run short of the CPUs, early enough by how many ended
+  during the last fetch, or the rate they end and how long a fetch takes, it
+  fetches more, giving up a CPU to its work but not while it waits on the
+  backend, so the CPUs neither idle nor are shared out among the last numbers as
+  a batch's end would have them. Each fetch is of about a minute's work, at
+  least two numbers a CPU, and the numbers in hand are kept to
+  `--target-duration`'s work as far as that keeps every CPU busy, so that each
+  is back within about that. It runs until interrupted, its `--time-limit`
+  passes or a backend refuses it, and the first Ctrl-C finishes the numbers in
+  hand. Each refill retries the results that failed to submit, and once an hour
+  the run refits its costs from the runs recorded since, its own and `tune`'s,
+  in a low-priority process of its own.
 - `--dashboard` fills the terminal with what each CPU is running and on which
   composite, against the time it is expected to take, the numbers in hand and
   their sizes, those factored and how fast, each method's runs, splits, share

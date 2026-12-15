@@ -547,13 +547,16 @@ def continuous_fetch_size(batch_controller: BatchController, cpus: int, held: in
     )
 
 
-def continuous_fetch_full(batch_controller: BatchController, cpus: int, held: int, least: int) -> bool:
+def continuous_fetch_full(batch_controller: BatchController, cpus: int, held: int) -> bool:
     """Tell whether a continuous run's fetch would be in full, rather than cut short by the numbers held.
+
+    The numbers expected to end while a refill is underway aren't counted, as the fetch gets what it has room for of
+    them (continuous_fetch_size).
 
     Returns:
         bool: True if so.
     """
-    return held + _continuous_wanted(batch_controller, cpus, least) <= batch_controller.batch_size
+    return held + _continuous_wanted(batch_controller, cpus, 0) <= batch_controller.batch_size
 
 
 def _continuous_wanted(batch_controller: BatchController, cpus: int, least: int) -> int:
@@ -828,6 +831,7 @@ class Refills:
                         exclude=frozenset(x.n for x in refill.held),
                         until=refill.until,
                         stop=refill.abandoned,
+                        waited=refill.waited,
                     )
                 )
         except PermanentHttpError as e:
@@ -857,7 +861,7 @@ class Refills:
 
         return fresh
 
-    def early(self, held: int, least: int) -> bool:
+    def early(self, held: int) -> bool:
         """Tell whether a refill made before the CPUs run short would fetch in full (continuous_fetch_full).
 
         A batch size given is always fetched in full.
@@ -868,7 +872,7 @@ class Refills:
         if self._args.batch_size > 0:
             return True
 
-        return continuous_fetch_full(self._batch_controller, self._session.config.max_threads, held, least)
+        return continuous_fetch_full(self._batch_controller, self._session.config.max_threads, held)
 
     def _account(self, held: Collection[Number]) -> bool:
         """Account for the numbers that ended since the last refill, unless the state couldn't be saved before.

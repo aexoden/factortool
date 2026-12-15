@@ -155,6 +155,7 @@ class HttpClient:
         on_rate_limit: Callable[[float], None] | None = None,
         *,
         transient_status_codes: Collection[int] = (),
+        on_delay: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the HTTP client.
 
@@ -166,6 +167,8 @@ class HttpClient:
             on_rate_limit (Callable[[float], None] | None): Called with the timestamp at which each new rate limit ends.
             transient_status_codes (Collection[int]): Status codes this service also returns for transient failures, to
                 be retried like 502, 503 and 504 rather than treated as permanent.
+            on_delay (Callable[[], None] | None): Called, in the thread making the request, whenever it is delayed by
+                more than request_interval's spacing: before a retry, and before waiting out a rate limit.
         """
         self._service_name: str = service_name
         self._request_interval: float = request_interval
@@ -175,6 +178,7 @@ class HttpClient:
         self._rate_limit_lock: threading.Lock = threading.Lock()
         self._on_rate_limit: Callable[[float], None] | None = on_rate_limit
         self._transient_status_codes: frozenset[int] = TRANSIENT_STATUS_CODES | frozenset(transient_status_codes)
+        self._on_delay: Callable[[], None] | None = on_delay
         self.session: requests.Session = requests.Session()
         self.session.headers["User-Agent"] = user_agent if user_agent is not None else build_user_agent()
 
@@ -187,6 +191,11 @@ class HttpClient:
     def next_request_at(self) -> float:
         """When request_interval allows the next request, as a time.monotonic() value."""
         return self._next_request_at
+
+    def _delayed(self) -> None:
+        """Tell on_delay, if given, that the request in this thread is delayed past request_interval's spacing."""
+        if self._on_delay is not None:
+            self._on_delay()
 
     def _pause(self, delay: float, wait: Callable[[float], bool]) -> None:
         """Wait between attempts, abandoning the request if the wait function indicates so.
@@ -214,6 +223,9 @@ class HttpClient:
                         self._next_request_at = now + self._request_interval
 
                     return
+
+            if rate_limit > 0:
+                self._delayed()
 
             if announce and rate_limit > 0:
                 logger.info("Waiting {:.0f} seconds for the {} rate limit to end", rate_limit, self._service_name)
@@ -337,6 +349,8 @@ class HttpClient:
                 logger.debug(
                     "{} {} failed after {:.2f}s: {}", method, url, time.monotonic() - start_time, type(e).__name__
                 )
+
+            self._delayed()
 
             if rate_limit_delay is not None:
                 logger.warning("{}. Retrying in {:.0f} seconds...", reason, rate_limit_delay)

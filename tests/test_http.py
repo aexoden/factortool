@@ -101,6 +101,7 @@ class ClientOptions(TypedDict, total=False):
     rate_limited_until: float
     on_rate_limit: Callable[[float], None]
     transient_status_codes: Collection[int]
+    on_delay: Callable[[], None]
 
 
 def make_client(
@@ -355,6 +356,35 @@ def test_a_shorter_rate_limit_does_not_replace_a_longer_one(monkeypatch: pytest.
     assert client.rate_limited_until == pytest.approx(START_TIME + DEFAULT_RATE_LIMIT_DELAY)
     on_rate_limit.assert_called_once_with(START_TIME + DEFAULT_RATE_LIMIT_DELAY)
     assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("statuses", "gets", "rate_limited", "delays"),
+    [
+        # Two requests spaced by request_interval, neither delayed past it.
+        ([200, 200], 2, False, 0),
+        # A failure retried.
+        ([503, 200], 1, False, 1),
+        # A 429 retried, then its rate limit waited out.
+        ([429, 200], 1, False, 2),
+        # A rate limit already in effect waited out.
+        ([200], 1, True, 1),
+    ],
+    ids=["spaced", "retried", "rate-limited", "already-limited"],
+)
+def test_a_delay_past_the_request_spacing_is_told_of(
+    monkeypatch: pytest.MonkeyPatch, statuses: list[int], gets: int, *, rate_limited: bool, delays: int
+) -> None:
+    """Test that on_delay is told of each retry and rate limit waited out, but not of the usual request spacing."""
+    on_delay = Mock()
+    outcomes = [make_response(x, {"Retry-After": "7"} if x == 429 else None) for x in statuses]
+    until = START_TIME + 45.0 if rate_limited else 0.0
+    client, sleeps = make_client(monkeypatch, outcomes, on_delay=on_delay, rate_limited_until=until)
+
+    for _ in range(gets):
+        _ = get(client, sleeping(sleeps))
+
+    assert on_delay.call_count == delays
 
 
 def test_a_rate_limit_from_a_previous_run_holds_back_the_first_request(monkeypatch: pytest.MonkeyPatch) -> None:

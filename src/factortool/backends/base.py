@@ -78,6 +78,10 @@ class FetchCriteria:
     until: float | None = None
     stop: threading.Event | None = None
 
+    # An event set once the fetch has waited on the service, for work, after a failure or for a rate limit to end, as a
+    # continuous run's refill then took longer than a refill takes.
+    waited: threading.Event | None = None
+
     def __post_init__(self) -> None:
         """Validate fetch constraints.
 
@@ -316,6 +320,7 @@ class BaseBackend(ABC):
             self._submissions.rate_limited_until,
             self._submissions.note_rate_limit,
             transient_status_codes=self.transient_status_codes,
+            on_delay=self._delayed,
         )
 
         # Set once the backend is closing, after which the worker stops when the queue is empty.
@@ -336,8 +341,9 @@ class BaseBackend(ABC):
         # The submissions set aside after SUBMIT_ATTEMPTS failures, still stored, until retry_set_aside.
         self._set_aside: list[QueuedSubmission] = []
 
-        # The criteria of the fetch underway, which may say when to give it up (_fetch_ended).
+        # The criteria of the fetch underway, which may say when to give it up (_fetch_ended), and the thread it is in.
         self._fetching: FetchCriteria | None = None
+        self._fetch_thread: int | None = None
 
         # Set once a result is resolved, accepted or rejected, or discarded as expired, which ends its assignment, and
         # cleared as a fetch asks for work, so that a fetch waiting for work while assignments are held asks again once
@@ -413,12 +419,14 @@ class BaseBackend(ABC):
             criteria = replace(criteria, count=wanted + len(left_out))
 
         criteria = self._limit_fetch_count(criteria)
+        self._fetch_thread = threading.get_ident()
         self._fetching = criteria
 
         try:
             return self._fetch_until_found(criteria, wanted)
         finally:
             self._fetching = None
+            self._fetch_thread = None
 
     def _left_out(self, criteria: FetchCriteria) -> frozenset[int]:
         """Give the composites a fetch leaves out: those excluded, and those whose results aren't yet sent.
@@ -453,6 +461,9 @@ class BaseBackend(ABC):
                 break
 
             if composites is None:
+                if criteria.waited is not None:
+                    criteria.waited.set()
+
                 if self._fetch_wait(delay):
                     break
 
@@ -481,6 +492,13 @@ class BaseBackend(ABC):
             logger.warning("Abandoning fetch from {}, as {}", self.name, ended)
 
         return set()
+
+    def _delayed(self) -> None:
+        """Note that the fetch underway, if this thread is making it, waited on the service (FetchCriteria.waited)."""
+        criteria = self._fetching
+
+        if criteria is not None and criteria.waited is not None and self._fetch_thread == threading.get_ident():
+            criteria.waited.set()
 
     def _fetch_ended(self) -> str | None:
         """Tell why the fetch underway is to be given up, as its criteria have it, if it is.
@@ -559,6 +577,9 @@ class BaseBackend(ABC):
             bool: True if the fetch should be abandoned instead.
         """
         assignments = self._held_assignments()
+
+        if criteria.waited is not None:
+            criteria.waited.set()
 
         sooner = ", or once one of them ends" if assignments else ""
 

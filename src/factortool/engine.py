@@ -149,6 +149,10 @@ class Refill(NamedTuple):
     # idled, so that the source may leave them out of the run's throughput.
     idle: Callable[[], float] = float
 
+    # Set by the source once the refill has waited on its service, for work, after a failure or for a rate limit to end,
+    # as how long it took then says nothing of how long a refill takes (_Refills.reserve).
+    waited: threading.Event | None = None
+
 
 class NumberSource(Protocol):
     """Where a continuous run gets more numbers to factor as the ones in hand run out (FactorEngine.run)."""
@@ -163,23 +167,25 @@ class NumberSource(Protocol):
         """
         ...
 
-    def early(self, held: int, least: int) -> bool:
+    def early(self, held: int) -> bool:
         """Tell whether a refill made before the CPUs run short would get a full fetch, so that it is worth making then.
 
         Called in the run's own thread while no refill is underway, so it must be quick. Without one, a refill waits
-        until fewer chains than CPUs are left.
+        until fewer chains than CPUs are left. The fetch is full whatever the numbers expected to end while a refill is
+        underway (Refill.least), of which it gets what it has room for, as a refill held back for them would come once
+        the CPUs run short, too late.
 
         Args:
             held: The numbers the run still holds.
-            least: The numbers expected to end while a refill is underway (Refill.least).
         """
         ...
 
 
 # How many times the numbers expected to end while a refill is underway a continuous run keeps in reserve, starting the
-# next refill once fewer chains than the CPUs and those are left (_Refills.reserve). The rate is an estimate, and the
-# refill's duration only the last one's, while a refill may take longer, as when the model is refitted, so the margin is
-# generous: a refill started early only gives up a CPU sooner, while one started late leaves CPUs idle.
+# next refill once fewer chains than the CPUs and those are left (_Refills.reserve). Those numbers are the last
+# refill's, or those the rate they end at and its duration give, which are estimates, while a refill may take longer,
+# as when the model is refitted, so the margin is generous: a refill started early only holds a few more numbers, while
+# one started late leaves CPUs idle.
 REFILL_MARGIN = 2
 
 # The seconds over which the rate the numbers of a continuous run end at loses half its weight (_Refills).
@@ -218,8 +224,10 @@ class _Refills[T]:
         self._ended: float = 0.0
         self._seconds: float = 0.0
 
-        # The seconds the last refill took, once measured.
+        # The seconds the last refill measured took, once one is, and the numbers ended while it was underway, with the
+        # margin (REFILL_MARGIN), kept at least half what they were for the one before, rounded down.
         self._duration: float | None = None
+        self._tail: int = 0
 
     @property
     def live(self) -> bool:
@@ -230,13 +238,19 @@ class _Refills[T]:
     def reserve(self) -> int:
         """The numbers expected to end while a refill is underway, with a margin (REFILL_MARGIN), or 0 until measured.
 
+        They are those that ended while the last refill measured was underway, or, if more, those the rate they end at
+        gives over its duration. The last numbers of a fetch are its smallest, so that they end faster than the rest,
+        and a refill is underway while they do, so that the rate, of them all, may give too few. A refill that fetched
+        nothing, or waited on its service (Refill.waited), isn't measured, and one in which the numbers held ran short
+        of the CPUs counts for twice as many, as more would have ended had there been more.
+
         Returns:
             int: The numbers.
         """
         if self._seconds <= 0 or self._duration is None:
-            return 0
+            return self._tail
 
-        return math.ceil(REFILL_MARGIN * self._ended / self._seconds * self._duration)
+        return max(self._tail, math.ceil(REFILL_MARGIN * self._ended / self._seconds * self._duration))
 
     def request(self, chains: int, hold: CpuHold) -> concurrent.futures.Future[Iterable[T]] | None:
         """Start getting more numbers, if the chains left are fewer than the CPUs, or the CPUs and the reserve.
@@ -253,7 +267,7 @@ class _Refills[T]:
             return None
 
         # A refill before the CPUs run short is made only if the source would fetch in full then.
-        if chains >= cpus and not self._source.early(self._engine.holding(), reserve):
+        if chains >= cpus and not self._source.early(self._engine.holding()):
             return None
 
         return self._executor.submit(self._refill, hold)
@@ -265,7 +279,8 @@ class _Refills[T]:
             Iterable[T]: The items.
         """
         started = time.monotonic()
-        refill = self._engine.refill(self.reserve, released=hold.released, idle=lambda: hold.idle)
+        waited = threading.Event()
+        refill = self._engine.refill(self.reserve, released=hold.released, idle=lambda: hold.idle, waited=waited)
         held = len(refill.held)
 
         elapsed = max(0.0, started - self._since)
@@ -281,11 +296,33 @@ class _Refills[T]:
         admitted = self._engine.admit(numbers)
         items = self._items(admitted)
 
-        # The time it waited to have a CPU again, while every CPU was busy, left none idle.
-        self._duration = time.monotonic() - started - hold.regaining
+        # One that fetched nothing, as the run holds enough, or waited on its service, says nothing of a refill's time.
+        if numbers and not waited.is_set():
+            # The time it waited to have a CPU again, while every CPU was busy, left none idle.
+            self._duration = time.monotonic() - started - hold.regaining
+            self._tail = self._tail_after(held, self._engine.still_held(refill.held))
+
         self._in_hand = held + len(admitted)
 
         return items
+
+    def _tail_after(self, held: int, left: int) -> int:
+        """Give the numbers to keep in reserve after a refill measured, from those that ended while it was underway.
+
+        They are REFILL_MARGIN times those, or twice that if the numbers held ran short of the CPUs before it ended, as
+        more would then have ended had there been more, but no fewer than half the last refill's, rounded down.
+
+        Args:
+            held: The numbers held as the refill started.
+            left: Those of them still held as it ended.
+
+        Returns:
+            int: The numbers.
+        """
+        ended = max(0, held - left)
+        margin = 2 * REFILL_MARGIN if left < self._engine.cpus else REFILL_MARGIN
+
+        return max(margin * ended, self._tail // 2)
 
     def abandon(self) -> None:
         """Have the refill underway abandoned, as the run has failed (Refill.abandoned)."""
@@ -425,6 +462,7 @@ class FactorEngine:
         least: int = 0,
         released: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
         idle: Callable[[], float] = float,
+        waited: threading.Event | None = None,
     ) -> Refill:
         """Describe the run to its source as it is asked for more numbers, the least of which it should fetch.
 
@@ -432,17 +470,29 @@ class FactorEngine:
             least: The least numbers to fetch (Refill.least).
             released: Gives the refill's CPU back for a block (Refill.released).
             idle: Gives the seconds the refill has been underway with no job running (Refill.idle).
+            waited: Set once the refill has waited on its service (Refill.waited).
 
         Returns:
-            Refill: The numbers held, when the run stops fetching, the least to fetch, how to give the CPU back, and how
-                long the CPUs have idled.
+            Refill: The numbers held, when the run stops fetching, the least to fetch, how to give the CPU back, how
+                long the CPUs have idled, and what to set once the refill has waited on its service.
         """
         with self._numbers_lock:
             held = frozenset(self._held())
 
         limit = self._limits.earliest
 
-        return Refill(held, None if limit is None else self._start_time + limit, self._abandoned, least, released, idle)
+        return Refill(
+            held, None if limit is None else self._start_time + limit, self._abandoned, least, released, idle, waited
+        )
+
+    def still_held(self, numbers: Collection[Number]) -> int:
+        """Count the numbers given that are still being factored (_held).
+
+        Returns:
+            int: The numbers.
+        """
+        with self._numbers_lock:
+            return sum(1 for number in self._held() if number in numbers)
 
     def holding(self) -> int:
         """Count the numbers in hand still being factored (_held).
