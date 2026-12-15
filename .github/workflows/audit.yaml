@@ -33,7 +33,7 @@ jobs:
         with:
           # CI's jobs share setup-uv's cache, which this one would save without the packages they install.
           enable-cache: false
-          version: "0.13.14"
+          version: "0.13.15"
 
       - name: Run uv advisory check
         run: uv audit --locked
