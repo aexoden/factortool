@@ -433,48 +433,48 @@ def test_only_rfc_850_years_depend_on_the_current_time(value: str, year: int) ->
         assert parse_http_date(value, now).year == year
 
 
-@pytest.mark.skipif(not hasattr(time, "tzset"), reason="Changing the local time zone requires time.tzset()")
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Changing the local time zone requires time.tzset(), which Windows lacks"
+)
 def test_retry_after_date_is_gmt(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests that an HTTP-date Retry-After header is correctly interpreted as GMT."""
-    # Work around mypy not understanding that this test only runs if time.tzset() is available.
-    if sys.platform == "win32":
-        return
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        retry_date = dt.datetime.now(tz=dt.UTC) + dt.timedelta(minutes=2)
+        response = make_response(429, {"Retry-After": retry_date.strftime("%a, %d %b %Y %H:%M:%S GMT")})
 
-    retry_date = dt.datetime.now(tz=dt.UTC) + dt.timedelta(minutes=2)
-    response = make_response(429, {"Retry-After": retry_date.strftime("%a, %d %b %Y %H:%M:%S GMT")})
-
-    monkeypatch.setenv("TZ", "America/Los_Angeles")
-    time.tzset()
-
-    try:
-        delay = get_too_many_requests_delay(response)
-    finally:
-        monkeypatch.undo()
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
         time.tzset()
 
-    assert delay == pytest.approx(120, abs=5)
+        try:
+            delay = get_too_many_requests_delay(response)
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
+        assert delay == pytest.approx(120, abs=5)
 
 
-@pytest.mark.skipif(not hasattr(time, "tzset"), reason="Changing the local time zone requires time.tzset()")
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Changing the local time zone requires time.tzset(), which Windows lacks"
+)
 def test_retry_after_asctime_date_is_gmt(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests that an HTTP-date Retry-After header in the asctime format, which names no zone, is interpreted as GMT."""
-    # Work around mypy not understanding that this test only runs if time.tzset() is available.
-    if sys.platform == "win32":
-        return
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        retry_date = dt.datetime.now(tz=dt.UTC) + dt.timedelta(minutes=2)
+        response = make_response(429, {"Retry-After": retry_date.strftime("%a %b %d %H:%M:%S %Y")})
 
-    retry_date = dt.datetime.now(tz=dt.UTC) + dt.timedelta(minutes=2)
-    response = make_response(429, {"Retry-After": retry_date.strftime("%a %b %d %H:%M:%S %Y")})
-
-    monkeypatch.setenv("TZ", "America/Los_Angeles")
-    time.tzset()
-
-    try:
-        delay = get_too_many_requests_delay(response)
-    finally:
-        monkeypatch.undo()
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
         time.tzset()
 
-    assert delay == pytest.approx(120, abs=5)
+        try:
+            delay = get_too_many_requests_delay(response)
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
+        assert delay == pytest.approx(120, abs=5)
 
 
 def test_requests_are_spaced_by_the_request_interval(monkeypatch: pytest.MonkeyPatch) -> None:

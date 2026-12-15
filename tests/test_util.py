@@ -286,31 +286,29 @@ def test_a_killed_instance_has_its_directories_removed_while_its_tools_still_run
     A tool in its own process group outlives an instance that is killed outright, and the lock does not, but nothing
     remains to collect the tool's results, so its directory is of no further use.
     """
-    # Work around mypy not understanding that this test is skipped on Windows.
-    if sys.platform == "win32":
-        return
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        base = tmp_path / "work"
+        heartbeat = tmp_path / "heartbeat"
+        command = [sys.executable, "-c", _DYING_INSTANCE, str(base), _ORPHANED_TOOL, str(heartbeat)]
 
-    base = tmp_path / "work"
-    heartbeat = tmp_path / "heartbeat"
-    command = [sys.executable, "-c", _DYING_INSTANCE, str(base), _ORPHANED_TOOL, str(heartbeat)]
+        try:
+            with subprocess.Popen(command) as instance:
+                wait_for_heartbeat(heartbeat)
+                instance.kill()
 
-    try:
-        with subprocess.Popen(command) as instance:
-            wait_for_heartbeat(heartbeat)
-            instance.kill()
+            size = heartbeat.stat().st_size
+            time.sleep(HEARTBEAT_QUIET)
 
-        size = heartbeat.stat().st_size
-        time.sleep(HEARTBEAT_QUIET)
+            assert heartbeat.stat().st_size > size
 
-        assert heartbeat.stat().st_size > size
+            with lock_directories([base]):
+                remove_stale_work_dirs(base)
 
-        with lock_directories([base]):
-            remove_stale_work_dirs(base)
-
-        assert sorted(path.name for path in base.iterdir()) == [LOCK_FILE_NAME]
-    finally:
-        with contextlib.suppress(OSError, ValueError):
-            os.kill(int(heartbeat.with_suffix(".pid").read_text()), signal.SIGKILL)
+            assert sorted(path.name for path in base.iterdir()) == [LOCK_FILE_NAME]
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(heartbeat.with_suffix(".pid").read_text()), signal.SIGKILL)
 
 
 def test_stale_work_dirs_tolerate_a_missing_base(tmp_path: Path) -> None:

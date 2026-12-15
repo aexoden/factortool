@@ -57,21 +57,23 @@ def test_a_trees_cpu_time_counts_a_helper_that_has_ended(tmp_path: Path) -> None
 @posix_only
 def test_a_trees_cpu_time_counts_a_running_helper() -> None:
     """Test that a tool's tree counts the CPU time a helper process it is still waiting for has used so far."""
-    spin = "while True:\\n    pass\\n"
-    script = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', '{spin}'])\n"
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        spin = "while True:\\n    pass\\n"
+        script = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', '{spin}'])\n"
 
-    with subprocess.Popen([sys.executable, "-c", script], process_group=0) as process:
-        try:
-            deadline = time.monotonic() + 30
-            used = 0.0
+        with subprocess.Popen([sys.executable, "-c", script], process_group=0) as process:
+            try:
+                deadline = time.monotonic() + 30
+                used = 0.0
 
-            while (used := tree_cpu_time(process.pid) or 0.0) < 0.5 and time.monotonic() < deadline:
-                time.sleep(0.05)
-        finally:
-            # The helper is killed with the tool, in its process group.
-            os.killpg(process.pid, signal.SIGKILL)
+                while (used := tree_cpu_time(process.pid) or 0.0) < 0.5 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            finally:
+                # The helper is killed with the tool, in its process group.
+                os.killpg(process.pid, signal.SIGKILL)
 
-    assert used >= 0.5
+        assert used >= 0.5
 
 
 @posix_only
@@ -82,26 +84,28 @@ def test_the_cpu_time_of_a_process_that_has_gone_is_unknown() -> None:
     assert tree_cpu_time(int(process.stdout)) is None
 
 
-@pytest.mark.skipif(not hasattr(os, "sysconf"), reason="The clock ticks are POSIX's")
+@pytest.mark.skipif(sys.platform == "win32", reason="The clock ticks are POSIX's")
 def test_a_trees_cpu_time_is_read_from_the_stat_files_of_its_processes(tmp_path: Path) -> None:
     """Test that the tree's processes are found by their parents, each counting the children it waited for."""
-    ticks = os.sysconf("SC_CLK_TCK")
-    processes = {
-        # pid: (parent, user, system, children's user, children's system)
-        10: (1, 1, 2, 3, 4),
-        11: (10, 10, 0, 0, 0),
-        12: (11, 20, 0, 0, 0),
-        13: (1, 1000, 0, 0, 0),
-    }
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        ticks = os.sysconf("SC_CLK_TCK")
+        processes = {
+            # pid: (parent, user, system, children's user, children's system)
+            10: (1, 1, 2, 3, 4),
+            11: (10, 10, 0, 0, 0),
+            12: (11, 20, 0, 0, 0),
+            13: (1, 1000, 0, 0, 0),
+        }
 
-    for pid, (parent, *times) in processes.items():
-        (tmp_path / str(pid)).mkdir()
-        fields = ["S", str(parent), *["0"] * 9, *map(str, times), "0"]
-        _ = (tmp_path / str(pid) / "stat").write_text(f"{pid} (a (tool)) {' '.join(fields)}\n", encoding="ascii")
+        for pid, (parent, *times) in processes.items():
+            (tmp_path / str(pid)).mkdir()
+            fields = ["S", str(parent), *["0"] * 9, *map(str, times), "0"]
+            _ = (tmp_path / str(pid) / "stat").write_text(f"{pid} (a (tool)) {' '.join(fields)}\n", encoding="ascii")
 
-    assert cpu_time._proc_tree_cpu_time(10, tmp_path) == pytest.approx(40 / ticks)
-    assert cpu_time._proc_tree_cpu_time(11, tmp_path) == pytest.approx(30 / ticks)
-    assert cpu_time._proc_tree_cpu_time(99, tmp_path) is None
+        assert cpu_time._proc_tree_cpu_time(10, tmp_path) == pytest.approx(40 / ticks)
+        assert cpu_time._proc_tree_cpu_time(11, tmp_path) == pytest.approx(30 / ticks)
+        assert cpu_time._proc_tree_cpu_time(99, tmp_path) is None
 
 
 def test_a_trees_cpu_time_can_be_read_by_walking_it_from_its_root() -> None:

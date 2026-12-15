@@ -47,19 +47,21 @@ def test_a_priority_that_cant_be_lowered_is_left_as_it_is(monkeypatch: pytest.Mo
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no niceness")
 def test_a_process_is_made_as_nice_as_it_can_be(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that lowering a process's priority on POSIX systems sets the lowest niceness, whatever it started with."""
-    setpriority = Mock()
-    # Mocked too, as giving the test's own process the idle policy would starve it for the tests it has left.
-    setscheduler = Mock()
-    monkeypatch.setattr("factortool.processes.os.setpriority", setpriority, raising=True)
-    monkeypatch.setattr("factortool.processes.os.sched_setscheduler", setscheduler, raising=sys.platform == "linux")
-    processes.lower_priority()
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        setpriority = Mock()
+        # Mocked too, as giving the test's own process the idle policy would starve it for the tests it has left.
+        setscheduler = Mock()
+        monkeypatch.setattr("factortool.processes.os.setpriority", setpriority, raising=True)
+        monkeypatch.setattr("factortool.processes.os.sched_setscheduler", setscheduler, raising=sys.platform == "linux")
+        processes.lower_priority()
 
-    setpriority.assert_called_once_with(os.PRIO_PROCESS, 0, processes.LOWEST_NICENESS)
+        setpriority.assert_called_once_with(os.PRIO_PROCESS, 0, processes.LOWEST_NICENESS)
 
-    if sys.platform == "linux":
-        setscheduler.assert_called_once_with(0, os.SCHED_IDLE, os.sched_param(0))
-    else:
-        setscheduler.assert_not_called()
+        if sys.platform == "linux":
+            setscheduler.assert_called_once_with(0, os.SCHED_IDLE, os.sched_param(0))
+        else:
+            setscheduler.assert_not_called()
 
 
 def test_a_helper_process_log_is_logged_by_its_command(tmp_path: Path) -> None:

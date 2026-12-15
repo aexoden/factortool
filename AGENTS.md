@@ -68,11 +68,12 @@ CI does.
   on some platforms under such a check. Start a module that isn't imported on
   Windows, as `reaper.py` and its tests, with a top-level
   `assert sys.platform != "win32"`, past which mypy checks nothing there, and
-  leave its tests out there (`collect_ignore` in `tests/conftest.py`). Check
-  another platform with `uv run mypy --platform darwin .` (or `win32`).
-  basedpyright checks every platform's side wherever it runs, but as if each
-  platform had every other's functions, so only mypy catches a call to one
-  missing on that platform.
+  leave its tests out there (`collect_ignore` in `tests/conftest.py`). mypy
+  checks the tests pytest skips, so one skipped on Windows nests its body under
+  `if sys.platform != "win32":` as well. Check another platform with
+  `uv run mypy --platform darwin .` (or `win32`). basedpyright checks every
+  platform's side wherever it runs, but as if each platform had every other's
+  functions, so only mypy catches a call to one missing on that platform.
 - Settings are a closed set: an unknown key is an error, and a removed setting
   is rejected with a message saying what to do instead
   (`Config.reject_removed_settings`). `config.dist.json` holds the defaults.

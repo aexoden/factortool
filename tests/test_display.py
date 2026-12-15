@@ -301,17 +301,21 @@ def scheduling_policy() -> int | None:
 
 def report_priority(path: Path, _messages: object) -> None:
     """Write the niceness of the dashboard's process, and on Linux its scheduling policy, to a file, and end."""
-    _ = path.write_text(f"{os.getpriority(os.PRIO_PROCESS, 0)} {scheduling_policy()}", encoding="utf-8")
+    # Only a test skipped on Windows calls this, so there its body is hidden from mypy, which lacks niceness there.
+    if sys.platform != "win32":
+        _ = path.write_text(f"{os.getpriority(os.PRIO_PROCESS, 0)} {scheduling_policy()}", encoding="utf-8")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no niceness")
 def test_a_dashboard_is_drawn_at_the_commands_own_priority(tmp_path: Path) -> None:
     """Test that the dashboard's process keeps the command's priority, as a lower one would freeze it while busy."""
-    path = tmp_path / "priority"
-    display: Display[object] = Display(partial(report_priority, path))
-    display.close()
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        path = tmp_path / "priority"
+        display: Display[object] = Display(partial(report_priority, path))
+        display.close()
 
-    assert path.read_text(encoding="utf-8") == f"{os.getpriority(os.PRIO_PROCESS, 0)} {scheduling_policy()}"
+        assert path.read_text(encoding="utf-8") == f"{os.getpriority(os.PRIO_PROCESS, 0)} {scheduling_policy()}"
 
 
 def test_what_would_be_written_to_standard_error_is_logged() -> None:

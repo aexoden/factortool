@@ -739,39 +739,41 @@ def test_a_helper_that_escapes_killing_its_tools_group_is_killed(
 
     It is killed whether the run waits for it, as when the tool is abandoned, or ends without it, at its deadline.
     """
-    heartbeat = tmp_path / "heartbeat"
-    killpg = os.killpg
-    missed: list[int] = []
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        heartbeat = tmp_path / "heartbeat"
+        killpg = os.killpg
+        missed: list[int] = []
 
-    def kill_only_the_tool_first(pgid: int, signum: int) -> None:
-        if not missed:
-            missed.append(pgid)
-            os.kill(pgid, signum)
+        def kill_only_the_tool_first(pgid: int, signum: int) -> None:
+            if not missed:
+                missed.append(pgid)
+                os.kill(pgid, signum)
+            else:
+                killpg(pgid, signum)
+
+        def abandon() -> None:
+            wait_for_heartbeat(heartbeat)
+            tools.abandon_tools()
+
+        monkeypatch.setattr(os, "killpg", kill_only_the_tool_first, raising=True)
+        start = time.monotonic()
+
+        if killed_by == "abandonment":
+            thread = threading.Thread(target=abandon)
+            thread.start()
+
+            with pytest.raises(Interrupted):
+                _ = run_tool(make_tool_with_helper(heartbeat), tmp_path, 1)
+
+            thread.join()
         else:
-            killpg(pgid, signum)
+            with tool_deadline(start + 1.0), pytest.raises(ToolDeadlineExceeded):
+                _ = run_tool(make_tool_with_helper(heartbeat), tmp_path, 1)
 
-    def abandon() -> None:
-        wait_for_heartbeat(heartbeat)
-        tools.abandon_tools()
-
-    monkeypatch.setattr(os, "killpg", kill_only_the_tool_first, raising=True)
-    start = time.monotonic()
-
-    if killed_by == "abandonment":
-        thread = threading.Thread(target=abandon)
-        thread.start()
-
-        with pytest.raises(Interrupted):
-            _ = run_tool(make_tool_with_helper(heartbeat), tmp_path, 1)
-
-        thread.join()
-    else:
-        with tool_deadline(start + 1.0), pytest.raises(ToolDeadlineExceeded):
-            _ = run_tool(make_tool_with_helper(heartbeat), tmp_path, 1)
-
-    assert missed
-    assert time.monotonic() - start < TOOL_STOP_TIMEOUT
-    assert heartbeat_stopped(heartbeat)
+        assert missed
+        assert time.monotonic() - start < TOOL_STOP_TIMEOUT
+        assert heartbeat_stopped(heartbeat)
 
 
 def test_stopping_a_group_of_runs_kills_its_tools_and_those_started_in_it_later(tmp_path: Path) -> None:
@@ -873,30 +875,34 @@ def test_a_reaper_that_does_not_exit_is_killed(monkeypatch: pytest.MonkeyPatch) 
 
     Abandonment repeats while the run goes on, but the reaper is killed once.
     """
-    monkeypatch.setattr("factortool.tools.REAPER_GRACE", 0.1, raising=True)
-    process = Mock(spec=tools._ToolProcess, pid=1234, reaper=True, reaper_timer=None)
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        monkeypatch.setattr("factortool.tools.REAPER_GRACE", 0.1, raising=True)
+        process = Mock(spec=tools._ToolProcess, pid=1234, reaper=True, reaper_timer=None)
 
-    tools._kill_tool(process, None)
-    timer = cast("threading.Timer", process.reaper_timer)
-    tools._kill_tool(process, None)
-    tools._kill_tool(process, None)
+        tools._kill_tool(process, None)
+        timer = cast("threading.Timer", process.reaper_timer)
+        tools._kill_tool(process, None)
+        tools._kill_tool(process, None)
 
-    assert cast("threading.Timer", process.reaper_timer) is timer
+        assert cast("threading.Timer", process.reaper_timer) is timer
 
-    timer.join(TOOL_STOP_TIMEOUT)
-    send_signal = cast("Mock", process.send_signal)
+        timer.join(TOOL_STOP_TIMEOUT)
+        send_signal = cast("Mock", process.send_signal)
 
-    assert [call.args for call in send_signal.call_args_list] == [(signal.SIGTERM,)] * 3 + [(signal.SIGKILL,)]
+        assert [call.args for call in send_signal.call_args_list] == [(signal.SIGTERM,)] * 3 + [(signal.SIGKILL,)]
 
 
 @linux_only
 def test_a_tool_with_detached_helpers_does_not_inherit_ignored_signals(tmp_path: Path) -> None:
     """Test that the tool doesn't inherit the signals Python ignores, SIGPIPE among them, as subprocess ensures."""
-    # Python ignores them itself, so the tool is grep.
-    status = run_tool(["grep", "^SigIgn:", "/proc/self/status"], tmp_path, 1, detached_helpers=True).stdout
-    ignored = int(status.split()[1], 16)
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        # Python ignores them itself, so the tool is grep.
+        status = run_tool(["grep", "^SigIgn:", "/proc/self/status"], tmp_path, 1, detached_helpers=True).stdout
+        ignored = int(status.split()[1], 16)
 
-    assert not ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1))
+        assert not ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1))
 
 
 @linux_only

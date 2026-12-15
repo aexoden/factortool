@@ -180,15 +180,17 @@ def test_giving_up_abandons_the_wait_for_the_process(refresher: ModelRefresher) 
 @pytest.mark.skipif(sys.platform == "win32", reason="The test kills the helper process with SIGKILL")
 def test_a_process_lost_while_idle_is_started_afresh(refresher: ModelRefresher) -> None:
     """Test that a helper process that died between calls is replaced, rather than failing every call after."""
-    assert refresher.refit_if_due(never) is None
-    os.kill(refresher._run(never, os.getpid), signal.SIGKILL)
-    deadline = time.monotonic() + 10
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        assert refresher.refit_if_due(never) is None
+        os.kill(refresher._run(never, os.getpid), signal.SIGKILL)
+        deadline = time.monotonic() + 10
 
-    while time.monotonic() < deadline and refresher.assess([40], never) is not None:
-        time.sleep(0.05)
+        while time.monotonic() < deadline and refresher.assess([40], never) is not None:
+            time.sleep(0.05)
 
-    assert refresher.refit_if_due(never) is None
-    assert refresher.assess([40], never) is not None
+        assert refresher.refit_if_due(never) is None
+        assert refresher.assess([40], never) is not None
 
 
 def test_a_timeout_the_function_raises_is_not_taken_for_the_wait() -> None:

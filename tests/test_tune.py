@@ -3128,10 +3128,12 @@ def test_tunings_processes_take_the_lowest_priority_and_tuning_keeps_its_own(
     refit_process: concurrent.futures.ProcessPoolExecutor,
 ) -> None:
     """Test that the processes refitting the costs and choosing the runs are as nice as can be, and tuning isn't."""
-    niceness = os.getpriority(os.PRIO_PROCESS, 0)
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
+    if sys.platform != "win32":
+        niceness = os.getpriority(os.PRIO_PROCESS, 0)
 
-    assert refit_process.submit(os.getpriority, os.PRIO_PROCESS, 0).result() == processes.LOWEST_NICENESS
-    assert os.getpriority(os.PRIO_PROCESS, 0) == niceness
+        assert refit_process.submit(os.getpriority, os.PRIO_PROCESS, 0).result() == processes.LOWEST_NICENESS
+        assert os.getpriority(os.PRIO_PROCESS, 0) == niceness
 
 
 def test_the_choosing_process_chooses_the_runs_a_planner_here_would(

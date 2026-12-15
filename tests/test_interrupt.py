@@ -185,10 +185,10 @@ def test_another_signal_after_an_abort_exits_immediately(
     hard_exit.assert_called_once_with(ExitStatus.INTERRUPTED)
 
 
-@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="SIGHUP does not exist on this platform")
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGHUP")
 def test_a_repeated_hangup_does_not_exit_immediately(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that the second SIGHUP a closing terminal can send is not taken as a demand to exit without cleanup."""
-    # Work around mypy not skipping parsing this test on Windows.
+    # mypy checks a test pytest skips, so on Windows, where this one is, the body is hidden from it.
     if sys.platform != "win32":
         hard_exit = Mock()
         monkeypatch.setattr("factortool.interrupt.os._exit", hard_exit, raising=True)
