@@ -213,6 +213,11 @@ class BatchController:
         )
 
     @property
+    def target_duration(self) -> float:
+        """The seconds a batch is sized to take."""
+        return self._target_duration
+
+    @property
     def batch_size(self) -> int:
         """Current batch size: the number expected to take the target duration, limited by BATCH_MAX_GROWTH.
 

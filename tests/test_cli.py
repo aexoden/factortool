@@ -1982,6 +1982,76 @@ def test_the_throughput_is_recorded_once_a_batch_is_factored_if_more_than_a_refi
     assert refills._factored == 1
 
 
+@pytest.mark.parametrize(("idle", "recorded"), [(0.0, True), (300.0, False)])
+def test_the_throughput_is_recorded_once_a_batchs_time_has_passed_if_too_few_are_factored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, idle: float, recorded: bool
+) -> None:
+    """Test that a throughput measured too high is put right once the time a batch is sized to take has passed.
+
+    Its batch, and the refills sized from it, would take far longer than that to factor, keeping it, and the refills'
+    size, as they are meanwhile. The time a refill left the CPUs idle doesn't count.
+    """
+    now = 1000.0
+    monkeypatch.setattr("factortool.cli.main.time", fake_time(monotonic=lambda: now))
+    backend = FakeBackend(assigns_work=False)
+    numbers = [make_number(n) for n in (4, 6, 8)]
+    refills = make_refills(tmp_path, backend, numbers)
+
+    # Seventy-four numbers in 78 seconds: a batch of 148, of which three are fetched and two factored in ten minutes.
+    refills._batch_controller.record_batch(74, 78.0)
+
+    for number, factors in zip(numbers[:2], ([2, 2], [2, 3]), strict=True):
+        number.prime_factors = factors
+        number.composite_factors = []
+
+    now += 599.0
+    _ = refills.more(Refill(frozenset({numbers[2]}), None, threading.Event(), idle=lambda: idle))
+
+    assert stored_measurement(tmp_path).seconds == pytest.approx(78.0, abs=1.0)
+    assert backend.criteria[-1].count == 56
+
+    now += 1.0
+    _ = refills.more(holding(numbers[2]))
+
+    assert stored_measurement(tmp_path).seconds == pytest.approx(678.0 if recorded else 78.0, abs=1.0)
+    assert (backend.criteria[-1].count < 56) == recorded
+
+
+def test_the_throughput_of_a_batch_size_given_is_not_recorded_in_time(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a continuous run with a batch size given records its throughput only once a refill's is factored."""
+    now = 1000.0
+    monkeypatch.setattr("factortool.cli.main.time", fake_time(monotonic=lambda: now))
+    backend = FakeBackend(assigns_work=False)
+    numbers = [make_number(n) for n in (4, 6, 8)]
+    refills = make_refills(tmp_path, backend, numbers, batch_size=3)
+    numbers[0].prime_factors = [2, 2]
+    numbers[0].composite_factors = []
+
+    now += 3600.0
+    _ = refills.more(holding(*numbers[1:]))
+
+    assert not batch_recorded(tmp_path)
+
+
+def stored_measurement(tmp_path: Path) -> BatchMeasurement:
+    """Read the one batch measurement a run in the directory stored.
+
+    Returns:
+        BatchMeasurement: The measurement.
+    """
+    database = StateDatabase(tmp_path / "state" / "factortool.db")
+
+    try:
+        with database.transaction() as db:
+            (measurement,) = load_measurements(db)
+    finally:
+        database.close()
+
+    return measurement
+
+
 @pytest.mark.parametrize(("idle", "seconds"), [(3600.0, 10.0), (0.0, 3610.0)])
 def test_the_throughput_leaves_out_the_time_a_refill_left_the_cpus_idle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, idle: float, seconds: float

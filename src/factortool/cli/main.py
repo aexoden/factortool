@@ -729,14 +729,16 @@ class Refills:
     Each refill first reports the numbers that ended since the last, those the engine gave up on as their assignments
     expired among them, as a batch does at its end (report), and queues again the results set aside after failing
     (Backend.retry_set_aside), as the next run would. The throughput is recorded once as many numbers have been factored
-    as the last refill fetched, or a batch has, if more, so that the batch size may grow as a batch run's does, over the
-    time since it was last recorded less the time refills were underway while no job ran (Refill.idle), so that it is
-    measured as a batch's is. A refill takes up the model refitted if one is due (ModelRefresher), then fetches the
-    numbers continuous_fetch_size gives, or the batch size given, none if the run already holds enough, leaving out
-    those already held and giving up at the run's time limit or once the run fails, giving the refill's CPU back to the
-    run while it does (Refill.released), and has the model explore what the refill adds, taking over its explorer. It
-    stops fetching once an interrupt asks it to, the backend has refused a request or stopped sending results, or the
-    state couldn't be saved, leaving the numbers in hand to be finished.
+    as the last refill fetched, or a batch has, if more, so that the batch size may grow as a batch run's does, or once
+    the time a batch is sized to take has passed, so that a throughput measured too high, which makes the batch too
+    large to be factored in that time, is soon put right (_record_due). It is over the time since it was last recorded
+    less the time refills were underway while no job ran (Refill.idle), so that it is measured as a batch's is. A refill
+    takes up the model refitted if one is due (ModelRefresher), then fetches the numbers continuous_fetch_size gives, or
+    the batch size given, none if the run already holds enough, leaving out those already held and giving up at the
+    run's time limit or once the run fails, giving the refill's CPU back to the run while it does (Refill.released), and
+    has the model explore what the refill adds, taking over its explorer. It stops fetching once an interrupt asks it
+    to, the backend has refused a request or stopped sending results, or the state couldn't be saved, leaving the
+    numbers in hand to be finished.
 
     The model it takes up isn't the session's (Session.model), which stays the one the run started with.
     """
@@ -902,13 +904,35 @@ class Refills:
         self.in_hand -= ended
         self._factored += len([x for x in ended if x.factored])
 
-        # A batch size given doesn't grow, so the throughput is recorded as a batch of it would be.
-        batch = 0 if self._args.batch_size > 0 else self._batch_controller.batch_size
-
-        if self._factored >= max(1, self._fetched, batch):
+        if self._record_due():
             self._record()
 
         report(self._session, ended)
+
+    def _record_due(self) -> bool:
+        """Tell whether the throughput is to be recorded, a number having been factored since it last was.
+
+        It is once as many have been factored as the last refill fetched, or, where the batch is sized automatically, as
+        a batch has, if more, so that it may grow as a batch run's does. A batch size given doesn't grow, so that the
+        throughput is recorded as a batch of it would be. An automatic batch is recorded too once the time it is sized
+        to take has passed, as one sized from a throughput measured too high, or a refill sized from it, would take
+        longer, keeping the throughput from being put right for as long.
+
+        Returns:
+            bool: True if so.
+        """
+        controller = self._batch_controller
+
+        if self._factored < 1:
+            return False
+
+        if self._args.batch_size > 0:
+            return self._factored >= self._fetched
+
+        return (
+            self._factored >= max(self._fetched, controller.batch_size)
+            or self._measuring(time.monotonic()) >= controller.target_duration
+        )
 
     def _state_saved(self) -> bool:
         """Whether every step of accounting for the numbers so far has succeeded (Cleanup.failed).
@@ -918,11 +942,18 @@ class Refills:
         """
         return not self._session.cleanup.failed
 
+    def _measuring(self, now: float) -> float:
+        """Give the seconds from when the throughput was last recorded to a monotonic time, but the CPUs' idle refills.
+
+        Returns:
+            float: The seconds.
+        """
+        return max(0.0, now - self._since - self._idle)
+
     def _record(self) -> None:
         """Record the throughput since it was last recorded (record_throughput), leaving out the CPUs' idle refills."""
         now = time.monotonic()
-        duration = max(0.0, now - self._since - self._idle)
-        record_throughput(self._args, self._session, self._batch_controller, self._factored, duration)
+        record_throughput(self._args, self._session, self._batch_controller, self._factored, self._measuring(now))
         self._since = now
         self._factored = 0
         self._idle = 0.0
