@@ -577,7 +577,7 @@ class ScriptedInbox:
         self.script: list[tuple[float, object]] = [*script, (max((x[0] for x in script), default=0.0) + 10, Stop())]
         self.late: dict[float, float] = late or {}
 
-    def get(self, block: bool = True, timeout: float | None = None) -> object:  # ruff: ignore[boolean-default-value-positional-argument] (As a queue's)
+    def get(self, block: bool = True, timeout: float | None = None) -> object:  # ruff: ignore[boolean-positional-parameter-default] (As a queue's)
         """Wait for the next message until the timeout, moving the clock on to it, or to the timeout.
 
         Returns:
@@ -754,7 +754,7 @@ class FloodInbox:
         """Deliver messages by a clock."""
         self.clock: list[float] = clock
 
-    def get(self, block: bool = True, timeout: float | None = None) -> object:  # ruff: ignore[boolean-default-value-positional-argument, unused-method-argument] (As a queue's)
+    def get(self, block: bool = True, timeout: float | None = None) -> object:  # ruff: ignore[boolean-positional-parameter-default, unused-method-parameter] (As a queue's)
         """Take the next message, which is always there.
 
         Returns:

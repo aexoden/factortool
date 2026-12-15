@@ -205,7 +205,7 @@ class EcmRun(NamedTuple):
     found: tuple[int, ...] | None = None
 
 
-def factor_ecm(  # ruff: ignore[too-many-arguments] (The curves and which chunk they are, apart from the run's place)
+def factor_ecm(  # ruff: ignore[too-many-parameters] (The curves and which chunk they are, apart from the run's place)
     n: int,
     level: int,
     yafu: YafuPaths,
@@ -262,7 +262,7 @@ class MethodRun(NamedTuple):
     threads: int
 
 
-def run_ecm(  # ruff: ignore[too-many-arguments] (The curves, where they run, and whether tuning checks with them)
+def run_ecm(  # ruff: ignore[too-many-parameters] (The curves, where they run, and whether tuning checks with them)
     n: int, curves: int, b1: int, yafu: YafuPaths, runs: RunLog | None, *, check: bool = False
 ) -> tuple[MethodRun, EcmWork, tuple[int, ...] | None, bool]:
     """Run curves of ECM with a B1 on a number via YAFU, with as many threads as the current job's CPUs.
@@ -750,7 +750,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
     # Guards the factors, the progress and a level's chunks while chunks of a level of ECM run at once (ChunkedLevel).
     _lock: threading.RLock
 
-    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (Resuming needs factors and progress)
+    def __init__(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (Resuming needs factors and progress)
         self,
         n: int,
         config: Config,
@@ -1203,7 +1203,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         return True
 
-    def _replace_composite(  # ruff: ignore[too-many-arguments] (The run's outcome, and whose work it is)
+    def _replace_composite(  # ruff: ignore[too-many-parameters] (The run's outcome, and whose work it is)
         self,
         n: int,
         method: str,
@@ -1477,7 +1477,7 @@ class Number:  # ruff: ignore[too-many-public-methods] (The engine runs each kin
 
         return factors
 
-    def _run_method(  # ruff: ignore[too-many-arguments] (How the run's outcome is applied, and its tool limited)
+    def _run_method(  # ruff: ignore[too-many-parameters] (How the run's outcome is applied, and its tool limited)
         self,
         n: int,
         method: str,

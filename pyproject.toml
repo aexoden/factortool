@@ -103,8 +103,8 @@ preview = true
 select = ["ALL"]
 ignore = [
   "missing-trailing-comma",
-  "docstring-extraneous-exception",  # Docstrings document the exceptions a function's callees raise through it.
-  "error-suffix-on-exception-name",  # Some exceptions signal control flow, such as an interrupt, rather than an error.
+  "extraneous-docstring-exception",  # Docstrings document the exceptions a function's callees raise through it.
+  "exception-class-without-error-suffix",  # Some exceptions signal control flow, such as an interrupt, rather than an error.
 ]
 
 [tool.ruff.lint.flake8-copyright]
@@ -123,13 +123,13 @@ lines-between-types = 1
 ]
 "tests/*.py" = [
   "assert",
-  "boolean-type-hint-positional-argument",  # Parametrized tests take their parameters positionally.
+  "boolean-annotated-positional-parameter",  # Parametrized tests take their parameters positionally.
   "magic-value-comparison",  # Tests compare against the values they expect.
   "private-member-access",
   "subprocess-without-shell-equals-true",  # Tests run fixed commands of their own.
   "suspicious-subprocess-import",  # Tests start processes to check how tools and locks behave.
-  "too-many-arguments",  # Tests take fixtures and parameters as arguments.
-  "too-many-positional-arguments",  # pytest passes fixtures and parameters positionally.
+  "too-many-parameters",  # Tests take fixtures and parameters as arguments.
+  "too-many-positional-parameters",  # pytest passes fixtures and parameters positionally.
 ]
 
 [tool.ruff.lint.pydocstyle]

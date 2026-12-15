@@ -121,7 +121,7 @@ def parent_ended() -> bool:
 class Inbox[T](Protocol):
     """Where a dashboard's messages, of type T, come from, as the queue its process is given (Display)."""
 
-    def get(self, block: bool = True, timeout: float | None = None) -> T:  # ruff: ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument] (As a queue's)
+    def get(self, block: bool = True, timeout: float | None = None) -> T:  # ruff: ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default] (As a queue's)
         """Take the next message, waiting for one at most the seconds given, if any.
 
         Raises:
@@ -424,12 +424,12 @@ def _log_thread_exception(args: threading.ExceptHookArgs) -> None:
     logger.opt(exception=(args.exc_type, args.exc_value, args.exc_traceback)).error("Uncaught exception in {}", name)
 
 
-def _log_warning(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (As warnings.showwarning)
+def _log_warning(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (As warnings.showwarning)
     message: Warning | str,
     category: type[Warning],
     filename: str,
     lineno: int,
-    file: TextIO | None = None,  # ruff: ignore[unused-function-argument] (Logged rather than written to it)
+    file: TextIO | None = None,  # ruff: ignore[unused-function-parameter] (Logged rather than written to it)
     line: str | None = None,
 ) -> None:
     """Log a Python warning as a warning, as warnings.showwarning."""
@@ -667,7 +667,7 @@ class JobsTable:
         self._labels: dict[tuple[str | JobLabel, str, bool, int], list[Segment]] = {}
         self._bars: dict[tuple[int, bool], list[Segment]] = {}
 
-    def lines(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The console, the jobs and the CPUs)
+    def lines(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (The console, the jobs and the CPUs)
         self,
         console: Console,
         options: ConsoleOptions,
@@ -740,7 +740,7 @@ class JobsTable:
 
         return [Segment.adjust_line_length(x, width) for x in lines]
 
-    def _column(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The console, the rows and the room)
+    def _column(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (The console, the rows and the room)
         self,
         console: Console,
         options: ConsoleOptions,
@@ -1051,7 +1051,7 @@ if sys.platform == "win32":
 
 else:
 
-    def enable_escapes(file: TextIO) -> bool:  # ruff: ignore[unused-function-argument] (Windows' needs it)
+    def enable_escapes(file: TextIO) -> bool:  # ruff: ignore[unused-function-parameter] (Windows' needs it)
         """Have a terminal act on ANSI escapes, which it does already where it isn't a Windows console.
 
         Returns:

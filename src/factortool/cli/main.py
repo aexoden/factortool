@@ -201,7 +201,7 @@ class Cleanup:
         except OSError as e:
             logger.error("Failed to {}: {}", description, e)
             self.failed = True
-        except Exception:  # ruff: ignore[blind-except] (A bug in one step must not skip the rest)
+        except Exception:  # ruff: ignore[catch-exception-or-base-exception] (A bug in one step must not skip the rest)
             logger.exception("Failed to {}", description)
             self.failed = True
 
@@ -661,7 +661,7 @@ class Refills:
     The model it takes up isn't the session's (Session.model), which stays the one the run started with.
     """
 
-    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The run and its parts)
+    def __init__(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (The run and its parts)
         self,
         args: Arguments,
         session: Session,
@@ -948,7 +948,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
     return factor_numbers(args, session, batch_controller, numbers, refills)
 
 
-def start_refills(  # ruff: ignore[too-many-arguments] (The run, its first numbers, and its model's versions)
+def start_refills(  # ruff: ignore[too-many-parameters] (The run, its first numbers, and its model's versions)
     args: Arguments,
     session: Session,
     batch_controller: BatchController,

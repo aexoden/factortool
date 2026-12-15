@@ -1024,7 +1024,7 @@ class _Assessor:
 
         return cost, near and forecast is not None and forecast.estimate is not None
 
-    def term(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The step, its share and what it is)
+    def term(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (The step, its share and what it is)
         self,
         digits: int,
         step: Step,
@@ -1168,7 +1168,7 @@ def held_out_fit(ecm: EcmFit) -> EcmFit | None:
     return EcmFit.fit([run for runs in ecm.runs.values() for run in runs if not run.ecm_check])
 
 
-def held_out_estimate(  # ruff: ignore[too-many-arguments] (The fit, and the check's run)
+def held_out_estimate(  # ruff: ignore[too-many-parameters] (The fit, and the check's run)
     held_out: EcmFit | None,
     b1: int,
     curves: int,
@@ -2708,7 +2708,7 @@ def forecast_time(candidate: Candidate) -> float:
     return 0.0 if candidate.projected else candidate.wall or 0.0
 
 
-def simulate(  # ruff: ignore[too-many-arguments] (How a schedule runs, and what it learns as runs end)
+def simulate(  # ruff: ignore[too-many-parameters] (How a schedule runs, and what it learns as runs end)
     assessment: Assessment,
     *,
     cpus: int,

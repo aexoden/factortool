@@ -837,7 +837,7 @@ def test_a_tool_that_finished_before_its_group_was_stopped_keeps_its_result(
         with tool_group(group):
             try:
                 results.append(run_tool([sys.executable, "-c", "print('found')"], tmp_path, 1))
-            except BaseException as e:  # ruff: ignore[blind-except] (The test checks what the run raised)
+            except BaseException as e:  # ruff: ignore[catch-exception-or-base-exception] (The test checks what the run raised)
                 results.append(e)
 
     thread = threading.Thread(target=run)

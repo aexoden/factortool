@@ -336,7 +336,7 @@ def _read_factors(db: sqlite3.Connection, runs: Sequence[int]) -> dict[int, list
         "list[tuple[int, str, int]]",
         db.execute(
             # Only placeholders are joined into the statement.
-            f"SELECT run_id, factor, multiplicity FROM run_factors WHERE run_id IN ({','.join('?' * len(runs))})",  # ruff: ignore[hardcoded-sql-expression] (Only placeholders are joined into it)
+            f"SELECT run_id, factor, multiplicity FROM run_factors WHERE run_id IN ({','.join('?' * len(runs))})",  # ruff: ignore[suspicious-sql-string-construction] (Only placeholders are joined into it)
             list(runs),
         ).fetchall(),
     ):

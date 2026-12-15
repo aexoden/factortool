@@ -248,7 +248,7 @@ class CpuPool:
 
         return submitted
 
-    def run[T](  # ruff: ignore[too-many-arguments] (Each of the run's rules is a function of an item, given by name)
+    def run[T](  # ruff: ignore[too-many-parameters] (Each of the run's rules is a function of an item, given by name)
         self,
         items: Iterable[T],
         work: Callable[[T], Successors[T]],
@@ -422,7 +422,7 @@ class _Watching[T]:
 class _RunState[T]:
     """The items queued and the jobs running in a run of a CpuPool."""
 
-    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The run's rules, as CpuPool.run's)
+    def __init__(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (The run's rules, as CpuPool.run's)
         self,
         cpus: int,
         skip: Callable[[T], bool],

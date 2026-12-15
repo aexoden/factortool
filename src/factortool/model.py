@@ -302,7 +302,7 @@ class Decision:
 class Explorer(Protocol):
     """What production explores in place of the decision the model makes (explore.Explorer)."""
 
-    def explore(  # ruff: ignore[too-many-arguments] (The composite, its decision, and how it may explore)
+    def explore(  # ruff: ignore[too-many-parameters] (The composite, its decision, and how it may explore)
         self,
         progress: CompositeProgress,
         digits: int,
@@ -561,7 +561,7 @@ class Estimate:
 class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a question from the same fits and caches)
     """Decides each composite's next step from its costs and chances, shared by every number of a batch."""
 
-    def __init__(  # ruff: ignore[too-many-arguments] (What the model is built from, all optional but the configuration)
+    def __init__(  # ruff: ignore[too-many-parameters] (What the model is built from, all optional but the configuration)
         self,
         config: Config,
         costs: CostSource | None = None,
@@ -605,7 +605,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
         self._reach: dict[Step, int] = {}
 
     @classmethod
-    def load(  # ruff: ignore[too-many-arguments] (What the model is fitted from, and what it fits)
+    def load(  # ruff: ignore[too-many-parameters] (What the model is fitted from, and what it fits)
         cls,
         config: Config,
         database: StateDatabase,
@@ -2186,7 +2186,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return estimate.startup, max(0.0, estimate.total.cost - estimate.startup) / work.curves
 
-    def _chain_values(  # ruff: ignore[too-many-arguments] (The plans and where they start from)
+    def _chain_values(  # ruff: ignore[too-many-parameters] (The plans and where they start from)
         self,
         posterior: FactorPosterior,
         plans: Sequence[Sequence[int]],
@@ -2255,7 +2255,7 @@ class FactoringModel:  # ruff: ignore[too-many-public-methods] (Each answers a q
 
         return values
 
-    def _plan_steps(  # ruff: ignore[too-many-arguments] (The plans, how their steps are costed and what came before)
+    def _plan_steps(  # ruff: ignore[too-many-parameters] (The plans, how their steps are costed and what came before)
         self,
         plans: Sequence[Sequence[int]],
         length: int,

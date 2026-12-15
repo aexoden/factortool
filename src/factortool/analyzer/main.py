@@ -199,7 +199,7 @@ def _print_stages(report: Report, composite: str) -> None:
         print(f"  {_stage_name(stage):<28}  {cost}  {source:<10}  {stage.chance * 100:8.3f}%  {decision}")
 
 
-def _print_final_methods(  # ruff: ignore[too-many-arguments] (The report, and what production explores)
+def _print_final_methods(  # ruff: ignore[too-many-parameters] (The report, and what production explores)
     model: FactoringModel,
     report: Report,
     digits: int,
@@ -285,7 +285,7 @@ def _print_exploration(explorer: Explorer | None, exploration: Exploration | Non
         )
 
 
-def _print_model(  # ruff: ignore[too-many-arguments] (The report and how it was made)
+def _print_model(  # ruff: ignore[too-many-parameters] (The report and how it was made)
     model: FactoringModel, report: Report, digits: int, backend: str, composite: str, *, theoretical: bool
 ) -> None:
     """Print the expected cost, and what the chances were fitted from."""
