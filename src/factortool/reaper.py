@@ -13,7 +13,8 @@ then everything it leaves behind. The tool runs in a process group of its own, s
 this.
 
 It uses only the standard library, and is run in isolated mode, so as not to depend on factortool's environment. It is
-imported, but never run, on other platforms, which lack some of what it uses.
+imported, but never run, on other POSIX platforms, which lack some of what it uses. It isn't imported on Windows, which
+lacks most of it, and asserts so, as that ends mypy's check of it there.
 """
 
 from __future__ import annotations
@@ -29,6 +30,9 @@ from typing import TYPE_CHECKING, NoReturn, cast
 
 if TYPE_CHECKING:
     from types import FrameType
+
+# mypy checks no more of the module on Windows only after a top-level assert, as no if statement would end it.
+assert sys.platform != "win32", "the reaper runs only on POSIX platforms"  # ruff: ignore[assert] (See the comment above)
 
 # The prctl option that makes a process the parent of every descendant orphaned below it.
 PR_SET_CHILD_SUBREAPER = 36

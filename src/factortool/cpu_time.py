@@ -56,35 +56,38 @@ def tree_cpu_time(root: int, proc: Path | None = None) -> float | None:
         return _ps_tree_cpu_time(root)
 
 
-def _proc_tree_cpu_time(root: int, proc: Path) -> float | None:
-    """Give the CPU time of a process tree from Linux's /proc.
+# Windows has no /proc, nor clock ticks to count its times in.
+if sys.platform != "win32":
 
-    Returns:
-        float | None: The CPU time, in seconds, or None if the process wasn't found.
-    """
-    parents: dict[int, int] = {}
-    ticks: dict[int, int] = {}
+    def _proc_tree_cpu_time(root: int, proc: Path) -> float | None:
+        """Give the CPU time of a process tree from Linux's /proc.
 
-    for path in proc.glob("[0-9]*/stat"):
-        try:
-            stat = path.read_text(encoding="ascii", errors="replace")
-        except OSError:
-            # The process has gone.
-            continue
+        Returns:
+            float | None: The CPU time, in seconds, or None if the process wasn't found.
+        """
+        parents: dict[int, int] = {}
+        ticks: dict[int, int] = {}
 
-        fields = stat.rpartition(")")[2].split()
+        for path in proc.glob("[0-9]*/stat"):
+            try:
+                stat = path.read_text(encoding="ascii", errors="replace")
+            except OSError:
+                # The process has gone.
+                continue
 
-        if len(fields) < _STAT_TIMES.stop:
-            continue
+            fields = stat.rpartition(")")[2].split()
 
-        pid = int(path.parent.name)
-        parents[pid] = int(fields[_STAT_PARENT])
-        ticks[pid] = sum(int(x) for x in fields[_STAT_TIMES])
+            if len(fields) < _STAT_TIMES.stop:
+                continue
 
-    if root not in ticks:
-        return None
+            pid = int(path.parent.name)
+            parents[pid] = int(fields[_STAT_PARENT])
+            ticks[pid] = sum(int(x) for x in fields[_STAT_TIMES])
 
-    return sum(ticks[pid] for pid in _tree(root, parents)) / os.sysconf("SC_CLK_TCK")
+        if root not in ticks:
+            return None
+
+        return sum(ticks[pid] for pid in _tree(root, parents)) / os.sysconf("SC_CLK_TCK")
 
 
 def _ps_tree_cpu_time(root: int) -> float | None:

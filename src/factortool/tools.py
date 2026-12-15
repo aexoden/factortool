@@ -401,8 +401,8 @@ if sys.platform == "win32":
             logger.debug("Failed to read a tool's CPU time: {}", ctypes.WinError(ctypes.get_last_error()))
             return None
 
-        # The total user time, then the total kernel time.
-        user, kernel = cast("int", info[0]), cast("int", info[1])
+        # The total user time, then the total kernel time. mypy knows they are ints, but basedpyright doesn't.
+        user, kernel = cast("int", info[0]), cast("int", info[1])  # type: ignore[redundant-cast]
 
         return (user + kernel) / WINDOWS_TIME_UNITS_PER_SECOND
 
@@ -527,8 +527,8 @@ def _tool_cpu_time(process: _ToolProcess, job: int | None) -> float | None:
     """
     if sys.platform == "win32":
         return None if job is None else _job_cpu_time(job)
-
-    return process.cpu_time
+    else:  # ruff: ignore[unnecessary-else-after-return] (mypy finds code after it unreachable)
+        return process.cpu_time
 
 
 def _measures_cpu(platform: str, *, detached_helpers: bool, in_job: bool) -> bool:
@@ -560,14 +560,13 @@ def _exited(process: _ToolProcess) -> bool:
 
     if sys.platform == "win32":
         return process.poll() is not None
-
-    if not hasattr(os, "waitid"):
+    elif not hasattr(os, "waitid"):  # ruff: ignore[unnecessary-else-after-return] (mypy finds code after it unreachable)
         return False
-
-    try:
-        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-    except ChildProcessError:
-        return True
+    else:
+        try:
+            return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        except ChildProcessError:
+            return True
 
 
 def _meter(  # ruff: ignore[too-many-parameters] (The tool, its threads, and whether its helpers leave its tree)
@@ -599,8 +598,8 @@ def _meter(  # ruff: ignore[too-many-parameters] (The tool, its threads, and whe
     def read() -> float | None:
         if sys.platform == "win32":
             return None if job is None else _job_cpu_time(job)
-
-        return tree_cpu_time(process.pid)
+        else:  # ruff: ignore[unnecessary-else-after-return] (mypy finds code after it unreachable)
+            return tree_cpu_time(process.pid)
 
     return _CpuMeter(tool, description, read, limit, lambda: _exited(process))
 
@@ -634,39 +633,42 @@ def _kill_tool(process: _ToolProcess, job: int | None) -> None:
         _kill_group(process)
 
 
-def _kill_group(process: _ToolProcess) -> None:
-    """Kill a tool's process group, and again every GROUP_KILL_INTERVAL until no process is left in it.
+# Windows ends a tool's job, or its process tree, instead (_kill_tool).
+if sys.platform != "win32":
 
-    A helper the tool is starting as its group is killed can escape, as macOS's killpg may miss a process being forked
-    (FreeBSD, from which its kernel derives, closed that race only in 2023). The helper would run on, and while it holds
-    the tool's output open, the run waits for it. The group's id isn't reused while the tool is unreaped, nor while any
-    process is left in it, so killing it again kills only what is left of the tool's, unless the group empties and its
-    id is taken by another group within GROUP_KILL_INTERVAL, which would take the ids to wrap around.
-    """
-    # The group may be left with only the tool, which macOS may refuse to signal (_kill_group_again).
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(process.pid, signal.SIGKILL)
+    def _kill_group(process: _ToolProcess) -> None:
+        """Kill a tool's process group, and again every GROUP_KILL_INTERVAL until no process is left in it.
 
-    with _group_killer_lock:
-        if process.group_killer is None:
-            process.group_killer = threading.Thread(target=_kill_group_again, args=(process,), daemon=True)
-            process.group_killer.start()
-
-
-def _kill_group_again(process: _ToolProcess) -> None:
-    """Kill a killed tool's process group every GROUP_KILL_INTERVAL until no process is left in it."""
-    while True:
-        time.sleep(GROUP_KILL_INTERVAL)
-
-        try:
+        A helper the tool is starting as its group is killed can escape, as macOS's killpg may miss a process being
+        forked (FreeBSD, from which its kernel derives, closed that race only in 2023). The helper would run on, and
+        while it holds the tool's output open, the run waits for it. The group's id isn't reused while the tool is
+        unreaped, nor while any process is left in it, so killing it again kills only what is left of the tool's, unless
+        the group empties and its id is taken by another group within GROUP_KILL_INTERVAL, which would take the ids to
+        wrap around.
+        """
+        # The group may be left with only the tool, which macOS may refuse to signal (_kill_group_again).
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            # macOS may refuse to signal a group left with only the tool, which has exited but not been reaped. Once it
-            # has been, what is left can't be signalled at all.
-            if process.returncode is not None:
+
+        with _group_killer_lock:
+            if process.group_killer is None:
+                process.group_killer = threading.Thread(target=_kill_group_again, args=(process,), daemon=True)
+                process.group_killer.start()
+
+    def _kill_group_again(process: _ToolProcess) -> None:
+        """Kill a killed tool's process group every GROUP_KILL_INTERVAL until no process is left in it."""
+        while True:
+            time.sleep(GROUP_KILL_INTERVAL)
+
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
                 return
+            except PermissionError:
+                # macOS may refuse to signal a group left with only the tool, which has exited but not been reaped. Once
+                # it has been, what is left can't be signalled at all.
+                if process.returncode is not None:
+                    return
 
 
 def abandon_tools() -> None:

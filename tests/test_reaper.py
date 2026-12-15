@@ -19,6 +19,9 @@ from .helpers import heartbeat_stopped, make_heartbeat
 if TYPE_CHECKING:
     from pathlib import Path
 
+# The reaper can't be imported on Windows, so conftest.py leaves this module out there, and mypy checks no more of it.
+assert sys.platform != "win32"
+
 
 def write_stat(proc: Path, pid: int, command: str, parent: int) -> None:
     """Write a process's stat file, as Linux gives it, into a stand-in for /proc."""
@@ -38,10 +41,9 @@ def test_the_children_are_read_from_each_processs_parent(tmp_path: Path) -> None
     assert sorted(reaper.children(tmp_path)) == [101, 102]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no wait statuses")
 @pytest.mark.parametrize(
     ("status", "expected"),
-    # SIGTERM and SIGKILL, as numbers, as Windows, which collects this anyway, has no SIGKILL.
+    # SIGTERM and SIGKILL, whose numbers POSIX fixes.
     [(0, 0), (5 << 8, 5), (15, 143), (9, 137)],
     ids=["success", "status", "sigterm", "sigkill"],
 )

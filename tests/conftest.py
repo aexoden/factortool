@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -16,6 +18,9 @@ from factortool.database import StateDatabase
 from factortool.tools import tool_failures
 
 from .helpers import close_state_databases
+
+# The reaper runs only on POSIX platforms, and can't be imported on Windows.
+collect_ignore = ["test_reaper.py"] if sys.platform == "win32" else []
 
 
 # Every test that reaches a tool would otherwise have to ask for this.
