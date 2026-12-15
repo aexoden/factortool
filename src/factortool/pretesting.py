@@ -729,7 +729,7 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         rows = cast(
             "list[_OutcomeRow]",
             db.execute(

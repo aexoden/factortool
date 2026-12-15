@@ -684,7 +684,7 @@ def load_troubled(database: StateDatabase, versions: Versions) -> dict[str, list
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         rows = cast(
             "list[tuple[str, int, float, float | None, int, str]]",
             db.execute(

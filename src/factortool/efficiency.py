@@ -93,7 +93,7 @@ def load_ecm_trials(database: StateDatabase, versions: Versions) -> list[EcmTria
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         rows = cast(
             "list[tuple[str, int, int | None, int, str, str | None, str | None, int]]",
             db.execute(

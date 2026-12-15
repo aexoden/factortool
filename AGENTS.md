@@ -222,7 +222,9 @@ piece together from them.
   must need no more than that, or `prune_runs` must keep what it reads. Pages
   read in an index's order rather than the table's are slow on a compressing
   filesystem such as ZFS: check a new query over `runs` with
-  `EXPLAIN QUERY PLAN`.
+  `EXPLAIN QUERY PLAN`. A reader opens `transaction(write=False)`, which takes
+  no lock, as the helper reads at idle priority and would otherwise hold up
+  every writer while it does.
 - **Interrupts** (`interrupt.py`): each signal escalates a level. Code checks
   `stop_fetching` and `stop_factoring`, and waits with `interrupts.wait` rather
   than sleeping.

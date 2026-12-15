@@ -398,7 +398,7 @@ def load_ecm_bounds(database: StateDatabase, versions: Versions) -> dict[int, li
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         rows = cast(
             "list[tuple[int, int, int, str | None, str | None]]",
             db.execute(
@@ -433,7 +433,7 @@ def latest_pretests(database: StateDatabase, versions: Versions) -> YafuPretests
     """
     key = (versions.cpu_model, versions.yafu)
 
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         rho = cast(
             "tuple[int] | None",
             db.execute(

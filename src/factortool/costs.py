@@ -267,7 +267,7 @@ def latest_cado_nfs_version(database: StateDatabase) -> str | None:
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         row = cast(
             "tuple[str] | None",
             db.execute(
@@ -287,7 +287,7 @@ def session_versions(database: StateDatabase, session_id: int) -> Versions:
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         row = cast(
             "tuple[str | None, str | None] | None",
             db.execute("SELECT cpu_model, yafu_version FROM sessions WHERE id = ?", (session_id,)).fetchone(),
@@ -307,7 +307,7 @@ def latest_versions(database: StateDatabase, cpu: str | None) -> Versions:
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         row = cast(
             "tuple[str] | None",
             db.execute(
@@ -335,7 +335,7 @@ def load_cost_runs(database: StateDatabase, versions: Versions) -> list[CostRun]
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    with database.transaction() as db:
+    with database.transaction(write=False) as db:
         rows = cast(
             "list[_RawRow]",
             db.execute(
