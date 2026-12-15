@@ -321,6 +321,72 @@ def test_outcomes_likelihoods_together_are_each_ones_own() -> None:
         assert row == pytest.approx(list(outcome_likelihood(outcome)), rel=1e-12, abs=1e-300)
 
 
+def reference_likelihood(outcome: Outcome) -> list[float]:
+    """Give an outcome's likelihood by depth as the model states it, one size bin at a time.
+
+    The factors of each bin are Poisson, those expected after some runs being those before times each run's chance of
+    missing one. The work missed every factor, but for a factor of found_digits the last run found, with none smaller.
+    A smallest factor shown means none below its bin and at least one in it. The chance is then over the chance of any.
+
+    Returns:
+        list[float]: The likelihoods, by depth.
+    """
+    expected = FactorPosterior.fresh(outcome.digits, theoretical_weights()).expected
+    bins = factor_bins(outcome.digits)
+    misses = [cast("list[float]", miss.tolist()) for miss in outcome.misses]
+    runs = misses[:-1] if outcome.found_digits is not None else misses
+    missed = [math.prod(miss[b] for miss in runs) for b in range(bins)]
+    likelihoods: list[float] = []
+
+    for row in cast("list[list[float]]", expected.tolist()):
+        left = [row[b] * missed[b] for b in range(bins)]
+        detected = sum(row) - sum(left)
+
+        if outcome.found_digits is not None:
+            last = [1 - misses[-1][b] for b in range(bins)]
+            f = min(outcome.found_digits, bins) - 1
+            chance = math.exp(-detected - sum(left[b] * last[b] for b in range(f))) * -math.expm1(-left[f] * last[f])
+        elif outcome.smallest_digits is not None:
+            s = min(outcome.smallest_digits, bins) - 1
+            chance = math.exp(-sum(row[:s]) - sum(row[b] - left[b] for b in range(s, bins))) * -math.expm1(-left[s])
+        else:
+            chance = math.exp(-detected) * -math.expm1(-sum(left))
+
+        composite = -math.expm1(-sum(row))
+        likelihoods.append(chance / composite if composite > 0 else 0.0)
+
+    return likelihoods
+
+
+def test_outcome_likelihoods_are_the_models_bin_by_bin() -> None:
+    """Test that the likelihoods worked out over every size bin at once are the model's, bin by bin, for each kind."""
+    tf, pm1 = 1 - pretest_chance("tf"), 1 - pretest_chance("pm1")
+    curves, b1 = ECM_CURVES[25]
+    ecm = 1 - ecm_chance(b1, None, curves)
+    outcomes = [
+        Outcome(73, (tf, pm1, ecm)),
+        Outcome(73, (tf, pm1, ecm), found_digits=24),
+        Outcome(73, (tf,), found_digits=4),
+        Outcome(73, (tf, pm1, ecm), smallest_digits=30),
+        Outcome(73, (tf, pm1), smallest_digits=60),
+        Outcome(41, (tf, ecm), smallest_digits=21),
+        Outcome(41, (tf, pm1, ecm), found_digits=12),
+        Outcome(41, (pm1,)),
+        # The first and last size bins, and sizes beyond the bins, which are taken as the last.
+        Outcome(73, (tf, pm1, ecm), found_digits=1),
+        Outcome(73, (tf, pm1, ecm), found_digits=factor_bins(73)),
+        Outcome(73, (tf, pm1, ecm), found_digits=factor_bins(73) + 5),
+        Outcome(41, (tf,), smallest_digits=1),
+        Outcome(41, (tf, ecm), smallest_digits=factor_bins(41)),
+        Outcome(41, (tf, ecm), smallest_digits=factor_bins(41) + 5),
+    ]
+
+    likelihoods = cast("list[list[float]]", outcome_likelihoods(outcomes).tolist())
+
+    for row, outcome in zip(likelihoods, outcomes, strict=True):
+        assert row == pytest.approx(reference_likelihood(outcome), rel=1e-12, abs=1e-300)
+
+
 def test_runs_of_ecm_miss_with_their_own_engines_efficiency(database: StateDatabase) -> None:
     """Test that runs of ECM of one B1 and curves on different engines each miss as their engines' efficiency says."""
     session = add_session(database, "factordb")

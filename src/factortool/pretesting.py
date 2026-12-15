@@ -420,15 +420,6 @@ def outcome_likelihoods(outcomes: Sequence[Outcome]) -> FloatArray:
     return likelihoods
 
 
-def _prefix_sums(values: FloatArray) -> FloatArray:
-    """Give the sums of the first k values along the last axis, for k from zero to all of them.
-
-    Returns:
-        FloatArray: The sums, one more along the last axis than the values.
-    """
-    return np.concatenate([np.zeros((*values.shape[:-1], 1), dtype=np.float64), np.cumsum(values, axis=-1)], axis=-1)
-
-
 def _size_likelihoods(digits: int, outcomes: Sequence[Outcome]) -> FloatArray:
     """Give the chance, by depth, of what the work on each of some composites of one size showed (outcome_likelihoods).
 
@@ -464,7 +455,10 @@ def _misses_product(outcome: Outcome, bins: int, count: int | None = None) -> Fl
 def _found_likelihoods(expected: FloatArray, outcomes: Sequence[Outcome]) -> FloatArray:
     """Give the chance, by depth, that the last run of each composite's work found a factor of its size.
 
-    It did so after the runs before it missed every factor, and found none smaller.
+    It did so after the runs before it missed every factor, and found none smaller. The factors expected of each depth
+    and size bin after some runs are those expected before times the chance they all missed, so each sum over size bins
+    is a product of the chances, by outcome and size bin, and the expected factors, by size bin and depth, rather than
+    an array by outcome, depth and size bin, which for a backend's outcomes takes far more time and memory.
 
     Args:
         expected: The expected factors of the composites' size, by depth and size bin (_expected_factors).
@@ -475,20 +469,21 @@ def _found_likelihoods(expected: FloatArray, outcomes: Sequence[Outcome]) -> Flo
     """
     bins = int(cast("int", expected.shape[-1]))
     rows = np.arange(len(outcomes))
-    earlier = expected * np.stack([_misses_product(x, bins, len(x.misses) - 1) for x in outcomes])[:, None, :]
+    earlier = np.stack([_misses_product(x, bins, len(x.misses) - 1) for x in outcomes])
     last = 1 - np.stack([x.misses[-1][:bins] for x in outcomes])
     found_bin = np.array([min(x.found_digits or 0, bins) - 1 for x in outcomes], dtype=np.int64)
-    smaller = _prefix_sums(earlier * last[:, None, :])[rows, :, found_bin]
-    chance = -np.expm1(-earlier[rows, :, found_bin] * last[rows, found_bin][:, None])
+    below = np.arange(bins) < found_bin[:, np.newaxis]
+    smaller = (earlier * last * below) @ expected.T
+    chance = -np.expm1(-expected[:, found_bin].T * (earlier[rows, found_bin] * last[rows, found_bin])[:, np.newaxis])
 
-    return np.exp(-(expected - earlier).sum(axis=-1) - smaller) * chance
+    return np.exp(-((1 - earlier) @ expected.T) - smaller) * chance
 
 
 def _missed_likelihoods(expected: FloatArray, outcomes: Sequence[Outcome]) -> FloatArray:
     """Give the chance, by depth, that each composite's work missed every factor it had.
 
     Where a final method showed the smallest factor, there were none below its bin and at least one in it, and otherwise
-    at least one somewhere.
+    at least one somewhere. Sums over size bins are products, as in _found_likelihoods.
 
     Args:
         expected: The expected factors of the composites' size, by depth and size bin (_expected_factors).
@@ -498,15 +493,17 @@ def _missed_likelihoods(expected: FloatArray, outcomes: Sequence[Outcome]) -> Fl
         FloatArray: The likelihoods before the chance of a factor at all, a row for each outcome, by depth.
     """
     bins = int(cast("int", expected.shape[-1]))
-    undetected = expected * np.stack([_misses_product(x, bins) for x in outcomes])[:, None, :]
-    missed = expected - undetected
-    likelihoods = np.exp(-missed.sum(axis=-1)) * _composite_chance(undetected)
+    misses = np.stack([_misses_product(x, bins) for x in outcomes])
+    likelihoods = np.exp(-((1 - misses) @ expected.T)) * -np.expm1(-(misses @ expected.T))
 
     if shown := [i for i, x in enumerate(outcomes) if x.smallest_digits is not None]:
         smallest = np.array([min(outcomes[i].smallest_digits or 0, bins) - 1 for i in shown], dtype=np.int64)
-        below = _prefix_sums(expected)[:, smallest].T
-        detected = missed[shown].sum(axis=-1) - _prefix_sums(missed[shown])[np.arange(len(shown)), :, smallest]
-        likelihoods[shown] = np.exp(-below - detected) * -np.expm1(-undetected[shown, :, smallest])
+        below = np.arange(bins) < smallest[:, np.newaxis]
+        # The factors expected below the smallest bin, and those detected in it and above.
+        absent = below @ expected.T
+        detected = ((1 - misses[shown]) * ~below) @ expected.T
+        undetected = expected[:, smallest].T * misses[shown, smallest][:, np.newaxis]
+        likelihoods[shown] = np.exp(-absent - detected) * -np.expm1(-undetected)
 
     return likelihoods
 
