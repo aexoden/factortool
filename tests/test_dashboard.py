@@ -37,6 +37,7 @@ from factortool.dashboard import (
 from factortool.database import DatabaseError
 from factortool.display import LATE_AFTER, LATE_SHOWN, JobsTable, LogLine, Screen, Stop
 from factortool.live import Job, JobList, LiveState
+from factortool.number import Outcome
 from factortool.runs import RunEntry, RunLog, SessionInfo, start_session
 
 from .helpers import make_config, make_model, make_number
@@ -451,6 +452,58 @@ def test_each_read_adds_only_the_runs_recorded_since_the_last(database: StateDat
     assert first.methods == (MethodSummary("ecm", 1, 1, 0, 1.5, 1),)
     assert second.methods == (MethodSummary("ecm", 2, 1, 0, 3.0, 1),)
     assert second.splits == first.splits == (Split(1002.0, "ecm", 4, (1, 3)),)
+
+
+def test_the_numbers_are_counted_as_they_are_taken_on_and_end(database: StateDatabase, session_id: int) -> None:
+    """Test that each read counts the numbers taken on since the last, and their outcomes as they now stand.
+
+    Another session's numbers aren't counted, and a number whose outcome is corrected is counted under the new one.
+    """
+    other = start_session(database, SessionInfo(backend="factordb", factoring_mode="standard"))
+    reader = StateReader(session_id, "factordb")
+
+    def take(session: int, digits: int) -> int:
+        with database.transaction() as db:
+            row = db.execute(
+                "INSERT INTO session_numbers (session_id, n, digits, taken_at) VALUES (?, ?, ?, 0)",
+                (session, "9" * digits, digits),
+            ).lastrowid
+
+        assert row is not None
+
+        return row
+
+    def end(row: int, outcome: str) -> None:
+        with database.transaction() as db:
+            _ = db.execute("UPDATE session_numbers SET ended_at = 1, outcome = ? WHERE id = ?", (outcome, row))
+
+    a, b = take(session_id, 70), take(session_id, 75)
+    first = reader.read(database, 2000.0)
+    end(a, "expired")
+    _ = take(other, 80)
+    c = take(session_id, 72)
+    end(b, "failed")
+    second = reader.read(database, 2000.0)
+    end(a, "factored")
+    end(c, "factored")
+    third = reader.read(database, 2000.0)
+
+    assert (first.numbers, first.in_hand_digits) == ({None: 2}, (70, 75))
+    assert (second.numbers, second.in_hand_digits) == ({None: 1, "expired": 1, "failed": 1}, (72, 72))
+    assert (third.numbers, third.in_hand_digits) == ({"factored": 2, "failed": 1}, None)
+    assert reader._last_number == c
+
+
+def test_every_outcome_is_counted_as_itself(database: StateDatabase, session_id: int) -> None:
+    """Test that each outcome a number may end with is counted under its own name, none taken for factored."""
+    with database.transaction() as db:
+        _ = db.executemany(
+            "INSERT INTO session_numbers (session_id, n, digits, taken_at, ended_at, outcome) "
+            "VALUES (?, '91', 2, 0, 1, ?)",
+            [(session_id, outcome.value) for outcome in Outcome],
+        )
+
+    assert StateReader(session_id, "factordb").read(database, 2000.0).numbers == {x.value: 1 for x in Outcome}
 
 
 def test_a_read_starts_past_the_runs_of_other_sessions(database: StateDatabase, session_id: int) -> None:

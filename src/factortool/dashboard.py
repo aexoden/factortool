@@ -204,8 +204,8 @@ class StateReader:
     """What reads a session's state, and its backend's backlog, each time at once (read).
 
     Its runs are summed up as they are read, so that each read reads only those recorded since the last: a run is
-    recorded once, as it ends, and later runs have higher ids. The cost of a read thus stays the same however long the
-    session runs.
+    recorded once, as it ends, and later runs have higher ids. Its numbers are counted alike (_read_numbers). The cost
+    of a read thus stays the same however long the session runs.
     """
 
     def __init__(self, session_id: int, backend: str) -> None:
@@ -220,6 +220,11 @@ class StateReader:
         self._recent_counts: collections.Counter[str] = collections.Counter()
 
         self._splits: collections.deque[Split] = collections.deque(maxlen=SPLITS_KEPT)
+
+        # The numbers taken on read so far, how many, and the sizes of those in hand at the last read.
+        self._last_number: int = 0
+        self._taken: int = 0
+        self._in_hand_digits: tuple[int | None, int | None] = (None, None)
 
     def read(self, database: StateDatabase, now: float) -> Snapshot:
         """Read the state.
@@ -238,15 +243,7 @@ class StateReader:
         since = now - RECENT
 
         with database.transaction() as db:
-            numbers = dict(
-                cast(
-                    "list[tuple[str | None, int]]",
-                    db.execute(
-                        "SELECT outcome, COUNT(*) FROM session_numbers WHERE session_id = ? GROUP BY outcome",
-                        (session_id,),
-                    ).fetchall(),
-                )
-            )
+            numbers = self._read_numbers(db)
             (recent_factored,) = cast(
                 "tuple[int]",
                 db.execute(
@@ -255,13 +252,7 @@ class StateReader:
                     (session_id, since),
                 ).fetchone(),
             )
-            smallest, largest = cast(
-                "tuple[int | None, int | None]",
-                db.execute(
-                    "SELECT MIN(digits), MAX(digits) FROM session_numbers WHERE session_id = ? AND outcome IS NULL",
-                    (session_id,),
-                ).fetchone(),
-            )
+            smallest, largest = self._in_hand_digits
             self._read_runs(db, since)
             backlog = _read_backlog(db, self._backend)
             (factoring_started,) = cast(
@@ -283,6 +274,53 @@ class StateReader:
             backlog,
             factoring_started=factoring_started,
         )
+
+    def _read_numbers(self, db: sqlite3.Connection) -> dict[str | None, int]:
+        """Count the session's numbers by their outcomes, those in hand under None, and note the sizes of those.
+
+        Counting every number would take ever longer as a session goes on, so the numbers taken on are counted as they
+        are written, each read counting only those written since the last, as a number is written once as it is taken
+        on and only its end is written later. The next read starts past every number written so far, the other
+        sessions' too, as for the runs (_read_runs). Those in hand and those not factored, which are few, are counted
+        through the index, and those factored are the rest.
+
+        Returns:
+            dict[str | None, int]: The counts, of the outcomes that have any.
+        """
+        (last,) = cast("tuple[int | None]", db.execute("SELECT MAX(id) FROM session_numbers").fetchone())
+        # By +session_id, the numbers are read by their ids, not through every one of the session's in its index.
+        (taken,) = cast(
+            "tuple[int]",
+            db.execute(
+                "SELECT COUNT(*) FROM session_numbers WHERE id > ? AND id <= ? AND +session_id = ?",
+                (self._last_number, last or 0, self._session_id),
+            ).fetchone(),
+        )
+        self._taken += taken
+        self._last_number = max(self._last_number, last or 0)
+        in_hand, smallest, largest = cast(
+            "tuple[int, int | None, int | None]",
+            db.execute(
+                "SELECT COUNT(*), MIN(digits), MAX(digits) FROM session_numbers "
+                "WHERE session_id = ? AND outcome IS NULL",
+                (self._session_id,),
+            ).fetchone(),
+        )
+        self._in_hand_digits = (smallest, largest)
+        counts: dict[str | None, int] = dict(
+            cast(
+                "list[tuple[str, int]]",
+                db.execute(
+                    "SELECT outcome, COUNT(*) FROM session_numbers WHERE session_id = ? "
+                    "AND outcome IN ('failed', 'expired', 'unfinished', 'not started') GROUP BY outcome",
+                    (self._session_id,),
+                ).fetchall(),
+            )
+        )
+        counts[None] = in_hand
+        counts["factored"] = self._taken - sum(counts.values())
+
+        return {outcome: count for outcome, count in counts.items() if count}
 
     def _read_runs(self, db: sqlite3.Connection, since: float) -> None:
         """Add the runs recorded since the last read to the totals, the recent runs and the latest splits.
