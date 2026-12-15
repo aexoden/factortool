@@ -1236,12 +1236,12 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
         FactoringModel: The model.
     """
     pretests = SERIAL_PRETESTS
+    start = time.monotonic()
 
     try:
         versions = session_versions(database, session_id)
         pretests = latest_pretests(database, versions)
-
-        return fit_model(config, database, versions)
+        model = fit_model(config, database, versions)
     except OSError as e:
         logger.error("Unable to read the runs in {}: {}", config.state_path, e)
         sys.exit(ExitStatus.INVALID_INPUT)
@@ -1251,6 +1251,10 @@ def load_model(config: Config, database: StateDatabase, session_id: int) -> Fact
             "Unable to fit the costs of the runs in {}, so using the built-in policy: {}", config.state_path, e
         )
         return FactoringModel(config, job_limit=config.job_limit, pretests=pretests)
+
+    logger.debug("Fitted the model in {:.2f}s", time.monotonic() - start)
+
+    return model
 
 
 def open_state(config: Config) -> StateDatabase:
