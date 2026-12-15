@@ -3,17 +3,17 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
-and this project adheres to [Semantic
-Versioning](https://semver.org/spec/v2.0.0.html).
+and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
 ### Added
 
-- `--continuous` keeps a run going rather than ending it after one batch: as
-  the numbers in hand run short of the CPUs, it fetches as many more as a batch
-  would have, so the CPUs neither idle nor are shared out among the last
-  numbers as a batch's end would have them. It runs until interrupted, its
+- `--continuous` keeps a run going rather than ending it after one batch: as the
+  numbers in hand run short of the CPUs, it fetches as many more as a batch
+  would have, so the CPUs neither idle nor are shared out among the last numbers
+  as a batch's end would have them. It runs until interrupted, its
   `--time-limit` passes or a backend refuses it, and the first Ctrl-C finishes
   the numbers in hand. Each refill retries the results that failed to submit,
   and once an hour the run refits its costs from the runs recorded since, its
@@ -43,9 +43,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   expected to take longer than the hour is warned about. `--no-new-work` works
   only the retained assignments without fetching more. The ECM pretesting the
   service reports for a composite isn't repeated: `standard` mode skips the ECM
-  levels it covers, and rho and P-1 with them, and `yafu` mode
-  passes YAFU as `-work` the t-level it amounts to with any ECM a `standard`-mode
-  run left on the composite.
+  levels it covers, and rho and P-1 with them, and `yafu` mode passes YAFU as
+  `-work` the t-level it amounts to with any ECM a `standard`-mode run left on
+  the composite.
 - YAFU's built-in NFS as a final factoring method, enabled with `use_nfs_yafu`.
   A run in which YAFU doesn't run its own NFS, as when it falls back to SIQS
   without its GGNFS sievers, counts as a failure of YAFU rather than being
@@ -69,36 +69,36 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   setting, which is cleaned up afterwards, so their working files no longer
   collect beside YAFU or under the system temporary directory. A copy of
   `yafu.ini` (the one next to YAFU, or `yafu_ini_path`) is placed in each.
-- Requests carry a User-Agent naming factortool, its version and the
-  configured account, which the `user_agent` setting can replace.
-- A second instance using the same state or working directory exits with
-  status 3 rather than running alongside the first.
+- Requests carry a User-Agent naming factortool, its version and the configured
+  account, which the `user_agent` setting can replace.
+- A second instance using the same state or working directory exits with status
+  3 rather than running alongside the first.
 - Arguments, settings and tool paths are checked before any work is fetched.
 - When the backend has no work to hand out, the fetch is retried with backoff.
-- A YAFU or CADO-NFS run lasting more than half an hour is noted in the log,
-  and again every half hour until it ends.
-- A YAFU or CADO-NFS run that uses ten times the CPU time its measured runs
-  near its size suggest, or without them fifty times a rough guess, and at
-  least a minute either way, is killed as having run away, as YAFU's SIQS can
-  stall for ever. The CPU time is its whole process tree's, so a busy or
-  suspended machine doesn't trigger it; where it can't be measured (CADO-NFS
-  on systems other than Linux and Windows), wall time is held to the limit
-  divided by the run's threads, and at least a minute, instead. A run that
-  runs away is warned about, doesn't count as a failure of its tool, and isn't
-  a timing for the costs. In `standard` mode its composite is finished with
-  YAFU's `factor()` on the same CPUs, even after a restart; that run isn't a
-  timing for the costs either, and the composite is left out of the chances of
-  finding factors. A number on which `factor()` then fails or runs away too, or
-  runs away in `yafu` mode, is left unfactored and its assignment given up.
-  `tune` replaces such a run with another, and stops with an error once a
-  method has run away three times in a row.
-- A composite on which AVX-ECM reports a zero result without splitting it, as
-  it does when every factor is small, is finished with YAFU's `factor()` in the
+- A YAFU or CADO-NFS run lasting more than half an hour is noted in the log, and
+  again every half hour until it ends.
+- A YAFU or CADO-NFS run that uses ten times the CPU time its measured runs near
+  its size suggest, or without them fifty times a rough guess, and at least a
+  minute either way, is killed as having run away, as YAFU's SIQS can stall for
+  ever. The CPU time is its whole process tree's, so a busy or suspended machine
+  doesn't trigger it; where it can't be measured (CADO-NFS on systems other than
+  Linux and Windows), wall time is held to the limit divided by the run's
+  threads, and at least a minute, instead. A run that runs away is warned about,
+  doesn't count as a failure of its tool, and isn't a timing for the costs. In
+  `standard` mode its composite is finished with YAFU's `factor()` on the same
+  CPUs, even after a restart; that run isn't a timing for the costs either, and
+  the composite is left out of the chances of finding factors. A number on which
+  `factor()` then fails or runs away too, or runs away in `yafu` mode, is left
+  unfactored and its assignment given up. `tune` replaces such a run with
+  another, and stops with an error once a method has run away three times in a
+  row.
+- A composite on which AVX-ECM reports a zero result without splitting it, as it
+  does when every factor is small, is finished with YAFU's `factor()` in the
   same way, rather than run through further levels of ECM. The run is recorded
-  as having found it smooth, isn't a timing for the costs, and the composite
-  is left out of the chances of finding factors; `tune` makes another run in
-  place of such a run. GMP-ECM reports no such thing, so this applies only
-  where YAFU runs ECM with AVX-ECM.
+  as having found it smooth, isn't a timing for the costs, and the composite is
+  left out of the chances of finding factors; `tune` makes another run in place
+  of such a run. GMP-ECM reports no such thing, so this applies only where YAFU
+  runs ECM with AVX-ECM.
 - A final factoring method, or YAFU's `factor()` in `yafu` mode, that leaves a
   composite factor is warned about, as it may point to a problem with the tool
   or how it is run.
@@ -108,17 +108,17 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   and the CPU time it used (including that of its helper processes, among them
   CADO-NFS's workers, which leave its process tree, though a CADO-NFS run's is
   left unrecorded on systems other than Linux and Windows), how it ended (a
-  split, no factor, found smooth, a tool failure, run away or abandoned) and
-  the factors it found. ECM records B1, B2, the curves run and the engine of
-  each stage (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM chooses it
-  where it runs stage 2 to its default, which YAFU doesn't report.
-  The pretests record the parameters they're given, YAFU's NFS the large prime
-  bounds it chose, and CADO-NFS its parameter file. Each invocation records its
-  backend, fetch options, the CPU it ran on, and the versions of YAFU (with the
-  GMP-ECM and GMP it was built with, how many polynomials its rho runs, 8 in
-  builds with its vectorized rho, and whether its P-1 is GMP-ECM's or its
-  vectorized P±1, and how far that runs stage 2) and CADO-NFS, the latter as
-  the revision its programs report once it has run.
+  split, no factor, found smooth, a tool failure, run away or abandoned) and the
+  factors it found. ECM records B1, B2, the curves run and the engine of each
+  stage (AVX-ECM or GMP-ECM), with B2 worked out as GMP-ECM chooses it where it
+  runs stage 2 to its default, which YAFU doesn't report. The pretests record
+  the parameters they're given, YAFU's NFS the large prime bounds it chose, and
+  CADO-NFS its parameter file. Each invocation records its backend, fetch
+  options, the CPU it ran on, and the versions of YAFU (with the GMP-ECM and GMP
+  it was built with, how many polynomials its rho runs, 8 in builds with its
+  vectorized rho, and whether its P-1 is GMP-ECM's or its vectorized P±1, and
+  how far that runs stage 2) and CADO-NFS, the latter as the revision its
+  programs report once it has run.
 - A `tune` utility, which measures how long each step of `standard` mode takes
   over a range of sizes (or a single size) on generated balanced semiprimes,
   from 20 digits to `--max-digits` unless `--min-digits` starts it higher, and
@@ -127,91 +127,89 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   a precision given with `--precision`, each step's uncertainty counting by its
   share of that cost, so that the final method and the ECM levels near where ECM
   stops are measured closely and the cheap steps only a run or two near each
-  size. ECM runs in batches of 8 and of 32 curves, as many of each near each
-  B1 and size, so that few runs find the factor and the fixed cost of a run is
-  told from its curves', and each run informs the levels near its B1 too. A run
-  of rho, P-1 or ECM is valued by its
-  chance of not finding the factor and stopping early, from theory and then from
-  how often its runs near the size did, and a step whose runs mostly find the
-  factor at a size isn't measured there or below, where `factortool`, by the
-  same rule, costs it as at the smallest size its runs went in full, so that
-  tuning a range downward needs no runs of it there. Each run is the one that
-  brings the sizes closest to that per second of CPU time, so the smallest sizes
-  are measured first, and a range already tuned needs no runs when tuned again;
-  no run is repeated more often between refits than its own size needs. A final
-  method's first run is made at the smallest size where it is short, and a
-  method with runs at one size is run once more about five digits above, so that
-  whether it may be the cheapest is decided from its own runs; where no first
-  run is short enough, it isn't run, and the report says how long one would
-  take. A final method dearer than another is measured only where it is expected
-  to cost no more than twice as much and the uncertainty in the two costs leaves
-  it possibly cheaper, and so through where it becomes the cheapest; it runs on
-  the threads `factortool` would give it. Every run's time is predicted (a
-  step's first run from a rough guess), a long run is logged with its estimate,
-  each run is logged as it ends with its time beside the estimate, and none is
-  started that is expected to end after `--time-limit`. Tuning logs as it
-  starts how many sizes are settled, once its runs are under way a rough
-  forecast of the time it takes to settle them all (at least, while it forecasts
-  runs at sizes a step has no runs near, whose time it can't tell and leaves
-  out), then the sizes each refit settles, and every five minutes its status:
-  what each CPU is running and for
-  how long, the sizes settled, the runs made and the time left. `--dashboard`
-  shows these instead in a panel at the foot of the terminal, kept up to date,
-  with each size's progress. A cost runs
-  don't narrow is given up on rather than run for ever. A size is settled only
-  once `factortool` chooses each of its steps from measured costs, and a step
-  with no runs near that couldn't move its expected cost by a tenth of the
-  precision doesn't keep it from settling. Once no other run is needed, it
-  checks what its batches of ECM predict of the whole levels, or minute-long
-  parts of them, that `factortool` runs: in each range of B1 its estimates are
-  drawn from, one level `factortool` runs as more curves than a batch is run as
-  `factortool` would, at the largest size planned to run it. It logs each
-  check as it ends beside what the other runs alone predict of it, with a
-  warning where it lies outside the interval 95% of runs do, and reports them
-  all at the end.
-  `--plan` lists the runs it would make and their predicted time without making
-  any. It ends with a table of each size's plan, expected cost and how closely
-  that is known, and a summary of the final method chosen by range of sizes.
-  Where every size is settled, it says so and nothing more; where some aren't,
-  each row gives the main reason in a few words, and below the table each reason
-  is explained once for all its sizes: what keeps them from settling (such as a
-  step with no runs near, one left out with `--methods`, or one the runs made
-  didn't narrow), what it means for `factortool`'s plan there (the built-in
-  policy deciding, a final method it won't choose, or a plan from costs known
-  less closely than asked), and what to do about it, such as tuning smaller
-  sizes first or a longer `--time-limit`; where a tool failure stopped it, it
-  says so. On a terminal the table fits its width, shortening a reason rather
-  than cutting it. A run of at least a second that spent too little of its time
-  on its CPUs, as other work competed for them, is warned about and left out of
-  the costs. Its own work, fitting the costs and choosing the runs, never shares
-  a CPU with the runs it times. It can run alongside `factortool` on other CPUs.
+  size. ECM runs in batches of 8 and of 32 curves, as many of each near each B1
+  and size, so that few runs find the factor and the fixed cost of a run is told
+  from its curves', and each run informs the levels near its B1 too. A run of
+  rho, P-1 or ECM is valued by its chance of not finding the factor and stopping
+  early, from theory and then from how often its runs near the size did, and a
+  step whose runs mostly find the factor at a size isn't measured there or
+  below, where `factortool`, by the same rule, costs it as at the smallest size
+  its runs went in full, so that tuning a range downward needs no runs of it
+  there. Each run is the one that brings the sizes closest to that per second of
+  CPU time, so the smallest sizes are measured first, and a range already tuned
+  needs no runs when tuned again; no run is repeated more often between refits
+  than its own size needs. A final method's first run is made at the smallest
+  size where it is short, and a method with runs at one size is run once more
+  about five digits above, so that whether it may be the cheapest is decided
+  from its own runs; where no first run is short enough, it isn't run, and the
+  report says how long one would take. A final method dearer than another is
+  measured only where it is expected to cost no more than twice as much and the
+  uncertainty in the two costs leaves it possibly cheaper, and so through where
+  it becomes the cheapest; it runs on the threads `factortool` would give it.
+  Every run's time is predicted (a step's first run from a rough guess), a long
+  run is logged with its estimate, each run is logged as it ends with its time
+  beside the estimate, and none is started that is expected to end after
+  `--time-limit`. Tuning logs as it starts how many sizes are settled, once its
+  runs are under way a rough forecast of the time it takes to settle them all
+  (at least, while it forecasts runs at sizes a step has no runs near, whose
+  time it can't tell and leaves out), then the sizes each refit settles, and
+  every five minutes its status: what each CPU is running and for how long, the
+  sizes settled, the runs made and the time left. `--dashboard` shows these
+  instead in a panel at the foot of the terminal, kept up to date, with each
+  size's progress. A cost runs don't narrow is given up on rather than run for
+  ever. A size is settled only once `factortool` chooses each of its steps from
+  measured costs, and a step with no runs near that couldn't move its expected
+  cost by a tenth of the precision doesn't keep it from settling. Once no other
+  run is needed, it checks what its batches of ECM predict of the whole levels,
+  or minute-long parts of them, that `factortool` runs: in each range of B1 its
+  estimates are drawn from, one level `factortool` runs as more curves than a
+  batch is run as `factortool` would, at the largest size planned to run it. It
+  logs each check as it ends beside what the other runs alone predict of it,
+  with a warning where it lies outside the interval 95% of runs do, and reports
+  them all at the end. `--plan` lists the runs it would make and their predicted
+  time without making any. It ends with a table of each size's plan, expected
+  cost and how closely that is known, and a summary of the final method chosen
+  by range of sizes. Where every size is settled, it says so and nothing more;
+  where some aren't, each row gives the main reason in a few words, and below
+  the table each reason is explained once for all its sizes: what keeps them
+  from settling (such as a step with no runs near, one left out with
+  `--methods`, or one the runs made didn't narrow), what it means for
+  `factortool`'s plan there (the built-in policy deciding, a final method it
+  won't choose, or a plan from costs known less closely than asked), and what to
+  do about it, such as tuning smaller sizes first or a longer `--time-limit`;
+  where a tool failure stopped it, it says so. On a terminal the table fits its
+  width, shortening a reason rather than cutting it. A run of at least a second
+  that spent too little of its time on its CPUs, as other work competed for
+  them, is warned about and left out of the costs. Its own work, fitting the
+  costs and choosing the runs, never shares a CPU with the runs it times. It can
+  run alongside `factortool` on other CPUs.
 - In `standard` mode, each step is chosen by the expected cost of completing the
   composite, counting the work any factor it finds leaves, from the costs
   measured and the chance, from theory, that the step finds a factor of each
-  size. Rho, P-1 and each level of ECM are skipped where they aren't worth
-  their cost, so that ECM may start above its lowest levels and skip some
-  between those it runs, ECM stops where finishing the composite costs less,
-  and the final method is the cheapest. Trial factoring always runs first: it
-  costs next to nothing, and YAFU's SIQS can loop forever on a composite of the
-  small primes it finds. A step's cost at a size is
-  estimated from the runs within a few digits of it, `tune`'s and `factortool`'s
-  own alike, each costing its wall time times its threads, and those that other
-  work slowed down left out. How a final method scales with threads is fitted
-  from runs on different numbers of threads near a size, and from the CPU time
-  of each run on several threads, whose threads idle for the share of it that
-  stays on one, less the CPU time CADO-NFS's server takes beside its clients, as
-  its runs on one thread show it. A level of ECM costs a fixed part,
-  YAFU's start-up and what else a run pays once, and its curves, each estimated
-  from the runs of ECM near both its B1 and the size, whatever number of curves
-  they ran, so `tune`'s batches and `factortool`'s whole levels count alike,
-  while runs of AVX-ECM and GMP-ECM, whose curves cost very differently, are
-  kept apart. A level's curves are counted as YAFU rounds them up for AVX-ECM. A
-  step with no cost near a size follows a built-in policy, which runs every
-  pretest, ECM to a third of the composite's digits, and NFS, if enabled, on
-  composites of more than 95 digits. A cofactor with no final cost near its size
-  is taken to cost what the nearest larger size with one does, and with none,
-  the built-in policy decides the composite's steps. A composite a final method
-  leaves gets the same choice of ECM or a final method as any other.
+  size. Rho, P-1 and each level of ECM are skipped where they aren't worth their
+  cost, so that ECM may start above its lowest levels and skip some between
+  those it runs, ECM stops where finishing the composite costs less, and the
+  final method is the cheapest. Trial factoring always runs first: it costs next
+  to nothing, and YAFU's SIQS can loop forever on a composite of the small
+  primes it finds. A step's cost at a size is estimated from the runs within a
+  few digits of it, `tune`'s and `factortool`'s own alike, each costing its wall
+  time times its threads, and those that other work slowed down left out. How a
+  final method scales with threads is fitted from runs on different numbers of
+  threads near a size, and from the CPU time of each run on several threads,
+  whose threads idle for the share of it that stays on one, less the CPU time
+  CADO-NFS's server takes beside its clients, as its runs on one thread show it.
+  A level of ECM costs a fixed part, YAFU's start-up and what else a run pays
+  once, and its curves, each estimated from the runs of ECM near both its B1 and
+  the size, whatever number of curves they ran, so `tune`'s batches and
+  `factortool`'s whole levels count alike, while runs of AVX-ECM and GMP-ECM,
+  whose curves cost very differently, are kept apart. A level's curves are
+  counted as YAFU rounds them up for AVX-ECM. A step with no cost near a size
+  follows a built-in policy, which runs every pretest, ECM to a third of the
+  composite's digits, and NFS, if enabled, on composites of more than 95 digits.
+  A cofactor with no final cost near its size is taken to cost what the nearest
+  larger size with one does, and with none, the built-in policy decides the
+  composite's steps. A composite a final method leaves gets the same choice of
+  ECM or a final method as any other.
 - `factortool` measures for itself what its batch's sizes still lack, as real
   work that may still find factors: once a composite is to be finished, it may
   run another final method that may be the cheapest but whose cost there is
@@ -245,19 +243,19 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   default ten minutes) on one thread is given the fewest CPUs on which it is
   estimated to take no longer, as is one that would otherwise outlast its
   assignment's expiry or `--hard-time-limit`. It waits for them to be free,
-  ahead of the jobs queued after it, but meanwhile the jobs queued after it
-  that are estimated to end before it could start run on the CPUs it can't
-  yet use, which delays it only where one of them runs longer than estimated.
-  One whose method has no runs anywhere gets
-  every CPU above 95 digits. In `standard` mode, a final method needing several
-  threads is costed on them, allowing for the efficiency threading loses, so
-  that the method chosen, and the ECM before it, account for it. A job is sized
-  for the method it runs, one measured in place of the cheapest included, and a
-  method tried in another's place runs on no more threads than it needs. A
-  number sure to outlast its assignment's expiry even on every CPU isn't
-  finished, as its work would be thrown away, and its assignment is given up so
-  that later runs don't resume it. The analyzer shows the threads each final
-  method runs on and how long it takes, and takes `--max-job-duration` too.
+  ahead of the jobs queued after it, but meanwhile the jobs queued after it that
+  are estimated to end before it could start run on the CPUs it can't yet use,
+  which delays it only where one of them runs longer than estimated. One whose
+  method has no runs anywhere gets every CPU above 95 digits. In `standard`
+  mode, a final method needing several threads is costed on them, allowing for
+  the efficiency threading loses, so that the method chosen, and the ECM before
+  it, account for it. A job is sized for the method it runs, one measured in
+  place of the cheapest included, and a method tried in another's place runs on
+  no more threads than it needs. A number sure to outlast its assignment's
+  expiry even on every CPU isn't finished, as its work would be thrown away, and
+  its assignment is given up so that later runs don't resume it. The analyzer
+  shows the threads each final method runs on and how long it takes, and takes
+  `--max-job-duration` too.
 
 ### Changed
 
@@ -289,20 +287,20 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   so that a run killed at any point leaves it intact. Remove the old settings,
   and delete 0.1.0's `batch_state.json`: it measured a single rate, which
   doesn't carry over, so the batch size is measured afresh.
-- **Breaking:** The statistics in `stats.json` are no longer read or written,
-  as the steps are chosen from the costs `tune` measures instead. Run `tune`
-  up to the sizes you factor; until then, the costs come from production runs as
-  they are made. `stats.json` can be deleted. `max_siqs_digits` is rejected, as
-  SIQS is chosen by its cost at any size; remove the setting.
-- **Breaking:** Results files are no longer written, and `result_output_path`
-  is rejected, as every factoring run and the factors it found are recorded in
-  the state database instead. Remove the setting; existing results files can be
+- **Breaking:** The statistics in `stats.json` are no longer read or written, as
+  the steps are chosen from the costs `tune` measures instead. Run `tune` up to
+  the sizes you factor; until then, the costs come from production runs as they
+  are made. `stats.json` can be deleted. `max_siqs_digits` is rejected, as SIQS
+  is chosen by its cost at any size; remove the setting.
+- **Breaking:** Results files are no longer written, and `result_output_path` is
+  rejected, as every factoring run and the factors it found are recorded in the
+  state database instead. Remove the setting; existing results files can be
   deleted or kept as they are.
 - **Breaking:** CADO-NFS is used only when `use_nfs_cado` is `true`, and
-  `cado_nfs_path` is needed only then. A configuration that sets
-  `cado_nfs_path` must also set `use_nfs_cado`, so one from an earlier version
-  is rejected rather than silently stopping CADO-NFS. Set `use_nfs_cado` to
-  `true` to keep using CADO-NFS.
+  `cado_nfs_path` is needed only then. A configuration that sets `cado_nfs_path`
+  must also set `use_nfs_cado`, so one from an earlier version is rejected
+  rather than silently stopping CADO-NFS. Set `use_nfs_cado` to `true` to keep
+  using CADO-NFS.
 - **Breaking:** Log messages go to standard error rather than standard output,
   and the level is set by the new `log_level` setting (or `--log-level`), which
   defaults to `INFO` rather than `DEBUG`. `LOGURU_LEVEL` no longer has an
@@ -313,9 +311,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   Repeated YAFU or CADO-NFS failures exit 4 (YAFU was 5), a backend refusing a
   request exits 5 and is contacted no further, and the other statuses are
   described in `README.md`. In the analyzer, invalid input now exits 2 (was 1)
-  and missing data exits 1 (was 2). A shell loop that checked for status 2
-  would now stop on a configuration error but carry on after Ctrl-C, so loop
-  while `factortool` succeeds instead, as `README.md` shows.
+  and missing data exits 1 (was 2). A shell loop that checked for status 2 would
+  now stop on a configuration error but carry on after Ctrl-C, so loop while
+  `factortool` succeeds instead, as `README.md` shows.
 - **Breaking:** Options are spelled with hyphens rather than underscores, as in
   `--min-digits`, `--batch-size`, `--skip-count`, `--target-duration` and
   `--config-path`, and must be spelled out in full rather than abbreviated. An
@@ -333,21 +331,21 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   cost at most twice as much. Only three consecutive failures of the same
   method, counted across runs, end the run.
 - The time limit counts from the start of factoring rather than from startup,
-  and only a `factordb` run with an automatic batch size is limited to twice
-  the target duration by default. Any other run, including one with
-  `--batch-size`, now has no limit unless `--time-limit` is given.
+  and only a `factordb` run with an automatic batch size is limited to twice the
+  target duration by default. Any other run, including one with `--batch-size`,
+  now has no limit unless `--time-limit` is given.
 - The automatic batch size is measured separately for each backend, factoring
   mode, thread count, digit range, skip count and fetch order, and each keeps
   its own measurement, so a run with different settings no longer starts the
   usual measurement over. The job limit isn't among them: the measurement
   follows a change to it within the hour. In `standard` mode, a selection with
-  no measurement yet no longer starts with a batch of one where the costs of
-  its steps are known near its size: its first batch is as many numbers as the
-  CPUs can factor in the target duration, at what a number costs if its steps
-  before the final method find nothing, up to 1,000. It assumes numbers of
-  `--min-digits` (on mersenne.ca, of `--max-digits`), and on FactorDB keeps
-  only the smallest composites fetched whose costs at their own sizes fit, so
-  that larger composites than assumed don't leave the batch unfinished.
+  no measurement yet no longer starts with a batch of one where the costs of its
+  steps are known near its size: its first batch is as many numbers as the CPUs
+  can factor in the target duration, at what a number costs if its steps before
+  the final method find nothing, up to 1,000. It assumes numbers of
+  `--min-digits` (on mersenne.ca, of `--max-digits`), and on FactorDB keeps only
+  the smallest composites fetched whose costs at their own sizes fit, so that
+  larger composites than assumed don't leave the batch unfinished.
 - Each ECM level, the final methods and, in `yafu` mode, YAFU's `factor()` run
   on every number at once as jobs of one CPU each (or more for one that would
   take too long, as above), up to `max_threads` at a time, as rho and P-1
@@ -381,17 +379,17 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   factoring, rho and P-1 leave almost nothing for and AVX-ECM's batches of 8
   curves ran together, are gone. Runs of the old schedule's B1s still inform the
   new levels' costs.
-- Rho takes at most 1,000 gcds on each polynomial, YAFU's `rhomax`, which
-  YAFU calls iterations though each gcd follows up to 256 of them, and P-1 runs
-  with B1 = 100,000 and B2 = 10^7, given to YAFU explicitly so that `yafu.ini`
-  no longer changes them. Rho's limit and P-1's B1 are YAFU's defaults, but
-  P-1's B2 was GMP-ECM's default of 39,772,318, which YAFU doesn't report, and
-  is now 14,897,226 once GMP-ECM has rounded it up, so P-1 is a little quicker
-  and finds a little less. YAFU builds with AVX-512 run a vectorized P±1
-  instead, P+1 on 8 bases, each working as P-1 or P+1 for a given factor, two
-  of them continued to 19,460,920 in GMP-ECM's P+1 stage 2, which finds a
-  third to two thirds more factors of 12 to 20 digits, and `standard` mode
-  counts on that where YAFU runs it.
+- Rho takes at most 1,000 gcds on each polynomial, YAFU's `rhomax`, which YAFU
+  calls iterations though each gcd follows up to 256 of them, and P-1 runs with
+  B1 = 100,000 and B2 = 10^7, given to YAFU explicitly so that `yafu.ini` no
+  longer changes them. Rho's limit and P-1's B1 are YAFU's defaults, but P-1's
+  B2 was GMP-ECM's default of 39,772,318, which YAFU doesn't report, and is now
+  14,897,226 once GMP-ECM has rounded it up, so P-1 is a little quicker and
+  finds a little less. YAFU builds with AVX-512 run a vectorized P±1 instead,
+  P+1 on 8 bases, each working as P-1 or P+1 for a given factor, two of them
+  continued to 19,460,920 in GMP-ECM's P+1 stage 2, which finds a third to two
+  thirds more factors of 12 to 20 digits, and `standard` mode counts on that
+  where YAFU runs it.
 - Every logged number shows its digit count.
 - Primality testing is faster.
 - factortool requires Python 3.15.2, which uv installs automatically.
@@ -411,28 +409,27 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   isn't meant to, is factored further in the same batch, rather than silently
   left for a later one.
 - A composite that is a perfect power, or that a prime already found divides
-  again, is split without running a method. YAFU's SIQS can't split a power of
-  a prime: it may leave one, or report no factor of a perfect power, which set
-  the number aside.
+  again, is split without running a method. YAFU's SIQS can't split a power of a
+  prime: it may leave one, or report no factor of a perfect power, which set the
+  number aside.
 - ECM amounts are chosen better: each remaining composite of a number does the
   ECM its own size calls for, rather than all of them doing the amount the
   largest calls for, cofactors below the CADO-NFS minimum no longer run ECM
   until they are factored instead of switching to SIQS, and ECM is skipped
-  entirely when none is worthwhile. A composite factor that ECM finds along
-  with the cofactor no longer counts the curves that found it as work done on
-  it.
+  entirely when none is worthwhile. A composite factor that ECM finds along with
+  the cofactor no longer counts the curves that found it as work done on it.
 - The automatic batch size no longer stays at one or two numbers for many runs
   after its measurement starts over. Every number factored now counts equally
   toward the measured rate, whatever the size of its batch, and the batch grows
-  to the target duration, at most doubling each run, so that an unusually
-  quick first number can't lead to an oversized batch.
+  to the target duration, at most doubling each run, so that an unusually quick
+  first number can't lead to an oversized batch.
 - Errors in the rho and P-1 workers are no longer silently ignored.
 - External tools receive the full environment, less factortool's own Python
   virtual environment, rather than only `OMP_NUM_THREADS`, which is now set to
   the thread count the tool is allowed. factortool's own numerical work runs on
   one thread, so it sets `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
-  `BLIS_NUM_THREADS` and `VECLIB_MAXIMUM_THREADS` to 1 where they are unset,
-  and the tools inherit them.
+  `BLIS_NUM_THREADS` and `VECLIB_MAXIMUM_THREADS` to 1 where they are unset, and
+  the tools inherit them.
 - FactorDB now receives the largest prime factor even when it occurs more than
   once.
 - In `yafu` mode, an interrupt during the last factorization of a batch no
@@ -442,11 +439,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - A failure in one of the steps that end a run, such as recording the batch, no
   longer skips the others or submitting results: it is logged, the remaining
   steps still run, and the run exits 6.
-- Numbers from the backend that are not composite are discarded instead of
-  being worked.
+- Numbers from the backend that are not composite are discarded instead of being
+  worked.
 - A `Retry-After` date in any HTTP-date format is understood, as GMT and
-  regardless of locale, and permanent HTTP client errors are no longer
-  retried.
+  regardless of locale, and permanent HTTP client errors are no longer retried.
 - CADO-NFS no longer fails when another CADO-NFS is already running on the
   machine, as its server now listens on a free port rather than always 8001.
 - CADO-NFS uses exactly the threads its job is given, running a client of one

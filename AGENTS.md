@@ -4,9 +4,9 @@ factortool fetches composite numbers from FactorDB or mersenne.ca, factors them
 with YAFU (and optionally CADO-NFS), and submits the results. It runs one batch
 per invocation, and its exit status (`exit_status.py`) tells a wrapping shell
 loop whether it is safe to run again. `analyzer` and `tune` are its other two
-commands (`pyproject.toml`). The project follows the [norms
-standards](https://github.com/aexoden/norms/blob/main/STANDARDS.md); read them
-for conventions not covered here.
+commands (`pyproject.toml`). The project follows the
+[norms standards](https://github.com/aexoden/norms/blob/main/STANDARDS.md); read
+them for conventions not covered here.
 
 This file holds only what the code doesn't show, or shows only after a long
 read. Keep it that way: add what would otherwise cost an agent a mistake or a
@@ -14,16 +14,16 @@ long search, not a description of what the code does.
 
 ## Checks
 
-Every check is a prek hook (`prek.toml`), and CI runs the same checks, the
-tests on Linux, Windows and macOS. Run each once:
+Every check is a prek hook (`prek.toml`), and CI runs the same checks, the tests
+on Linux, Windows and macOS. Run each once:
 
 - While working, run only what the change touches, e.g.
   `uv run pytest tests/test_engine.py -k <name>`, or one hook as configured with
   `prek run <hook-id> --all-files`.
 - `git commit` runs the hooks (after `prek install`, once per clone): those for
-  file types on the staged files, and the Python checks, the full test suite
-  and both type checkers included, on the whole tree. Don't run them
-  separately first. After a failed commit, rerun only the failing hook with
+  file types on the staged files, and the Python checks, the full test suite and
+  both type checkers included, on the whole tree. Don't run them separately
+  first. After a failed commit, rerun only the failing hook with
   `prek run <hook-id> --all-files` until it passes, then commit again.
 - To check without committing, or a commit made with hooks skipped (as in a
   rebase), run `prek run --all-files`.
@@ -53,10 +53,9 @@ CI does.
 ## Commits and Documentation
 
 - Commits follow Conventional Commits, with the types `prek.toml` allows.
-  Subjects are lowercase imperative, ideally within 50 characters and never
-  over 72, e.g. `fix: retry FactorDB's transient 405 responses`. Wrap the body
-  at 72. Commits written with an AI agent carry a `Co-Authored-By` trailer
-  naming it.
+  Subjects are lowercase imperative, ideally within 50 characters and never over
+  72, e.g. `fix: retry FactorDB's transient 405 responses`. Wrap the body at 72.
+  Commits written with an AI agent carry a `Co-Authored-By` trailer naming it.
 - Notable changes get an entry under `[Unreleased]` in `CHANGELOG.md` in the
   same commit (Keep a Changelog). Write the section for its readers at release
   time, not as a commit log: changes that together make one difference are one
@@ -91,15 +90,14 @@ piece together from them.
   work then fetches, `start_exploring` attaches an `Explorer` in `standard`
   mode, then `FactorEngine.run`. Cleanup steps (`Cleanup.run`) are each
   attempted even if another fails, and `backend.close()` runs last, as it
-  flushes pending submissions. With `--continuous`, the engine gets more
-  numbers from `Refills`, its `NumberSource`, which `engine._Refills` asks as
-  the pool's `jobs.Supply` once fewer chains than CPUs are left. Each refill
-  does a batch's end-of-run accounting for the numbers ended since the last,
-  leaves out the numbers still held, and refits the model and assesses its
-  sizes in `refresh.py`'s helper process, never in the run's own. A number
-  whose assignment expired isn't held, and mersenne.ca may hand it back as a
-  new `Number` equal to the old, so the engine keeps expiry by object, not by
-  value.
+  flushes pending submissions. With `--continuous`, the engine gets more numbers
+  from `Refills`, its `NumberSource`, which `engine._Refills` asks as the pool's
+  `jobs.Supply` once fewer chains than CPUs are left. Each refill does a batch's
+  end-of-run accounting for the numbers ended since the last, leaves out the
+  numbers still held, and refits the model and assesses its sizes in
+  `refresh.py`'s helper process, never in the run's own. A number whose
+  assignment expired isn't held, and mersenne.ca may hand it back as a new
+  `Number` equal to the old, so the engine keeps expiry by object, not by value.
 - **Engine** (`engine.py`, `jobs.py`): `yafu` mode runs YAFU's `factor()` per
   number; `standard` mode trial factors each number, then runs each later step
   (rho, P-1, each ECM level, a final method) as a job in a `CpuPool` of
@@ -115,9 +113,9 @@ piece together from them.
   once, so a number's factors and progress are guarded by its `_lock`.
 - **Model** (`model.py`, `costs.py`, `scaling.py`, `pretesting.py`,
   `chances.py`): `FactoringModel` decides each composite's next step by expected
-  cost, from costs fitted to the tuning and production runs recorded on the
-  same CPU model and tool versions, and chances from theory fitted to each
-  backend's outcomes. Where a cost is missing it defers to a built-in policy
+  cost, from costs fitted to the tuning and production runs recorded on the same
+  CPU model and tool versions, and chances from theory fitted to each backend's
+  outcomes. Where a cost is missing it defers to a built-in policy
   (`_default_decision`). Production, `analyzer` and `tune` must decide by the
   same rules, so put a rule in the model rather than in one of them. Trial
   factoring isn't a choice: a composite not yet trial factored runs it before
@@ -125,11 +123,11 @@ piece together from them.
   primes, so a new path to a tool must not bypass the model's decisions.
 - **ECM levels** (`constants.py`, `progress.py`): each level is a t-level, and
   `ECM_CURVES` gives the curves that reach it alone. A composite's level is the
-  t-level its recorded work and any reported t-level amount to, and a level
-  runs only the curves left to reach its t-level (`curves_left`), so its real
-  cost depends on what ran before: plans cost a level that follows another as
-  the levels below run in turn leave it (`FactoringModel._ladder`). Anything
-  that costs or sizes a level's run must use the curves it runs there, not
+  t-level its recorded work and any reported t-level amount to, and a level runs
+  only the curves left to reach its t-level (`curves_left`), so its real cost
+  depends on what ran before: plans cost a level that follows another as the
+  levels below run in turn leave it (`FactoringModel._ladder`). Anything that
+  costs or sizes a level's run must use the curves it runs there, not
   `ECM_CURVES`.
 - **Exploration** (`explore.py`): spends `explore_share` of a batch on runs that
   measure uncertain costs, valued as `tune`'s planner values its runs.
@@ -149,23 +147,23 @@ piece together from them.
   dashboard takes well under 1% of a CPU (0.2-0.6% measured for tune's, from
   idle to 50 runs ending a second). Keep a frame from rendering or writing what
   hasn't changed (`Memo`, `JobsTable`, `Screen`, `Foot`). Its queue carries the
-  log lines and tune's events or factortool's running jobs (`live.JobFeed`,
-  only while a dashboard is shown); the rest of what factortool's
-  (`dashboard.py`) shows it reads from the database each second, read-only, so
-  it must be there (`live.LiveState`).
+  log lines and tune's events or factortool's running jobs (`live.JobFeed`, only
+  while a dashboard is shown); the rest of what factortool's (`dashboard.py`)
+  shows it reads from the database each second, read-only, so it must be there
+  (`live.LiveState`).
 - **External tools** (`tools.py`): every YAFU and CADO-NFS run goes through
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive
-  failures across runs (three raise `ToolError`, exit 4);
-  `tests/conftest.py` resets it for every test. Every run is also held to a
-  CPU-time limit (`tool_cpu_limit`), past which it is killed as having run
-  away (`ToolRunaway`, not a `ToolFailure` and not counted in
-  `tool_failures`), so a new call site sets one, from the model's
-  `*_cpu_limit` methods or, in `tune`, `run_cpu_limit` (both by `runaway.py`).
-  A tool left unlimited could stall for ever, as YAFU's SIQS did on a product
-  of small primes. A composite a tool ran away on is marked
-  (`CompositeProgress.rescue`, persisted) and finished by `factor()`, whose run
-  is marked too (`runs.rescue`) and kept out of the costs and outcomes.
+  failures across runs (three raise `ToolError`, exit 4); `tests/conftest.py`
+  resets it for every test. Every run is also held to a CPU-time limit
+  (`tool_cpu_limit`), past which it is killed as having run away (`ToolRunaway`,
+  not a `ToolFailure` and not counted in `tool_failures`), so a new call site
+  sets one, from the model's `*_cpu_limit` methods or, in `tune`,
+  `run_cpu_limit` (both by `runaway.py`). A tool left unlimited could stall for
+  ever, as YAFU's SIQS did on a product of small primes. A composite a tool ran
+  away on is marked (`CompositeProgress.rescue`, persisted) and finished by
+  `factor()`, whose run is marked too (`runs.rescue`) and kept out of the costs
+  and outcomes.
 - **Backends** (`backends/`): `BaseBackend` implements fetching, resuming and a
   background submission thread; concrete backends mostly set class attributes.
   All HTTP goes through `http.HttpClient`.

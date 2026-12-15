@@ -27,8 +27,8 @@ changes that break any of them and says how to upgrade.
    repository.
 3. Copy `config.dist.json` to `config.json` and set at least `backend`,
    `max_threads` and `yafu_path`, as described under [Settings](#settings).
-4. In `standard` mode, run [`tune`](#tuning) up to the sizes you will factor.
-   It isn't required, but until the costs are measured, `factortool` follows a
+4. In `standard` mode, run [`tune`](#tuning) up to the sizes you will factor. It
+   isn't required, but until the costs are measured, `factortool` follows a
    built-in policy and leaves CPUs idle waiting for large jobs.
 
 ## Running
@@ -43,11 +43,11 @@ done
 ```
 
 With `--continuous`, a run instead fetches more numbers as the CPUs come free,
-so that they aren't left idle or shared out among the last numbers as each
-batch ends. It refits its costs from the runs recorded every hour, so `tune`
-can run beside it on other CPUs without a restart. It stops only when
-interrupted, at its time limit or on an error, so keep it in the loop above to
-have it started again after its time limit.
+so that they aren't left idle or shared out among the last numbers as each batch
+ends. It refits its costs from the runs recorded every hour, so `tune` can run
+beside it on other CPUs without a restart. It stops only when interrupted, at
+its time limit or on an error, so keep it in the loop above to have it started
+again after its time limit.
 
 To pin it and the tools it runs to certain CPUs, prefix the command with
 something like `taskset -c 12-15`.
@@ -62,9 +62,9 @@ Options (`--help` lists them too):
 - `--batch-size`: How many composites to fetch. The default, 0, sizes each batch
   to take about `--target-duration` seconds (default 600). The automatic size
   starts small and grows over several runs, or in `standard` mode with measured
-  costs, starts from them, and is learned separately for each
-  backend, mode, thread count, digit range, skip count and fetch order. On
-  `mersenne_ca` a batch is sized for at most half an assignment's hour.
+  costs, starts from them, and is learned separately for each backend, mode,
+  thread count, digit range, skip count and fetch order. On `mersenne_ca` a
+  batch is sized for at most half an assignment's hour.
 - `--continuous`: Keep fetching numbers as the CPUs come free, rather than
   working one batch.
 - `--time-limit`: Seconds after which no new factorizations start; the run ends
@@ -77,22 +77,21 @@ Options (`--help` lists them too):
   starts it again. Apart from it, any run of YAFU or CADO-NFS that uses ten
   times the CPU time its measured runs near its size suggest is killed as hung.
   Where none were measured (by `tune` or earlier runs on this CPU and these
-  tools), the bound is fifty times a rough guess, which is loose: run `tune`
-  for a tight one. In `standard` mode a hung run's composite is then finished
-  with YAFU's `factor()`. A number on which that fails or is killed too, or
-  whose run is killed in `yafu` mode, is left unfactored and its assignment
-  given up.
+  tools), the bound is fifty times a rough guess, which is loose: run `tune` for
+  a tight one. In `standard` mode a hung run's composite is then finished with
+  YAFU's `factor()`. A number on which that fails or is killed too, or whose run
+  is killed in `yafu` mode, is left unfactored and its assignment given up.
 - `--sequential`: On `factordb`, fetch the smallest composites rather than a
   random sample of the smallest size.
 - `--skip-count`: On `factordb`, skip this many of the smallest composites, to
   avoid other users' work. Implies `--sequential`.
 - `--no-new-work`: On `mersenne_ca`, finish the retained assignments without
   fetching more.
-- `--dashboard`: Fill the terminal with what each CPU is running, the numbers
-  in hand and factored, each method's runs, the results waiting to be sent and
-  the latest factors found, with the latest log lines below. As it ends, the
-  warnings and errors logged and the last lines of the log are printed again.
-  It needs standard error to be a terminal.
+- `--dashboard`: Fill the terminal with what each CPU is running, the numbers in
+  hand and factored, each method's runs, the results waiting to be sent and the
+  latest factors found, with the latest log lines below. As it ends, the
+  warnings and errors logged and the last lines of the log are printed again. It
+  needs standard error to be a terminal.
 
 Log messages go to standard error. `DEBUG` adds every tool invocation, HTTP
 request and submitted factorization to `INFO`'s summary.
@@ -132,8 +131,8 @@ says what to use instead. Relative paths are taken from the directory
   whatever `yafu.ini` sets, but its options for YAFU's vectorized rho and P±1
   (`novecrho`, `novecppm1`, `vecppm1_stg2`, `vecppm1_fft`, `prefer_gmpecm`)
   apply.
-- `use_nfs_yafu`: Whether YAFU's NFS may be a final method, for composites of
-  85 digits and up. `nfs()` must work in YAFU, including its GGNFS sievers
+- `use_nfs_yafu`: Whether YAFU's NFS may be a final method, for composites of 85
+  digits and up. `nfs()` must work in YAFU, including its GGNFS sievers
   (`ggnfs_dir`), and `yafu.ini` mustn't silence YAFU (`silent`, or a negative
   `v`) or set `cadoMsieve`: a run in which YAFU doesn't run its own NFS, or
   can't be seen to, counts as a failure of YAFU. Default `false`.
@@ -142,9 +141,9 @@ says what to use instead. Relative paths are taken from the directory
 - `cado_nfs_path`: The CADO-NFS script, `cado-nfs.py`. Required when
   `use_nfs_cado` is `true`, and when it is set, `use_nfs_cado` must be set too.
 - `max_job_duration`: Seconds a final method's job (or in `yafu` mode, a
-  number's) may take on one thread before it is given more CPUs. Default
-  `null`, ten minutes. Raise it to have large numbers each run on one thread
-  side by side, which loses nothing to threading however long the batch takes.
+  number's) may take on one thread before it is given more CPUs. Default `null`,
+  ten minutes. Raise it to have large numbers each run on one thread side by
+  side, which loses nothing to threading however long the batch takes.
 - `explore_share`: The share of a batch's expected CPU time, from 0 to 1, that
   may be spent running other methods or more ECM where their costs are still
   uncertain, to measure them. The log names the `tune` command that would
@@ -152,29 +151,29 @@ says what to use instead. Relative paths are taken from the directory
 - `theoretical_chances`: Whether to take each step's chance of finding a factor
   from theory alone, rather than fitting it to how much pretesting each
   backend's composites appear to have had elsewhere. Default `false`.
-- `factordb_api_token`: Your FactorDB API token, from your account page (sign
-  in and click your username), to be credited for results. Empty (the default)
+- `factordb_api_token`: Your FactorDB API token, from your account page (sign in
+  and click your username), to be credited for results. Empty (the default)
   submits anonymously.
 - `gimps_login`: Your GIMPS username. Required by `mersenne_ca`.
 - `factordb_request_interval`, `mersenne_ca_request_interval`: The minimum
   seconds between the starts of requests to each service. Default 1.0.
-- `user_agent`: A replacement User-Agent header. The default names
-  `factortool`, its version, its URL and the backend's account setting.
-- `log_level`: `TRACE`, `DEBUG`, `INFO` (default), `SUCCESS`, `WARNING`,
-  `ERROR` or `CRITICAL`.
+- `user_agent`: A replacement User-Agent header. The default names `factortool`,
+  its version, its URL and the backend's account setting.
+- `log_level`: `TRACE`, `DEBUG`, `INFO` (default), `SUCCESS`, `WARNING`, `ERROR`
+  or `CRITICAL`.
 - `state_path`: The directory holding the state database `factortool.db`
   (results not yet submitted, assignments, measured costs and batch sizes, and
-  each session's numbers) and the lock that keeps a second instance out.
-  Default `state`. A `stats.json` there from earlier versions is unused and can
-  be deleted.
-- `work_path`: The directory the tools run in, each run in a temporary
-  directory of its own. Default `work`. Keep nothing else in it.
+  each session's numbers) and the lock that keeps a second instance out. Default
+  `state`. A `stats.json` there from earlier versions is unused and can be
+  deleted.
+- `work_path`: The directory the tools run in, each run in a temporary directory
+  of its own. Default `work`. Keep nothing else in it.
 
-Up to `max_threads` NFS jobs may run at once, in either mode and in `tune`,
-each needing its own memory: at 110 digits about 0.4 GiB for YAFU's and 0.7 GiB
-for CADO-NFS's, and at 120 about 0.5 and 1 GiB, a little more with more
-threads. Up to 120 digits, allow 1 GiB for each CPU, and more above that, or
-jobs that run out may fail often enough to end the run with status 4.
+Up to `max_threads` NFS jobs may run at once, in either mode and in `tune`, each
+needing its own memory: at 110 digits about 0.4 GiB for YAFU's and 0.7 GiB for
+CADO-NFS's, and at 120 about 0.5 and 1 GiB, a little more with more threads. Up
+to 120 digits, allow 1 GiB for each CPU, and more above that, or jobs that run
+out may fail often enough to end the run with status 4.
 
 ## Backends
 
@@ -184,23 +183,22 @@ jobs that run out may fail often enough to end the run with status 4.
   factorizations are submitted too.
 - `mersenne_ca`: Works assignments from the mersenne.ca Aliquot composite
   service. Each expires an hour after it is fetched; until then, a later run
-  resumes it without repeating work. Only complete factorizations are
-  submitted.
+  resumes it without repeating work. Only complete factorizations are submitted.
 
 Results not submitted when a run ends are submitted at the start of the next run
 with the same backend, and discarded after 30 days on `factordb`, or when the
 assignment expires on `mersenne_ca`. A continuous run retries a result that
 failed to submit each time it fetches more numbers. A `factordb_api_token`
-FactorDB refuses ends the run with status 5 as it starts. If a backend refuses
-a request outright later, as for a ban, `factortool` stops fetching and
+FactorDB refuses ends the run with status 5 as it starts. If a backend refuses a
+request outright later, as for a ban, `factortool` stops fetching and
 submitting, keeps the results, and exits with status 5 once the numbers in hand
 are done.
 
 ## Tuning
 
-`tune` measures each step's cost over a range of sizes on generated
-semiprimes, on `max_threads` CPUs, until each size's expected cost is known to
-`--precision` (10% by default):
+`tune` measures each step's cost over a range of sizes on generated semiprimes,
+on `max_threads` CPUs, until each size's expected cost is known to `--precision`
+(10% by default):
 
 ```sh
 taskset -c 12-15 uv run tune --max-digits 100
@@ -223,8 +221,8 @@ taskset -c 12-15 uv run tune --max-digits 100
 - It can be stopped and run again, carrying on where it left off. The first
   Ctrl-C stops new runs from starting; the third abandons those running.
   `--time-limit` stops it starting runs after that many seconds, `--methods`
-  limits the methods run, and `--plan` forecasts the runs and their time
-  without making any.
+  limits the methods run, and `--plan` forecasts the runs and their time without
+  making any.
 - The log says what each CPU is running and how far tuning has come every five
   minutes. `--dashboard` shows it instead in a panel at the foot of the
   terminal, kept up to date: each CPU's run against its expected time, each
@@ -236,8 +234,8 @@ taskset -c 12-15 uv run tune --max-digits 100
 
 `analyzer` shows how `standard` mode handles a composite of one size, from the
 same configuration and state, without changing them: each step's cost, chance
-and whether it runs, each final method's cost and threads, and what is
-explored there.
+and whether it runs, each final method's cost and threads, and what is explored
+there.
 
 ```sh
 uv run analyzer --digits 90

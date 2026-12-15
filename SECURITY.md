@@ -7,7 +7,7 @@ Report a vulnerability privately, through GitHub's
 
 ## Supported Versions
 
-Only the latest release receives security fixes.
-Fixes are made on a best-effort basis, with no promised response time.
+Only the latest release receives security fixes. Fixes are made on a best-effort
+basis, with no promised response time.
 
 [report]: https://github.com/aexoden/factortool/security/advisories/new
