@@ -111,7 +111,7 @@ args = ["feat", "fix", "perf", "refactor", "style", "test", "docs", "build", "ci
 # norms: commit messages, and the project against the standards
 [[repos]]
 repo = "https://github.com/aexoden/norms"
-rev = "v0.3.1"
+rev = "v0.4.0"
 
 [[repos.hooks]]
 id = "norms-commit-msg"
