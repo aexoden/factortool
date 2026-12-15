@@ -632,6 +632,130 @@ def test_a_fetch_gives_up_at_the_time_given(config: Config, monkeypatch: pytest.
     assert messages == ["Abandoning fetch from Fake, as the time limit was reached\n"] * 2
 
 
+def test_a_fetch_held_to_its_assignments_asks_again_once_one_of_them_ends(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a service giving no work while assignments are held is asked again once one of them ends.
+
+    The service may limit the assignments one holds, so the fetch says they are held, and rather than wait out
+    NO_WORK_DELAY, asks again as soon as the result of one of them is accepted, freeing it.
+    """
+
+    def sleeping(timeout: float, **_: object) -> bool:
+        time.sleep(timeout)
+        return False
+
+    monkeypatch.setattr(InterruptState, "wait", Mock(side_effect=sleeping))
+    backend = make_assigning_backend(config, ["15\n", "", "21\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="INFO")
+
+    try:
+        (held,) = backend.fetch(FetchCriteria(count=1, min_digits=1))
+        held.prime_factors = [3, 5]
+        held.composite_factors = []
+        timer = threading.Timer(0.2, backend.submit, [[held]])
+        start = time.monotonic()
+        timer.start()
+
+        try:
+            fetched = backend.fetch(FetchCriteria(count=1, min_digits=1))
+        finally:
+            timer.join()
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert {x.n for x in fetched} == {21}
+    assert time.monotonic() - start < NO_WORK_DELAY / 2
+    assert backend.submitted == [15]
+    assert (
+        "No work available from Fake between 1 and unlimited digits while this run holds 1 of its assignments, as it "
+        "may limit how many one holds. Retrying in 65.0 seconds, or once one of them ends...\n"
+    ) in messages
+
+
+@pytest.mark.parametrize("outcome", [SubmitOutcome.ACCEPTED, SubmitOutcome.REJECTED, None], ids=str)
+def test_an_assignment_ending_wakes_a_fetch_waiting_for_work(config: Config, outcome: SubmitOutcome | None) -> None:
+    """Test that a result accepted, rejected or discarded as expired ends its assignment, waking a fetch waiting."""
+    backend = make_assigning_backend(config)
+    submission = Submission(n=15, prime_factors=(3, 5), composite_factors=(), expires_at=time.time() + 60.0)
+
+    try:
+        if outcome is None:
+            backend._discard_expired([submission])
+        else:
+            backend.outcomes[15] = [outcome]
+            _ = backend._submit_batch([QueuedSubmission(submission)])
+
+        assert backend._freed.is_set()
+    finally:
+        backend.close()
+
+
+def test_a_fetch_holding_no_assignments_waits_out_the_delay(config: Config, wait: Mock) -> None:
+    """Test that a service that assigns work, giving none while no assignment is held, is asked again after a delay.
+
+    It is asked sooner if one ends meanwhile, as the last held may have ended while it was asked.
+    """
+    backend = make_assigning_backend(config, ["", "15\n"])
+
+    try:
+        assert {x.n for x in backend.fetch(FetchCriteria(count=1, min_digits=1))} == {15}
+    finally:
+        backend.close()
+
+    assert wait.call_args_list == [call(NO_WORK_DELAY, wake=backend._freed)]
+
+
+@pytest.mark.usefixtures("wait")
+def test_an_assignment_ended_before_a_fetch_asks_does_not_wake_its_wait(config: Config) -> None:
+    """Test that a fetch forgets the assignments that ended before it asked, so that its wait isn't ended by them."""
+    backend = make_assigning_backend(config, ["15\n"])
+    backend._freed.set()
+
+    try:
+        _ = backend.fetch(FetchCriteria(count=1, min_digits=1))
+
+        assert not backend._freed.is_set()
+    finally:
+        backend.close()
+
+
+def test_a_result_awaiting_submission_counts_as_a_held_assignment(config: Config) -> None:
+    """Test that a result not yet sent keeps its assignment held, as the service still counts it."""
+    backend = make_assigning_backend(config)
+
+    try:
+        assert backend._held_assignments() == 0
+
+        _ = backend._submissions.add([make_submission(3, 5)])
+
+        assert backend._held_assignments() == 1
+    finally:
+        backend.close()
+
+
+def test_a_wait_that_may_end_early_ends_after_its_delay_if_not(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a wait for work ended early once an assignment ends still ends after its delay if none does."""
+    clock = [0.0]
+
+    def sleeping(timeout: float, **_: object) -> bool:
+        clock[0] += timeout
+        return False
+
+    monkeypatch.setattr(InterruptState, "wait", Mock(side_effect=sleeping))
+    monkeypatch.setattr("factortool.backends.base.time", fake_time(monotonic=lambda: clock[0]))
+    backend = make_assigning_backend(config)
+
+    try:
+        assert not backend._fetch_wait(NO_WORK_DELAY, wake=threading.Event())
+    finally:
+        backend.close()
+
+    assert clock[0] == pytest.approx(NO_WORK_DELAY)
+
+
 def test_a_fetch_is_given_up_once_its_run_fails(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a fetch waiting for work ends once the event its criteria give is set, as when its run fails."""
     stop = threading.Event()

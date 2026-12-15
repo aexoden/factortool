@@ -50,7 +50,8 @@ SUBMIT_ATTEMPTS = 5
 FLUSH_TIMEOUT = 30.0
 
 # How long to wait when a service returns no composites within the requested range. Matches the delay used by the
-# reference mersenne.ca aliquot.php client.
+# reference mersenne.ca aliquot.php client. A service that assigns work is asked again sooner, once one of the run's
+# assignments ends, while it holds any, as the service may limit how many one holds (BaseBackend._wait_for_work).
 NO_WORK_DELAY = 65.0
 
 
@@ -338,6 +339,11 @@ class BaseBackend(ABC):
         # The criteria of the fetch underway, which may say when to give it up (_fetch_ended).
         self._fetching: FetchCriteria | None = None
 
+        # Set once a result is resolved, accepted or rejected, or discarded as expired, which ends its assignment, and
+        # cleared as a fetch asks for work, so that a fetch waiting for work while assignments are held asks again once
+        # one of them has ended (_wait_for_work).
+        self._freed: threading.Event = threading.Event()
+
         self._submit_thread: threading.Thread = threading.Thread(
             target=self._submit_worker, name=f"{type(self).__name__}-Submission-Worker", daemon=True
         )
@@ -439,6 +445,7 @@ class BaseBackend(ABC):
 
         while not self._interrupts.stop_fetching and self._fetch_ended() is None:
             self._raise_if_refused()
+            self._freed.clear()
 
             try:
                 composites = self._try_request_composites(criteria, delay)
@@ -540,6 +547,10 @@ class BaseBackend(ABC):
     def _wait_for_work(self, criteria: FetchCriteria, *, held: bool = False) -> bool:
         """Wait before asking again for work, after the service had none matching the criteria.
 
+        A service that assigns work may give none while the run holds assignments as it limits how many one holds, so
+        it is then asked again as soon as one of them ends, as its result is resolved or discarded, rather than after
+        the full delay.
+
         Args:
             criteria: The criteria.
             held: Whether the service returned only composites left out (_left_out).
@@ -547,11 +558,27 @@ class BaseBackend(ABC):
         Returns:
             bool: True if the fetch should be abandoned instead.
         """
+        assignments = self._held_assignments()
+
+        sooner = ", or once one of them ends" if assignments else ""
+
         if held:
             logger.info(
-                "Every composite {} returned is in hand or awaiting submission. Retrying in {} seconds...",
+                "Every composite {} returned is in hand or awaiting submission. Retrying in {} seconds{}...",
                 self.name,
                 NO_WORK_DELAY,
+                sooner,
+            )
+        elif assignments:
+            logger.info(
+                "No work available from {} between {} and {} digits while this run holds {}, as it may limit how many "
+                "one holds. Retrying in {} seconds{}...",
+                self.name,
+                criteria.min_digits,
+                criteria.max_digits if criteria.max_digits is not None else "unlimited",
+                format_count(assignments, "of its assignments"),
+                NO_WORK_DELAY,
+                sooner,
             )
         else:
             logger.info(
@@ -562,7 +589,26 @@ class BaseBackend(ABC):
                 NO_WORK_DELAY,
             )
 
-        return self._fetch_wait(NO_WORK_DELAY)
+        # A service that assigns work is asked again once one ends even if none is held now, as the last may have ended
+        # while it was asked, freeing one it held back.
+        if self._assignments is None:
+            return self._fetch_wait(NO_WORK_DELAY)
+
+        return self._fetch_wait(NO_WORK_DELAY, wake=self._freed)
+
+    def _held_assignments(self) -> int:
+        """Count the assignments the run holds: the numbers it works under one, and those whose results aren't sent.
+
+        Returns:
+            int: The assignments, none if the service doesn't assign work.
+        """
+        if self._assignments is None:
+            return 0
+
+        with self._assigned_lock:
+            assigned = set(self._assigned)
+
+        return len(assigned | self._submissions.pending_numbers())
 
     def _to_numbers(self, composites: Sequence[FetchedComposite], criteria: FetchCriteria, wanted: int) -> set[Number]:
         """Make numbers to factor from the composites a service returned, discarding any outside the criteria.
@@ -934,20 +980,30 @@ class BaseBackend(ABC):
 
         return outcomes
 
-    def _fetch_wait(self, delay: float) -> bool:
+    def _fetch_wait(self, delay: float, *, wake: threading.Event | None = None) -> bool:
         """Wait before another attempt at a fetch, ending early if an interrupt arrives or a submission is refused.
 
-        A fetch whose criteria say when to give it up (_fetch_ended) waits in short turns, abandoned once they do.
+        A fetch whose criteria say when to give it up (_fetch_ended), or that is woken early, waits in short turns,
+        abandoned once they do.
+
+        Args:
+            delay: The seconds to wait.
+            wake: An event that, once set, ends the wait early without abandoning the fetch.
 
         Returns:
             bool: True if the fetch should be abandoned, False otherwise.
         """
-        if (criteria := self._fetching) is None or (criteria.until is None and criteria.stop is None):
+        criteria = self._fetching
+
+        if wake is None and (criteria is None or (criteria.until is None and criteria.stop is None)):
             return self._interrupts.wait(delay, until=self._refused)
 
         deadline = time.monotonic() + delay
 
         while (left := deadline - time.monotonic()) > 0:
+            if wake is not None and wake.is_set():
+                return False
+
             if self._fetch_ended() is not None or self._interrupts.wait(min(left, POLL_INTERVAL), until=self._refused):
                 return True
 
@@ -1051,6 +1107,9 @@ class BaseBackend(ABC):
         self._submissions.resolve(submissions)
         self._release_unrecorded(x.n for x in submissions)
 
+        if submissions:
+            self._freed.set()
+
     def _submit_batch(self, batch: Sequence[QueuedSubmission]) -> bool:
         """Make an attempt at a batch of submissions.
 
@@ -1101,6 +1160,9 @@ class BaseBackend(ABC):
 
         with self._submission_lock:
             self._successful_submissions += outcomes.count(SubmitOutcome.ACCEPTED)
+
+        if resolved:
+            self._freed.set()
 
         if SubmitOutcome.DEFERRED in outcomes:
             logger.error(

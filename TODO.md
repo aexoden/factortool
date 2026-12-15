@@ -18,6 +18,11 @@ dropped as findings change the priorities.
   adding.
 - Support mersenne.ca's ECM-only pretest assignments, reusing per-composite
   progress tracking and the revised ECM schedule.
+- Share the spare CPUs out to a continuous run's last jobs while its refill
+  waits on a service that caps the assignments one holds below the CPUs, as
+  mersenne.ca does at five. While more numbers may come, a last job holds just
+  what it needs, so with eight CPUs and a cap of five, three idle for as long as
+  the cap holds.
 
 ## Longer-Term Features
 

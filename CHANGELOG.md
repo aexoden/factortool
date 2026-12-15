@@ -49,7 +49,9 @@ and this project adheres to
   service reports for a composite isn't repeated: `standard` mode skips the ECM
   levels it covers, and rho and P-1 with them, and `yafu` mode passes YAFU as
   `-work` the t-level it amounts to with any ECM a `standard`-mode run left on
-  the composite.
+  the composite. When the service hands out no work while the run holds
+  assignments, as it limits how many one holds, the run asks again as soon as
+  one of them ends rather than after the usual 65 seconds.
 - YAFU's built-in NFS as a final factoring method, enabled with `use_nfs_yafu`.
   A run in which YAFU doesn't run its own NFS, as when it falls back to SIQS
   without its GGNFS sievers, counts as a failure of YAFU rather than being
