@@ -597,29 +597,28 @@ class BaseBackend(ABC):
         if criteria.waited is not None:
             criteria.waited.set()
 
-        sooner = ", or once one of them ends" if assignments else ""
+        sooner = " or once an assignment ends" if assignments else ""
 
         if held:
             logger.info(
-                "Every composite {} returned is in hand or awaiting submission. Retrying in {} seconds{}...",
+                "{} returned only composites in hand or awaiting submission. Retrying in {:.0f} seconds{}...",
                 self.name,
                 NO_WORK_DELAY,
                 sooner,
             )
         elif assignments:
             logger.info(
-                "No work available from {} between {} and {} digits while this run holds {}, as it may limit how many "
-                "one holds. Retrying in {} seconds{}...",
+                "No work available from {} between {} and {} digits ({} held). Retrying in {:.0f} seconds{}...",
                 self.name,
                 criteria.min_digits,
                 criteria.max_digits if criteria.max_digits is not None else "unlimited",
-                format_count(assignments, "of its assignments"),
+                format_count(assignments, "assignment"),
                 NO_WORK_DELAY,
                 sooner,
             )
         else:
             logger.info(
-                "No work available from {} between {} and {} digits. Retrying in {} seconds...",
+                "No work available from {} between {} and {} digits. Retrying in {:.0f} seconds...",
                 self.name,
                 criteria.min_digits,
                 criteria.max_digits if criteria.max_digits is not None else "unlimited",

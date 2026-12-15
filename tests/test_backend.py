@@ -670,9 +670,57 @@ def test_a_fetch_held_to_its_assignments_asks_again_once_one_of_them_ends(
     assert time.monotonic() - start < NO_WORK_DELAY / 2
     assert backend.submitted == [15]
     assert (
-        "No work available from Fake between 1 and unlimited digits while this run holds 1 of its assignments, as it "
-        "may limit how many one holds. Retrying in 65.0 seconds, or once one of them ends...\n"
+        "No work available from Fake between 1 and unlimited digits (1 assignment held). Retrying in 65 seconds or "
+        "once an assignment ends...\n"
     ) in messages
+
+
+@pytest.mark.parametrize(
+    ("held", "assignments", "max_digits", "expected"),
+    [
+        (False, 0, None, "No work available from Fake between 60 and unlimited digits. Retrying in 65 seconds..."),
+        (
+            False,
+            2,
+            120,
+            (
+                "No work available from Fake between 60 and 120 digits (2 assignments held). Retrying in 65 seconds "
+                "or once an assignment ends..."
+            ),
+        ),
+        (
+            True,
+            2,
+            None,
+            (
+                "Fake returned only composites in hand or awaiting submission. Retrying in 65 seconds or once an "
+                "assignment ends..."
+            ),
+        ),
+    ],
+)
+def test_waiting_for_work_says_why(
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    held: bool,
+    assignments: int,
+    max_digits: int | None,
+    expected: str,
+) -> None:
+    """Test that waiting for work says the digits asked for, the assignments held, and when it asks again."""
+    backend = make_assigning_backend(config)
+    monkeypatch.setattr(backend, "_held_assignments", lambda: assignments)
+    monkeypatch.setattr(backend, "_fetch_wait", Mock(return_value=False))
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="INFO")
+
+    try:
+        _ = backend._wait_for_work(FetchCriteria(count=1, min_digits=60, max_digits=max_digits), held=held)
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert messages == [f"{expected}\n"]
 
 
 @pytest.mark.parametrize("outcome", [SubmitOutcome.ACCEPTED, SubmitOutcome.REJECTED, None], ids=str)
@@ -925,7 +973,7 @@ def test_a_fetch_returning_only_numbers_left_out_says_so(config: Config) -> None
         backend.close()
 
     assert {x.n for x in numbers} == {21}
-    assert any(x.startswith("Every composite Fake returned is in hand or awaiting submission") for x in messages)
+    assert any(x.startswith("Fake returned only composites in hand or awaiting submission") for x in messages)
     assert not any(x.startswith("No work available") for x in messages)
 
 
