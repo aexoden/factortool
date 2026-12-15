@@ -26,9 +26,10 @@ import pytest
 
 from loguru import logger
 
+from factortool import engine as engine_module
 from factortool import tools
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
-from factortool.engine import EngineStatus, FactorEngine, PendingStep, Refill, TimeLimits
+from factortool.engine import REFILL_MARGIN, EngineStatus, FactorEngine, PendingStep, Refill, TimeLimits
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
 from factortool.jobs import Duration, job_cpus, run_failed
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
@@ -1826,6 +1827,70 @@ def test_a_source_is_told_the_numbers_held_and_when_fetching_stops(monkeypatch: 
     engine._numbers = (done, going, expired)
 
     assert engine.refill() == Refill(frozenset({going}), engine._start_time + 50.0, engine._abandoned)
+
+
+def test_a_refill_is_due_while_the_numbers_expected_to_end_during_one_are_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that, once a refill is measured, the next is due with the CPUs and the numbers ending during one left."""
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    engine = FactorEngine(make_config(max_threads=2), InterruptState())
+    done, going, new = (make_number(n) for n in COMPOSITES)
+    engine._numbers = (done, going)
+
+    def fetch() -> None:
+        clock.now += 5.0
+
+    source = ListSource([[new], [new]], after=fetch)
+    refills = engine_module._Refills(engine, source, list)
+
+    # Until a refill is measured, one is due only once fewer chains than CPUs are left.
+    assert refills.reserve == 0
+    assert refills.request(2) is None
+
+    # One of the two numbers ends in 10 seconds, and the refill takes 5.
+    clock.now += 10.0
+    done.prime_factors = [2, 2, 2, 13]
+    done.composite_factors = []
+
+    assert list(refills._refill()) == [new]
+    assert source.refills[0].least == 0
+    assert refills.reserve == math.ceil(REFILL_MARGIN * 0.1 * 5.0)
+
+    # Taking a request leaves the next refill told the least to fetch.
+    future = refills.request(engine.cpus + refills.reserve - 1)
+    assert future is not None
+    _ = future.result()
+    assert source.refills[1].least == 1
+    assert refills.request(engine.cpus + refills.reserve) is None
+
+    refills.close()
+
+
+def test_a_short_interval_between_refills_doesnt_decide_the_rate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a number ending just after a refill counts with the time before it, rather than make the rate huge."""
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    engine = FactorEngine(make_config(max_threads=2), InterruptState())
+    numbers = [make_number(n) for n in COMPOSITES]
+    engine._numbers = tuple(numbers)
+
+    def fetch() -> None:
+        clock.now += 1.0
+
+    refills = engine_module._Refills(engine, ListSource([[], []], after=fetch), list)
+
+    # Nothing ends in 100 seconds, then one number does just after the refill.
+    clock.now += 100.0
+    _ = refills._refill()
+    numbers[0].prime_factors = [2, 2, 2, 13]
+    numbers[0].composite_factors = []
+    clock.now += 0.01
+    _ = refills._refill()
+
+    # About one number in 101 seconds: none expected to end during a one-second refill, rather than two hundred.
+    assert refills.reserve == 1
+
+    refills.close()
 
 
 def test_a_failed_job_abandons_the_refill_underway(monkeypatch: pytest.MonkeyPatch) -> None:

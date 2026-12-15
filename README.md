@@ -46,12 +46,12 @@ while uv run factortool --min-digits 60 --max-digits 120; do
 done
 ```
 
-With `--continuous`, a run instead fetches more numbers as the CPUs come free,
-so that they aren't left idle or shared out among the last numbers as each batch
-ends. It refits its costs from the runs recorded every hour, so `tune` can run
-beside it on other CPUs without a restart. It stops only when interrupted, at
-its time limit or on an error, so keep it in the loop above to have it started
-again after its time limit.
+With `--continuous`, a run instead fetches more numbers before the CPUs come
+free, on a CPU of its own while it does, so that they aren't left idle or shared
+out among the last numbers as each batch ends. It refits its costs from the runs
+recorded every hour, so `tune` can run beside it on other CPUs without a
+restart. It stops only when interrupted, at its time limit or on an error, so
+keep it in the loop above to have it started again after its time limit.
 
 To pin it and the tools it runs to certain CPUs, prefix the command with
 something like `taskset -c 12-15`.
@@ -69,7 +69,7 @@ Options (`--help` lists them too):
   costs, starts from them, and is learned separately for each backend, mode,
   thread count, digit range, skip count and fetch order. On `mersenne_ca` a
   batch is sized for at most half an assignment's hour.
-- `--continuous`: Keep fetching numbers as the CPUs come free, rather than
+- `--continuous`: Keep fetching numbers before the CPUs come free, rather than
   working one batch.
 - `--time-limit`: Seconds after which no new factorizations start; the run ends
   once those running finish. By default, a `factordb` run with an automatic

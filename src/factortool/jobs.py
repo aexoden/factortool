@@ -307,15 +307,17 @@ class CpuPool:
         delayed only where a job started past it overruns its estimate, or where the running jobs end sooner than
         likely. Without duration, or estimates, nothing starts while an item waits.
 
-        A supply, if given, adds items as the run goes (Supply). Whenever a CPU is free once the items that may start
-        have, no item waits for CPUs and no request is underway, it is asked for more (though, while jobs run, not
-        again after a request got none until one of them ends), given the chains left (R, less the item about to
-        start), and a request it starts holds a CPU until its items are got, which are then queued as the items given
-        are. So the work of getting them, which a supply may do in a process of its own, has a CPU nothing else runs
-        on. While it is live, a last job holds just the CPUs it needs, as the spare CPUs are kept for the items to come
-        rather than shared out (a last job started then keeps only those CPUs, even once the supply is no longer live),
-        and the run ends only once no job is running and no request is underway, so that, after a job fails, it asks the
-        supply to abandon a request already underway (Supply.abandon) and waits for it.
+        A supply, if given, adds items as the run goes (Supply). Whenever a CPU is free, no item waits for CPUs and no
+        request is underway, it is asked for more (though, while jobs run, not again after a request got none until one
+        of them ends), given the chains left (R, less the item about to start): first before the items that may start
+        take the free CPUs, so that it may have one ahead of them, unless the next of them needs several CPUs and would
+        then lack some it needs, and again once they have. A request it starts holds a CPU until its items are got,
+        which are then queued as the items given are. So the work of getting them, which a supply may do in a process of
+        its own, has a CPU nothing else runs on. While it is live, a last job holds just the CPUs it needs, as the spare
+        CPUs are kept for the items to come rather than shared out (a last job started then keeps only those CPUs, even
+        once the supply is no longer live), and the run ends only once no job is running and no request is underway, so
+        that, after a job fails, it asks the supply to abandon a request already underway (Supply.abandon) and waits for
+        it.
 
         A watcher, if given, is told of each job as it starts and ends, and of each request of the supply, which holds a
         CPU while underway, as if it were a job (Watcher). Each one told of as started is told of as ended, however the
@@ -340,11 +342,14 @@ class CpuPool:
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.cpus) as executor:
                 while True:
+                    # The supply is asked before the items that may start take the free CPUs, so that it may have one
+                    # ahead of them, and again once they have, with the chains as they then are.
+                    requested = requested or _request(state, watching, ahead=True)
+
                     while (started := state.start_next()) is not None:
                         state.running[self._submit(executor, work, started, state.failed, watching)] = started[1]
 
-                    if requested is None and (requested := state.request()) is not None:
-                        watching.track(requested, watching.started(None, None))
+                    requested = requested or _request(state, watching, ahead=False)
 
                     if not state.running and requested is None:
                         break
@@ -377,6 +382,20 @@ class CpuPool:
         if state.errors:
             error = next((e for e in state.errors if not isinstance(e, Interrupted)), state.errors[0])
             raise error
+
+
+def _request[T](
+    state: _RunState[T], watching: _Watching[T], *, ahead: bool
+) -> concurrent.futures.Future[Iterable[T]] | None:
+    """Ask a run's supply for more items (_RunState.request), telling the watcher of a request it starts.
+
+    Returns:
+        Future[Iterable[T]] | None: The request started, or None if none was.
+    """
+    if (requested := state.request(ahead=ahead)) is not None:
+        watching.track(requested, watching.started(None, None))
+
+    return requested
 
 
 class _Watching[T]:
@@ -742,11 +761,13 @@ class _RunState[T]:
 
         return max(1, self.free - extra)
 
-    def request(self) -> concurrent.futures.Future[Iterable[T]] | None:
+    def request(self, *, ahead: bool = False) -> concurrent.futures.Future[Iterable[T]] | None:
         """Ask the supply for more items, if there is one, a CPU is free and no job has failed, holding a CPU for it.
 
         No request is made while an item waits for CPUs, as its CPU would delay that item, nor, while jobs run, after a
-        request got no items until one of them ends, as the supply had nothing to give.
+        request got no items until one of them ends, as the supply had nothing to give. Asked ahead of the items that
+        may start, none is made if the next of them needs several CPUs and would be left needing more than are free, as
+        it would then wait for the request's CPU, while one needing a single CPU just starts once one is free.
 
         Returns:
             Future[Iterable[T]] | None: The items, once got, or None if none were asked for, or none are wanted now.
@@ -755,6 +776,9 @@ class _RunState[T]:
             return None
 
         if self._starved and self.running:
+            return None
+
+        if ahead and self._queue and (needed := self._needed(self._queue[0].item)) > 1 and needed >= self.free:
             return None
 
         if (requested := self._supply.request(self._chains())) is not None:

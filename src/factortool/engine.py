@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import threading
 import time
 import weakref
@@ -135,6 +136,10 @@ class Refill(NamedTuple):
     # Set once the run has failed, so that the refill is abandoned as soon as it can be, its numbers being dropped.
     abandoned: threading.Event
 
+    # The numbers expected to end while a refill is underway (_Refills.reserve), which a refill should fetch at least,
+    # so that the next isn't due as soon as it ends.
+    least: int = 0
+
 
 class NumberSource(Protocol):
     """Where a continuous run gets more numbers to factor as the ones in hand run out (FactorEngine.run)."""
@@ -150,12 +155,24 @@ class NumberSource(Protocol):
         ...
 
 
-class _Refills[T]:
-    """The supply of a run with a source of numbers (jobs.Supply): fetches more once fewer chains than CPUs are left.
+# How many times the numbers expected to end while a refill is underway a continuous run keeps in reserve, starting the
+# next refill once fewer chains than the CPUs and those are left (_Refills.reserve). The rate is an estimate, and the
+# refill's duration only the last one's, while a refill may take longer, as when the model is refitted, so the margin is
+# generous: a refill started early only gives up a CPU sooner, while one started late leaves CPUs idle.
+REFILL_MARGIN = 2
 
-    That is when the last jobs would otherwise start sharing the spare CPUs, as the end of a batch does. The numbers are
-    got in a thread of their own, and made the run's items there (FactorEngine.admit), while the pool holds a CPU for
-    it.
+# The seconds over which the rate the numbers of a continuous run end at loses half its weight (_Refills).
+REFILL_RATE_HALF_LIFE = 300.0
+
+
+class _Refills[T]:
+    """The supply of a run with a source of numbers (jobs.Supply): fetches more before the CPUs would idle.
+
+    More are fetched once fewer chains are left than the CPUs and the numbers expected to end while a refill is underway
+    (reserve), so that the CPUs are still busy as its numbers come. Until a refill has been measured, that is once fewer
+    chains than CPUs are left, when the last jobs would otherwise start sharing the spare CPUs, as the end of a batch
+    does. The numbers are got in a thread of their own, and made the run's items there (FactorEngine.admit), while the
+    pool holds a CPU for it.
     """
 
     def __init__(
@@ -170,33 +187,74 @@ class _Refills[T]:
             1, thread_name_prefix="Refill"
         )
 
+        # The numbers in hand as the last refill ended (or the run started), and when that refill started. Read and
+        # written only while no request is underway, or in the request's own thread.
+        self._in_hand: int = engine.holding()
+        self._since: float = time.monotonic()
+
+        # The numbers ended and the seconds passed from one refill's start to the next, each decayed with a half-life of
+        # REFILL_RATE_HALF_LIFE, so that the rate follows the work without one short interval deciding it.
+        self._ended: float = 0.0
+        self._seconds: float = 0.0
+
+        # The seconds the last refill took, once measured.
+        self._duration: float | None = None
+
     @property
     def live(self) -> bool:
         """Whether more numbers may still come: the source has more and the run is still fetching."""
         return not self._exhausted and self._engine.fetching
 
+    @property
+    def reserve(self) -> int:
+        """The numbers expected to end while a refill is underway, with a margin (REFILL_MARGIN), or 0 until measured.
+
+        Returns:
+            int: The numbers.
+        """
+        if self._seconds <= 0 or self._duration is None:
+            return 0
+
+        return math.ceil(REFILL_MARGIN * self._ended / self._seconds * self._duration)
+
     def request(self, chains: int) -> concurrent.futures.Future[Iterable[T]] | None:
-        """Start getting more numbers, if the chains left are fewer than the CPUs.
+        """Start getting more numbers, if the chains left are fewer than the CPUs and the reserve.
 
         Returns:
             Future[Iterable[T]] | None: The items made from them, or None if none are wanted now.
         """
-        if not self.live or chains >= self._engine.cpus:
+        if not self.live or chains >= self._engine.cpus + self.reserve:
             return None
 
         return self._executor.submit(self._refill)
 
     def _refill(self) -> Iterable[T]:
-        """Get more numbers from the source and make the run's items of them.
+        """Get more numbers from the source and make the run's items of them, measuring how long that took.
 
         Returns:
             Iterable[T]: The items.
         """
-        if (numbers := self._source.more(self._engine.refill())) is None:
+        started = time.monotonic()
+        refill = self._engine.refill(self.reserve)
+        held = len(refill.held)
+
+        elapsed = max(0.0, started - self._since)
+        decay = math.pow(0.5, elapsed / REFILL_RATE_HALF_LIFE)
+        self._ended = self._ended * decay + max(0, self._in_hand - held)
+        self._seconds = self._seconds * decay + elapsed
+        self._since = started
+
+        if (numbers := self._source.more(refill)) is None:
             self._exhausted = True
             return []
 
-        return self._items(self._engine.admit(numbers))
+        admitted = self._engine.admit(numbers)
+        items = self._items(admitted)
+
+        self._duration = time.monotonic() - started
+        self._in_hand = held + len(admitted)
+
+        return items
 
     def abandon(self) -> None:
         """Have the refill underway abandoned, as the run has failed (Refill.abandoned)."""
@@ -330,18 +388,27 @@ class FactorEngine:
         """Whether a run with a source of numbers may still get more: no interrupt or time limit has stopped it."""
         return not self._interrupts.stop_fetching and not self._is_time_limit_exceeded()
 
-    def refill(self) -> Refill:
-        """Describe the run to its source as it is asked for more numbers.
+    def refill(self, least: int = 0) -> Refill:
+        """Describe the run to its source as it is asked for more numbers, the least of which it should fetch.
 
         Returns:
-            Refill: The numbers held, and when the run stops fetching.
+            Refill: The numbers held, when the run stops fetching, and the least to fetch.
         """
         with self._numbers_lock:
             held = frozenset(self._held())
 
         limit = self._limits.earliest
 
-        return Refill(held, None if limit is None else self._start_time + limit, self._abandoned)
+        return Refill(held, None if limit is None else self._start_time + limit, self._abandoned, least)
+
+    def holding(self) -> int:
+        """Count the numbers in hand still being factored (_held).
+
+        Returns:
+            int: The numbers.
+        """
+        with self._numbers_lock:
+            return sum(1 for _ in self._held())
 
     def _held(self) -> Iterable[Number]:
         """Give the numbers in hand still being factored: active, and not given up on as their assignments expired.
@@ -564,10 +631,10 @@ class FactorEngine:
         """Run factorization using the configured mode.
 
         With a source, the run is continuous: once fewer numbers are left short of their final step than there are
-        CPUs, it gets more from the source (_Refills) while the rest go on, until the source has no more or an interrupt
-        or the time limit stops it fetching, and the numbers in hand are then finished as a batch's are. The numbers of
-        each refill come after those of the earlier ones, whatever their steps, so that the work in hand isn't held up
-        by the work that comes after it.
+        CPUs and numbers expected to end while it gets more, it gets more from the source (_Refills) while the rest go
+        on, until the source has no more or an interrupt or the time limit stops it fetching, and the numbers in hand
+        are then finished as a batch's are. The numbers of each refill come after those of the earlier ones, whatever
+        their steps, so that the work in hand isn't held up by the work that comes after it.
 
         Returns:
             EngineStatus: The ending status of the factorization run.

@@ -135,9 +135,10 @@ piece together from them.
   attempted even if another fails, and `backend.close()` runs last, as it
   flushes pending submissions. With `--continuous`, the engine gets more numbers
   from `Refills`, its `NumberSource`, which `engine._Refills` asks as the pool's
-  `jobs.Supply` once fewer chains than CPUs are left. Each refill does a batch's
-  end-of-run accounting for the numbers ended since the last, leaves out the
-  numbers still held, and refits the model and assesses its sizes in
+  `jobs.Supply` once fewer chains are left than CPUs and the numbers expected to
+  end while it refills, taking a CPU ahead of the queued items. Each refill does
+  a batch's end-of-run accounting for the numbers ended since the last, leaves
+  out the numbers still held, and refits the model and assesses its sizes in
   `refresh.py`'s helper process, never in the run's own. A number whose
   assignment expired isn't held, and mersenne.ca may hand it back as a new
   `Number` equal to the old, so the engine keeps expiry by object, not by value.

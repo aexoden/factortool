@@ -1699,13 +1699,13 @@ def make_refills(
     return Refills(parse_arguments(arguments), session, controller, stub, numbers, None)
 
 
-def holding(*numbers: Number, until: float | None = None) -> Refill:
-    """Describe a run to its refills, with the numbers it is still factoring, and its time limit.
+def holding(*numbers: Number, until: float | None = None, least: int = 0) -> Refill:
+    """Describe a run to its refills, with the numbers it is still factoring, its time limit and the least to fetch.
 
     Returns:
         Refill: The description.
     """
-    return Refill(frozenset(numbers), until, threading.Event())
+    return Refill(frozenset(numbers), until, threading.Event(), least)
 
 
 def test_a_refill_accounts_for_the_numbers_ended_and_fetches_more(tmp_path: Path) -> None:
@@ -1725,6 +1725,17 @@ def test_a_refill_accounts_for_the_numbers_ended_and_fetches_more(tmp_path: Path
     assert backend.retried == 1
     assert backend.criteria[0].until == pytest.approx(123.0)
     assert backend.criteria[0].stop is refill.abandoned
+
+
+def test_a_refill_fetches_at_least_the_numbers_expected_to_end_while_it_is_underway(tmp_path: Path) -> None:
+    """Test that a refill fetches the numbers the engine expects to end during one, if more than a batch would have."""
+    backend = FakeBackend(assigns_work=False)
+    going = make_number(102)
+    refills = make_refills(tmp_path, backend, [going])
+
+    _ = refills.more(holding(going, least=3))
+
+    assert backend.criteria[0].count == 3
 
 
 def test_a_refill_records_the_numbers_it_accounted_for_and_fetched(tmp_path: Path) -> None:

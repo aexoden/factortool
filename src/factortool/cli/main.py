@@ -167,7 +167,7 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
             click.Option(
                 ["--continuous"],
                 is_flag=True,
-                help="Keep fetching more numbers as the CPUs come free, until interrupted or the time limit passes",
+                help="Keep fetching more numbers before the CPUs come free, until interrupted or the time limit passes",
             ),
             click.Option(
                 ["--dashboard"],
@@ -647,17 +647,17 @@ def report(session: Session, numbers: Collection[Number]) -> None:
 
 
 class Refills:
-    """Fetches more numbers for a continuous run as the CPUs come free (engine.NumberSource).
+    """Fetches more numbers for a continuous run before the CPUs would idle (engine.NumberSource).
 
     Each refill first reports the numbers that ended since the last, those the engine gave up on as their assignments
     expired among them, as a batch does at its end (report), and queues again the results set aside after failing
-    (Backend.retry_set_aside), as the next run would. The throughput is recorded once as many numbers have been
-    factored as the last refill fetched, over the time since it was last recorded less the time spent fetching, so
-    that it is measured as a batch's is. A refill takes up the model refitted if one is due (ModelRefresher), then
-    fetches as many numbers as a batch would have, leaving out those already held and giving up at the run's time
-    limit or once the run fails, and has the model explore what the refill adds, taking over its explorer. It stops
-    fetching once an interrupt asks it to, the backend has refused a request or stopped sending results, or the state
-    couldn't be saved, leaving the numbers in hand to be finished.
+    (Backend.retry_set_aside), as the next run would. The throughput is recorded once as many numbers have been factored
+    as the last refill fetched, over the time since it was last recorded less the time spent fetching, so that it is
+    measured as a batch's is. A refill takes up the model refitted if one is due (ModelRefresher), then fetches as many
+    numbers as a batch would have, or as are expected to end while a refill is underway (Refill.least) if more, leaving
+    out those already held and giving up at the run's time limit or once the run fails, and has the model explore what
+    the refill adds, taking over its explorer. It stops fetching once an interrupt asks it to, the backend has refused a
+    request or stopped sending results, or the state couldn't be saved, leaving the numbers in hand to be finished.
 
     The model it takes up isn't the session's (Session.model), which stays the one the run started with.
     """
@@ -727,7 +727,7 @@ class Refills:
             backend.use_model(model)
 
         args = self._args
-        batch_size = args.batch_size if args.batch_size > 0 else self._batch_controller.batch_size
+        batch_size = args.batch_size if args.batch_size > 0 else max(self._batch_controller.batch_size, refill.least)
 
         fetch_started = time.monotonic()
 
@@ -878,7 +878,7 @@ def session_versions_of(session: Session) -> Versions:
 def run_batch(args: Arguments, session: Session) -> ExitStatus:
     """Acquire a batch of numbers, factor them, and save state and results.
 
-    In a continuous run, more numbers are fetched as the CPUs come free (Refills), until no more are to be.
+    In a continuous run, more numbers are fetched before the CPUs come free (Refills), until no more are to be.
 
     Returns:
         ExitStatus: The exit status for the batch, not counting any cleanup failure.

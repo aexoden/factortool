@@ -1312,6 +1312,57 @@ def test_a_supply_is_not_asked_while_an_item_waits_for_cpus() -> None:
     assert sorted(started) == [1, 2, 3]
 
 
+def test_a_supply_may_take_a_cpu_ahead_of_the_items_queued() -> None:
+    """Test that a supply asked before the items queued start may have a CPU ahead of them, told of them as chains."""
+    supply = ListSupply([[10]], wanted_below=3)
+    supply.release.clear()
+    ended: list[int] = []
+    started_after: dict[int, list[int]] = {}
+
+    def work(item: int) -> None:
+        started_after[item] = list(ended)
+
+        if item == 2:
+            supply.release.set()
+
+        time.sleep(0.02)
+        ended.append(item)
+
+    CpuPool(2).run([1, 2], work, skip=never_skip, supply=supply)
+
+    # Both items were left as it took one of the two CPUs, so they ran in turn on the other, and then its item.
+    assert supply.chains == [2]
+    assert started_after[2] == [1]
+    assert sorted(started_after) == [1, 2, 10]
+
+
+def test_a_supply_may_take_the_one_cpu_free_ahead_of_an_item_queued() -> None:
+    """Test that, as one job ends at a time, a supply may take the CPU it frees ahead of the items still queued."""
+    supply = ListSupply([[100]], wanted_below=4)
+
+    def work(item: int) -> None:
+        time.sleep(0.005 * (item % 3 + 1))
+
+    CpuPool(2).run(list(range(10)), work, skip=never_skip, supply=supply)
+
+    # Asked with items still queued, once a job had ended and freed a single CPU.
+    assert supply.chains
+    assert 0 < supply.chains[0] < 4
+
+
+def test_a_supply_is_not_asked_ahead_of_an_item_that_would_then_lack_cpus() -> None:
+    """Test that a request isn't made ahead of the next item queued if that item would then have to wait for CPUs."""
+    supply = ListSupply([[10]], wanted_below=3)
+
+    def work(_item: int) -> None:
+        pass
+
+    CpuPool(2).run([1], work, skip=never_skip, needs=lambda item: 2 if item == 1 else 1, supply=supply)
+
+    # Asked only once the item needing both CPUs had started, and one of them had come free.
+    assert supply.asked[0] == 0
+
+
 def test_a_request_of_a_supply_holds_a_cpu() -> None:
     """Test that a request underway holds a CPU, which no job runs on until its items are got."""
     supply = ListSupply([[10]])
