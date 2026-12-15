@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Jason Lynch <jason@aexoden.com>
+
+# MD004 - Unordered list style
+[MD004]
+style = "dash"
+
+# MD013 - Line length, with paragraphs reflowed to fill each line
+[MD013]
+line-length = 80
+tables = false
+code-blocks = false
+reflow = true
+reflow-mode = "normalize"
+
+# MD024 - No duplicate headings
+[MD024]
+siblings-only = true

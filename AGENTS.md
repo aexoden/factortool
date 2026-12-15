@@ -6,7 +6,9 @@ per invocation, and its exit status (`exit_status.py`) tells a wrapping shell
 loop whether it is safe to run again. `analyzer` and `tune` are its other two
 commands (`pyproject.toml`). The project follows the
 [norms standards](https://github.com/aexoden/norms/blob/main/STANDARDS.md); read
-them for conventions not covered here.
+them for conventions not covered here. The link shows the latest standards,
+which may be newer than the norms release `prek.toml` pins for its hooks: where
+they differ, follow the standards at that release's tag.
 
 This file holds only what the code doesn't show, or shows only after a long
 read. Keep it that way: add what would otherwise cost an agent a mistake or a
@@ -27,6 +29,21 @@ on Linux, Windows and macOS. Run each once:
   `prek run <hook-id> --all-files` until it passes, then commit again.
 - To check without committing, or a commit made with hooks skipped (as in a
   rebase), run `prek run --all-files`.
+- The hooks check formatting without fixing it, so run the formatters
+  themselves: `uv run ruff format`, and, as nothing installs them,
+  `uvx rumdl@<version> fmt` for Markdown and `uvx tombi@<version> format` for
+  TOML, at the versions `prek.toml` pins for their hooks. rumdl reflows each
+  paragraph to fill its lines; where it can't because a line would start with
+  `1.`, reword it.
+- Fix what a check reports rather than working around it. A deliberate departure
+  from the standards is a waiver in `norms.toml`, with its reason. Don't add
+  one, or weaken a tool's configuration, just to get a check passing: ask first.
+  That includes a temporary allowance, for a finding too large to fix at once,
+  which the standards' Temporary Allowances section describes. Fixing the
+  finding removes the allowance and its `TODO.md` item together.
+- Package managers refuse releases less than three days old. Don't work around
+  it: Renovate proposes updates once they are old enough, and a security fix
+  that can't wait follows the standards' Urgent Updates section.
 
 Dependencies and Python are managed by uv; `uv sync --locked` installs them as
 CI does.
@@ -54,15 +71,22 @@ CI does.
 
 - Commits follow Conventional Commits, with the types `prek.toml` allows.
   Subjects are lowercase imperative, ideally within 50 characters and never over
-  72, e.g. `fix: retry FactorDB's transient 405 responses`. Wrap the body at 72.
-  Commits written with an AI agent carry a `Co-Authored-By` trailer naming it.
+  72, e.g. `fix: retry FactorDB's transient 405 responses`. Wrap the body at 72,
+  saying why the change was made, not what the code already shows. Dependency
+  updates are `fix(deps)` for runtime dependencies and `chore(deps)` for the
+  rest. Commits written with an AI agent carry a `Co-Authored-By` trailer naming
+  it. Pull requests are squash-merged, so their titles follow the same rules.
 - Notable changes get an entry under `[Unreleased]` in `CHANGELOG.md` in the
   same commit (Keep a Changelog). Write the section for its readers at release
-  time, not as a commit log: changes that together make one difference are one
-  entry, and a change reverted before the release isn't mentioned. A breaking
-  change (to the options, configuration, exit statuses or state files) starts
-  its entry with `**Breaking:**` and says briefly how to upgrade, and its commit
-  type carries `!`, as in `feat!: drop the <name> setting`.
+  time, not as a commit log: say what changed for them and what they need to do,
+  make changes that together make one difference one entry, and update or drop
+  an entry still unreleased when a later change alters or reverts it.
+  Refactoring and the project's own tests and CI get no entry. A breaking change
+  (to the options, configuration, exit statuses or state files) starts its entry
+  with `**Breaking:**` and says briefly how to upgrade, and its commit type
+  carries `!`, as in `feat!: drop the <name> setting`.
+- Releases, and catching up a changelog that lacks `[Unreleased]`, follow the
+  standards' Changelog section.
 - Source files start with SPDX headers in the form existing files use, with the
   year the file was created. Files that can't carry them, such as Markdown, are
   annotated in `REUSE.toml`, where later annotations give the year of files
@@ -77,7 +101,13 @@ CI does.
   "huh" or "that's nice", it doesn't belong. Prefer changing or removing a
   sentence over adding one. A change to the options, settings, exit statuses or
   state handling updates `README.md` in the same commit.
-- `TODO.md` holds planned work.
+- `TODO.md` holds planned work. A change that finishes an entry updates or
+  removes it in the same commit.
+- Files the template rendered are updated with `uvx copier update`. Don't edit
+  `.copier-answers.yml` by hand. Renovate's pull request for a new norms release
+  only runs that command, so before it is merged, resolve any conflicts marked
+  in the files, bring the lock files up to date, and follow the upgrade steps in
+  the release notes, whether or not the checks pass.
 
 ## Architecture
 
