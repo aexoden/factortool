@@ -37,6 +37,9 @@ from factortool.cli.main import (
     Refills,
     Session,
     acquire_numbers,
+    continuous_fetch_full,
+    continuous_fetch_size,
+    fetch_size,
     fit_seeded_batch,
     get_sizing_duration,
     get_time_limits,
@@ -1699,6 +1702,92 @@ def make_refills(
     return Refills(parse_arguments(arguments), session, controller, stub, numbers, None)
 
 
+def measured_controller(tmp_path: Path, numbers: int, seconds: float, *, cpus: int = 4) -> BatchController:
+    """Build a batch controller for a target duration of 600 seconds, with a throughput measured if numbers are given.
+
+    Returns:
+        BatchController: The controller.
+    """
+    config = make_config(state_path=str(tmp_path / "state"))
+    config.state_path.mkdir(exist_ok=True)
+    controller = BatchController(
+        600.0, BatchKey(factoring_mode="standard", max_threads=cpus, min_digits=1), state_database(config)
+    )
+
+    if numbers:
+        controller.record_batch(numbers, seconds)
+
+    return controller
+
+
+@pytest.mark.parametrize(
+    ("numbers", "held", "least", "size"),
+    [
+        # Small numbers: a minute's worth of 10 a second, the batch of 600 they make in ten minutes being far off.
+        (6000, 0, 0, 600),
+        # A minute's worth less than two numbers a CPU.
+        (60, 0, 0, 8),
+        # More expected to end while a refill is underway than a minute's worth.
+        (6000, 0, 700, 700),
+        # Within a batch's worth with those held: no more than ten minutes' worth in hand.
+        (6000, 5950, 0, 50),
+        # Large numbers, a batch being fewer than two a CPU: still one for each CPU left without a number.
+        (6, 2, 0, 4),
+        (6, 0, 0, 6),
+        # None once a batch is held and every CPU has a number.
+        (6, 6, 0, 0),
+    ],
+)
+def test_a_continuous_fetch_is_a_minutes_worth_within_the_target_duration(
+    tmp_path: Path, numbers: int, held: int, least: int, size: int
+) -> None:
+    """Test that a continuous run fetches a minute's work, two a CPU or what ends during a refill, within a batch."""
+    # The numbers given are factored in ten minutes, the target duration, and the largest batch is twice them.
+    controller = measured_controller(tmp_path, numbers, 600.0)
+
+    assert continuous_fetch_size(controller, 4, held, least) == size
+
+
+@pytest.mark.parametrize(("held", "full"), [(5352, True), (5353, False)])
+def test_a_continuous_fetch_is_full_while_a_batch_has_room_for_it(tmp_path: Path, held: int, *, full: bool) -> None:
+    """Test that a fetch is full, and so worth making before the CPUs run short, only while a batch has room for it."""
+    # A batch of 6000, and a minute's worth of 600, but 648 expected to end during a refill.
+    controller = measured_controller(tmp_path, 6000, 600.0)
+
+    assert continuous_fetch_full(controller, 4, held, 648) is full
+
+
+def test_a_refill_with_no_room_fetches_nothing(tmp_path: Path) -> None:
+    """Test that a refill while a batch is held and every CPU has a number gets none, without asking the backend."""
+    backend = FakeBackend(assigns_work=False)
+    going = make_number(102)
+    refills = make_refills(tmp_path, backend, [going])
+
+    assert refills.more(holding(going)) == set()
+    assert backend.criteria == []
+    assert not refills.early(1, 0)
+
+
+def test_an_unmeasured_continuous_fetch_is_a_batch(tmp_path: Path) -> None:
+    """Test that a continuous run's fetch before its throughput is measured is a batch, or one for each CPU idle."""
+    controller = measured_controller(tmp_path, 0, 0.0)
+
+    assert controller.batch_size == 1
+    assert continuous_fetch_size(controller, 4, 0, 0) == 4
+    assert continuous_fetch_size(controller, 4, 3, 0) == 1
+    assert continuous_fetch_size(controller, 4, 5, 3) == 0
+
+
+def test_a_given_batch_size_is_fetched_in_a_continuous_run_too(tmp_path: Path) -> None:
+    """Test that a batch size given is each fetch's, continuous or not, and the batch's otherwise in a batch run."""
+    controller = measured_controller(tmp_path, 6000, 600.0)
+
+    assert fetch_size(parse_arguments(["--continuous", "--batch-size", "7"]), controller, 4, 3, 50) == 7
+    assert fetch_size(parse_arguments(["--batch-size", "7"]), controller, 4) == 7
+    assert fetch_size(parse_arguments([]), controller, 4) == 6000
+    assert fetch_size(parse_arguments(["--continuous"]), controller, 4) == 600
+
+
 def holding(*numbers: Number, until: float | None = None, least: int = 0) -> Refill:
     """Describe a run to its refills, with the numbers it is still factoring, its time limit and the least to fetch.
 
@@ -1714,7 +1803,7 @@ def test_a_refill_accounts_for_the_numbers_ended_and_fetches_more(tmp_path: Path
     done, going, expired = make_number(4), make_number(102), make_number(110)
     done.prime_factors = [2, 2]
     done.composite_factors = []
-    refills = make_refills(tmp_path, backend, [done, going, expired])
+    refills = make_refills(tmp_path, backend, [done, going, expired], batch_size=2)
     refill = holding(going, until=123.0)
 
     fetched = refills.more(refill)
@@ -1733,6 +1822,9 @@ def test_a_refill_fetches_at_least_the_numbers_expected_to_end_while_it_is_under
     going = make_number(102)
     refills = make_refills(tmp_path, backend, [going])
 
+    # Six numbers in ten minutes: a minute's worth is none, and a batch, which the numbers held may make up, is six.
+    refills._batch_controller.record_batch(6, 600.0)
+
     _ = refills.more(holding(going, least=3))
 
     assert backend.criteria[0].count == 3
@@ -1744,7 +1836,7 @@ def test_a_refill_records_the_numbers_it_accounted_for_and_fetched(tmp_path: Pat
     done, going = make_number(4), make_number(102)
     done.prime_factors = [2, 2]
     done.composite_factors = []
-    refills = make_refills(tmp_path, backend, [done, going], recorded=True)
+    refills = make_refills(tmp_path, backend, [done, going], recorded=True, batch_size=2)
 
     fetched = refills.more(holding(going)) or set()
 
@@ -1800,6 +1892,22 @@ def test_the_throughput_is_recorded_once_a_refills_worth_is_factored(tmp_path: P
     assert batch_recorded(tmp_path)
 
 
+def test_the_throughput_is_recorded_once_a_batch_is_factored_if_more_than_a_refill(tmp_path: Path) -> None:
+    """Test that a continuous run records its throughput once a batch's numbers are factored, so the batch may grow."""
+    backend = FakeBackend(assigns_work=False)
+    number = make_number(4)
+    refills = make_refills(tmp_path, backend, [number])
+
+    # Four numbers in ten minutes: a batch of four, more than the one number last fetched.
+    refills._batch_controller.record_batch(4, 600.0)
+    number.prime_factors = [2, 2]
+    number.composite_factors = []
+
+    _ = refills.more(holding())
+
+    assert refills._factored == 1
+
+
 def test_the_throughput_leaves_out_the_time_spent_fetching(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a refill's wait for work isn't counted in the throughput, as a batch's fetch isn't."""
     now = 1000.0
@@ -1843,7 +1951,7 @@ def test_a_refill_explores_what_it_adds_taking_over_the_last_explorer(tmp_path: 
     going = make_number(1000003 * 1000033)
     refitted = make_model()
     refresher = StubRefresher(assessing=make_model())
-    refills = make_refills(tmp_path, backend, [going], refresher=refresher)
+    refills = make_refills(tmp_path, backend, [going], refresher=refresher, batch_size=2)
 
     first = refills.more(holding(going)) or set()
     explorer = refills._model._explorer

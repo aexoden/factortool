@@ -137,7 +137,7 @@ class Refill(NamedTuple):
     abandoned: threading.Event
 
     # The numbers expected to end while a refill is underway (_Refills.reserve), which a refill should fetch at least,
-    # so that the next isn't due as soon as it ends.
+    # as far as the source's own limits allow, so that the next isn't due as soon as it ends.
     least: int = 0
 
 
@@ -151,6 +151,18 @@ class NumberSource(Protocol):
         (FactorEngine.admit), so the source should leave them out itself, and wait for others. An empty collection
         means none for now: the source is asked again once a job ends, or at once if none is running. An exception ends
         the run as a failed job does.
+        """
+        ...
+
+    def early(self, held: int, least: int) -> bool:
+        """Tell whether a refill made before the CPUs run short would get a full fetch, so that it is worth making then.
+
+        Called in the run's own thread while no refill is underway, so it must be quick. Without one, a refill waits
+        until fewer chains than CPUs are left.
+
+        Args:
+            held: The numbers the run still holds.
+            least: The numbers expected to end while a refill is underway (Refill.least).
         """
         ...
 
@@ -218,12 +230,20 @@ class _Refills[T]:
         return math.ceil(REFILL_MARGIN * self._ended / self._seconds * self._duration)
 
     def request(self, chains: int) -> concurrent.futures.Future[Iterable[T]] | None:
-        """Start getting more numbers, if the chains left are fewer than the CPUs and the reserve.
+        """Start getting more numbers, if the chains left are fewer than the CPUs, or the CPUs and the reserve.
+
+        In the latter case, before the CPUs run short, only if the source would then fetch in full (NumberSource.early).
 
         Returns:
             Future[Iterable[T]] | None: The items made from them, or None if none are wanted now.
         """
-        if not self.live or chains >= self._engine.cpus + self.reserve:
+        cpus, reserve = self._engine.cpus, self.reserve
+
+        if not self.live or chains >= cpus + reserve:
+            return None
+
+        # A refill before the CPUs run short is made only if the source would fetch in full then.
+        if chains >= cpus and not self._source.early(self._engine.holding(), reserve):
             return None
 
         return self._executor.submit(self._refill)

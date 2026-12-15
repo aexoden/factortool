@@ -64,11 +64,15 @@ Options (`--help` lists them too):
 - `--min-digits`, `--max-digits`: The sizes of composites to fetch.
   `--max-digits` is required on `mersenne_ca`.
 - `--batch-size`: How many composites to fetch. The default, 0, sizes each batch
-  to take about `--target-duration` seconds (default 600). The automatic size
-  starts small and grows over several runs, or in `standard` mode with measured
-  costs, starts from them, and is learned separately for each backend, mode,
-  thread count, digit range, skip count and fetch order. On `mersenne_ca` a
-  batch is sized for at most half an assignment's hour.
+  to take about `--target-duration` seconds (default 600). A continuous run
+  instead fetches about a minute's work at a time, at least two composites a
+  CPU, and holds no more than that duration's work while that keeps every CPU
+  busy, so that each composite is back within about it; a size given is each
+  fetch's. The automatic size starts small and grows over several runs, or in
+  `standard` mode with measured costs, starts from them, and is learned
+  separately for each backend, mode, thread count, digit range, skip count and
+  fetch order. On `mersenne_ca` a batch is sized for at most half an
+  assignment's hour.
 - `--continuous`: Keep fetching numbers before the CPUs come free, rather than
   working one batch.
 - `--time-limit`: Seconds after which no new factorizations start; the run ends

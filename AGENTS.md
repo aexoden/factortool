@@ -136,7 +136,9 @@ piece together from them.
   flushes pending submissions. With `--continuous`, the engine gets more numbers
   from `Refills`, its `NumberSource`, which `engine._Refills` asks as the pool's
   `jobs.Supply` once fewer chains are left than CPUs and the numbers expected to
-  end while it refills, taking a CPU ahead of the queued items. Each refill does
+  end while it refills, taking a CPU ahead of the queued items. Before CPUs run
+  short, it refills only if `Refills.early` says the fetch would be full, as the
+  numbers held are capped at a batch (`continuous_fetch_size`). Each refill does
   a batch's end-of-run accounting for the numbers ended since the last, leaves
   out the numbers still held, and refits the model and assesses its sizes in
   `refresh.py`'s helper process, never in the run's own. A number whose

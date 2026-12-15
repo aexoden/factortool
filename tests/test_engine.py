@@ -1714,9 +1714,13 @@ def test_chunks_of_ecm_fill_the_cpus_a_waiting_final_job_cannot_yet_use(monkeypa
 class ListSource:
     """A source of numbers giving its batches in turn, then no more, counting how often it is asked."""
 
-    def __init__(self, batches: list[list[Number]], *, after: Callable[[], None] | None = None) -> None:
-        """Give the batches in turn, calling after, if given, as each is asked for."""
+    def __init__(
+        self, batches: list[list[Number]], *, after: Callable[[], None] | None = None, early: bool = True
+    ) -> None:
+        """Give the batches in turn, calling after, if given, as each is asked for, and fetch early if told to."""
         self.batches: list[list[Number]] = batches
+        self.fetches_early: bool = early
+        self.early_asked: list[tuple[int, int]] = []
         self.asked: int = 0
         self.refills: list[Refill] = []
         self._after: Callable[[], None] | None = after
@@ -1734,6 +1738,15 @@ class ListSource:
             self._after()
 
         return self.batches.pop(0) if self.batches else None
+
+    def early(self, held: int, least: int) -> bool:
+        """Tell whether a refill may be made before the CPUs run short, as told to, recording what it was asked.
+
+        Returns:
+            bool: Whether it may.
+        """
+        self.early_asked.append((held, least))
+        return self.fetches_early
 
 
 @pytest.mark.parametrize("mode", ["yafu", "standard"])
@@ -1856,6 +1869,12 @@ def test_a_refill_is_due_while_the_numbers_expected_to_end_during_one_are_left(m
     assert source.refills[0].least == 0
     assert refills.reserve == math.ceil(REFILL_MARGIN * 0.1 * 5.0)
 
+    # Before the CPUs run short, only if the source would fetch in full then.
+    source.fetches_early = False
+    assert refills.request(engine.cpus) is None
+    assert source.early_asked == [(2, 1)]
+    source.fetches_early = True
+
     # Taking a request leaves the next refill told the least to fetch.
     future = refills.request(engine.cpus + refills.reserve - 1)
     assert future is not None
@@ -1901,6 +1920,11 @@ def test_a_failed_job_abandons_the_refill_underway(monkeypatch: pytest.MonkeyPat
     abandoned: list[bool] = []
 
     class WaitingSource:
+        @staticmethod
+        def early(held: int, least: int) -> bool:
+            del held, least
+            return True
+
         @staticmethod
         def more(refill: Refill) -> list[Number]:
             asked.set()

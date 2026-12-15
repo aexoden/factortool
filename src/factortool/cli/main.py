@@ -55,6 +55,15 @@ if TYPE_CHECKING:
 # batch of assigned work is sized for at most the assignment lifetime divided by this, for the same margin.
 TIME_LIMIT_FACTOR = 2.0
 
+# The seconds of work a continuous run fetches at a time, as far as its target duration allows (continuous_fetch_size),
+# so that the numbers held, which on FactorDB nobody else is kept from working, are few, while the fetches are no more
+# often than about this.
+CONTINUOUS_FETCH_DURATION = 60.0
+
+# The fewest numbers a continuous run fetches at a time for each CPU, as far as its target duration allows, so that a
+# fetch of large numbers isn't of a few at a time, and the durations of a fetch's numbers average out.
+CONTINUOUS_FETCH_PER_CPU = 2
+
 # Exit statuses that do not report an error, and so give way to a cleanup failure.
 NON_ERROR_EXIT_STATUSES = frozenset({ExitStatus.SUCCESS, ExitStatus.INTERRUPTED})
 
@@ -124,7 +133,10 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
                 type=click.FloatRange(min=0, min_open=True),
                 callback=require_finite,
                 default=DEFAULT_TARGET_DURATION,
-                help="Target duration in seconds for each batch (only used when --batch-size is 0)",
+                help=(
+                    "Target duration in seconds for each batch, or in a continuous run for the numbers in hand "
+                    "(only used when --batch-size is 0)"
+                ),
             ),
             click.Option(
                 ["--max-job-duration"],
@@ -491,6 +503,71 @@ def get_sizing_duration(args: Arguments, backend: Backend) -> float:
     return min(args.target_duration, backend.assignment_lifetime / TIME_LIMIT_FACTOR)
 
 
+def fetch_size(args: Arguments, batch_controller: BatchController, cpus: int, held: int = 0, least: int = 0) -> int:
+    """Determine how many numbers to fetch: the batch size given, or else as continuous_fetch_size or the batch size.
+
+    Args:
+        args: The arguments.
+        batch_controller: What sizes the batches.
+        cpus: The CPUs the numbers are factored on.
+        held: The numbers a continuous run still holds.
+        least: The numbers a continuous run expects to end while a refill is underway (Refill.least).
+
+    Returns:
+        int: The numbers to fetch, those resumed included.
+    """
+    if args.batch_size > 0:
+        return args.batch_size
+
+    if args.continuous:
+        return continuous_fetch_size(batch_controller, cpus, held, least)
+
+    return batch_controller.batch_size
+
+
+def continuous_fetch_size(batch_controller: BatchController, cpus: int, held: int, least: int) -> int:
+    """Size a continuous run's fetch, so that a number fetched is back within about the target duration.
+
+    The numbers held and fetched together are at most a batch's (BatchController.batch_size), which take the target
+    duration, and within that a fetch is of CONTINUOUS_FETCH_DURATION's worth of numbers, CONTINUOUS_FETCH_PER_CPU for
+    each CPU or the numbers expected to end while a refill is underway, whichever is the most. Until the throughput is
+    measured, a fetch is of a batch's numbers. A fetch leaves no CPU without a number, though, even past the batch's.
+
+    Args:
+        batch_controller: What sizes the batches.
+        cpus: The CPUs the numbers are factored on.
+        held: The numbers the run still holds.
+        least: The numbers expected to end while a refill is underway (Refill.least).
+
+    Returns:
+        int: The numbers to fetch, none if the run holds a batch's and every CPU has a number.
+    """
+    return max(
+        min(_continuous_wanted(batch_controller, cpus, least), batch_controller.batch_size - held), cpus - held, 0
+    )
+
+
+def continuous_fetch_full(batch_controller: BatchController, cpus: int, held: int, least: int) -> bool:
+    """Tell whether a continuous run's fetch would be in full, rather than cut short by the numbers held.
+
+    Returns:
+        bool: True if so.
+    """
+    return held + _continuous_wanted(batch_controller, cpus, least) <= batch_controller.batch_size
+
+
+def _continuous_wanted(batch_controller: BatchController, cpus: int, least: int) -> int:
+    """Give the numbers a continuous run's fetch is of, but for the batch's limit (continuous_fetch_size).
+
+    Returns:
+        int: The numbers.
+    """
+    batch = batch_controller.batch_size
+    worth = batch_controller.expected_count(CONTINUOUS_FETCH_DURATION)
+
+    return max(batch if worth is None else worth, CONTINUOUS_FETCH_PER_CPU * cpus, least)
+
+
 def seed_batch_size(args: Arguments, session: Session, batch_controller: BatchController) -> None:
     """Size the first automatic batch of a selection not yet measured from the model's costs (BatchController.seed).
 
@@ -652,12 +729,13 @@ class Refills:
     Each refill first reports the numbers that ended since the last, those the engine gave up on as their assignments
     expired among them, as a batch does at its end (report), and queues again the results set aside after failing
     (Backend.retry_set_aside), as the next run would. The throughput is recorded once as many numbers have been factored
-    as the last refill fetched, over the time since it was last recorded less the time spent fetching, so that it is
-    measured as a batch's is. A refill takes up the model refitted if one is due (ModelRefresher), then fetches as many
-    numbers as a batch would have, or as are expected to end while a refill is underway (Refill.least) if more, leaving
-    out those already held and giving up at the run's time limit or once the run fails, and has the model explore what
-    the refill adds, taking over its explorer. It stops fetching once an interrupt asks it to, the backend has refused a
-    request or stopped sending results, or the state couldn't be saved, leaving the numbers in hand to be finished.
+    as the last refill fetched, or a batch has, if more, so that the batch size may grow as a batch run's does, over the
+    time since it was last recorded less the time spent fetching, so that it is measured as a batch's is. A refill takes
+    up the model refitted if one is due (ModelRefresher), then fetches the numbers continuous_fetch_size gives, or the
+    batch size given, none if the run already holds enough, leaving out those already held and giving up at the run's
+    time limit or once the run fails, and has the model explore what the refill adds, taking over its explorer. It stops
+    fetching once an interrupt asks it to, the backend has refused a request or stopped sending results, or the state
+    couldn't be saved, leaving the numbers in hand to be finished.
 
     The model it takes up isn't the session's (Session.model), which stays the one the run started with.
     """
@@ -713,6 +791,15 @@ class Refills:
 
         backend.retry_set_aside()
 
+        args = self._args
+        batch_size = fetch_size(
+            args, self._batch_controller, session.config.max_threads, len(refill.held), refill.least
+        )
+
+        if batch_size <= 0:
+            # The run holds a batch's numbers, every CPU having one: none for now, the engine asking again as one ends.
+            return set()
+
         def give_up() -> bool:
             return (
                 session.interrupts.stop_fetching
@@ -725,9 +812,6 @@ class Refills:
             self._modelled = set()
             self._explorer = None
             backend.use_model(model)
-
-        args = self._args
-        batch_size = args.batch_size if args.batch_size > 0 else max(self._batch_controller.batch_size, refill.least)
 
         fetch_started = time.monotonic()
 
@@ -770,6 +854,19 @@ class Refills:
 
         return fresh
 
+    def early(self, held: int, least: int) -> bool:
+        """Tell whether a refill made before the CPUs run short would fetch in full (continuous_fetch_full).
+
+        A batch size given is always fetched in full.
+
+        Returns:
+            bool: True if so.
+        """
+        if self._args.batch_size > 0:
+            return True
+
+        return continuous_fetch_full(self._batch_controller, self._session.config.max_threads, held, least)
+
     def _account(self, held: Collection[Number]) -> bool:
         """Account for the numbers that ended since the last refill, unless the state couldn't be saved before.
 
@@ -786,7 +883,10 @@ class Refills:
         self.in_hand -= ended
         self._factored += len([x for x in ended if x.factored])
 
-        if self._factored >= max(1, self._fetched):
+        # A batch size given doesn't grow, so the throughput is recorded as a batch of it would be.
+        batch = 0 if self._args.batch_size > 0 else self._batch_controller.batch_size
+
+        if self._factored >= max(1, self._fetched, batch):
             self._record()
 
         report(self._session, ended)
@@ -902,7 +1002,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
         return ExitStatus.INVALID_INPUT
 
     seed_batch_size(args, session, batch_controller)
-    batch_size = args.batch_size if args.batch_size > 0 else batch_controller.batch_size
+    batch_size = fetch_size(args, batch_controller, config.max_threads)
 
     if args.no_new_work:
         logger.info("As requested, not fetching new work")
