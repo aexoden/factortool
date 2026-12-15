@@ -694,6 +694,21 @@ def record_reported_pretests(database: StateDatabase, backend: str, t_levels: Ma
         )
 
 
+# The runs load_outcomes reads, as the common table expressions it starts with: a backend's production runs in standard
+# mode but those of the composites left out (production), and the latest MAX_OUTCOMES of their composites (recent),
+# given the backend and that count. The composites are grouped by +n, so that every run isn't read in the order of
+# runs_n: reading the table in the order of that index, a page at a time scattered through it, took over a minute on a
+# large database on a compressing filesystem, rather than seconds read in its own order.
+OUTCOME_COMPOSITES = (
+    "WITH production AS (SELECT runs.*, sessions.rho_polynomials, sessions.pm1_vector_bases, "
+    "sessions.pm1_stage2_bases, sessions.pm1_b2 FROM runs "
+    "JOIN sessions ON sessions.id = runs.session_id "
+    "WHERE runs.tuning = 0 AND sessions.backend = ? AND sessions.factoring_mode = 'standard' "
+    "AND runs.n NOT IN (SELECT n FROM runs WHERE rescue = 1 OR outcome = 'smooth')), "
+    "recent AS (SELECT n FROM production WHERE fresh = 1 GROUP BY +n ORDER BY MIN(id) DESC LIMIT ?) "
+)
+
+
 def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficiency) -> list[Outcome]:
     """Read what factortool's work showed of each fresh composite a backend gave it, oldest first.
 
@@ -714,20 +729,11 @@ def load_outcomes(database: StateDatabase, backend: str, efficiency: EcmEfficien
     Raises:
         DatabaseError: If the database cannot be read.
     """
-    # The latest composites are grouped by +n, so that every run isn't read in the order of runs_n: reading the table
-    # in the order of that index, a page at a time scattered through it, took over a minute on a large database on a
-    # compressing filesystem, rather than seconds read in its own order.
     with database.transaction() as db:
         rows = cast(
             "list[_OutcomeRow]",
             db.execute(
-                "WITH production AS (SELECT runs.*, sessions.rho_polynomials, sessions.pm1_vector_bases, "
-                "sessions.pm1_stage2_bases, sessions.pm1_b2 FROM runs "
-                "JOIN sessions ON sessions.id = runs.session_id "
-                "WHERE runs.tuning = 0 AND sessions.backend = ? AND sessions.factoring_mode = 'standard' "
-                "AND runs.n NOT IN (SELECT n FROM runs WHERE rescue = 1 OR outcome = 'smooth')), "
-                "recent AS (SELECT n FROM production WHERE fresh = 1 "
-                "GROUP BY +n ORDER BY MIN(id) DESC LIMIT ?) "
+                f"{OUTCOME_COMPOSITES}"  # ruff: ignore[suspicious-sql-string-construction] (Only a constant is interpolated)
                 "SELECT production.n, method, outcome, ecm_b1, ecm_b2, ecm_curves, ecm_stage1_engine, "
                 "ecm_stage2_engine, threads, fresh, (SELECT factor FROM run_factors WHERE run_id = production.id "
                 "ORDER BY length(factor), factor LIMIT 1), reported_pretests.t_level, rho_polynomials, "

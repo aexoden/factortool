@@ -167,9 +167,11 @@ says what to use instead. Relative paths are taken from the directory
   or `CRITICAL`.
 - `state_path`: The directory holding the state database `factortool.db`
   (results not yet submitted, assignments, measured costs and batch sizes, and
-  each session's numbers) and the lock that keeps a second instance out. Default
-  `state`. A `stats.json` there from earlier versions is unused and can be
-  deleted.
+  the running session's numbers) and the lock that keeps a second instance out.
+  Default `state`. Of the costs measured, it keeps every `tune` run but only the
+  production runs still read: about the latest 1000 of each step at each size
+  with each CPU and tool version run in the last 30 days. A `stats.json` there
+  from earlier versions is unused and can be deleted.
 - `work_path`: The directory the tools run in, each run in a temporary directory
   of its own. Default `work`. Keep nothing else in it.
 

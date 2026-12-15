@@ -775,6 +775,25 @@ def test_planned_ecm_uses_the_b2_and_engines_runs_had(database: StateDatabase) -
         assert model._detect(stage, digits) == pytest.approx(ecm_chance(b1, b2, curves))
 
 
+def test_a_size_as_near_two_with_bounds_takes_the_smallers(database: StateDatabase) -> None:
+    """Test that a size midway between two with runs of a B1 takes the smaller's bounds, whichever ran first."""
+    b1 = ECM_CURVES[20][1]
+    with database.transaction() as db:
+        _ = db.execute(
+            "INSERT INTO sessions (id, started_at, backend, factoring_mode, cpu_model, yafu_version) "
+            "VALUES (1, 0, 'tune', 'standard', 'CPU', '3')"
+        )
+        _ = db.executemany(
+            "INSERT INTO runs (session_id, method, n, digits, started_at, threads, tuning, outcome, ecm_b1, ecm_b2, "
+            "ecm_curves) VALUES (1, 'ecm', '1001', ?, 0, 1, 1, 'no_factor', ?, ?, 8)",
+            [(90, b1, 200 * b1), (50, b1, 100 * b1)],
+        )
+
+    bounds = load_ecm_bounds(database, Versions(cpu_model="CPU", yafu="3", cado_nfs=None))
+
+    assert [x.digits for x in bounds[b1]] == [50, 90]
+
+
 def test_decisions_are_cached_by_the_depth_weights_too(costs: CostSource) -> None:
     """Test that two composites with the same work but different depth weights are decided apart."""
     n = 10**79 + 1

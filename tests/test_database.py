@@ -103,6 +103,12 @@ def test_a_failed_statement_raises_a_database_error(database: StateDatabase) -> 
     assert issubclass(DatabaseError, OSError)
 
 
+def test_the_database_cant_be_compacted_within_a_transaction(database: StateDatabase) -> None:
+    """Test that compacting within a transaction is refused, as VACUUM can't run in one."""
+    with pytest.raises(DatabaseError), database.transaction():
+        database.vacuum()
+
+
 def test_a_nested_transaction_joins_the_outer_one(database: StateDatabase) -> None:
     """Test that a transaction started inside another is part of it, and is rolled back with it."""
 
@@ -391,3 +397,12 @@ def test_the_upgraded_runs_keep_their_constraints(database: StateDatabase, state
 
     with pytest.raises(DatabaseError, match="constraint failed"), database.transaction() as db:
         _ = db.execute(statement)
+
+
+def test_a_transaction_that_writes_cant_join_one_that_doesnt(database: StateDatabase) -> None:
+    """Test that a transaction that writes is refused within one that doesn't, whose first write could fail at once."""
+    with database.transaction(write=False), pytest.raises(DatabaseError), database.transaction():
+        pass
+
+    with database.transaction(), database.transaction(write=False) as db:
+        _ = db.execute("CREATE TEMP TABLE scratch (x)")

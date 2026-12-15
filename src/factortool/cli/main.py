@@ -42,6 +42,7 @@ from factortool.lock import DirectoryInUseError, lock_directories
 from factortool.model import FactoringModel, latest_pretests
 from factortool.number import Number, Outcome
 from factortool.refresh import ModelRefresher, fit_model
+from factortool.retention import tidy_state
 from factortool.runs import RunLog, SessionInfo, start_session
 from factortool.tools import ToolError, probe_yafu, tool_failures
 from factortool.tune.planner import unsplit_cost
@@ -1201,6 +1202,7 @@ def run_session_with_state(
         ExitStatus: The exit status for the session.
     """
     session_id = record_session(args, config, database)
+    tidy_state(database, session_id, lambda: interrupts.stop_fetching)
     runs = RunLog(database, session_id)
     model = load_model(config, database, session_id)
     backend = start_backend(config, model, database, interrupts, runs)

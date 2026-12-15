@@ -28,8 +28,8 @@ and this project adheres to
   heading says when what it shows may be stale: how long the state has gone
   unread, or that it was drawn late as the machine was too busy. As it ends, it
   prints the warnings and errors logged and the last lines of the log. The state
-  database records the numbers each run takes on and how each ends, which the
-  dashboard reads.
+  database records the numbers the running session takes on and how each ends,
+  which the dashboard reads.
 - A mersenne.ca backend, which works composites assigned by the mersenne.ca
   Aliquot composite service. Choose it with the new `backend` setting (or
   `--backend`), set `gimps_login`, and pace its requests with
@@ -118,7 +118,10 @@ and this project adheres to
   it was built with, how many polynomials its rho runs, 8 in builds with its
   vectorized rho, and whether its P-1 is GMP-ECM's or its vectorized P±1, and
   how far that runs stage 2) and CADO-NFS, the latter as the revision its
-  programs report once it has run.
+  programs report once it has run. Of the production runs, only those still read
+  are kept, about the latest 1000 of each step at each size with each CPU and
+  tool version run in the last 30 days, so the database doesn't grow without
+  bound; every `tune` run is kept.
 - A `tune` utility, which measures how long each step of `standard` mode takes
   over a range of sizes (or a single size) on generated balanced semiprimes,
   from 20 digits to `--max-digits` unless `--min-digits` starts it higher, and

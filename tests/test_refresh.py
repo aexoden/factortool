@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+import pickle  # ruff: ignore[suspicious-pickle-import] (Only the test's own pickles are loaded)
 import signal
 import sys
 import time
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -26,6 +28,7 @@ from loguru import logger
 
 from factortool import refresh
 from factortool.costs import Versions
+from factortool.database import DatabaseError
 from factortool.interrupt import Interrupted
 from factortool.model import FactoringModel
 from factortool.refresh import ModelRefresher
@@ -200,3 +203,65 @@ def test_a_timeout_the_function_raises_is_not_taken_for_the_wait() -> None:
 
     with pytest.raises(TimeoutError, match="the helper's own"):
         _ = ModelRefresher._wait(future, lambda: False)
+
+
+def add_production_runs(config: Config, count: int) -> None:
+    """Record runs of trial factoring on as many composites in a production session of the configuration's database."""
+    with state_database(config).transaction() as db:
+        session = db.execute(
+            "INSERT INTO sessions (started_at, backend, factoring_mode) VALUES (0, 'factordb', 'standard')"
+        ).lastrowid
+        _ = db.executemany(
+            "INSERT INTO runs (session_id, method, n, digits, started_at, wall_time, threads, outcome, fresh) "
+            "VALUES (?, 'tf', ?, 21, 0, 1, 1, 'no_factor', 1)",
+            [(session, str(10**20 + i)) for i in range(count)],
+        )
+
+
+def production_runs(config: Config) -> int:
+    """Count the production runs in the configuration's database.
+
+    Returns:
+        int: The runs.
+    """
+    with state_database(config).transaction() as db:
+        (count,) = cast("tuple[int]", db.execute("SELECT COUNT(*) FROM runs WHERE tuning = 0").fetchone())
+
+    return count
+
+
+@pytest.fixture
+def helper_database(config: Config) -> Generator[None]:
+    """Close the database the helper process's functions open, called in the test's own process."""
+    try:
+        yield
+    finally:
+        if (database := refresh._databases.pop(config.database_path, None)) is not None:
+            database.close()
+
+
+@pytest.mark.usefixtures("helper_database")
+def test_a_refit_deletes_the_runs_no_longer_read(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
+    """Test that a refit deletes the runs no longer read first, as a continuous run may go on for days."""
+    monkeypatch.setattr("factortool.retention.KEPT_RUNS", 1)
+    monkeypatch.setattr("factortool.retention.MAX_OUTCOMES", 1)
+    add_production_runs(config, 3)
+
+    assert isinstance(pickle.loads(refresh.refit_pickled(config.database_path, config, VERSIONS)), FactoringModel)  # ruff: ignore[suspicious-pickle-usage] (Pickled by the test itself)
+    assert production_runs(config) == 1
+
+
+@pytest.mark.usefixtures("helper_database")
+def test_a_refit_goes_on_if_the_old_runs_cant_be_deleted(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
+    """Test that a failure to delete the old runs is logged, and the model refitted all the same."""
+    monkeypatch.setattr("factortool.refresh.prune_runs", Mock(side_effect=DatabaseError("database is locked")))
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        model = cast("object", pickle.loads(refresh.refit_pickled(config.database_path, config, VERSIONS)))  # ruff: ignore[suspicious-pickle-usage] (Pickled by the test itself)
+    finally:
+        logger.remove(sink)
+
+    assert isinstance(model, FactoringModel)
+    assert [x.rsplit(": ", 1)[0] for x in messages] == [f"Unable to delete the old runs in {config.database_path}"]

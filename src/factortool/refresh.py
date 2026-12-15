@@ -33,6 +33,7 @@ from factortool.explore import assess_sizes
 from factortool.interrupt import POLL_INTERVAL, Interrupted
 from factortool.model import FactoringModel
 from factortool.processes import helper_pool
+from factortool.retention import prune_runs
 
 # How long, in seconds, a continuous run keeps a model before refitting it at its next refill.
 REFIT_INTERVAL = 3600.0
@@ -68,14 +69,29 @@ def fit_kept(path: Path, config: Config, versions: Versions) -> None:
     """
     global _model  # ruff: ignore[global-statement] (The helper process's one model, kept between calls)
 
+    _model = fit_model(config, _database(path), versions)
+
+
+def _database(path: Path) -> StateDatabase:
+    """Give the state database the helper process reads, opening it the first time.
+
+    Returns:
+        StateDatabase: The database.
+
+    Raises:
+        UnusableDatabaseError: If the database cannot be opened or used.
+    """
     if (database := _databases.get(path)) is None:
         database = _databases[path] = StateDatabase(path)
 
-    _model = fit_model(config, database, versions)
+    return database
 
 
 def refit_pickled(path: Path, config: Config, versions: Versions) -> bytes:
     """Fit the model afresh in the helper process, keeping it to assess with (fit_kept), and give it pickled.
+
+    The runs no longer read are deleted first (retention.prune_runs), as a continuous run may go on for days. If they
+    can't be, the model is fitted all the same.
 
     Returns:
         bytes: The model, pickled.
@@ -83,6 +99,16 @@ def refit_pickled(path: Path, config: Config, versions: Versions) -> bytes:
     Raises:
         DatabaseError: If the runs cannot be read.
     """
+    start = time.monotonic()
+    database = _database(path)
+
+    try:
+        runs = prune_runs(database)
+    except OSError as e:
+        logger.warning("Unable to delete the old runs in {}: {}", path, e)
+    else:
+        logger.debug("Deleted {} old runs in {:.2f}s", runs, time.monotonic() - start)
+
     fit_kept(path, config, versions)
 
     return pickle.dumps(_model)

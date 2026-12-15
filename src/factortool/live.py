@@ -155,7 +155,9 @@ class LiveState:
 
     A number taken on is written at once, and its end as it is factored, its tool fails or its assignment expires, once
     the thread notices, or as its run accounts for it (end), however it ended. A failure to write is logged once and
-    doesn't stop the session, as the dashboard is all that reads what is written.
+    doesn't stop the session, as what is written only shows the dashboard what the session is doing and keeps the runs
+    of the numbers in hand from being deleted (retention.prune_runs); a number whose taking on wasn't written may lose
+    the runs it had before a refit, which only skews the chances fitted a little.
     """
 
     def __init__(self, database: StateDatabase, session_id: int) -> None:

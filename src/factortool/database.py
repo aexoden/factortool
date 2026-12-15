@@ -18,10 +18,14 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
-# How long a statement waits for another connection's lock before failing, in seconds. Only a reader such as the
-# dashboard shares the database with the instance that holds the state directory, and WAL mode keeps readers from
-# blocking it, so this only covers checkpoints.
+# How long a statement waits for another connection's lock before failing, in seconds. WAL mode keeps readers such as
+# the dashboard from blocking a writer, so this covers checkpoints and the other writers sharing the database: tune, and
+# a continuous run's helper process, which deletes old runs at each refit (retention.prune_runs) while the run holds a
+# CPU free for it.
 BUSY_TIMEOUT = 30.0
+
+# The bytes the WAL is cut down to once checkpointed, if it grew past them.
+WAL_SIZE_LIMIT = 4 * 1024 * 1024
 
 # The tables of each version of the schema, applied in turn to bring an older database up to date. Numbers and
 # factors, which may exceed SQLite's 64-bit integers, are stored as decimal text. Times are Unix timestamps.
@@ -374,6 +378,7 @@ class StateDatabase:
 
         # How many transactions the thread holding the lock has open, the outermost one included.
         self._depth: int = 0
+        self._writing: bool = False
 
         try:
             if read_only:
@@ -444,6 +449,10 @@ class StateDatabase:
             # journal modes can be corrupted by a power loss without a sync on every commit.
             _ = self._connection.execute("PRAGMA synchronous = NORMAL")
 
+            # The WAL is reused rather than shrunk once checkpointed, so without a limit it would stay as large as the
+            # largest transaction made it, or a compaction, which rewrites the database through it.
+            _ = self._connection.execute(f"PRAGMA journal_size_limit = {WAL_SIZE_LIMIT}")
+
     def _upgrade(self) -> None:
         """Apply the schema versions the database doesn't have yet.
 
@@ -483,11 +492,47 @@ class StateDatabase:
         with self._lock:
             self._connection.close()
 
+    def free_share(self) -> float:
+        """Give the share of the database's pages that are free, left by what was deleted.
+
+        Returns:
+            float: The share.
+
+        Raises:
+            DatabaseError: If the database cannot be read.
+        """
+        with self.transaction(write=False) as db:
+            (free,) = cast("tuple[int]", db.execute("PRAGMA freelist_count").fetchone())
+            (pages,) = cast("tuple[int]", db.execute("PRAGMA page_count").fetchone())
+
+        return free / pages if pages else 0.0
+
+    def vacuum(self) -> None:
+        """Rewrite the database without its free pages, giving their space back (VACUUM).
+
+        It needs as much space again on the disk while it works, and waits for other connections' transactions.
+
+        Raises:
+            DatabaseError: If the database cannot be rewritten, or a transaction is open on this connection.
+        """
+        with self._lock:
+            if self._depth > 0:
+                msg = "the database can't be compacted within a transaction"
+                raise DatabaseError(msg)
+
+            try:
+                _ = self._connection.execute("VACUUM")
+            except sqlite3.Error as e:
+                raise DatabaseError(str(e)) from e
+
     @contextlib.contextmanager
-    def transaction(self) -> Generator[sqlite3.Connection]:
+    def transaction(self, *, write: bool = True) -> Generator[sqlite3.Connection]:
         """Run statements in a transaction, which is committed if the block succeeds and rolled back if not.
 
-        Transactions on different threads run one at a time, and a nested one joins the transaction around it.
+        Transactions on different threads run one at a time, and a nested one joins the transaction around it. One that
+        doesn't write takes no lock on the database, so that other connections may write while it reads, though it may
+        write temporary tables; one that writes takes the lock as it starts, so that it never fails partway for want of
+        it.
 
         Yields:
             sqlite3.Connection: The connection to run the statements on.
@@ -497,6 +542,12 @@ class StateDatabase:
         """
         with self._lock:
             if self._depth > 0:
+                if write and not self._writing and not self._read_only:
+                    # Its first write could fail at once, as a read transaction may not take the lock once another
+                    # connection has written since it started.
+                    msg = "A transaction that writes can't join one that doesn't"
+                    raise DatabaseError(msg)
+
                 self._depth += 1
 
                 try:
@@ -507,11 +558,12 @@ class StateDatabase:
                 return
 
             try:
-                _ = self._connection.execute("BEGIN" if self._read_only else "BEGIN IMMEDIATE")
+                _ = self._connection.execute("BEGIN" if self._read_only or not write else "BEGIN IMMEDIATE")
             except sqlite3.Error as e:
                 raise DatabaseError(str(e)) from e
 
             self._depth = 1
+            self._writing = write
 
             # Anything but a successful commit, an interrupt during it included, rolls the transaction back.
             try:

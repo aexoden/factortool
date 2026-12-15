@@ -142,7 +142,7 @@ CONTENDED_MIN_TIME = 1.0
 CONTENDED_SERIAL_SHARE = 0.5
 
 # The methods whose CPU time can't show a run was contended: trial factoring takes milliseconds.
-_UNCHECKED_CPU_TIME = frozenset({"tf"})
+UNCHECKED_CPU_TIME = frozenset({"tf"})
 
 # How far from a size, in digits, the runs its cost is estimated from lie. A run changes the estimates only this near
 # it, and the slope their fit is drawn toward only SLOPE_WINDOW times as near.
@@ -498,7 +498,7 @@ def contended(method: str, wall_time: float, cpu_time: float | None, threads: in
             CONTENDED_MIN_TIME, or one whose CPU time isn't known, as CADO-NFS's isn't on POSIX systems other than
             Linux.
     """
-    if cpu_time is None or method in _UNCHECKED_CPU_TIME or wall_time < CONTENDED_MIN_TIME:
+    if cpu_time is None or method in UNCHECKED_CPU_TIME or wall_time < CONTENDED_MIN_TIME:
         return False
 
     return cpu_time < CONTENDED_SHARE * wall_time * threads / (1 + CONTENDED_SERIAL_SHARE * (threads - 1))

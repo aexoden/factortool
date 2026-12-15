@@ -1541,6 +1541,29 @@ def test_runs_that_cannot_be_recorded_end_the_run_as_a_cleanup_failure(
     close.assert_called_once_with()
 
 
+def test_a_failure_to_delete_old_state_is_logged_and_the_run_goes_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that the old state is deleted as a session starts, and that failing to is no reason to stop."""
+    monkeypatch.setattr(
+        "factortool.retention.prune_runs", tidy := Mock(side_effect=DatabaseError("database is locked"))
+    )
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        status, _ = run_main(monkeypatch, tmp_path, Mock(return_value=EngineStatus.SUCCESS))
+    finally:
+        logger.remove(sink)
+
+    assert status == ExitStatus.SUCCESS
+    tidy.assert_called_once()
+    # The deletion is told to stop once interrupted, which it wasn't.
+    stop = cast("Callable[[], bool]", tidy.call_args.args[1])
+    assert not stop()
+    assert any(x.startswith("Unable to delete the old runs") for x in messages)
+
+
 def test_runs_that_cant_be_fitted_leave_the_built_in_policy_to_decide(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

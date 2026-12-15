@@ -413,7 +413,8 @@ def load_ecm_bounds(database: StateDatabase, versions: Versions) -> dict[int, li
     latest = {(b1, digits): EcmBound(digits, b2, (stage1, stage2)) for b1, digits, b2, stage1, stage2 in rows}
     bounds: dict[int, list[EcmBound]] = {}
 
-    for (b1, _), bound in latest.items():
+    # By size, so that a size as near two as each takes the smaller's, however many runs of each were kept.
+    for (b1, _), bound in sorted(latest.items()):
         bounds.setdefault(b1, []).append(bound)
 
     return bounds
