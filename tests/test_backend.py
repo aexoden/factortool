@@ -1527,6 +1527,41 @@ def test_fetch_zero_skips_http_request(factordb: FactorDB, http_request: Mock) -
     http_request.assert_not_called()
 
 
+def download_call(digits: int, count: int, *, random_last: bool = False) -> tuple[str, dict[str, object]]:
+    """Build the download call for up to count composites with at least the given digit count, smallest first.
+
+    Returns:
+        tuple[str, dict[str, object]]: The method and parameters of the call.
+    """
+    params: dict[str, object] = {"table": "C", "digits": digits, "count": count, "decimal": True}
+
+    if random_last:
+        params["random_last"] = True
+
+    return ("download", params)
+
+
+def test_fetch_samples_the_last_digit_count_by_default(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that by default one download takes the smallest composites but samples the largest size it reaches."""
+    http_request.return_value = download(15, 21, 10001)
+
+    numbers = factordb.fetch(FetchCriteria(count=7, min_digits=2))
+
+    assert {number.n for number in numbers} == {15, 21, 10001}
+    assert rpc_calls(http_request) == [download_call(2, 7, random_last=True)]
+
+
+def test_fetch_of_one_skips_the_range_check(factordb: FactorDB, http_request: Mock) -> None:
+    """Test that fetching one composite with a maximum digit count sends the download alone, as it is the check."""
+    http_request.return_value = download(15)
+
+    numbers = factordb.fetch(FetchCriteria(count=1, min_digits=2, max_digits=3))
+
+    assert {number.n for number in numbers} == {15}
+    assert rpc_calls(http_request) == [download_call(2, 1, random_last=True)]
+
+
+@pytest.mark.parametrize("sequential", [True, False], ids=["sequential", "random"])
 @pytest.mark.parametrize(
     ("returned", "expected"),
     [
@@ -1536,125 +1571,35 @@ def test_fetch_zero_skips_http_request(factordb: FactorDB, http_request: Mock) -
     ids=["mixed", "inclusive-bound"],
 )
 def test_fetch_filters_max_digits(
-    factordb: FactorDB, http_request: Mock, returned: list[int], expected: set[int]
+    factordb: FactorDB, http_request: Mock, returned: list[int], expected: set[int], *, sequential: bool
 ) -> None:
-    """Test that max_digits, which a sequential download does not take, is enforced locally, once one is in range."""
+    """Test that max_digits, which download does not take, is enforced locally, once one is in range."""
     # A finite side effect makes an unexpected retry fail instead of hanging.
     http_request.side_effect = [download(returned[0]), download(*returned)]
 
-    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3, sequential=True))
+    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3, sequential=sequential))
 
     assert {number.n for number in numbers} == expected
-    assert rpc_calls(http_request) == [
-        ("download", {"table": "C", "digits": 2, "count": 1, "decimal": True}),
-        ("download", {"table": "C", "digits": 2, "count": 3, "decimal": True}),
-    ]
+    assert rpc_calls(http_request) == [download_call(2, 1), download_call(2, 3, random_last=not sequential)]
 
 
+@pytest.mark.parametrize("sequential", [True, False], ids=["sequential", "random"])
 @pytest.mark.parametrize("returned", [[], [1001]], ids=["none", "too-large"])
 def test_fetch_checks_for_a_composite_in_range_first(
-    factordb: FactorDB, http_request: Mock, wait: Mock, returned: list[int]
+    factordb: FactorDB, http_request: Mock, wait: Mock, returned: list[int], *, sequential: bool
 ) -> None:
     """Test that a range without composites costs one small request, not a batch of composites that are too large."""
     http_request.side_effect = [download(*returned), download(15), download(15)]
 
-    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3, sequential=True))
+    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=3, sequential=sequential))
 
     assert {number.n for number in numbers} == {15}
-    assert [params["count"] for _, params in rpc_calls(http_request)] == [1, 1, 3]
+    assert rpc_calls(http_request) == [
+        download_call(2, 1),
+        download_call(2, 1),
+        download_call(2, 3, random_last=not sequential),
+    ]
     assert wait.call_args_list == [call(NO_WORK_DELAY)]
-
-
-def sample(digits: int, count: int) -> tuple[str, dict[str, object]]:
-    """Build the download call for a random sample at one digit count.
-
-    Returns:
-        tuple[str, dict[str, object]]: The method and parameters of the call.
-    """
-    return ("download", {"table": "C", "digits": digits, "count": count, "decimal": True, "random": True})
-
-
-def smallest(digits: int) -> tuple[str, dict[str, object]]:
-    """Build the download call finding the smallest composite with at least the given digit count.
-
-    Returns:
-        tuple[str, dict[str, object]]: The method and parameters of the call.
-    """
-    return ("download", {"table": "C", "digits": digits, "count": 1, "decimal": True})
-
-
-def test_fetch_samples_at_the_minimum_digit_count(factordb: FactorDB, http_request: Mock) -> None:
-    """Test that by default a random sample is taken at the minimum digit count, if it has enough composites."""
-    http_request.return_value = download(15, 21, 25)
-
-    numbers = factordb.fetch(FetchCriteria(count=3, min_digits=2, max_digits=5))
-
-    assert {number.n for number in numbers} == {15, 21, 25}
-    assert rpc_calls(http_request) == [sample(2, 3)]
-
-
-def test_fetch_samples_the_next_digit_counts_with_composites(factordb: FactorDB, http_request: Mock) -> None:
-    """Test that a short sample is topped up from the next digit count that has composites, skipping empty ones."""
-    http_request.side_effect = [download(15), download(10001), download(10001, 10003), download(), download()]
-
-    numbers = factordb.fetch(FetchCriteria(count=5, min_digits=2))
-
-    assert {number.n for number in numbers} == {15, 10001, 10003}
-    assert rpc_calls(http_request) == [sample(2, 5), smallest(3), sample(5, 4), smallest(6)]
-
-
-def test_fetch_samples_no_further_than_the_maximum_digit_count(factordb: FactorDB, http_request: Mock) -> None:
-    """Test that the next digit count with composites is not sampled if it is above the maximum."""
-    http_request.side_effect = [download(15), download(10001)]
-
-    numbers = factordb.fetch(FetchCriteria(count=5, min_digits=2, max_digits=4))
-
-    assert {number.n for number in numbers} == {15}
-    assert rpc_calls(http_request) == [sample(2, 5), smallest(3)]
-
-
-@pytest.mark.parametrize(
-    ("max_digits", "expected", "calls"),
-    [(5, {15, 10001}, [sample(2, 5), smallest(3), sample(5, 4)]), (2, {15}, [sample(2, 5)])],
-    ids=["top", "at"],
-)
-def test_fetch_samples_up_to_and_including_the_maximum_digit_count(
-    factordb: FactorDB,
-    http_request: Mock,
-    max_digits: int,
-    expected: set[int],
-    calls: list[tuple[str, dict[str, object]]],
-) -> None:
-    """Test that the maximum digit count is sampled, and nothing is looked for above it once it has been."""
-    http_request.side_effect = [download(15), download(10001), download(10001)]
-
-    numbers = factordb.fetch(FetchCriteria(count=5, min_digits=2, max_digits=max_digits))
-
-    assert {number.n for number in numbers} == expected
-    assert rpc_calls(http_request) == calls
-
-
-def test_fetch_samples_ever_larger_digit_counts(factordb: FactorDB, http_request: Mock) -> None:
-    """Test that a smallest composite below the digit count asked for still moves the sample to the next one."""
-    http_request.side_effect = [download(), download(15), download(121), download()]
-
-    numbers = factordb.fetch(FetchCriteria(count=2, min_digits=2))
-
-    assert {number.n for number in numbers} == {121}
-    assert rpc_calls(http_request) == [sample(2, 2), smallest(3), sample(3, 2), smallest(4)]
-
-
-def test_fetch_stops_sampling_once_told_to_stop_fetching(factordb: FactorDB, http_request: Mock) -> None:
-    """Test that an interrupt between digit counts keeps the composites already sampled."""
-
-    def stop_after_sampling(*_args: object, **_kwargs: object) -> Mock:
-        factordb._interrupts._level = 1
-        return download(15)
-
-    http_request.side_effect = stop_after_sampling
-
-    assert factordb._request_composites(FetchCriteria(count=5, min_digits=2)) == [15]
-    assert rpc_calls(http_request) == [sample(2, 5)]
 
 
 @pytest.mark.parametrize("decimal", ["+15", " 15", "1_5", "15.0", "", "\u0661\u0665"])
