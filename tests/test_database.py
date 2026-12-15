@@ -239,7 +239,7 @@ def test_deleting_a_record_deletes_what_belongs_to_it(database: StateDatabase) -
         _ = db.execute("DELETE FROM assignments")
 
         for table in ("assignment_factors", "composite_progress", "completed_pretests", "ecm_work"):
-            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)  # ruff: ignore[hardcoded-sql-expression] (A fixed table name)
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)  # ruff: ignore[suspicious-sql-string-construction] (A fixed table name)
 
 
 def test_an_interrupted_transaction_leaves_none_open(database: StateDatabase) -> None:

@@ -3254,7 +3254,7 @@ def test_a_refit_holds_a_cpu_that_no_run_is_chosen_for(
     tuner._assessment_data = pickle.dumps(Assessment(tuner.setup, (), (), ()))
     submitted: list[concurrent.futures.Future[tune_main.Refit]] = []
 
-    def submit(*, forecasting: bool) -> concurrent.futures.Future[tune_main.Refit]:  # ruff: ignore[unused-function-argument] (Only the call counts)
+    def submit(*, forecasting: bool) -> concurrent.futures.Future[tune_main.Refit]:  # ruff: ignore[unused-function-parameter] (Only the call counts)
         submitted.append(concurrent.futures.Future())
         return submitted[-1]
 

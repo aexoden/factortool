@@ -375,7 +375,7 @@ def load_cost_runs(database: StateDatabase, versions: Versions) -> list[CostRun]
 # curve isn't the curve's stage 2, and such runs are too rare for the timings the rest would give to be worth telling
 # them apart.
 _COST_RUNS_QUERY = (
-    "SELECT runs.method, runs.n, runs.digits, runs.wall_time, runs.cpu_time, runs.threads, runs.outcome, "  # ruff: ignore[hardcoded-sql-expression] (Only placeholders are interpolated)
+    "SELECT runs.method, runs.n, runs.digits, runs.wall_time, runs.cpu_time, runs.threads, runs.outcome, "  # ruff: ignore[suspicious-sql-string-construction] (Only placeholders are interpolated)
     "CASE runs.method WHEN 'ecm' THEN runs.ecm_b1 END, runs.ecm_curves, runs.ecm_stage1_engine, "
     "runs.ecm_stage2_engine, runs.parameter_set, runs.tuning, runs.ecm_check FROM runs "
     "JOIN sessions ON sessions.id = runs.session_id "

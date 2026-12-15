@@ -570,7 +570,7 @@ def _exited(process: _ToolProcess) -> bool:
         return True
 
 
-def _meter(  # ruff: ignore[too-many-arguments] (The tool, its threads, and whether its helpers leave its tree)
+def _meter(  # ruff: ignore[too-many-parameters] (The tool, its threads, and whether its helpers leave its tree)
     cmd: list[str], description: str, process: _ToolProcess, job: int | None, threads: int, *, detached_helpers: bool
 ) -> _CpuMeter | None:
     """Give how a tool's time is read against the limit tool_cpu_limit set for the current thread, if any.
@@ -954,7 +954,7 @@ def _tool_environment(threads: int) -> dict[str, str]:
     return env
 
 
-def run_tool(  # ruff: ignore[too-many-arguments] (The options are each a keyword)
+def run_tool(  # ruff: ignore[too-many-parameters] (The options are each a keyword)
     cmd: list[str],
     cwd: Path,
     threads: int,
@@ -1419,7 +1419,7 @@ def parse_cado_nfs_parameter_set(log: str) -> str | None:
     return None if match is None else match["set"]
 
 
-def run_yafu(  # ruff: ignore[too-many-arguments] (Each method passes its own expression and options)
+def run_yafu(  # ruff: ignore[too-many-parameters] (Each method passes its own expression and options)
     method: str,
     n: int,
     expression: str,

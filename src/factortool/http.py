@@ -146,7 +146,7 @@ class HttpClient:
     other than 408, 429 and those given as transient_status_codes are treated as permanent and fail immediately.
     """
 
-    def __init__(  # ruff: ignore[too-many-arguments] (Each option configures how a different service is contacted)
+    def __init__(  # ruff: ignore[too-many-parameters] (Each option configures how a different service is contacted)
         self,
         service_name: str,
         request_interval: float,
@@ -262,7 +262,7 @@ class HttpClient:
 
             return self._rate_limited_until - now
 
-    def request(  # ruff: ignore[too-many-arguments] (Matching the signature of requests.Session.request)
+    def request(  # ruff: ignore[too-many-parameters] (Matching the signature of requests.Session.request)
         self,
         method: str,
         url: str,

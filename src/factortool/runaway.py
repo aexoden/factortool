@@ -139,7 +139,7 @@ def builtin_cpu_time(method: str, digits: int, *, b1: int | None = None, curves:
             raise ValueError(msg)
 
 
-def cpu_limit(  # ruff: ignore[too-many-arguments] (ECM's curves and the threads are each a keyword)
+def cpu_limit(  # ruff: ignore[too-many-parameters] (ECM's curves and the threads are each a keyword)
     method: str, digits: int, longest: float | None, *, b1: int | None = None, curves: int = 1, threads: int = 1
 ) -> float:
     """Give the CPU time a run of a method on a composite of a size may use, as the module describes.

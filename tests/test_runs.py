@@ -53,7 +53,7 @@ def stored_runs(database: StateDatabase) -> list[tuple[object, ...]]:
     with database.transaction() as db:
         return cast(
             "list[tuple[object, ...]]",
-            db.execute(f"SELECT {RUN_COLUMNS} FROM runs ORDER BY id").fetchall(),  # ruff: ignore[hardcoded-sql-expression] (A fixed list of columns)
+            db.execute(f"SELECT {RUN_COLUMNS} FROM runs ORDER BY id").fetchall(),  # ruff: ignore[suspicious-sql-string-construction] (A fixed list of columns)
         )
 
 

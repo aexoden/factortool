@@ -89,7 +89,7 @@ class Layout:
     sizes: Memo[Lines] = field(default_factory=Memo[Lines])
 
 
-def render(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (The console, the status and what is kept)
+def render(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (The console, the status and what is kept)
     console: Console,
     options: ConsoleOptions,
     status: TuneStatus,

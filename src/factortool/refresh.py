@@ -156,7 +156,7 @@ class ModelRefresher:
             model = cast("FactoringModel", pickle.loads(data))  # ruff: ignore[suspicious-pickle-usage] (Pickled by the run's helper process)
         except Interrupted:
             return None
-        except Exception as e:  # ruff: ignore[blind-except] (Whatever fails, the run goes on with its model)
+        except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] (Whatever fails, the run goes on with its model)
             logger.warning("Unable to refit the model, so the one in use is kept: {}", e)
             return None
 
@@ -174,7 +174,7 @@ class ModelRefresher:
             self._run(give_up, fit_kept, self._path, self._config, self._versions)
         except Interrupted:
             return
-        except Exception as e:  # ruff: ignore[blind-except] (Whatever fails, the run goes on, without exploring)
+        except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] (Whatever fails, the run goes on, without exploring)
             logger.warning("Unable to fit the model to assess with, so the numbers fetched won't explore: {}", e)
             self._fit_failed = True
             return
@@ -196,7 +196,7 @@ class ModelRefresher:
             return None if data is None else cast("Assessment", pickle.loads(data))  # ruff: ignore[suspicious-pickle-usage] (Pickled by the run's helper process)
         except Interrupted:
             return None
-        except Exception as e:  # ruff: ignore[blind-except] (Whatever fails, the run goes on, without exploring)
+        except Exception as e:  # ruff: ignore[catch-exception-or-base-exception] (Whatever fails, the run goes on, without exploring)
             logger.warning("Not exploring the costs of the numbers fetched, as they couldn't be assessed: {}", e)
             return None
 

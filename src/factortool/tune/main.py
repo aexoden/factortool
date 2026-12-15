@@ -372,7 +372,7 @@ class Tuner:
     (processes.start_worker).
     """
 
-    def __init__(  # ruff: ignore[too-many-arguments] (What a tuning session works with)
+    def __init__(  # ruff: ignore[too-many-parameters] (What a tuning session works with)
         self,
         args: Arguments,
         config: Config,

@@ -469,7 +469,7 @@ class Explorer:
 
         return exploration.method == sized or self._model.job_threads([(exploration.method, digits)], time_left) <= cpus
 
-    def explore(  # ruff: ignore[too-many-arguments] (The composite, its decision, and how it may explore)
+    def explore(  # ruff: ignore[too-many-parameters] (The composite, its decision, and how it may explore)
         self,
         progress: CompositeProgress,
         digits: int,
@@ -513,7 +513,7 @@ class Explorer:
         # Handed over (carry_over) since the model gave out this explorer, so that the claim counts in the new one.
         return successor.explore(progress, digits, decision, claim=claim, time_left=time_left, only=only, job=job)
 
-    def _choose(  # ruff: ignore[too-many-arguments] (The composite's size, its method and level, and how it may explore)
+    def _choose(  # ruff: ignore[too-many-parameters] (The composite's size, its method and level, and how it may explore)
         self,
         digits: int,
         chosen: str,
@@ -740,7 +740,7 @@ def assess_sizes(model: FactoringModel, config: Config, sizes: Collection[int]) 
     return assess(model, setup)
 
 
-def explorer_from(  # ruff: ignore[too-many-arguments] (The batch, its assessment, and how it explores)
+def explorer_from(  # ruff: ignore[too-many-parameters] (The batch, its assessment, and how it explores)
     model: FactoringModel,
     config: Config,
     sizes: Collection[int],

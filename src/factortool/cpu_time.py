@@ -48,7 +48,7 @@ def tree_cpu_time(root: int, proc: Path | None = None) -> float | None:
     """
     if sys.platform == "win32":
         return None
-    elif sys.platform == "darwin":  # ruff: ignore[superfluous-else-return] (mypy finds code after it unreachable)
+    elif sys.platform == "darwin":  # ruff: ignore[unnecessary-else-after-return] (mypy finds code after it unreachable)
         return _walk_tree_cpu_time(root, _libproc_children, _libproc_cpu_time)
     elif sys.platform == "linux":
         return _proc_tree_cpu_time(root, proc or Path("/proc"))

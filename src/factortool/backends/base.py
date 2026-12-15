@@ -251,7 +251,7 @@ class BaseBackend(ABC):
     # HTTP status codes, beyond 502, 503 and 504, that the service returns for failures that retrying can fix.
     transient_status_codes: ClassVar[frozenset[int]] = frozenset()
 
-    def __init__(  # ruff: ignore[too-many-arguments, too-many-positional-arguments] (State and service details)
+    def __init__(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (State and service details)
         self,
         config: Config,
         model: FactoringModel,
@@ -879,7 +879,7 @@ class BaseBackend(ABC):
                 )
                 announced = True
 
-    def _fetch_limit(self, criteria: FetchCriteria) -> int | None:  # ruff: ignore[no-self-use, unused-method-argument] (Overridable hook)
+    def _fetch_limit(self, criteria: FetchCriteria) -> int | None:  # ruff: ignore[unused-self, unused-method-parameter] (Overridable hook)
         """The most composites the service returns for one fetch with the given criteria. By default, there is none.
 
         Returns:
@@ -1173,5 +1173,5 @@ class BaseBackend(ABC):
             self._submit_queued()
         except Interrupted:
             logger.debug("Abandoned a submission to {}, leaving it for the next run", self.name)
-        except Exception:  # ruff: ignore[blind-except] (The results are kept, and the run must shut down.)
+        except Exception:  # ruff: ignore[catch-exception-or-base-exception] (The results are kept, and the run must shut down.)
             logger.exception("The {} submission worker failed", self.name)
