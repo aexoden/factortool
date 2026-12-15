@@ -230,6 +230,18 @@ def production_runs(config: Config) -> int:
     return count
 
 
+def numbers(config: Config) -> int:
+    """Count the numbers recorded in the configuration's database.
+
+    Returns:
+        int: The numbers.
+    """
+    with state_database(config).transaction() as db:
+        (count,) = cast("tuple[int]", db.execute("SELECT COUNT(*) FROM session_numbers").fetchone())
+
+    return count
+
+
 @pytest.fixture
 def helper_database(config: Config) -> Generator[None]:
     """Close the database the helper process's functions open, called in the test's own process."""
@@ -242,19 +254,57 @@ def helper_database(config: Config) -> Generator[None]:
 
 @pytest.mark.usefixtures("helper_database")
 def test_a_refit_deletes_the_runs_no_longer_read(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
-    """Test that a refit deletes the runs no longer read first, as a continuous run may go on for days."""
+    """Test that a refit deletes the runs no longer read first, and the numbers factored over an hour ago."""
     monkeypatch.setattr("factortool.retention.KEPT_RUNS", 1)
     monkeypatch.setattr("factortool.retention.MAX_OUTCOMES", 1)
     add_production_runs(config, 3)
 
+    with state_database(config).transaction() as db:
+        _ = db.executemany(
+            "INSERT INTO session_numbers (session_id, n, digits, taken_at, ended_at, outcome) "
+            "VALUES (1, '91', 2, 0, ?, 'factored')",
+            [(0.0,), (0.0,), (time.time(),)],
+        )
+
     assert isinstance(pickle.loads(refresh.refit_pickled(config.database_path, config, VERSIONS)), FactoringModel)  # ruff: ignore[suspicious-pickle-usage] (Pickled by the test itself)
     assert production_runs(config) == 1
+    assert numbers(config) == 1
+
+
+@pytest.mark.usefixtures("helper_database")
+def test_a_refit_goes_on_if_the_numbers_factored_cant_be_deleted(
+    monkeypatch: pytest.MonkeyPatch, config: Config
+) -> None:
+    """Test that a failure to delete the numbers factored is logged, and the model refitted all the same."""
+    monkeypatch.setattr(
+        "factortool.refresh.prune_factored_numbers", Mock(side_effect=DatabaseError("database is locked"))
+    )
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="WARNING")
+
+    try:
+        model = cast("object", pickle.loads(refresh.refit_pickled(config.database_path, config, VERSIONS)))  # ruff: ignore[suspicious-pickle-usage] (Pickled by the test itself)
+    finally:
+        logger.remove(sink)
+
+    assert isinstance(model, FactoringModel)
+    assert [x.rsplit(": ", 1)[0] for x in messages] == [
+        f"Unable to delete the numbers factored in {config.database_path}"
+    ]
 
 
 @pytest.mark.usefixtures("helper_database")
 def test_a_refit_goes_on_if_the_old_runs_cant_be_deleted(monkeypatch: pytest.MonkeyPatch, config: Config) -> None:
-    """Test that a failure to delete the old runs is logged, and the model refitted all the same."""
+    """Test that a failure to delete the old runs is logged, and the rest of the refit goes on all the same."""
     monkeypatch.setattr("factortool.refresh.prune_runs", Mock(side_effect=DatabaseError("database is locked")))
+    add_production_runs(config, 0)
+
+    with state_database(config).transaction() as db:
+        _ = db.executemany(
+            "INSERT INTO session_numbers (session_id, n, digits, taken_at, ended_at, outcome) "
+            "VALUES (1, '91', 2, 0, 0, 'factored')",
+            [(), ()],
+        )
     messages: list[str] = []
     sink = logger.add(messages.append, format="{message}", level="WARNING")
 
@@ -265,3 +315,4 @@ def test_a_refit_goes_on_if_the_old_runs_cant_be_deleted(monkeypatch: pytest.Mon
 
     assert isinstance(model, FactoringModel)
     assert [x.rsplit(": ", 1)[0] for x in messages] == [f"Unable to delete the old runs in {config.database_path}"]
+    assert numbers(config) == 1

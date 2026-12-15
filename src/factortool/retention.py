@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
+from factortool.constants import DASHBOARD_RECENT
 from factortool.costs import (
     CONTENDED_MIN_TIME,
     CONTENDED_SERIAL_SHARE,
@@ -229,6 +230,27 @@ def prune_session_numbers(database: StateDatabase, session_id: int) -> int:
     """
     with database.transaction() as db:
         return db.execute("DELETE FROM session_numbers WHERE session_id != ?", (session_id,)).rowcount
+
+
+def prune_factored_numbers(database: StateDatabase, now: float) -> int:
+    """Delete the numbers factored before the time a dashboard counts recent figures from (DASHBOARD_RECENT).
+
+    The dashboard counts the numbers factored as those taken on that are neither in hand nor ended otherwise
+    (dashboard.StateReader), so only those it counts as recent need be kept. The latest number taken on is kept, so
+    that the next is written with a later id, as the dashboard counts the numbers written past the last it read.
+
+    Returns:
+        int: The numbers deleted.
+
+    Raises:
+        DatabaseError: If the database cannot be read or written.
+    """
+    with database.transaction() as db:
+        return db.execute(
+            "DELETE FROM session_numbers WHERE outcome = 'factored' AND ended_at < ? "
+            "AND id < (SELECT MAX(id) FROM session_numbers)",
+            (now - DASHBOARD_RECENT,),
+        ).rowcount
 
 
 def tidy_state(database: StateDatabase, session_id: int, stop: Callable[[], bool] = lambda: False) -> None:

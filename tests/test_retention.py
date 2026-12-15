@@ -19,7 +19,7 @@ from factortool.costs import LEGACY_ECM_STARTUP_B1, Versions, load_cost_runs, us
 from factortool.database import WAL_SIZE_LIMIT, DatabaseError, StateDatabase
 from factortool.efficiency import EcmEfficiency
 from factortool.pretesting import OUTCOME_COMPOSITES, load_outcomes
-from factortool.retention import prune_runs, prune_session_numbers, tidy_state
+from factortool.retention import prune_factored_numbers, prune_runs, prune_session_numbers, tidy_state
 
 
 def add_session(database: StateDatabase, cpu_model: str | None = None) -> int:
@@ -627,6 +627,31 @@ def test_deleting_many_runs_is_said_as_it_starts(monkeypatch: pytest.MonkeyPatch
 
     assert [x.split(" from ")[0] for x in messages] == ["Deleting 3 old runs"]
     assert count(database, "runs") == 1
+
+
+def test_numbers_factored_over_an_hour_ago_are_deleted_but_the_latest(database: StateDatabase) -> None:
+    """Test that only the numbers a dashboard counts as recent are kept of those factored, and the latest taken on.
+
+    The latest is kept so that the next number is written with a later id, as the dashboard counts those past it.
+    """
+    session = add_session(database)
+    now = 10000.0
+
+    with database.transaction() as db:
+        _ = db.executemany(
+            "INSERT INTO session_numbers (session_id, n, digits, taken_at, ended_at, outcome) "
+            "VALUES (?, '91', 2, 0, ?, ?)",
+            [
+                (session, 1.0, "factored"),
+                (session, 1.0, "failed"),
+                (session, now - 60, "factored"),
+                (session, None, None),
+                (session, 1.0, "factored"),
+            ],
+        )
+
+    assert prune_factored_numbers(database, now) == 1
+    assert count(database, "session_numbers") == 4
 
 
 @pytest.mark.parametrize(

@@ -27,7 +27,7 @@ from rich.segment import Segment
 from rich.table import Table
 from rich.text import Text
 
-from factortool.constants import METHOD_NAMES
+from factortool.constants import DASHBOARD_RECENT, METHOD_NAMES
 from factortool.database import StateDatabase, UnusableDatabaseError
 from factortool.display import (
     RESTORE_SCREEN,
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from factortool.util import LogLevel
 
 # The seconds the recent figures cover.
-RECENT = 3600.0
+RECENT = DASHBOARD_RECENT
 
 # The splits always shown, if there are as many, and the most shown, where the log keeps room enough (ROOMY_LOG_LINES).
 SPLITS_SHOWN = 6

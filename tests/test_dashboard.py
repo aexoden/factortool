@@ -38,6 +38,7 @@ from factortool.database import DatabaseError
 from factortool.display import LATE_AFTER, LATE_SHOWN, JobsTable, LogLine, Screen, Stop
 from factortool.live import Job, JobList, LiveState
 from factortool.number import Outcome
+from factortool.retention import prune_factored_numbers
 from factortool.runs import RunEntry, RunLog, SessionInfo, start_session
 
 from .helpers import make_config, make_model, make_number
@@ -492,6 +493,33 @@ def test_the_numbers_are_counted_as_they_are_taken_on_and_end(database: StateDat
     assert (second.numbers, second.in_hand_digits) == ({None: 1, "expired": 1, "failed": 1}, (72, 72))
     assert (third.numbers, third.in_hand_digits) == ({"factored": 2, "failed": 1}, None)
     assert reader._last_number == c
+
+
+def test_the_numbers_factored_are_counted_once_deleted(database: StateDatabase, session_id: int) -> None:
+    """Test that the numbers factored long ago are still counted once deleted, as are those taken on after."""
+    reader = StateReader(session_id, "factordb")
+
+    def take(ended_at: float | None) -> None:
+        with database.transaction() as db:
+            _ = db.execute(
+                "INSERT INTO session_numbers (session_id, n, digits, taken_at, ended_at, outcome) "
+                "VALUES (?, '91', 2, 0, ?, ?)",
+                (session_id, ended_at, None if ended_at is None else "factored"),
+            )
+
+    take(1.0)
+    take(1.0)
+    take(None)
+    first = reader.read(database, 5000.0)
+
+    assert prune_factored_numbers(database, 5000.0) == 2
+
+    second = reader.read(database, 5000.0)
+    take(4999.0)
+    third = reader.read(database, 5000.0)
+
+    assert first.numbers == second.numbers == {"factored": 2, None: 1}
+    assert third.numbers == {"factored": 3, None: 1}
 
 
 def test_every_outcome_is_counted_as_itself(database: StateDatabase, session_id: int) -> None:

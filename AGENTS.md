@@ -193,7 +193,8 @@ piece together from them.
   log lines and tune's events or factortool's running jobs (`live.JobFeed`, only
   while a dashboard is shown); the rest of what factortool's (`dashboard.py`)
   shows it reads from the database each second, read-only, so it must be there
-  (`live.LiveState`).
+  (`live.LiveState`) for as long as it is shown, as numbers factored are deleted
+  once it no longer shows them (`retention.prune_factored_numbers`).
 - **External tools** (`tools.py`): every YAFU and CADO-NFS run goes through
   `run_tool`, which tracks process trees so they can be killed, and enforces
   deadlines. `tool_failures` is a module-level singleton counting consecutive
@@ -216,10 +217,12 @@ piece together from them.
   are pruned as a session starts and at each refit (`retention.py`): a
   composite's runs are deleted together once none is among the latest of its
   step and size with a CPU and tool version run in the last 30 days, read for
-  trouble, fitted as an outcome or still in hand. A new reader of runs must need
-  no more than that, or `prune_runs` must keep what it reads. Pages read in an
-  index's order rather than the table's are slow on a compressing filesystem
-  such as ZFS: check a new query over `runs` with `EXPLAIN QUERY PLAN`.
+  trouble, fitted as an outcome or still in hand, and so are the numbers a
+  session factored once its dashboard no longer shows them. A new reader of runs
+  must need no more than that, or `prune_runs` must keep what it reads. Pages
+  read in an index's order rather than the table's are slow on a compressing
+  filesystem such as ZFS: check a new query over `runs` with
+  `EXPLAIN QUERY PLAN`.
 - **Interrupts** (`interrupt.py`): each signal escalates a level. Code checks
   `stop_fetching` and `stop_factoring`, and waits with `interrupts.wait` rather
   than sleeping.

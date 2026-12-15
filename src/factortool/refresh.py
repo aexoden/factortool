@@ -33,7 +33,7 @@ from factortool.explore import assess_sizes
 from factortool.interrupt import POLL_INTERVAL, Interrupted
 from factortool.model import FactoringModel
 from factortool.processes import helper_pool
-from factortool.retention import prune_runs
+from factortool.retention import prune_factored_numbers, prune_runs
 
 # How long, in seconds, a continuous run keeps a model before refitting it at its next refill.
 REFIT_INTERVAL = 3600.0
@@ -90,8 +90,9 @@ def _database(path: Path) -> StateDatabase:
 def refit_pickled(path: Path, config: Config, versions: Versions) -> bytes:
     """Fit the model afresh in the helper process, keeping it to assess with (fit_kept), and give it pickled.
 
-    The runs no longer read are deleted first (retention.prune_runs), as a continuous run may go on for days. If they
-    can't be, the model is fitted all the same.
+    The runs no longer read, and the numbers factored that a dashboard no longer shows, are deleted first
+    (retention.prune_runs, retention.prune_factored_numbers), as a continuous run may go on for days. If they can't be,
+    the model is fitted all the same.
 
     Returns:
         bytes: The model, pickled.
@@ -108,6 +109,13 @@ def refit_pickled(path: Path, config: Config, versions: Versions) -> bytes:
         logger.warning("Unable to delete the old runs in {}: {}", path, e)
     else:
         logger.debug("Deleted {} old runs in {:.2f}s", runs, time.monotonic() - start)
+
+    try:
+        numbers = prune_factored_numbers(database, time.time())
+    except OSError as e:
+        logger.warning("Unable to delete the numbers factored in {}: {}", path, e)
+    else:
+        logger.debug("Deleted {} numbers factored", numbers)
 
     fit_kept(path, config, versions)
 
