@@ -155,6 +155,18 @@ def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits
     assert any("C95 into 31 · 64 digits" in x and x.endswith("ECM") for x in lines)
 
 
+def test_a_job_holding_no_cpu_is_named_in_the_rule_rather_than_given_a_row() -> None:
+    """Test that a refill that gave its CPU back is named beside the CPUs busy, the table's rows unchanged by it."""
+    waiting = (*RUNNING[:2], Job("fetching more numbers", None, (), 1650.0, None))
+    holding = text(busy(), 1700.0, running=RUNNING).splitlines()
+    drawn = text(busy(), 1700.0, running=waiting).splitlines()
+
+    assert drawn[1].startswith("Jobs · 3 of 4 CPUs busy · fetching more numbers ")
+    assert "fetching more numbers" not in "".join(drawn[2:])
+    assert len(drawn) == len(holding)
+    assert drawn[5].split() == ["4", "free"]
+
+
 def test_a_jobs_composite_is_shown_whole_where_it_fits_and_cut_in_its_middle_where_not() -> None:
     """Test that each job's method, size and composite line up, the composite cut in its middle on a narrow console."""
     wide = [x for x in text(busy(), 1700.0, width=224).splitlines() if C95 in x or C110 in x]

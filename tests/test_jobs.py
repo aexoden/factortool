@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import threading
 import time
 
@@ -18,7 +19,7 @@ import pytest
 from loguru import logger
 
 from factortool.interrupt import Interrupted
-from factortool.jobs import CpuPool, Duration, Several, Successors, job_cpus, limit_threads
+from factortool.jobs import CpuHold, CpuPool, Duration, Several, Successors, job_cpus, limit_threads
 
 from .helpers import TOOL_STOP_TIMEOUT, fake_time
 
@@ -1194,6 +1195,12 @@ class ListSupply:
         self.release: threading.Event = threading.Event()
         self.release.set()
         self.abandoned: bool = False
+
+        # Whether a request gives its CPU back while it waits to be released, and what it does with the CPU again.
+        self.gives_back: bool = False
+        self.then: Callable[[], None] | None = None
+        self.futures: list[concurrent.futures.Future[Iterable[int]]] = []
+        self.holds: list[CpuHold] = []
         self._executor: concurrent.futures.ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor(1)
 
     @property
@@ -1201,7 +1208,7 @@ class ListSupply:
         """Whether a batch is left to give."""
         return bool(self.batches)
 
-    def request(self, chains: int) -> concurrent.futures.Future[Iterable[int]] | None:
+    def request(self, chains: int, hold: CpuHold) -> concurrent.futures.Future[Iterable[int]] | None:
         """Give the next batch once released, if any is left and few enough chains are.
 
         Returns:
@@ -1213,13 +1220,22 @@ class ListSupply:
             return None
 
         self.chains.append(chains)
+        self.holds.append(hold)
         batch = self.batches.pop(0)
 
-        def get() -> list[int]:
-            _ = self.release.wait(TOOL_STOP_TIMEOUT)
+        def get() -> Iterable[int]:
+            with hold.released() if self.gives_back else contextlib.nullcontext():
+                _ = self.release.wait(TOOL_STOP_TIMEOUT)
+
+            if self.then is not None:
+                self.then()
+
             return batch
 
-        return self._executor.submit(get)
+        future = self._executor.submit(get)
+        self.futures.append(future)
+
+        return future
 
     def abandon(self) -> None:
         """Record that the request underway was abandoned, releasing it."""
@@ -1265,11 +1281,11 @@ def test_a_supply_that_gives_nothing_is_asked_again_only_once_a_job_ends() -> No
 
     class WatchingSupply(ListSupply):
         @override
-        def request(self, chains: int) -> concurrent.futures.Future[Iterable[int]] | None:
+        def request(self, chains: int, hold: CpuHold) -> concurrent.futures.Future[Iterable[int]] | None:
             if running.is_set():
                 asked_while_running.append(chains)
 
-            return super().request(chains)
+            return super().request(chains, hold)
 
     empty: list[list[int]] = [[] for _ in range(100)]
     supply = WatchingSupply([*empty, [2]])
@@ -1294,9 +1310,9 @@ def test_a_supply_is_not_asked_while_an_item_waits_for_cpus() -> None:
 
     class WatchingSupply(ListSupply):
         @override
-        def request(self, chains: int) -> concurrent.futures.Future[Iterable[int]] | None:
+        def request(self, chains: int, hold: CpuHold) -> concurrent.futures.Future[Iterable[int]] | None:
             waited.append(1 in started and 2 not in started)
-            return super().request(chains)
+            return super().request(chains, hold)
 
     def work(item: int) -> None:
         started.append(item)
@@ -1393,6 +1409,193 @@ def test_a_request_of_a_supply_holds_a_cpu() -> None:
     assert most == 1
 
 
+def test_a_request_that_gives_its_cpu_back_lets_a_job_run_on_it() -> None:
+    """Test that a request giving its CPU back while it waits lets the jobs queued run on every CPU meanwhile."""
+    supply = ListSupply([[10]])
+    supply.release.clear()
+    supply.gives_back = True
+    running = 0
+    most = 0
+    lock = threading.Lock()
+
+    def work(item: int) -> Successors[int]:
+        nonlocal running, most
+
+        with lock:
+            running += 1
+            most = max(most, running)
+
+        time.sleep(0.05)
+
+        with lock:
+            running -= 1
+
+        if item == 3:
+            supply.release.set()
+
+        return Several([2, 3]) if item == 1 else None
+
+    CpuPool(2).run([1], work, skip=never_skip, supply=supply)
+
+    assert most == 2
+
+
+def test_a_request_takes_a_cpu_back_ahead_of_the_items_queued() -> None:
+    """Test that a request done waiting takes the first CPU free again, before the items queued, and holds it.
+
+    On one CPU, the request is asked first, gives its CPU back, and 1 runs on it, ending its wait. It then wants the CPU
+    again, which it gets as 1 ends, ahead of 2, which starts only once the request has ended.
+    """
+    supply = ListSupply([[3]])
+    supply.release.clear()
+    supply.gives_back = True
+    events: list[str] = []
+    watcher = RecordingWatcher()
+
+    def then() -> None:
+        events.append("request")
+        time.sleep(0.05)
+
+    supply.then = then
+
+    def work(item: int) -> None:
+        events.append(f"start {item}")
+
+        if item == 1:
+            supply.release.set()
+
+            # Once the request wants its CPU back, it waits at least as long as 1 takes to end.
+            while not supply.holds[0]._wanted:
+                time.sleep(0.001)
+
+            time.sleep(0.05)
+
+        events.append(f"end {item}")
+
+    CpuPool(1).run([1, 2], work, skip=never_skip, supply=supply, watcher=watcher)
+
+    assert events == ["start 1", "end 1", "request", "start 2", "end 2", "start 3", "end 3"]
+    assert supply.holds[0].regaining >= 0.04
+    assert (None, 0, None) in watcher.jobs
+    assert [cpus for item, cpus, _ in watcher.jobs if item is None] == [1, 0, 1]
+    assert not watcher.running
+
+
+def test_a_request_takes_a_cpu_back_ahead_of_an_item_waiting_for_cpus() -> None:
+    """Test that a request done waiting takes a CPU free again even ahead of an item waiting for several.
+
+    On two CPUs, the request takes one and 1 the other. The request gives its CPU back, which 2, needing both, waits for
+    along with 1's. The request then wants it again while 1 runs, and has it at once, ahead of 2, which starts only once
+    the request has ended.
+    """
+    supply = ListSupply([[3]])
+    supply.release.clear()
+    supply.gives_back = True
+    events: list[str] = []
+    lock = threading.Lock()
+
+    def then() -> None:
+        with lock:
+            events.append("request")
+
+    supply.then = then
+
+    def work(item: int) -> None:
+        with lock:
+            events.append(f"start {item}")
+
+        if item == 1:
+            supply.release.set()
+
+            while not supply.holds[0]._wanted:
+                time.sleep(0.001)
+
+            time.sleep(0.05)
+
+        with lock:
+            events.append(f"end {item}")
+
+    CpuPool(2).run([1, 2], work, skip=never_skip, needs=lambda item: 2 if item == 2 else 1, supply=supply)
+
+    assert events.index("request") < events.index("start 2")
+
+
+def test_a_request_counts_the_time_no_job_runs_while_it_is_underway() -> None:
+    """Test that the time a request is underway with no job running is counted as idle."""
+    supply = ListSupply([[3]], wanted_below=1)
+
+    def then() -> None:
+        time.sleep(0.1)
+
+    supply.then = then
+
+    CpuPool(2).run([1], lambda _item: None, skip=never_skip, supply=supply)
+
+    assert supply.holds[0].idle >= 0.05
+
+
+def test_a_request_does_not_count_the_time_a_job_runs_while_it_is_underway() -> None:
+    """Test that the time a request is underway while a job runs isn't counted as idle, as CPUs aren't then idle."""
+    supply = ListSupply([[3]])
+    supply.release.clear()
+
+    def work(item: int) -> None:
+        if item == 1:
+            # The request starts with this job and ends as it ends.
+            time.sleep(0.1)
+            supply.release.set()
+
+    CpuPool(2).run([1], work, skip=never_skip, supply=supply)
+
+    assert supply.holds[0].idle < 0.05
+
+
+def test_a_request_waiting_for_its_cpu_again_is_let_go_when_a_rule_raises() -> None:
+    """Test that a request given its CPU back doesn't wait for one again once a rule's exception has ended the run."""
+    supply = ListSupply([[3]])
+    supply.release.clear()
+    supply.gives_back = True
+
+    def priority(item: int) -> tuple[int]:
+        if item == 2:
+            message = "rule failed"
+            raise RuntimeError(message)
+
+        return (item,)
+
+    def work(item: int) -> Successors[int]:
+        while not supply.chains:
+            time.sleep(0.01)
+
+        return 2 if item == 1 else None
+
+    with pytest.raises(RuntimeError, match="rule failed"):
+        CpuPool(1).run([1], work, skip=never_skip, priority=priority, supply=supply)
+
+    done, _ = concurrent.futures.wait(supply.futures, timeout=TOOL_STOP_TIMEOUT)
+
+    assert supply.abandoned
+    assert len(done) == len(supply.futures) == 1
+
+
+def test_a_hold_closed_before_it_is_given_back_lets_its_request_go_on() -> None:
+    """Test that a request that gives its CPU back only after its run has ended goes on without waiting for one."""
+    hold = CpuHold()
+    hold.close()
+    done = threading.Event()
+
+    def give_back() -> None:
+        with hold.released():
+            pass
+
+        done.set()
+
+    thread = threading.Thread(target=give_back, daemon=True)
+    thread.start()
+
+    assert done.wait(TOOL_STOP_TIMEOUT)
+
+
 def test_last_jobs_hold_just_what_they_need_while_a_supply_is_live() -> None:
     """Test that the spare CPUs are kept for the items to come rather than shared among the last jobs."""
     supply = ListSupply([[2]], wanted_below=0)
@@ -1416,7 +1619,7 @@ def test_a_failed_request_ends_the_run() -> None:
 
     class FailingSupply(ListSupply):
         @override
-        def request(self, chains: int) -> concurrent.futures.Future[Iterable[int]] | None:
+        def request(self, chains: int, hold: CpuHold) -> concurrent.futures.Future[Iterable[int]] | None:
             future: concurrent.futures.Future[Iterable[int]] = concurrent.futures.Future()
             future.set_exception(RuntimeError("fetch failed"))
             self.batches.clear()

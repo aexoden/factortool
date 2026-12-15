@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import math
 import signal
@@ -29,9 +30,18 @@ from loguru import logger
 from factortool import engine as engine_module
 from factortool import tools
 from factortool.constants import ECM_CURVES, ECM_MIN_LEVEL, MAX_CONSECUTIVE_TOOL_FAILURES
-from factortool.engine import REFILL_MARGIN, EngineStatus, FactorEngine, PendingStep, Refill, TimeLimits
+from factortool.engine import (
+    FETCHING_LABEL,
+    REFILL_MARGIN,
+    EngineStatus,
+    FactorEngine,
+    PendingStep,
+    Refill,
+    TimeLimits,
+)
 from factortool.interrupt import ABORT, FINISH_BATCH, POLL_INTERVAL, STOP_SOON, Interrupted, InterruptState
-from factortool.jobs import Duration, job_cpus, run_failed
+from factortool.jobs import CpuHold, Duration, job_cpus, run_failed
+from factortool.live import JobFeed
 from factortool.model import FIRST_ECM_STAGE, STAGES, Decision, FactoringModel, stage_position
 from factortool.number import ChunkedLevel, EcmChunk, EcmRun, EcmSmooth, Number, Outcome
 from factortool.progress import CompositeProgress, EcmWork, level_curves_left
@@ -1725,6 +1735,9 @@ class ListSource:
         self.refills: list[Refill] = []
         self._after: Callable[[], None] | None = after
 
+        # Whether a refill gives its CPU back while it gets its numbers, as a fetch does (Refill.released).
+        self.gives_back: bool = False
+
     def more(self, refill: Refill) -> list[Number] | None:
         """Give the next batch, if any.
 
@@ -1734,8 +1747,9 @@ class ListSource:
         self.asked += 1
         self.refills.append(refill)
 
-        if self._after is not None:
-            self._after()
+        with refill.released() if self.gives_back else contextlib.nullcontext():
+            if self._after is not None:
+                self._after()
 
         return self.batches.pop(0) if self.batches else None
 
@@ -1749,11 +1763,15 @@ class ListSource:
         return self.fetches_early
 
 
+@pytest.mark.parametrize("gives_back", [False, True], ids=["holding", "giving-back"])
 @pytest.mark.parametrize("mode", ["yafu", "standard"])
 def test_a_continuous_run_factors_what_its_source_gives_until_it_has_no_more(
-    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"]
+    monkeypatch: pytest.MonkeyPatch, mode: Literal["standard", "yafu"], *, gives_back: bool
 ) -> None:
-    """Test that a run with a source factors the numbers it gives as those in hand end, until it gives no more."""
+    """Test that a run with a source factors the numbers it gives as those in hand end, until it gives no more.
+
+    It does so whether or not the source gives the refill's CPU back while it gets them.
+    """
     config = make_config(factoring_mode=mode, max_threads=2)
     given, *refills = (make_number(n, config) for n in COMPOSITES)
     factored: list[int] = []
@@ -1768,10 +1786,42 @@ def test_a_continuous_run_factors_what_its_source_gives_until_it_has_no_more(
     _ = stub_steps(monkeypatch, record)
     monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
     source = ListSource([[refills[0]], [refills[1]]])
+    source.gives_back = gives_back
 
     assert FactorEngine(config, InterruptState()).run([given], source=source) == EngineStatus.SUCCESS
     assert sorted(factored) == sorted(COMPOSITES)
     assert source.asked == 3
+
+
+def test_a_refill_gives_its_cpu_back_to_the_run_while_its_source_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a source giving the refill's CPU back has the run count it as holding none meanwhile."""
+    config = make_config(factoring_mode="yafu", max_threads=2)
+    given, refill = (make_number(n, config) for n in COMPOSITES[:2])
+
+    def factor_yafu_direct(_self: Number) -> None:
+        pass
+
+    monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
+    feed = JobFeed(2, lambda _: None)
+    seen: list[bool] = []
+
+    def given_back() -> bool:
+        deadline = time.monotonic() + TOOL_STOP_TIMEOUT
+
+        while time.monotonic() < deadline:
+            if any(x.label == FETCHING_LABEL and not x.cpus for x in feed.jobs().jobs):
+                return True
+
+            time.sleep(0.01)
+
+        return False
+
+    source = ListSource([[refill]], after=lambda: seen.append(given_back()))
+    source.gives_back = True
+
+    assert FactorEngine(config, InterruptState(), jobs=feed).run([given], source=source) == EngineStatus.SUCCESS
+    assert seen
+    assert all(seen)
 
 
 def test_a_refills_numbers_are_trial_factored(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1858,29 +1908,29 @@ def test_a_refill_is_due_while_the_numbers_expected_to_end_during_one_are_left(m
 
     # Until a refill is measured, one is due only once fewer chains than CPUs are left.
     assert refills.reserve == 0
-    assert refills.request(2) is None
+    assert refills.request(2, CpuHold()) is None
 
     # One of the two numbers ends in 10 seconds, and the refill takes 5.
     clock.now += 10.0
     done.prime_factors = [2, 2, 2, 13]
     done.composite_factors = []
 
-    assert list(refills._refill()) == [new]
+    assert list(refills._refill(CpuHold())) == [new]
     assert source.refills[0].least == 0
     assert refills.reserve == math.ceil(REFILL_MARGIN * 0.1 * 5.0)
 
     # Before the CPUs run short, only if the source would fetch in full then.
     source.fetches_early = False
-    assert refills.request(engine.cpus) is None
+    assert refills.request(engine.cpus, CpuHold()) is None
     assert source.early_asked == [(2, 1)]
     source.fetches_early = True
 
     # Taking a request leaves the next refill told the least to fetch.
-    future = refills.request(engine.cpus + refills.reserve - 1)
+    future = refills.request(engine.cpus + refills.reserve - 1, CpuHold())
     assert future is not None
     _ = future.result()
     assert source.refills[1].least == 1
-    assert refills.request(engine.cpus + refills.reserve) is None
+    assert refills.request(engine.cpus + refills.reserve, CpuHold()) is None
 
     refills.close()
 
@@ -1900,14 +1950,40 @@ def test_a_short_interval_between_refills_doesnt_decide_the_rate(monkeypatch: py
 
     # Nothing ends in 100 seconds, then one number does just after the refill.
     clock.now += 100.0
-    _ = refills._refill()
+    _ = refills._refill(CpuHold())
     numbers[0].prime_factors = [2, 2, 2, 13]
     numbers[0].composite_factors = []
     clock.now += 0.01
-    _ = refills._refill()
+    _ = refills._refill(CpuHold())
 
     # About one number in 101 seconds: none expected to end during a one-second refill, rather than two hundred.
     assert refills.reserve == 1
+
+    refills.close()
+
+
+def test_a_refill_tells_its_source_of_the_time_its_hold_idled_and_leaves_out_the_time_regaining_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that a refill gives its source the time its CPUs idled, and its duration leaves out the wait for a CPU."""
+    clock = FakeClock()
+    monkeypatch.setattr("factortool.engine.time", clock, raising=True)
+    engine = FactorEngine(make_config(max_threads=2), InterruptState())
+    hold = CpuHold()
+    hold.note_idle(3.0)
+    idled: list[float] = []
+
+    def fetch() -> None:
+        clock.now += 10.0
+        hold._regaining = 4.0
+        idled.append(source.refills[0].idle())
+
+    source = ListSource([[make_number(300)]], after=fetch)
+    refills = engine_module._Refills(engine, source, list)
+    _ = refills._refill(hold)
+
+    assert idled == [3.0]
+    assert refills._duration == pytest.approx(6.0)
 
     refills.close()
 

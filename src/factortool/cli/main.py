@@ -730,12 +730,13 @@ class Refills:
     expired among them, as a batch does at its end (report), and queues again the results set aside after failing
     (Backend.retry_set_aside), as the next run would. The throughput is recorded once as many numbers have been factored
     as the last refill fetched, or a batch has, if more, so that the batch size may grow as a batch run's does, over the
-    time since it was last recorded less the time spent fetching, so that it is measured as a batch's is. A refill takes
-    up the model refitted if one is due (ModelRefresher), then fetches the numbers continuous_fetch_size gives, or the
-    batch size given, none if the run already holds enough, leaving out those already held and giving up at the run's
-    time limit or once the run fails, and has the model explore what the refill adds, taking over its explorer. It stops
-    fetching once an interrupt asks it to, the backend has refused a request or stopped sending results, or the state
-    couldn't be saved, leaving the numbers in hand to be finished.
+    time since it was last recorded less the time refills were underway while no job ran (Refill.idle), so that it is
+    measured as a batch's is. A refill takes up the model refitted if one is due (ModelRefresher), then fetches the
+    numbers continuous_fetch_size gives, or the batch size given, none if the run already holds enough, leaving out
+    those already held and giving up at the run's time limit or once the run fails, giving the refill's CPU back to the
+    run while it does (Refill.released), and has the model explore what the refill adds, taking over its explorer. It
+    stops fetching once an interrupt asks it to, the backend has refused a request or stopped sending results, or the
+    state couldn't be saved, leaving the numbers in hand to be finished.
 
     The model it takes up isn't the session's (Session.model), which stays the one the run started with.
     """
@@ -759,11 +760,11 @@ class Refills:
         self._notice: str | None = None if explorer is None else notice(explorer)
         self._refills: int = 0
 
-        # When the throughput was last recorded, the numbers factored since, the seconds spent fetching since, and the
-        # numbers last fetched.
+        # When the throughput was last recorded, the numbers factored since, the seconds the CPUs idled since as refills
+        # were underway, and the numbers last fetched.
         self._since: float = time.monotonic()
         self._factored: int = 0
-        self._fetching: float = 0.0
+        self._idle: float = 0.0
         self._fetched: int = len(numbers)
 
         # The numbers in hand, not yet accounted for, and those of them fetched since the model was taken up.
@@ -813,28 +814,30 @@ class Refills:
             self._explorer = None
             backend.use_model(model)
 
-        fetch_started = time.monotonic()
-
+        # The fetch mostly waits on the service, so the CPU is given back meanwhile, a job running on it. Checking and
+        # recording what it fetched takes little.
         try:
-            numbers = backend.fetch(
-                FetchCriteria(
-                    count=batch_size,
-                    min_digits=args.min_digits,
-                    max_digits=args.max_digits if args.max_digits > 0 else None,
-                    skip_count=args.skip_count,
-                    sequential=args.fetch_sequentially,
-                    exclude=frozenset(x.n for x in refill.held),
-                    until=refill.until,
-                    stop=refill.abandoned,
+            with refill.released():
+                numbers = backend.fetch(
+                    FetchCriteria(
+                        count=batch_size,
+                        min_digits=args.min_digits,
+                        max_digits=args.max_digits if args.max_digits > 0 else None,
+                        skip_count=args.skip_count,
+                        sequential=args.fetch_sequentially,
+                        exclude=frozenset(x.n for x in refill.held),
+                        until=refill.until,
+                        stop=refill.abandoned,
+                    )
                 )
-            )
         except PermanentHttpError as e:
             logger.error("Unable to fetch more numbers, so finishing those in hand: {}", e)
             self.refused = True
             return None
 
-        # Fetching, which may wait long for work, isn't counted in the throughput, as a batch's isn't.
-        self._fetching += time.monotonic() - fetch_started
+        # A refill while no job runs, as it waits for work once the numbers in hand have ended, isn't counted in the
+        # throughput, as a batch's fetch isn't. While jobs run, the numbers in hand are factored meanwhile.
+        self._idle += refill.idle()
 
         if not numbers:
             # The fetch returns nothing only when it is abandoned, as fetching stopped (BaseBackend.fetch).
@@ -906,13 +909,13 @@ class Refills:
         return not self._session.cleanup.failed
 
     def _record(self) -> None:
-        """Record the throughput since it was last recorded (record_throughput), leaving out the time spent fetching."""
+        """Record the throughput since it was last recorded (record_throughput), leaving out the CPUs' idle refills."""
         now = time.monotonic()
-        duration = max(0.0, now - self._since - self._fetching)
+        duration = max(0.0, now - self._since - self._idle)
         record_throughput(self._args, self._session, self._batch_controller, self._factored, duration)
         self._since = now
         self._factored = 0
-        self._fetching = 0.0
+        self._idle = 0.0
 
     def finish(self) -> None:
         """Account for every number left in hand, as the run ends, and end the helper process."""

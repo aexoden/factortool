@@ -136,7 +136,9 @@ piece together from them.
   flushes pending submissions. With `--continuous`, the engine gets more numbers
   from `Refills`, its `NumberSource`, which `engine._Refills` asks as the pool's
   `jobs.Supply` once fewer chains are left than CPUs and the numbers expected to
-  end while it refills, taking a CPU ahead of the queued items. Before CPUs run
+  end while it refills, taking a CPU ahead of the queued items, as the helper
+  process runs at idle priority and gets no CPU unless the run leaves one, and
+  giving it back while it waits on the backend (`jobs.CpuHold`). Before CPUs run
   short, it refills only if `Refills.early` says the fetch would be full, as the
   numbers held are capped at a batch (`continuous_fetch_size`). Each refill does
   a batch's end-of-run accounting for the numbers ended since the last, leaves

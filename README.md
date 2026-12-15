@@ -47,11 +47,12 @@ done
 ```
 
 With `--continuous`, a run instead fetches more numbers before the CPUs come
-free, on a CPU of its own while it does, so that they aren't left idle or shared
-out among the last numbers as each batch ends. It refits its costs from the runs
-recorded every hour, so `tune` can run beside it on other CPUs without a
-restart. It stops only when interrupted, at its time limit or on an error, so
-keep it in the loop above to have it started again after its time limit.
+free, taking a CPU for its own work but not while it waits on the backend, so
+that they aren't left idle or shared out among the last numbers as each batch
+ends. It refits its costs from the runs recorded every hour, so `tune` can run
+beside it on other CPUs without a restart. It stops only when interrupted, at
+its time limit or on an error, so keep it in the loop above to have it started
+again after its time limit.
 
 To pin it and the tools it runs to certain CPUs, prefix the command with
 something like `taskset -c 12-15`.

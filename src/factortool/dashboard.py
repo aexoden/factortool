@@ -580,14 +580,20 @@ class Board:
     def _jobs(self, console: Console, options: ConsoleOptions, now: float) -> Lines:
         """Draw the jobs under a rule counting the CPUs busy, those free after them.
 
+        A job holding no CPU, as a refill waiting on its service, is named in the rule rather than given a row, so that
+        the table is as tall whether one is underway or not.
+
         Returns:
             Lines: The lines.
         """
-        jobs, cpus = self.running, self.header.cpus
+        cpus = self.header.cpus
+        jobs = tuple(x for x in self.running if x.cpus)
         held = {x for job in jobs for x in job.cpus}
         free = [x for x in range(cpus) if x not in held]
         rows = self._job_rows.get(jobs, lambda: self._rows(jobs))
-        busy = f"Jobs · {len(held)} of {format_count(cpus, 'CPU')} busy"
+        busy = " · ".join(
+            [f"Jobs · {len(held)} of {format_count(cpus, 'CPU')} busy", *(x.label for x in self.running if not x.cpus)]
+        )
         # The heading, the jobs' rule, the summaries, and the log's rule and its lines leave the jobs' table its room.
         room = options.max_height - 3 - SUMMARY_LINES - ROOMY_LOG_LINES
         columns = job_columns(cpus, options.max_width, room)

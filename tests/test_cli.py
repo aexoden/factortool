@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock, call
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping, Sequence
+    from collections.abc import Callable, Collection, Generator, Mapping, Sequence
     from pathlib import Path
 
     from factortool.backends.base import Backend
@@ -1816,6 +1816,38 @@ def test_a_refill_accounts_for_the_numbers_ended_and_fetches_more(tmp_path: Path
     assert backend.criteria[0].stop is refill.abandoned
 
 
+def test_a_refill_gives_its_cpu_back_while_it_fetches(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a refill fetches with the CPU it holds given back to the run, and has it again once it has fetched."""
+    backend = FakeBackend(assigns_work=False)
+    going = make_number(102)
+    refills = make_refills(tmp_path, backend, [going], batch_size=2)
+    released = False
+    fetched_released: list[bool] = []
+
+    @contextlib.contextmanager
+    def release() -> Generator[None]:
+        nonlocal released
+        released = True
+
+        try:
+            yield
+        finally:
+            released = False
+
+    original = backend.fetch
+
+    def fetch(criteria: FetchCriteria) -> set[Number]:
+        fetched_released.append(released)
+        return original(criteria)
+
+    monkeypatch.setattr(backend, "fetch", fetch)
+    refill = Refill(frozenset({going}), None, threading.Event(), 0, release)
+
+    assert refills.more(refill)
+    assert fetched_released == [True]
+    assert not released
+
+
 def test_a_refill_fetches_at_least_the_numbers_expected_to_end_while_it_is_underway(tmp_path: Path) -> None:
     """Test that a refill fetches the numbers the engine expects to end during one, if more than a batch would have."""
     backend = FakeBackend(assigns_work=False)
@@ -1908,8 +1940,14 @@ def test_the_throughput_is_recorded_once_a_batch_is_factored_if_more_than_a_refi
     assert refills._factored == 1
 
 
-def test_the_throughput_leaves_out_the_time_spent_fetching(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that a refill's wait for work isn't counted in the throughput, as a batch's fetch isn't."""
+@pytest.mark.parametrize(("idle", "seconds"), [(3600.0, 10.0), (0.0, 3610.0)])
+def test_the_throughput_leaves_out_the_time_a_refill_left_the_cpus_idle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, idle: float, seconds: float
+) -> None:
+    """Test that a refill's wait isn't counted in the throughput while no job ran, as a batch's fetch isn't.
+
+    While jobs run, the numbers in hand are factored meanwhile, so the wait counts.
+    """
     now = 1000.0
     monkeypatch.setattr("factortool.cli.main.time", fake_time(monotonic=lambda: now))
     backend = FakeBackend(assigns_work=False)
@@ -1924,7 +1962,7 @@ def test_the_throughput_leaves_out_the_time_spent_fetching(monkeypatch: pytest.M
     number = make_number(4)
     refills = make_refills(tmp_path, backend, [number], batch_size=1)
 
-    _ = refills.more(holding(number))
+    _ = refills.more(Refill(frozenset({number}), None, threading.Event(), idle=lambda: idle))
     now += 10.0
     number.prime_factors = [2, 2]
     number.composite_factors = []
@@ -1939,7 +1977,7 @@ def test_the_throughput_leaves_out_the_time_spent_fetching(monkeypatch: pytest.M
         database.close()
 
     assert measurement.numbers == pytest.approx(1.0)
-    assert measurement.seconds == pytest.approx(10.0)
+    assert measurement.seconds == pytest.approx(seconds)
 
 
 def test_a_refill_explores_what_it_adds_taking_over_the_last_explorer(tmp_path: Path) -> None:

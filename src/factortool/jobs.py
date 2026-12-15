@@ -82,6 +82,134 @@ class Several[T](tuple[T, ...]):
 type Successors[T] = T | Several[T] | None
 
 
+@final
+class CpuHold:
+    """The CPU a request of a run's supply holds (Supply.request), which it may give back while it waits (released).
+
+    Its thread gives the CPU back for the block released runs, as while it waits on a service, so that a job may run on
+    it meanwhile, and once the block ends, waits until the run gives it one again, ahead of the items queued, as soon as
+    one is free, or at once if the run has ended. The run settles what the thread wants in its own thread
+    (settle), woken by changed.
+    """
+
+    def __init__(self) -> None:
+        """Hold a CPU for a request just started."""
+        self._lock: threading.Lock = threading.Lock()
+
+        # Whether the request's thread wants the CPU, and whether the run counts it as held, which it may not yet have
+        # caught up with.
+        self._wanted: bool = True
+        self._held: bool = True
+
+        # Set while the thread may go on with the CPU, and a future done once it changes what it wants, until settled.
+        self._granted: threading.Event = threading.Event()
+        self._granted.set()
+        self._changed: concurrent.futures.Future[None] = concurrent.futures.Future()
+
+        # Set once the run has ended, after which the thread goes on without the CPU, whatever it wants.
+        self._closed: bool = False
+
+        # The seconds the request has been underway with no job of the run running, and those its thread has waited to
+        # have a CPU again.
+        self._idle: float = 0.0
+        self._regaining: float = 0.0
+
+    @contextlib.contextmanager
+    def released(self) -> Generator[None]:
+        """Give the CPU back to the run for the block, then wait for one again.
+
+        Yields:
+            None: Control, while the CPU is the run's.
+        """
+        self._want(wanted=False)
+
+        try:
+            yield
+        finally:
+            self._want(wanted=True)
+            waiting_from = time.monotonic()
+            _ = self._granted.wait()
+
+            with self._lock:
+                self._regaining += time.monotonic() - waiting_from
+
+    def _want(self, *, wanted: bool) -> None:
+        """Note what the request's thread wants, waking the run to settle it."""
+        with self._lock:
+            self._wanted = wanted
+
+            if not wanted and not self._closed:
+                self._granted.clear()
+
+            if not self._changed.done():
+                self._changed.set_result(None)
+
+    @property
+    def changed(self) -> concurrent.futures.Future[None]:
+        """A future done once the request's thread has changed what it wants since the run last settled it."""
+        with self._lock:
+            return self._changed
+
+    @property
+    def held(self) -> bool:
+        """Whether the run counts the CPU as held."""
+        with self._lock:
+            return self._held
+
+    @property
+    def idle(self) -> float:
+        """The seconds the request has so far been underway while no job of its run ran, as its CPUs idled."""
+        with self._lock:
+            return self._idle
+
+    @property
+    def regaining(self) -> float:
+        """The seconds the request's thread has so far waited to have a CPU again, while every CPU was busy."""
+        with self._lock:
+            return self._regaining
+
+    def note_idle(self, seconds: float) -> None:
+        """Count seconds the request was underway while no job of its run ran."""
+        with self._lock:
+            self._idle += seconds
+
+    def settle(self, free: int) -> int:
+        """Catch the run up with what the request's thread wants: give the CPU back, or take one if one is free.
+
+        Args:
+            free: The CPUs the run has free.
+
+        Returns:
+            int: The change to the CPUs free: one if given back, minus one if taken, otherwise zero.
+        """
+        with self._lock:
+            if self._changed.done():
+                self._changed = concurrent.futures.Future()
+
+            if self._wanted == self._held:
+                if self._held:
+                    self._granted.set()
+
+                return 0
+
+            if not self._wanted:
+                self._held = False
+                return 1
+
+            if free <= 0:
+                return 0
+
+            self._held = True
+            self._granted.set()
+            return -1
+
+    def close(self) -> None:
+        """Let the request's thread go on whatever it wants, now and later, as the run has ended."""
+        with self._lock:
+            self._closed = True
+            self._granted.set()
+
+
 class Supply[T](Protocol):
     """Where a run (CpuPool.run) gets more items while it runs, so that its CPUs needn't idle as its chains end."""
 
@@ -90,11 +218,12 @@ class Supply[T](Protocol):
         """Whether more items may still come, so that the run isn't ending as its chains do."""
         ...
 
-    def request(self, chains: int) -> concurrent.futures.Future[Iterable[T]] | None:
+    def request(self, chains: int, hold: CpuHold) -> concurrent.futures.Future[Iterable[T]] | None:
         """Start getting more items in the background, if more are wanted now.
 
         Args:
             chains: The chains of the run not yet at their last job (CpuPool.run's R), fillers left out.
+            hold: The CPU the request holds, if one is started, which it may give back while it waits (CpuHold).
 
         Returns:
             Future[Iterable[T]] | None: The items, once got, or None if none are wanted now.
@@ -113,7 +242,8 @@ class Watcher[T](Protocol):
         """Note that a job started, in the thread running the run.
 
         Args:
-            item: The job's item, or None for a request of the run's supply (Supply), which holds a CPU while underway.
+            item: The job's item, or None for a request of the run's supply (Supply), which holds a CPU while underway,
+                but for while it gives it back (CpuHold), when it is told of as another job holding none.
             cpus: The CPUs the job holds.
             expected: The seconds it likely takes (Duration.likely), if estimated.
 
@@ -313,15 +443,17 @@ class CpuPool:
         take the free CPUs, so that it may have one ahead of them, unless the next of them needs several CPUs and would
         then lack some it needs, and again once they have. A request it starts holds a CPU until its items are got,
         which are then queued as the items given are. So the work of getting them, which a supply may do in a process of
-        its own, has a CPU nothing else runs on. While it is live, a last job holds just the CPUs it needs, as the spare
-        CPUs are kept for the items to come rather than shared out (a last job started then keeps only those CPUs, even
-        once the supply is no longer live), and the run ends only once no job is running and no request is underway, so
-        that, after a job fails, it asks the supply to abandon a request already underway (Supply.abandon) and waits for
-        it.
+        its own, has a CPU nothing else runs on, but for while the request gives it back as it waits (CpuHold), as on a
+        service, so that a job may start on it. It takes one again as soon as one is free, ahead of the items queued,
+        even of one waiting for CPUs, which its work, being short, delays little, while holding the request back could
+        delay its items long. While it is live, a last job holds just the CPUs it needs, as the spare CPUs are kept for
+        the items to come rather than shared out (a last job started then keeps only those CPUs, even once the supply is
+        no longer live), and the run ends only once no job is running and no request is underway, so that, after a job
+        fails, it asks the supply to abandon a request already underway (Supply.abandon) and waits for it.
 
         A watcher, if given, is told of each job as it starts and ends, and of each request of the supply, which holds a
-        CPU while underway, as if it were a job (Watcher). Each one told of as started is told of as ended, however the
-        run ends. It must not raise.
+        CPU while underway, as if it were a job (Watcher), though while it has given its CPU back, as one holding none.
+        Each one told of as started is told of as ended, however the run ends. It must not raise.
 
         An exception in any job ends the run: no further items are started, the jobs already running are left to finish,
         and the exception is then raised here as if it had happened in the calling thread. A running job that does
@@ -342,6 +474,10 @@ class CpuPool:
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.cpus) as executor:
                 while True:
+                    # A request that gives its CPU back or wants one again is caught up with first, so that it takes a
+                    # CPU ahead of the items that may start.
+                    _settle(state, watching, requested)
+
                     # The supply is asked before the items that may start take the free CPUs, so that it may have one
                     # ahead of them, and again once they have, with the chains as they then are.
                     requested = requested or _request(state, watching, ahead=True)
@@ -354,27 +490,15 @@ class CpuPool:
                     if not state.running and requested is None:
                         break
 
-                    pending = cast("set[concurrent.futures.Future[object]]", set(state.running))
-
-                    if requested is not None:
-                        pending.add(cast("concurrent.futures.Future[object]", requested))
-
-                    done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
-
-                    for future in done:
-                        watching.ended(future)
-
-                        if requested is not None and future is requested:
-                            state.supplied(requested)
-                            requested = None
-                        else:
-                            state.finish(cast("concurrent.futures.Future[Successors[T]]", future))
+                    done = _wait(state, requested)
+                    requested = _ended(state, watching, done, requested)
         finally:
             # Even if one of the run's rules raised here, the items that won't start are told of, and a request underway
             # is abandoned, so that the supply can end it rather than leave it running. The executor has waited for the
             # jobs still running, and the request is abandoned, so each job and request the watcher was told of has
             # ended.
             state.abandon_request()
+            state.close_hold()
             state.drop_queued()
 
             watching.end_all()
@@ -382,6 +506,70 @@ class CpuPool:
         if state.errors:
             error = next((e for e in state.errors if not isinstance(e, Interrupted)), state.errors[0])
             raise error
+
+
+def _settle[T](
+    state: _RunState[T], watching: _Watching[T], requested: concurrent.futures.Future[Iterable[T]] | None
+) -> None:
+    """Catch up with what the request underway, if any, wants of its CPU (_RunState.settle_hold).
+
+    The watcher is told of it as ended, and as started again holding the CPU or none, whenever that changes.
+    """
+    if requested is not None and state.settle_hold():
+        watching.ended(requested)
+        watching.track(requested, watching.started(None, None, held=state.request_held))
+
+
+def _wait[T](
+    state: _RunState[T], requested: concurrent.futures.Future[Iterable[T]] | None
+) -> set[concurrent.futures.Future[object]]:
+    """Wait for a job or the request underway to end, or the request to change what it wants of its CPU.
+
+    The time a request is underway with no job running is added to what its hold counts (CpuHold.idle).
+
+    Returns:
+        set[Future[object]]: The futures done.
+    """
+    pending = cast("set[concurrent.futures.Future[object]]", set(state.running))
+
+    if requested is not None:
+        pending.add(cast("concurrent.futures.Future[object]", requested))
+
+        if (changed := state.hold_changed) is not None:
+            pending.add(cast("concurrent.futures.Future[object]", changed))
+
+    idle_from = time.monotonic() if requested is not None and not state.running else None
+    done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+
+    if idle_from is not None:
+        state.note_idle(time.monotonic() - idle_from)
+
+    return done
+
+
+def _ended[T](
+    state: _RunState[T],
+    watching: _Watching[T],
+    done: Iterable[concurrent.futures.Future[object]],
+    requested: concurrent.futures.Future[Iterable[T]] | None,
+) -> concurrent.futures.Future[Iterable[T]] | None:
+    """Count the jobs and the request done as ended, telling the watcher of each.
+
+    A future done that is neither, as the request underway changed what it wants of its CPU, is left to _settle.
+
+    Returns:
+        Future[Iterable[T]] | None: The request still underway, if any.
+    """
+    for future in done:
+        if requested is not None and future is requested:
+            watching.ended(future)
+            state.supplied(requested)
+            requested = None
+        elif future in state.running:
+            watching.ended(future)
+            state.finish(cast("concurrent.futures.Future[Successors[T]]", future))
+
+    return requested
 
 
 def _request[T](
@@ -393,7 +581,7 @@ def _request[T](
         Future[Iterable[T]] | None: The request started, or None if none was.
     """
     if (requested := state.request(ahead=ahead)) is not None:
-        watching.track(requested, watching.started(None, None))
+        watching.track(requested, watching.started(None, None, held=True))
 
     return requested
 
@@ -406,8 +594,8 @@ class _Watching[T]:
         self._watcher: Watcher[T] | None = watcher
         self._keys: dict[object, int] = {}
 
-    def started(self, item: T | None, job: _Running | None) -> int | None:
-        """Tell of a job, or with no item and job, a request of the supply, which holds a CPU, as started.
+    def started(self, item: T | None, job: _Running | None, *, held: bool = True) -> int | None:
+        """Tell of a job, or with no item and job, a request of the supply, holding a CPU or, if not held, none.
 
         Returns:
             int | None: The key the watcher gave it, to track by its future, or None if there is no watcher.
@@ -415,7 +603,9 @@ class _Watching[T]:
         if self._watcher is None:
             return None
 
-        return self._watcher.started(item, 1 if job is None else job.cpus, None if job is None else job.expected)
+        cpus = int(held) if job is None else job.cpus
+
+        return self._watcher.started(item, cpus, None if job is None else job.expected)
 
     def track(self, future: object, key: int | None) -> None:
         """Keep the key a job or request was told of by, to tell of its end by once its future is done."""
@@ -502,6 +692,9 @@ class _RunState[T]:
         # request is underway that hasn't been abandoned.
         self._starved: bool = False
         self._requesting: bool = False
+
+        # The CPU the request underway holds, if one is.
+        self._hold: CpuHold | None = None
 
     def _is_filler(self, item: T) -> bool:
         """Whether filler marks an item.
@@ -781,17 +974,55 @@ class _RunState[T]:
         if ahead and self._queue and (needed := self._needed(self._queue[0].item)) > 1 and needed >= self.free:
             return None
 
-        if (requested := self._supply.request(self._chains())) is not None:
+        hold = CpuHold()
+
+        if (requested := self._supply.request(self._chains(), hold)) is not None:
             self.free -= 1
             self._requesting = True
+            self._hold = hold
 
         return requested
 
+    @property
+    def hold_changed(self) -> concurrent.futures.Future[None] | None:
+        """A future done once the request underway changes what it wants of its CPU (CpuHold.changed), if one is."""
+        return None if self._hold is None else self._hold.changed
+
+    @property
+    def request_held(self) -> bool:
+        """Whether the request underway holds its CPU, as the run counts it."""
+        return self._hold is not None and self._hold.held
+
+    def note_idle(self, seconds: float) -> None:
+        """Count seconds the request underway, if any, spent with no job running (CpuHold.note_idle)."""
+        if self._hold is not None:
+            self._hold.note_idle(seconds)
+
+    def settle_hold(self) -> bool:
+        """Catch up with what the request underway wants of its CPU (CpuHold.settle).
+
+        Returns:
+            bool: Whether the CPUs free changed.
+        """
+        if self._hold is None or (change := self._hold.settle(self.free)) == 0:
+            return False
+
+        self.free += change
+        self._settled = False
+
+        return True
+
+    def close_hold(self) -> None:
+        """Let a request still underway go on without waiting for a CPU, as the run has ended."""
+        if self._hold is not None:
+            self._hold.close()
+
     def supplied(self, future: concurrent.futures.Future[Iterable[T]]) -> None:
         """Count a request of the supply as ended, freeing its CPU and queueing its items, or keeping its exception."""
-        self.free += 1
+        self.free += int(self.request_held)
         self._settled = False
         self._requesting = False
+        self._hold = None
 
         if (error := future.exception()) is not None:
             self.errors.append(error)
