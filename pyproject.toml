@@ -5,7 +5,7 @@
 name = "factortool"
 description = "A utility for factoring numbers, primarily for submission to FactorDB and mersenne.ca."
 readme = "README.md"
-requires-python = "==3.15.2"
+requires-python = "==3.15.3"
 license = "MIT"
 license-files = ["LICENSES/*.txt"]
 authors = [{ name = "Jason Lynch", email = "jason@aexoden.com" }]
