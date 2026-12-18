@@ -103,7 +103,8 @@ def test_the_panel_gives_each_cpus_job_and_time_and_how_far_tuning_has_come() ->
 
     assert lines[0].startswith("tune 20\u201323 digits \u00b7 4 CPUs \u00b7 \u00b110% \u00b7 12m \u2500")
     assert any(x.startswith("1 ") and "SIQS at 92 digits" in x and "3m / ~4m" in x for x in lines)
-    assert any(x.startswith("2\u20133") and "NFS at 99 digits on 2 threads" in x and "3m / ~60s" in x for x in lines)
+    assert any(x.startswith("2 ") and "NFS at 99 digits on 2 threads" in x and "3m / ~60s" in x for x in lines)
+    assert any(x.startswith("3    \u21b3 NFS at 99 digits on 2 threads") and "60s" not in x for x in lines)
     assert any(x.startswith("4 ") and "refitting the costs" in x and x.endswith("10s") for x in lines)
     assert "Sizes: 2 of 4 settled \u00b7 Runs: 0 made, 1 failed \u00b7 " in drawn
     assert "Time left: about 2h 28m (rough forecast) \u00b7 1h 48m to the time limit" in drawn
@@ -141,7 +142,7 @@ def test_the_panel_gives_the_free_cpus_and_why_they_wait_and_waits_for_the_first
     drawn = text(status, 1001.0)
 
     assert any("SIQS at 30 digits" in x and "time unknown" in x for x in drawn.splitlines())
-    assert "2\u20134  free, until the refit running ends" in drawn
+    assert "2    free, until the refit running ends\n3    free\n4    free" in drawn
     assert "Runs: 0 made" in drawn
     assert "Waiting for the first refit" in drawn
 
@@ -175,21 +176,28 @@ def test_the_panels_times_stay_put_whatever_the_jobs_labels() -> None:
     assert ends[0] == ends[1]
 
 
-def test_cpus_too_many_for_their_column_go_before_the_label() -> None:
-    """Test that free CPUs scattered among the busy ones are named before the label, leaving the columns as they are."""
-    status = TuneStatus(8, 1000.0)
+def test_a_job_on_cpus_apart_is_continued_on_each_cpus_row() -> None:
+    """Test that a job given CPUs scattered among busy ones is named on its first's row and continued on the rest."""
+    status = TuneStatus(16, 1000.0)
 
-    for key in range(0, 8, 2):
+    for key in range(0, 16, 2):
         status.apply(RunStarted(key, f"TF at {20 + key} digits", 1, 60.0, 1000.0))
         status.apply(RunStarted(key + 1, "SIQS at 30 digits", 1, 60.0, 1000.0))
 
-    for key in range(0, 8, 2):
+    for key in range(0, 16, 2):
         status.apply(RunEnded(key, "made"))
 
-    lines = text(status, 1010.0).splitlines()
+    status.apply(RunStarted(16, "NFS at 99 digits on 8 threads", 8, 60.0, 1000.0))
+    lines = text(status, 1010.0).splitlines()[2:18]
 
-    assert any(x.startswith("     CPUs 1, 3, 5, 7: free") for x in lines)
-    assert next(x for x in lines if "SIQS at 30 digits" in x).index("SIQS") == 5
+    assert [x.split()[0] for x in lines] == [str(x) for x in range(1, 17)]
+    assert [x[5:].split("  ")[0] for x in lines[:4]] == [
+        "NFS at 99 digits on 8 threads",
+        "SIQS at 30 digits",
+        "\u21b3 NFS at 99 digits on 8 threads",
+        "SIQS at 30 digits",
+    ]
+    assert sum("\u21b3 NFS" in x for x in lines) == 7
 
 
 def test_the_panels_times_never_narrow() -> None:

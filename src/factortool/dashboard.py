@@ -578,7 +578,7 @@ class Board:
         return [*jobs, *_beside(numbers, [*backlog, *latest], left, width)]
 
     def _jobs(self, console: Console, options: ConsoleOptions, now: float) -> Lines:
-        """Draw the jobs under a rule counting the CPUs busy, those free after them.
+        """Draw the jobs under a rule counting the CPUs busy, each free in its place among them.
 
         A job holding no CPU, as a refill waiting on its service, is named in the rule rather than given a row, so that
         the table is as tall whether one is underway or not.

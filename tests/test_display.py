@@ -129,7 +129,10 @@ def table_text(
 
 
 def test_the_jobs_table_shows_each_job_and_the_cpus_free() -> None:
-    """Test that each job's CPUs, label and time are drawn, the CPUs' column fitting a job's but not the free."""
+    """Test that each CPU has a row: its job's label and time on its first, continued on the rest, or that it is free.
+
+    Why the CPUs free wait is given with the first of them, and a job holding no CPU follows the CPUs.
+    """
     jobs = [
         JobRow([0, 1], "estimated", began=0.0, expected=120.0),
         JobRow([2, 4, 6], "spread", began=0.0),
@@ -140,19 +143,26 @@ def test_the_jobs_table_shows_each_job_and_the_cpus_free() -> None:
     lines = table_text(jobs, [5, 7], "waiting for work", 8, 60.0)
 
     assert lines[0].split() == ["CPU", "Job", "Time"]
-    assert lines[1].startswith("1\u20132")
-    assert "estimated" in lines[1]
+    assert [x[:5] for x in lines[1:10]] == [*(f"{x}    " for x in range(1, 9)), "\u2013    "]
+    assert [x[5:].split("  ")[0] for x in lines[1:10]] == [
+        "estimated",
+        "\u21b3 estimated",
+        "spread",
+        "quiet",
+        "\u21b3 spread",
+        "free, waiting for work",
+        "\u21b3 spread",
+        "free",
+        "nowhere",
+    ]
     assert "60s / ~2m" in lines[1]
-    assert lines[2].startswith("3, 5, 7  spread")
-    assert "time unknown" in lines[2]
-    assert "quiet" in lines[3]
-    assert "unknown" not in lines[3]
-    assert lines[4].startswith("\u2013        nowhere")
-    assert lines[5].startswith("6, 8     free, waiting for work")
+    assert lines[2].endswith("\u21b3 estimated")
+    assert "time unknown" in lines[3]
+    assert "unknown" not in lines[4]
 
 
 def test_the_jobs_table_draws_the_jobs_in_the_order_of_their_cpus() -> None:
-    """Test that the jobs are drawn by their first CPUs, whatever order they started in, those holding none last."""
+    """Test that the jobs are drawn by their CPUs, whatever order they started in, those holding none last."""
     jobs = [
         JobRow([], "nowhere", began=0.0, quiet=True),
         JobRow([3], "fourth", began=0.0, quiet=True),
@@ -162,7 +172,19 @@ def test_the_jobs_table_draws_the_jobs_in_the_order_of_their_cpus() -> None:
 
     lines = table_text(jobs, [], None, 4, 60.0)
 
-    assert [x.split()[1] for x in lines[1:]] == ["first", "second", "fourth", "nowhere"]
+    assert [x[5:].split("  ")[0] for x in lines[1:]] == ["first", "second", "\u21b3 second", "fourth", "nowhere"]
+
+
+def test_a_cpu_freed_keeps_its_jobs_row() -> None:
+    """Test that a CPU whose job ends is drawn as free where its job was, the rows after it keeping theirs."""
+    jobs = [JobRow([x], name, began=0.0, quiet=True) for x, name in enumerate(["first", "second", "third"])]
+    table = JobsTable()
+
+    before = table_text(jobs, [], None, 3, 60.0, table)
+    after = table_text([jobs[0], jobs[2]], [1], None, 3, 60.0, table)
+
+    assert [x.split()[1] for x in before[1:]] == ["first", "second", "third"]
+    assert [x.split()[1] for x in after[1:]] == ["first", "free", "third"]
 
 
 @pytest.mark.parametrize(
@@ -178,15 +200,11 @@ def test_text_too_wide_is_cut_in_its_middle(width: int, expected: str) -> None:
 def test_a_jobs_number_is_cut_to_fit_its_column_and_its_labels_line_up() -> None:
     """Test that a job's number takes what its column leaves, cut in its middle, the labels lining up.
 
-    A job's CPUs too many for the column go before its head.
+    A job's CPUs after its first continue its label, cut to fit the same.
     """
     number = "1234567890" * 10
     label = JobLabel(Text("ECM t35  C100  "), number)
-    jobs = [
-        JobRow([0], label, began=0.0, quiet=True),
-        JobRow([1, 3, 5], label, began=0.0, quiet=True),
-        JobRow([7, 9, 11, 13, 15, 17], label, began=0.0, quiet=True),
-    ]
+    jobs = [JobRow([0], label, began=0.0, quiet=True), JobRow([1, 3], label, began=0.0, quiet=True)]
 
     lines = table_text(jobs, [], None, 32, 60.0)
 
@@ -194,8 +212,9 @@ def test_a_jobs_number_is_cut_to_fit_its_column_and_its_labels_line_up() -> None
     assert "\u2026" in lines[1]
     assert lines[1].endswith("60s")
     assert lines[1].index("ECM") == lines[2].index("ECM")
-    assert lines[2].startswith("2, 4, 6")
-    assert "CPUs 8, 10, 12, 14, 16, 18: ECM t" in lines[3]
+    assert lines[3].startswith("4    \u21b3 ECM t35  C100  1234567890")
+    assert lines[3].endswith("1234567890")
+    assert "\u2026" in lines[3]
 
     measured = Console(width=200).measure(label)
 
@@ -350,8 +369,8 @@ def test_what_would_be_written_to_standard_error_is_logged() -> None:
     [
         (32, 200, 33, 1),
         (32, 200, 32, 2),
-        (32, 176, 20, 1),
-        (32, 177, 20, 2),
+        (32, 172, 20, 1),
+        (32, 173, 20, 2),
         (1, 400, 1, 1),
     ],
     ids=["fits", "too-many-cpus", "too-narrow", "wide-enough", "one-cpu"],
@@ -366,11 +385,11 @@ def test_the_jobs_go_in_two_columns_only_where_one_has_too_little_room(
     assert job_columns(cpus, width, room) == expected
 
 
-def test_a_table_of_jobs_in_two_columns_places_each_job_by_its_first_cpu() -> None:
-    """Test that in two columns a job goes by its first CPU, one holding none on the right, and each line is whole.
+def test_a_table_of_jobs_in_two_columns_places_each_cpus_row_in_its_half() -> None:
+    """Test that in two columns each CPU's row goes in its half, a job holding none on the right, each line whole.
 
-    A job whose CPUs span both halves goes where its first is, and why the CPUs free in both halves wait is given once,
-    with the first of them. An odd width leaves the right column the narrower.
+    A job whose CPUs span both halves is named on its first CPU's row and continued on the others', and why the CPUs
+    free wait is given once, with the first of them. An odd width leaves the right column the narrower.
     """
     jobs = [
         JobRow([2, 3, 4, 5], "spanning", 0.0, quiet=True),
@@ -385,10 +404,19 @@ def test_a_table_of_jobs_in_two_columns_places_each_job_by_its_first_cpu() -> No
     assert all(sum(x.cell_length for x in line) == 201 for line in lines)
     assert all(not x[99:103].strip() for x in text)
     assert left[0].split() == right[0].split() == ["CPU", "Job", "Time"]
-    assert [x.split()[:2] for x in left[1:3]] == [["3\u20136", "spanning"], ["1\u20132", "free,"]]
-    assert "waiting for work" in left[2]
-    assert [x.split()[:2] for x in right[1:4]] == [["7", "right"], ["\u2013", "nowhere"], ["8", "free"]]
-    assert "waiting" not in right[3]
+    assert [x.split()[:3] for x in left[1:5]] == [
+        ["1", "free,", "waiting"],
+        ["2", "free"],
+        ["3", "spanning", "60s"],
+        ["4", "\u21b3", "spanning"],
+    ]
+    assert [x.split()[:3] for x in right[1:6]] == [
+        ["5", "\u21b3", "spanning"],
+        ["6", "\u21b3", "spanning"],
+        ["7", "right", "60s"],
+        ["8", "free"],
+        ["\u2013", "nowhere", "60s"],
+    ]
 
 
 def test_a_job_past_its_time_has_its_time_and_bar_in_red() -> None:

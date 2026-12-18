@@ -33,7 +33,7 @@ from rich.segment import Segment
 from rich.text import Text
 
 from factortool.processes import leave_signals_to_parent
-from factortool.util import DEFAULT_LOG_LEVEL, LOG_FORMAT, format_cpus, format_duration, setup_logger
+from factortool.util import DEFAULT_LOG_LEVEL, LOG_FORMAT, format_duration, setup_logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Sequence
@@ -489,10 +489,6 @@ class _LogWriter(io.TextIOBase):
 # The fewest characters of a number a job's label keeps, its head cut instead, as with fewer the number says little.
 MIN_NUMBER_WIDTH = 9
 
-# The widest the CPUs' column of a table of jobs grows to fit a job's CPUs, those of a job holding more going before its
-# label instead.
-MAX_CPU_WIDTH = 16
-
 
 @dataclass(frozen=True)
 class JobLabel:
@@ -581,9 +577,8 @@ type Lines = list[list[Segment]]
 JOBS_GAP = 2
 COLUMNS_GAP = 4
 
-# The fewest columns each label of a table of jobs drawn in two keeps, as taken with the CPUs' column as wide as a range
-# of the highest two and the times this wide, so that whether it is drawn in two depends on the CPUs and the terminal's
-# size alone (job_columns), not on what runs.
+# The fewest columns each label of a table of jobs drawn in two keeps, as taken with the times this wide, so that
+# whether it is drawn in two depends on the CPUs and the terminal's size alone (job_columns), not on what runs.
 MIN_LABEL_WIDTH = 40
 TIME_ALLOWANCE = len("1h 00m / ~1h 00m")
 
@@ -591,10 +586,10 @@ TIME_ALLOWANCE = len("1h 00m / ~1h 00m")
 def job_columns(cpus: int, width: int, room: int) -> int:
     """Give how many columns a table of jobs is drawn in: two where one would take more lines than its room, else one.
 
-    One column takes a heading and a row for each CPU, as it does with each running a job of its own, and the jobs'
-    composites are shown whole there. Two are drawn only where each leaves a label MIN_LABEL_WIDTH: a terminal narrower
-    keeps to one, its jobs taking the lines they need. As this depends only on the CPUs and the terminal's size, the
-    table changes its columns only as the terminal is resized.
+    One column takes a heading and a row for each CPU, and the jobs' composites are shown whole there. Two are drawn
+    only where each leaves a label MIN_LABEL_WIDTH: a terminal narrower keeps to one, its CPUs taking the lines they
+    need. As this depends only on the CPUs and the terminal's size, the table changes its columns only as the terminal
+    is resized.
 
     Args:
         cpus: The CPUs the command has.
@@ -608,9 +603,8 @@ def job_columns(cpus: int, width: int, room: int) -> int:
         return 1
 
     column = (width - COLUMNS_GAP + 1) // 2
-    cpu_width = len(_cpu_list(range(max(cpus - 2, 0), cpus)))
 
-    return 2 if column - cpu_width - TIME_ALLOWANCE - BAR_WIDTH - 3 * JOBS_GAP >= MIN_LABEL_WIDTH else 1
+    return 2 if column - _cpu_width(cpus) - TIME_ALLOWANCE - BAR_WIDTH - 3 * JOBS_GAP >= MIN_LABEL_WIDTH else 1
 
 
 def render_lines(console: Console, options: ConsoleOptions, renderable: RenderableType, width: int) -> Lines:
@@ -651,20 +645,20 @@ _UNMADE = object()
 
 
 class JobsTable:
-    """A table of jobs: each job's CPUs, what it is, its time against the time expected, and the CPUs free, if any.
+    """A table of jobs: a row for each CPU, giving its job and the job's time against that expected, or that it is free.
 
-    It holds still between redraws: its CPUs' and times' columns are never narrower, nor it shorter, than they have
-    been, in one column or in two (job_rows, half_rows). Only the jobs' times and bars are drawn afresh each time: each
-    label is rendered once at its width, and each bar once for each length it is drawn at.
+    It holds still between redraws: each CPU keeps its row, a job on several CPUs named on its first CPU's row and
+    continued on the others', and its times' column is never narrower, nor it shorter, than they have been, in one
+    column or in two (job_rows, half_rows). Only the jobs' times and bars are drawn afresh each time: each label is
+    rendered once at its width, and each bar once for each length it is drawn at.
     """
 
     def __init__(self) -> None:
         """Start a table that has drawn nothing."""
-        self.cpu_width: int = 0
         self.time_width: int = 0
         self.job_rows: int = 0
         self.half_rows: int = 0
-        self._labels: dict[tuple[str | JobLabel, str, bool, int], list[Segment]] = {}
+        self._labels: dict[tuple[str | JobLabel, bool, int], list[Segment]] = {}
         self._bars: dict[tuple[int, bool], list[Segment]] = {}
 
     def lines(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (The console, the jobs and the CPUs)
@@ -681,14 +675,14 @@ class JobsTable:
     ) -> Lines:
         """Draw the table across the width of the options given, the jobs' labels taking what the rest leaves.
 
-        The CPUs' column is as wide as a range of the highest two, or the widest list of a job's CPUs up to
-        MAX_CPU_WIDTH, CPUs that don't fit going before the label instead. The jobs are drawn in the order of their
-        first CPUs, those holding none last, so that they keep their order as others start and end. Blank rows follow
-        the jobs to make as many rows as there have been, so that the dashboard's height changes seldom.
+        Each CPU has a row of its own, in order, so that each keeps its place as jobs start and end. A job is named,
+        with its time, on its first CPU's row, and its label is repeated, dimmed and marked as continued, on its other
+        CPUs' rows. A CPU free says so, and why the free CPUs wait is given once, with the first of them. Jobs holding
+        no CPU follow. Blank rows follow to make as many rows as there have been, so that the dashboard's height changes
+        seldom.
 
-        In two columns (job_columns), side by side, the jobs whose first CPUs are in the first half of the CPUs go on
-        the left, and the others, those holding none among them, on the right, each in the order of its CPUs, and the
-        CPUs free in each half after them. Why the free CPUs wait is given once, with the first of them.
+        In two columns (job_columns), side by side, the rows of the first half of the CPUs go on the left, and the
+        others, jobs holding none among them, on the right.
 
         Args:
             console: The console drawn on.
@@ -704,33 +698,33 @@ class JobsTable:
             Lines: The table's lines, a heading first.
         """
         width = options.max_width
-        rows = [self._row(console, options, x, now) for x in sorted(jobs, key=lambda x: min(x.cpus, default=cpus))]
         reason = "free" if waiting is None else f"free, {waiting}"
-        fitting = [len(x.cpus) for x in rows if len(x.cpus) <= MAX_CPU_WIDTH]
-        self.cpu_width = max(self.cpu_width, len(_cpu_list(range(max(cpus - 2, 0), cpus))), *fitting)
+        rows = sorted(
+            [*(x for job in jobs for x in self._rows(console, options, job, now)), *_free(free, reason)],
+            key=lambda x: x.cpu,
+        )
         self.time_width = max(self.time_width, *(len(x.time) for x in rows), 0)
+        cpu_width = _cpu_width(cpus)
         column = (width - COLUMNS_GAP + 1) // 2
-        labels: dict[tuple[str | JobLabel, str, bool, int], list[Segment]] = {}
+        labels: dict[tuple[str | JobLabel, bool, int], list[Segment]] = {}
 
         if columns == 1:
-            rows += _free(free, reason)
             self.job_rows = max(self.job_rows, len(rows))
-            lines = self._column(console, options, rows, width, self.job_rows, labels)
+            lines = self._column(console, options, rows, (width, cpu_width, self.job_rows), labels)
         else:
             half = (cpus + 1) // 2
-            first = [x for x in free if x < half]
-            left = [x for x in rows if x.first < half] + _free(first, reason)
-            right = [x for x in rows if x.first >= half] + _free(
-                [x for x in free if x >= half], "free" if first else reason
-            )
+            left = [x for x in rows if x.cpu < half]
+            right = [x for x in rows if x.cpu >= half]
 
             self.half_rows = max(self.half_rows, len(left), len(right))
             gap = Segment(" " * COLUMNS_GAP)
             lines = [
                 [*x, gap, *y]
                 for x, y in zip(
-                    self._column(console, options, left, column, self.half_rows, labels),
-                    self._column(console, options, right, width - COLUMNS_GAP - column, self.half_rows, labels),
+                    self._column(console, options, left, (column, cpu_width, self.half_rows), labels),
+                    self._column(
+                        console, options, right, (width - COLUMNS_GAP - column, cpu_width, self.half_rows), labels
+                    ),
                     strict=True,
                 )
             ]
@@ -740,29 +734,36 @@ class JobsTable:
 
         return [Segment.adjust_line_length(x, width) for x in lines]
 
-    def _column(  # ruff: ignore[too-many-parameters, too-many-positional-parameters] (The console, the rows and the room)
+    def _column(
         self,
         console: Console,
         options: ConsoleOptions,
         rows: Sequence[_Row],
-        width: int,
-        height: int,
-        labels: dict[tuple[str | JobLabel, str, bool, int], list[Segment]],
+        size: tuple[int, int, int],
+        labels: dict[tuple[str | JobLabel, bool, int], list[Segment]],
     ) -> Lines:
-        """Draw rows of the table in a column of the width given, under a heading, with blank rows to the height given.
+        """Draw rows of the table in a column, under a heading, with blank rows to its height.
 
         Each label drawn is added to those given, rendered only if it wasn't drawn last time.
+
+        Args:
+            console: The console drawn on.
+            options: Its options.
+            rows: The rows.
+            size: The column's width, that of its CPUs' column, and its height.
+            labels: The labels drawn so far.
 
         Returns:
             Lines: The column's lines, each the width given.
         """
+        width, cpu_width, height = size
         time_width = max(self.time_width, len("Time"))
-        label_width = max(width - self.cpu_width - time_width - BAR_WIDTH - 3 * JOBS_GAP, 1)
+        label_width = max(width - cpu_width - time_width - BAR_WIDTH - 3 * JOBS_GAP, 1)
         gap = Segment(" " * JOBS_GAP)
         heading = console.get_style("table.header")
         lines = [
             [
-                Segment("CPU".ljust(self.cpu_width), heading),
+                Segment("CPU".ljust(cpu_width), heading),
                 gap,
                 Segment("Job".ljust(label_width), heading),
                 gap,
@@ -772,29 +773,32 @@ class JobsTable:
         ]
 
         for row in rows:
-            held, prefix = (row.cpus, "") if len(row.cpus) <= self.cpu_width else ("", f"CPUs {row.cpus}: ")
-            key = (row.label, prefix, row.free, label_width)
+            key = (row.label, row.dim, label_width)
             label = labels[key] = labels.get(key) or self._labels.get(key) or self._label(console, options, key)
             time = Segment(row.time.rjust(time_width), row.time_style)
-            lines.append([Segment(held.ljust(self.cpu_width)), gap, *label, gap, time, gap, *row.tail])
+            cpu = "\u2013" if row.cpu == sys.maxsize else str(row.cpu + 1)
+            lines.append([Segment(cpu.ljust(cpu_width)), gap, *label, gap, time, gap, *row.tail])
 
         lines.extend([Segment(" " * width)] for _ in range(height - len(rows)))
 
         return [Segment.adjust_line_length(x, width) for x in lines]
 
-    def _row(self, console: Console, options: ConsoleOptions, job: JobRow, now: float) -> _Row:
-        """Give a job's row: its CPUs, its label, its time, and its bar, or that its time is unknown, unless quiet.
+    def _rows(self, console: Console, options: ConsoleOptions, job: JobRow, now: float) -> list[_Row]:
+        """Give a job's rows: on its first CPU, its label, time, and bar, or that its time is unknown, unless quiet.
+
+        Its other CPUs' rows continue it.
 
         Returns:
-            _Row: The row.
+            list[_Row]: The rows, its first CPU's first.
         """
+        first, *rest = sorted(job.cpus) or [sys.maxsize]
+        continued = _continued(job.label)
+        after = [_Row(x, continued, "", None, [], dim=True) for x in rest]
         took = now - job.began
-        held = _cpu_list(job.cpus)
-        first = min(job.cpus, default=sys.maxsize)
 
         if job.expected is None:
             unknown = [] if job.quiet else [Segment("time unknown", console.get_style("dim"))]
-            return _Row(held, job.label, format_duration(took), None, unknown, first)
+            return [_Row(first, job.label, format_duration(took), None, unknown), *after]
 
         over = took > job.expected
         time = f"{format_duration(took)} / ~{format_duration(job.expected)}"
@@ -807,50 +811,67 @@ class JobsTable:
             segments = list(console.render(drawn, options.update_width(BAR_WIDTH)))
             bar = self._bars[halves, over] = Segment.adjust_line_length(segments, BAR_WIDTH)
 
-        return _Row(held, job.label, time, console.get_style("red") if over else None, bar, first)
+        return [_Row(first, job.label, time, console.get_style("red") if over else None, bar), *after]
 
     @staticmethod
-    def _label(console: Console, options: ConsoleOptions, key: tuple[str | JobLabel, str, bool, int]) -> list[Segment]:
-        """Render a row's label at its width: its label, after its CPUs where they don't fit their column.
+    def _label(console: Console, options: ConsoleOptions, key: tuple[str | JobLabel, bool, int]) -> list[Segment]:
+        """Render a row's label at its width, dimmed if it is to be.
 
         Returns:
             list[Segment]: The label's line.
         """
-        label, prefix, free, width = key
-        renderable: RenderableType
+        label, dim, width = key
+        renderable = Text(label, no_wrap=True, overflow="ellipsis") if isinstance(label, str) else label
+        line = render_lines(console, options, renderable, width)[0]
 
-        if isinstance(label, JobLabel):
-            renderable = label.prefixed(prefix) if prefix else label
-        else:
-            renderable = Text.assemble(prefix, (label, "dim" if free else ""), no_wrap=True, overflow="ellipsis")
+        return list(Segment.apply_style(line, post_style=console.get_style("dim"))) if dim else line
 
-        return render_lines(console, options, renderable, width)[0]
+
+# What marks the label of a job on the rows of its CPUs after its first.
+CONTINUED = "\u21b3 "
+
+
+def _continued(label: str | JobLabel) -> str | JobLabel:
+    """Give a job's label as drawn on the rows of its CPUs after its first: marked as continued.
+
+    Returns:
+        str | JobLabel: The label.
+    """
+    return CONTINUED + label if isinstance(label, str) else label.prefixed(CONTINUED)
 
 
 def _free(cpus: Sequence[int], reason: str) -> list[_Row]:
-    """Give the row of a table of jobs giving the CPUs free, and why they wait, if any are free.
+    """Give the rows of a table of jobs giving each CPU free, why they wait given with the first.
 
     Returns:
-        list[_Row]: The row, if any.
+        list[_Row]: The rows, one for each CPU free, in order.
     """
-    return [_Row(_cpu_list(cpus), reason, "", None, [], free=True)] if cpus else []
+    return [_Row(x, "free" if i else reason, "", None, [], dim=True) for i, x in enumerate(sorted(cpus))]
+
+
+def _cpu_width(cpus: int) -> int:
+    """Give the width of a table of jobs' CPUs' column: that of its heading, or of its highest CPU, if wider.
+
+    Returns:
+        int: The width.
+    """
+    return max(len("CPU"), len(str(cpus)))
 
 
 @dataclass(frozen=True)
 class _Row:
-    """A row of a table of jobs: its CPUs as listed, its label, its time and that time's style, and what follows it.
+    """A row of a table of jobs: its CPU, from zero, its label, its time and that time's style, and what follows it.
 
-    What follows is its bar, or that its time is unknown, or nothing. A job's first CPU places it, those holding none
-    after the rest. A row of CPUs free has its label dimmed, and is placed after the jobs.
+    What follows is its bar, or that its time is unknown, or nothing. A job holding no CPU has sys.maxsize as its CPU,
+    placing it after the rest. The label of a CPU free, or of a job's CPU after its first, is dimmed.
     """
 
-    cpus: str
+    cpu: int
     label: str | JobLabel
     time: str
     time_style: Style | None
     tail: list[Segment]
-    first: int = sys.maxsize
-    free: bool = False
+    dim: bool = False
 
 
 class Screen:
@@ -1098,12 +1119,3 @@ def available() -> bool:
         bool: True if it can be.
     """
     return sys.stderr.isatty()
-
-
-def _cpu_list(cpus: Sequence[int]) -> str:
-    """Give CPUs, from zero, as a list from one, such as "1\u20134, 7", or a dash where there are none.
-
-    Returns:
-        str: The list.
-    """
-    return format_cpus(cpus).split(" ", 1)[1] if cpus else "\u2013"

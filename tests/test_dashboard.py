@@ -142,9 +142,11 @@ def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits
     assert lines[3].startswith("1 ")
     assert lines[3].split()[1:3] == ["SIQS", "C95"]
     assert "3m / ~4m" in lines[3]
-    assert lines[4].startswith("2\u20133")
+    assert lines[4].startswith("2 ")
     assert lines[4].split()[1:3] == ["CADO-NFS", "C110"]
     assert "time unknown" in lines[4]
+    assert lines[5].split()[:4] == ["3", "\u21b3", "CADO-NFS", "C110"]
+    assert "time unknown" not in lines[5]
     assert any(x.startswith("4 ") and "fetching more numbers" in x for x in lines)
     assert "3 in hand (62\u2013118 digits) · 12 factored (10 in the last hour) · 1 failed" in drawn
     assert "12 factored (48/h, 10 in the last hour)" in text(busy(), 2200.0)
@@ -164,7 +166,7 @@ def test_a_job_holding_no_cpu_is_named_in_the_rule_rather_than_given_a_row() -> 
     assert drawn[1].startswith("Jobs · 3 of 4 CPUs busy · fetching more numbers ")
     assert "fetching more numbers" not in "".join(drawn[2:])
     assert len(drawn) == len(holding)
-    assert drawn[5].split() == ["4", "free"]
+    assert drawn[6].split() == ["4", "free"]
 
 
 def test_a_jobs_composite_is_shown_whole_where_it_fits_and_cut_in_its_middle_where_not() -> None:
@@ -172,8 +174,8 @@ def test_a_jobs_composite_is_shown_whole_where_it_fits_and_cut_in_its_middle_whe
     wide = [x for x in text(busy(), 1700.0, width=224).splitlines() if C95 in x or C110 in x]
     narrow = text(busy(), 1700.0).splitlines()[3:5]
 
-    assert len(wide) == 2
-    assert wide[0].index(C95) == wide[1].index(C110)
+    assert len(wide) == 3
+    assert wide[0].index(C95) == wide[1].index(C110) == wide[2].index(C110) - len("\u21b3 ")
     assert wide[0].index("SIQS") == wide[1].index("CADO-NFS")
     assert all(C95 not in x and C110 not in x for x in narrow)
     assert narrow[0].index(C95[:10]) == narrow[1].index(C110[:10])
@@ -199,7 +201,7 @@ def test_a_wide_dashboard_lays_the_numbers_beside_the_backlog() -> None:
     beside = next(x for x in wide if x.startswith("Numbers "))
     assert "Backlog " in beside
     assert any(x.startswith("3 in hand") and "Results to send: 2" in x for x in wide)
-    assert any(x.split()[0] in {"ECM", "SIQS"} and "C95 into 31 · 64 digits" in x for x in wide)
+    assert any(x.split()[:1] in (["ECM"], ["SIQS"]) and "C95 into 31 · 64 digits" in x for x in wide)
     assert not any("Backlog " in x for x in narrow if x.startswith("Numbers "))
 
 
@@ -875,8 +877,8 @@ def test_the_jobs_go_in_two_columns_only_where_one_would_leave_the_log_too_littl
     """Test that the jobs keep to one column while they fit, their composites whole, and go in two only where not.
 
     In two, the jobs on the first half of the CPUs go on the left, the others on the right, each in the order of its
-    CPUs, those free last, and each column keeps the most rows it has had. The columns change only as the terminal is
-    resized, not as a job holding a long list of CPUs starts, and a terminal too narrow for two keeps to one.
+    CPUs, each CPU free in its place, and each column keeps the most rows it has had. The columns change only as the
+    terminal is resized, not as a job holding a long list of CPUs starts, and one too narrow for two keeps to one.
     """
     header = dataclasses.replace(HEADER, cpus=8)
     running = tuple(Job(f"ECM t{30 + x}", int(C95), (x,), 1650.0, 100.0) for x in (6, 0, 5, 1, 3))
@@ -897,19 +899,25 @@ def test_the_jobs_go_in_two_columns_only_where_one_would_leave_the_log_too_littl
     # The right column starts past the left's half of the width and the gap between them.
     left, right = [x[:85] for x in short[2:7]], [x[89:] for x in short[2:7]]
 
-    assert [x.split()[0] for x in left] == ["CPU", "1", "2", "4", "3"]
+    assert [x.split()[:2] for x in left] == [["CPU", "Job"], ["1", "ECM"], ["2", "ECM"], ["3", "free"], ["4", "ECM"]]
     assert "ECM t31" in left[2]
-    assert "free" in left[4]
-    assert [x.split()[0] for x in right[:3]] == ["CPU", "6", "7"]
-    assert "CPUs 5, 8: free" in right[3]
-    assert not right[4].strip()
+    assert [x.split()[:2] for x in right] == [["CPU", "Job"], ["5", "free"], ["6", "ECM"], ["7", "ECM"], ["8", "free"]]
     assert short[7].startswith("Numbers")
     assert fewer[7].startswith("Numbers")
     assert spread[2].count("CPU") == 2
-    assert any(x.startswith("3, 5, 8  CADO-NFS") for x in spread)
+    assert [x.split()[:2] for x in spread[3:7]] == [["1", "ECM"], ["2", "ECM"], ["3", "CADO-NFS"], ["4", "ECM"]]
+    assert [x[89:].split()[:2] for x in spread[3:7]] == [["5", "\u21b3"], ["6", "ECM"], ["7", "ECM"], ["8", "\u21b3"]]
     assert tall[2].count("CPU") == 1
-    assert [x.split()[0] for x in tall[3:9]] == ["1", "2", "3,", "4", "6", "7"]
+    assert [x.split()[0] for x in tall[3:11]] == [str(x) for x in range(1, 9)]
     assert any(C95 in x for x in tall)
     assert single[2].count("CPU") == 1
-    assert [x.split()[0] for x in single[3:8]] == ["1", "2", "4", "6", "7"]
-    assert "CPUs 3, 5, 8: free" in single[8]
+    assert [x.split()[:2] for x in single[3:11]] == [
+        ["1", "ECM"],
+        ["2", "ECM"],
+        ["3", "free"],
+        ["4", "ECM"],
+        ["5", "free"],
+        ["6", "ECM"],
+        ["7", "ECM"],
+        ["8", "free"],
+    ]
