@@ -411,14 +411,11 @@ class BaseBackend(ABC):
             return set()
 
         self._raise_if_refused()
-        wanted = criteria.count
 
         # A service that doesn't assign work hands back the composites left out (_left_out) as readily as any, the
         # smallest above all, so as many more are asked for, and the smallest of the rest kept.
-        if self._assignments is None and (left_out := self._left_out(criteria)):
-            criteria = replace(criteria, count=wanted + len(left_out))
-
-        criteria = self._limit_fetch_count(criteria)
+        skipped = len(self._left_out(criteria)) if self._assignments is None else 0
+        criteria, wanted = self._fetch_count(criteria, skipped)
         self._fetch_thread = threading.get_ident()
         self._fetching = criteria
 
@@ -491,7 +488,10 @@ class BaseBackend(ABC):
                 assigned = self._assign(numbers)
                 self._raise_if_refused()
 
-                logger.info("Fetched {} from {}", format_count(len(numbers), "number"), self.name)
+                if len(numbers) < wanted:
+                    logger.info("Fetched {} of the {} numbers wanted from {}", len(numbers), wanted, self.name)
+                else:
+                    logger.info("Fetched {} from {}", format_count(len(numbers), "number"), self.name)
                 return assigned
 
             left_out = self._left_out(criteria)
@@ -533,25 +533,42 @@ class BaseBackend(ABC):
 
         return None
 
-    def _limit_fetch_count(self, criteria: FetchCriteria) -> FetchCriteria:
-        """Reduce a fetch to the service's maximum count, logging how many composites will be fetched.
+    def _fetch_count(self, criteria: FetchCriteria, skipped: int) -> tuple[FetchCriteria, int]:
+        """Size a fetch's request, logging how many composites it is to keep.
+
+        The numbers kept are those asked for, at most the service's maximum (_fetch_limit). The request asks for as
+        many more as the composites it is to skip, up to that maximum.
+
+        Args:
+            criteria: The criteria, whose count is the numbers wanted.
+            skipped: The composites the service may hand back that are left out (_left_out).
 
         Returns:
-            FetchCriteria: The criteria, with the count reduced if it was above the maximum.
+            tuple[FetchCriteria, int]: The criteria with the count to request, and the most numbers to keep.
         """
         limit = self._fetch_limit(criteria)
+        requested = criteria.count
+        wanted = requested if limit is None else min(requested, limit)
+        asked = requested + skipped if limit is None else min(requested + skipped, limit)
+        held = len(criteria.exclude)
+        hold = f", to hold {held + wanted}" if held else ""
 
-        if limit is not None and criteria.count > limit:
+        if wanted < requested:
             logger.info(
-                "Fetching {} from {}, its maximum ({} requested)",
-                format_count(limit, "composite number"),
+                "Fetching {} from {}, its maximum ({} requested){}",
+                format_count(wanted, "composite number"),
                 self.name,
-                criteria.count,
+                requested,
+                hold,
             )
-            return replace(criteria, count=limit)
+        else:
+            logger.info("Fetching {} from {}{}", format_count(wanted, "composite number"), self.name, hold)
 
-        logger.info("Fetching {} from {}", format_count(criteria.count, "composite number"), self.name)
-        return criteria
+        if asked > wanted:
+            capped = ", its maximum, to skip what it can of" if asked < requested + skipped else ", to skip"
+            logger.debug("Asking {} for {}{} the {} in hand or awaiting submission", self.name, asked, capped, skipped)
+
+        return replace(criteria, count=asked), wanted
 
     def _try_request_composites(self, criteria: FetchCriteria, delay: float) -> list[FetchedComposite] | None:
         """Request composites from the service, logging a failure that is worth retrying after the given delay.

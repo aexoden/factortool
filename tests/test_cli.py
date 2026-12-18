@@ -191,12 +191,13 @@ def factoring(outcome: EngineStatus | Exception = EngineStatus.SUCCESS) -> Mock:
 
 
 def test_a_normal_run_tops_the_batch_back_up() -> None:
-    """Test that retained work counts toward the batch and the rest is fetched."""
+    """Test that retained work counts toward the batch, and the rest is fetched leaving it out, as it is held."""
     backend = FakeBackend(resumed=CARRIED_OVER)
 
     numbers = acquire_numbers(backend, CRITERIA)
 
     assert backend.requested == [1]
+    assert backend.criteria[0].exclude == frozenset(CARRIED_OVER)
     assert sorted(x.n for x in numbers) == sorted([*CARRIED_OVER, FETCHED[0]])
 
 

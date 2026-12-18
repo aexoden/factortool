@@ -959,6 +959,89 @@ def test_a_fetch_asks_past_the_numbers_left_out_and_keeps_the_smallest(config: C
     wait.assert_not_called()
 
 
+def test_a_fetch_logs_the_numbers_it_keeps_not_those_it_asks_for(config: Config, wait: Mock) -> None:
+    """Test that a fetch asking past the numbers left out logs the count it keeps and how many it will then hold.
+
+    The larger request is logged only at debug level, as it would otherwise read as a fetch falling short.
+    """
+    backend = make_fake_backend(config, ["15\n21\n33\n35\n39\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{level} {message}", level="DEBUG")
+
+    try:
+        _ = backend.fetch(FetchCriteria(count=2, min_digits=2, sequential=True, exclude=frozenset({15, 21})))
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert [x for x in messages if "Fetch" in x or "Asking" in x] == [
+        "INFO Fetching 2 composite numbers from Fake, to hold 4\n",
+        "DEBUG Asking Fake for 4, to skip the 2 in hand or awaiting submission\n",
+        "INFO Fetched 2 numbers from Fake\n",
+    ]
+    wait.assert_not_called()
+
+
+def test_a_fetch_asks_past_the_numbers_left_out_only_up_to_the_maximum(
+    config: Config, wait: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test that a request widened past the numbers left out is capped at the maximum, keeping the numbers wanted."""
+    monkeypatch.setattr(FakeBackend, "_fetch_limit", Mock(return_value=3))
+    backend = make_fake_backend(config, ["15\n21\n33\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{level} {message}", level="DEBUG")
+
+    try:
+        numbers = backend.fetch(FetchCriteria(count=2, min_digits=2, sequential=True, exclude=frozenset({15, 21})))
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert backend.requested == [3]
+    assert {x.n for x in numbers} == {33}
+    assert [x for x in messages if "Fetch" in x or "Asking" in x] == [
+        "INFO Fetching 2 composite numbers from Fake, to hold 4\n",
+        "DEBUG Asking Fake for 3, its maximum, to skip what it can of the 2 in hand or awaiting submission\n",
+        "INFO Fetched 1 of the 2 numbers wanted from Fake\n",
+    ]
+    wait.assert_not_called()
+
+
+def test_a_capped_fetch_says_how_many_it_will_hold(config: Config, wait: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a fetch capped at the maximum says so, and how many it will hold."""
+    monkeypatch.setattr(FakeBackend, "_fetch_limit", Mock(return_value=2))
+    backend = make_fake_backend(config, ["33\n35\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="INFO")
+
+    try:
+        _ = backend.fetch(FetchCriteria(count=3, min_digits=2, exclude=frozenset({15})))
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert backend.requested == [2]
+    assert "Fetching 2 composite numbers from Fake, its maximum (3 requested), to hold 3\n" in messages
+    wait.assert_not_called()
+
+
+def test_a_fetch_falling_short_says_how_many_were_wanted(config: Config, wait: Mock) -> None:
+    """Test that a fetch keeping fewer numbers than it wanted says how many it wanted."""
+    backend = make_fake_backend(config, ["15\n17\n21\n"])
+    messages: list[str] = []
+    sink = logger.add(messages.append, format="{message}", level="INFO")
+
+    try:
+        numbers = backend.fetch(FetchCriteria(count=4, min_digits=2))
+    finally:
+        logger.remove(sink)
+        backend.close()
+
+    assert {x.n for x in numbers} == {15, 21}
+    assert "Fetched 2 of the 4 numbers wanted from Fake\n" in messages
+    wait.assert_not_called()
+
+
 @pytest.mark.usefixtures("wait")
 def test_a_fetch_returning_only_numbers_left_out_says_so(config: Config) -> None:
     """Test that a fetch that got back only numbers left out says so, rather than that there was no work."""

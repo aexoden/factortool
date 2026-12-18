@@ -342,7 +342,7 @@ def acquire_numbers(
     remaining = criteria.count - len(numbers)
 
     if fetch and remaining > 0:
-        fetched = backend.fetch(replace(criteria, count=remaining))
+        fetched = backend.fetch(replace(criteria, count=remaining, exclude=criteria.exclude | {x.n for x in numbers}))
         numbers |= fetched if fit is None else fit(numbers, fetched)
 
     return numbers
