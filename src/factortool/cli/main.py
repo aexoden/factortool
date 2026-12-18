@@ -321,7 +321,7 @@ def acquire_numbers(
     criteria: FetchCriteria,
     *,
     fetch: bool = True,
-    fit: Callable[[Collection[Number], Collection[Number]], set[Number]] | None = None,
+    fit: Callable[[Collection[Number]], set[Number]] | None = None,
 ) -> set[Number]:
     """Collect a batch of numbers to work on by resuming retained assignments and optionally fetching new work.
 
@@ -329,8 +329,7 @@ def acquire_numbers(
         backend: The backend.
         criteria: What to fetch, the count including the numbers resumed.
         fetch: Whether to fetch new work.
-        fit: If given, chooses which of the numbers fetched to keep, given those resumed and those fetched, so that the
-            numbers resumed are always kept.
+        fit: If given, chooses which of the numbers fetched to keep, for a backend that resumes none.
 
     Returns:
         set[Number]: A set of numbers to factor, which may be empty.
@@ -343,28 +342,25 @@ def acquire_numbers(
 
     if fetch and remaining > 0:
         fetched = backend.fetch(replace(criteria, count=remaining, exclude=criteria.exclude | {x.n for x in numbers}))
-        numbers |= fetched if fit is None else fit(numbers, fetched)
+        numbers |= fetched if fit is None else fit(fetched)
 
     return numbers
 
 
-def fit_seeded_batch(
-    model: FactoringModel, cpus: int, budget: float, resumed: Collection[Number], fetched: Collection[Number]
-) -> set[Number]:
-    """Keep the smallest numbers fetched whose costs, with those of the numbers resumed, fit a seeded batch's budget.
+def fit_seeded_batch(model: FactoringModel, cpus: int, budget: float, fetched: Collection[Number]) -> set[Number]:
+    """Keep the smallest numbers fetched whose costs fit a seeded batch's budget.
 
     A batch seeded from the cost of a number at the size assumed (seed_batch_size) may be fetched larger, as when the
     service has no composites that small, and the batch would then end at its time limit with nothing finished. So each
     number is costed at its composites' actual sizes (planner.unsplit_cost), a composite with no cost near its size at
     the dearest cost known among the batch's, and the numbers fetched are kept, smallest first, while the total fits the
-    budget, keeping at least one number in all. If no composite of the batch has a cost, a single number is kept, or
-    only those resumed. This is for a backend that doesn't assign work, which loses nothing by dropping the rest.
+    budget, keeping at least one. If no composite of the batch has a cost, a single number is kept. This is for a
+    backend that doesn't assign work, which resumes none and loses nothing by dropping the rest.
 
     Args:
         model: The model.
         cpus: The CPUs a final method's job may hold.
         budget: The CPU time the batch is sized for, in seconds: its sizing duration on every CPU.
-        resumed: The numbers resumed, which are all kept.
         fetched: The numbers fetched.
 
     Returns:
@@ -382,11 +378,11 @@ def fit_seeded_batch(
         return costs[digits]
 
     ordered = sorted(fetched, key=lambda number: number.n)
-    sizes = {number: [len(str(n)) for n in number.composite_factors] for number in [*resumed, *ordered]}
+    sizes = {number: [len(str(n)) for n in number.composite_factors] for number in ordered}
     known = [cost for digits in {d for x in sizes.values() for d in x} if (cost := cost_at(digits)) is not None]
 
     if not known:
-        first: set[Number] = set() if resumed else set(ordered[:1])
+        first = set(ordered[:1])
 
         if len(first) < len(ordered):
             logger.info(
@@ -402,13 +398,13 @@ def fit_seeded_batch(
     def cost_of(number: Number) -> float:
         return sum(c if (c := cost_at(d)) is not None else dearest for d in sizes[number])
 
-    total = sum(cost_of(number) for number in resumed)
+    total = 0.0
     kept: set[Number] = set()
 
     for number in ordered:
         total += cost_of(number)
 
-        if total > budget and (kept or resumed):
+        if total > budget and kept:
             break
 
         kept.add(number)
@@ -599,7 +595,7 @@ def seed_batch_size(args: Arguments, session: Session, batch_controller: BatchCo
 
 def batch_fit(
     args: Arguments, session: Session, batch_controller: BatchController, count: int
-) -> Callable[[Collection[Number], Collection[Number]], set[Number]] | None:
+) -> Callable[[Collection[Number]], set[Number]] | None:
     """Give how a batch's numbers fetched are fitted to its costs at their sizes, if they are (fit_seeded_batch).
 
     They are for a batch seeded from the model's costs, on a backend that doesn't assign work, as one that does was
@@ -610,10 +606,10 @@ def batch_fit(
         args: The arguments.
         session: The session.
         batch_controller: What sizes the batches.
-        count: The numbers fetched for, those resumed included.
+        count: The numbers fetched for.
 
     Returns:
-        Callable[[Collection[Number], Collection[Number]], set[Number]] | None: What acquire_numbers fits the numbers
+        Callable[[Collection[Number]], set[Number]] | None: What acquire_numbers fits the numbers
             fetched with, or None if they aren't fitted.
     """
     config, backend = session.config, session.backend

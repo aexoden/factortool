@@ -834,15 +834,6 @@ def test_a_seeded_batch_fetched_at_the_size_assumed_is_kept(monkeypatch: pytest.
     assert run_seeded(monkeypatch, tmp_path, backend, ["--min-digits", "80"]) == sized(80, 10)
 
 
-def test_resumed_work_is_kept_and_counted_in_a_seeded_batch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Test that numbers resumed into a seeded batch are kept, and leave only what fits of those fetched."""
-    resumed = sized(95, 1)
-    backend = FakeBackend(assigns_work=False, resumed=resumed, fetched=sized(80, 10))
-
-    assert run_seeded(monkeypatch, tmp_path, backend, ["--min-digits", "80"]) == sorted([*resumed, *sized(80, 5)])
-    assert backend.requested == [9]
-
-
 def test_a_seeded_batch_on_a_backend_assigning_work_keeps_what_it_fetched(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -887,29 +878,22 @@ def test_a_seed_on_a_backend_assigning_work_uses_the_sizing_duration(
 
 
 @pytest.mark.parametrize(
-    ("resumed", "fetched", "kept"),
-    [
-        ((), (85, 86, 87), (85,)),
-        ((86,), (85, 87), ()),
-        ((), (80, 85, 95), (80, 85)),
-        ((95,), (80, 80, 80), (80,)),
-    ],
-    ids=["no-cost-keeps-one", "no-cost-keeps-the-resumed", "unknown-costs-the-dearest", "resumed-counts"],
+    ("fetched", "kept"),
+    [((85, 86, 87), (85,)), ((80, 85, 95), (80, 85))],
+    ids=["no-cost-keeps-one", "unknown-costs-the-dearest"],
 )
 def test_a_seeded_batch_is_fitted_by_the_costs_known(
-    monkeypatch: pytest.MonkeyPatch, resumed: tuple[int, ...], fetched: tuple[int, ...], kept: tuple[int, ...]
+    monkeypatch: pytest.MonkeyPatch, fetched: tuple[int, ...], kept: tuple[int, ...]
 ) -> None:
     """Test the fit of a seeded batch to a budget of 400 CPU seconds, where some of its sizes have no cost.
 
-    With no cost at any size, a single number is kept, or only those resumed. A size with no cost counts at the dearest
-    known among the batch's: 300 seconds for 85 digits beside 95, so 80 and 85 digits fit, but not 95 as well. The
-    numbers resumed count first.
+    With no cost at any size, a single number is kept. A size with no cost counts at the dearest known among the
+    batch's: 300 seconds for 85 digits beside 95, so 80 and 85 digits fit, but not 95 as well.
     """
     monkeypatch.setattr("factortool.cli.main.unsplit_cost", cost_by_size)
     numbers = [make_number(sized(digits, i + 1)[i]) for i, digits in enumerate(fetched)]
-    held = [make_number(sized(digits, 1)[0] + 10**6) for digits in resumed]
 
-    chosen = fit_seeded_batch(make_model(), 1, 400.0, held, numbers)
+    chosen = fit_seeded_batch(make_model(), 1, 400.0, numbers)
 
     assert sorted(len(str(x.n)) for x in chosen) == list(kept)
 
