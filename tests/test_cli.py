@@ -807,6 +807,26 @@ def test_a_seeded_batch_fetched_larger_than_assumed_keeps_what_fits(
     assert backend.requested == [10]
 
 
+def test_a_continuous_runs_first_fetch_is_fitted_to_its_share_of_a_seeded_batch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a continuous run's first fetch, a minute's worth of its seeded batch, keeps what fits that minute.
+
+    The seed is 100 numbers at 6 seconds each, so a minute's worth is ten, but at 30 seconds, two fill its 60 seconds.
+    """
+    fetched = sized(95, 10)
+    backend = FakeBackend(assigns_work=False, fetched=fetched)
+
+    def cost(_model: object, digits: int, _cpus: int) -> float | None:
+        return 6.0 if digits <= 80 else 30.0
+
+    monkeypatch.setattr("factortool.cli.main.start_refills", Mock(return_value=None))
+    numbers = run_seeded(monkeypatch, tmp_path, backend, ["--continuous", "--min-digits", "80"], cost)
+
+    assert backend.requested == [10]
+    assert numbers == fetched[:2]
+
+
 def test_a_seeded_batch_fetched_at_the_size_assumed_is_kept(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Test that a seeded batch whose numbers are of the size assumed keeps them all."""
     backend = FakeBackend(assigns_work=False, fetched=sized(80, 12))
@@ -1780,6 +1800,20 @@ def test_an_unmeasured_continuous_fetch_is_a_batch(tmp_path: Path) -> None:
     assert continuous_fetch_size(controller, 4, 5, 3) == 0
 
 
+def test_a_seeded_continuous_fetch_is_a_minutes_worth_of_the_batch(tmp_path: Path) -> None:
+    """Test that a continuous run's first fetch, its batch seeded, is a minute's worth of it, not the whole batch."""
+    controller = measured_controller(tmp_path, 0, 0.0)
+    # A batch of 1000 numbers at 2.4 CPU seconds each on four CPUs for ten minutes: 100 a minute.
+    controller.seed(2.4, 80)
+
+    assert controller.batch_size == 1000
+    assert fetch_size(parse_arguments(["--continuous"]), controller, 4) == 100
+    assert continuous_fetch_size(controller, 4, 950, 0) == 50
+    assert continuous_fetch_full(controller, 4, 900)
+    assert not continuous_fetch_full(controller, 4, 901)
+    assert fetch_size(parse_arguments([]), controller, 4) == 1000
+
+
 def test_a_given_batch_size_is_fetched_in_a_continuous_run_too(tmp_path: Path) -> None:
     """Test that a batch size given is each fetch's, continuous or not, and the batch's otherwise in a batch run."""
     controller = measured_controller(tmp_path, 6000, 600.0)
@@ -1965,6 +1999,23 @@ def test_the_throughput_is_recorded_once_a_refills_worth_is_factored(tmp_path: P
     _ = refills.more(holding())
 
     assert batch_recorded(tmp_path)
+
+
+def test_a_seeded_throughput_is_recorded_once_a_refills_worth_is_factored(tmp_path: Path) -> None:
+    """Test that a seeded batch isn't waited for to record the throughput, so a measured one soon replaces it."""
+    backend = FakeBackend(assigns_work=False)
+    number = make_number(4)
+    refills = make_refills(tmp_path, backend, [number])
+
+    # A batch of 100 numbers, more than the one number last fetched.
+    refills._batch_controller.seed(6.0, 80)
+    number.prime_factors = [2, 2]
+    number.composite_factors = []
+
+    _ = refills.more(holding())
+
+    assert batch_recorded(tmp_path)
+    assert not refills._batch_controller.seeded
 
 
 def test_the_throughput_is_recorded_once_a_batch_is_factored_if_more_than_a_refill(tmp_path: Path) -> None:

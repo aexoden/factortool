@@ -529,8 +529,9 @@ def continuous_fetch_size(batch_controller: BatchController, cpus: int, held: in
 
     The numbers held and fetched together are at most a batch's (BatchController.batch_size), which take the target
     duration, and within that a fetch is of CONTINUOUS_FETCH_DURATION's worth of numbers, CONTINUOUS_FETCH_PER_CPU for
-    each CPU or the numbers expected to end while a refill is underway, whichever is the most. Until the throughput is
-    measured, a fetch is of a batch's numbers. A fetch leaves no CPU without a number, though, even past the batch's.
+    each CPU or the numbers expected to end while a refill is underway, whichever is the most, at the throughput
+    measured or that of a batch seeded from the model's costs (BatchController.expected_count). Until there is either, a
+    fetch is of a batch's numbers. A fetch leaves no CPU without a number, though, even past the batch's.
 
     Args:
         batch_controller: What sizes the batches.
@@ -597,12 +598,19 @@ def seed_batch_size(args: Arguments, session: Session, batch_controller: BatchCo
 
 
 def batch_fit(
-    args: Arguments, session: Session, batch_controller: BatchController
+    args: Arguments, session: Session, batch_controller: BatchController, count: int
 ) -> Callable[[Collection[Number], Collection[Number]], set[Number]] | None:
     """Give how a batch's numbers fetched are fitted to its costs at their sizes, if they are (fit_seeded_batch).
 
     They are for a batch seeded from the model's costs, on a backend that doesn't assign work, as one that does was
-    seeded at the dearest size it may assign.
+    seeded at the dearest size it may assign. The budget is the fetch's share of the batch's, as a continuous run's
+    first fetch is only a minute's worth of it (continuous_fetch_size).
+
+    Args:
+        args: The arguments.
+        session: The session.
+        batch_controller: What sizes the batches.
+        count: The numbers fetched for, those resumed included.
 
     Returns:
         Callable[[Collection[Number], Collection[Number]], set[Number]] | None: What acquire_numbers fits the numbers
@@ -613,7 +621,8 @@ def batch_fit(
     if args.batch_size > 0 or not batch_controller.seeded or backend.assigns_work:
         return None
 
-    budget = get_sizing_duration(args, backend) * config.max_threads
+    share = min(1.0, count / batch_controller.batch_size)
+    budget = get_sizing_duration(args, backend) * config.max_threads * share
 
     return partial(fit_seeded_batch, session.model, config.max_threads, budget)
 
@@ -913,10 +922,11 @@ class Refills:
         """Tell whether the throughput is to be recorded, a number having been factored since it last was.
 
         It is once as many have been factored as the last refill fetched, or, where the batch is sized automatically, as
-        a batch has, if more, so that it may grow as a batch run's does. A batch size given doesn't grow, so that the
-        throughput is recorded as a batch of it would be. An automatic batch is recorded too once the time it is sized
-        to take has passed, as one sized from a throughput measured too high, or a refill sized from it, would take
-        longer, keeping the throughput from being put right for as long.
+        a batch has, if more, so that it may grow as a batch run's does. A batch seeded from the model's costs isn't
+        waited for, as its throughput, which may be far off, sizes the fetches until one is measured. A batch size given
+        doesn't grow, so that the throughput is recorded as a batch of it would be. An automatic batch is recorded too
+        once the time it is sized to take has passed, as one sized from a throughput measured too high, or a refill
+        sized from it, would take longer, keeping the throughput from being put right for as long.
 
         Returns:
             bool: True if so.
@@ -929,8 +939,10 @@ class Refills:
         if self._args.batch_size > 0:
             return self._factored >= self._fetched
 
+        batch = 0 if controller.seeded else controller.batch_size
+
         return (
-            self._factored >= max(self._fetched, controller.batch_size)
+            self._factored >= max(self._fetched, batch)
             or self._measuring(time.monotonic()) >= controller.target_duration
         )
 
@@ -1071,7 +1083,7 @@ def run_batch(args: Arguments, session: Session) -> ExitStatus:
                 sequential=args.fetch_sequentially,
             ),
             fetch=not args.no_new_work,
-            fit=batch_fit(args, session, batch_controller),
+            fit=batch_fit(args, session, batch_controller, batch_size),
         )
     except PermanentHttpError as e:
         logger.error("Unable to fetch numbers: {}", e)

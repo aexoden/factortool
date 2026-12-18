@@ -252,3 +252,18 @@ def test_the_expected_count_follows_the_measured_throughput(database: StateDatab
     save_throughput(database, KEY)
 
     assert BatchController(TARGET_DURATION, KEY, database).expected_count(60.0) == int(ITEMS_PER_SECOND * 60.0)
+
+
+def test_a_seeded_batch_is_expected_at_its_numbers_in_the_target_duration(database: StateDatabase) -> None:
+    """Test that a seeded batch expects its numbers to take the target duration, until a batch is measured."""
+    controller = BatchController(TARGET_DURATION, KEY, database)
+    # A batch of 10 numbers in 600 seconds.
+    controller.seed(120.0, 60)
+
+    assert controller.expected_count(60.0) == 1
+    assert controller.expected_count(TARGET_DURATION) == 10
+    assert controller.expected_duration(5) == pytest.approx(TARGET_DURATION / 2)
+
+    controller.record_batch(10, 100.0)
+
+    assert controller.expected_count(60.0) == 6

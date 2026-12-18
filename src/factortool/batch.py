@@ -232,23 +232,35 @@ class BatchController:
 
         return max(1, min(expected, BATCH_MAX_GROWTH * measurement.largest_batch))
 
+    @property
+    def _items_per_second(self) -> float:
+        """The throughput expected: the measured one, or while the batch is seeded, its numbers in the target duration.
+
+        A seeded batch's throughput keeps a continuous run's fetches to the share of the batch they would have at the
+        measured one, so that its first isn't the whole batch while later ones are of a minute's work.
+        """
+        if self._seed is not None and self.seeded:
+            return self._seed / self._target_duration
+
+        return self._measurement.items_per_second
+
     def expected_count(self, duration: float) -> int | None:
-        """Estimate how many numbers are factored in a duration at the measured throughput.
+        """Estimate how many numbers are factored in a duration at the throughput expected (_items_per_second).
 
         Returns:
-            int | None: The numbers, or None if no throughput has been measured.
+            int | None: The numbers, or None if no throughput has been measured or seeded.
         """
-        items_per_second = self._measurement.items_per_second
+        items_per_second = self._items_per_second
 
         return int(items_per_second * duration) if items_per_second > 0 else None
 
     def expected_duration(self, batch_size: int) -> float | None:
-        """Estimate how long a batch of the given size takes at the measured throughput.
+        """Estimate how long a batch of the given size takes at the throughput expected (_items_per_second).
 
         Returns:
-            float | None: The expected duration in seconds, or None if no throughput has been measured.
+            float | None: The expected duration in seconds, or None if no throughput has been measured or seeded.
         """
-        items_per_second = self._measurement.items_per_second
+        items_per_second = self._items_per_second
 
         return batch_size / items_per_second if items_per_second > 0 else None
 
