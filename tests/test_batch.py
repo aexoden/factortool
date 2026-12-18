@@ -245,6 +245,14 @@ def test_a_seeded_first_batch_is_measured_as_any_other(database: StateDatabase) 
     assert BatchController(TARGET_DURATION, KEY, database).batch_size == BATCH_MAX_GROWTH * 10
 
 
+def test_a_batch_recorded_with_numbers_held_counts_them_as_its_largest(database: StateDatabase) -> None:
+    """Test that the numbers held, if more than those factored, limit the next batch's growth (BATCH_MAX_GROWTH)."""
+    controller = BatchController(TARGET_DURATION, KEY, database)
+    controller.record_batch(1, 1.0, held=50)
+
+    assert controller.batch_size == BATCH_MAX_GROWTH * 50
+
+
 def test_the_expected_count_follows_the_measured_throughput(database: StateDatabase) -> None:
     """Test that the numbers expected in a duration are the measured throughput over it, and none without one."""
     assert BatchController(TARGET_DURATION, KEY, database).expected_count(60.0) is None
@@ -262,7 +270,6 @@ def test_a_seeded_batch_is_expected_at_its_numbers_in_the_target_duration(databa
 
     assert controller.expected_count(60.0) == 1
     assert controller.expected_count(TARGET_DURATION) == 10
-    assert controller.expected_duration(5) == pytest.approx(TARGET_DURATION / 2)
 
     controller.record_batch(10, 100.0)
 

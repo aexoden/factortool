@@ -26,9 +26,9 @@ BATCH_DECAY_RATE = 2 / 1800
 # Seconds after which a throughput that has not been updated is discarded.
 BATCH_RESET_AGE = 7200
 
-# How many times the largest batch measured so far (in numbers factored) the next batch may be. A first measurement
-# can be far off (a number with a small factor finishes much faster than the rest), and too large a batch costs much
-# more than too small a one, so the batch size grows step by step while the measurement improves.
+# How many times the largest batch measured so far (in numbers factored, or held) the next batch may be. A first
+# measurement can be far off (a number with a small factor finishes much faster than the rest), and too large a batch
+# costs much more than too small a one, so the batch size grows step by step while the measurement improves.
 BATCH_MAX_GROWTH = 2
 
 # The most numbers a first batch sized from the model's costs may have (BatchController.seed). The model counts only
@@ -232,44 +232,41 @@ class BatchController:
 
         return max(1, min(expected, BATCH_MAX_GROWTH * measurement.largest_batch))
 
-    @property
-    def _items_per_second(self) -> float:
-        """The throughput expected: the measured one, or while the batch is seeded, its numbers in the target duration.
-
-        A seeded batch's throughput keeps a continuous run's fetches to the share of the batch they would have at the
-        measured one, so that its first isn't the whole batch while later ones are of a minute's work.
-        """
-        if self._seed is not None and self.seeded:
-            return self._seed / self._target_duration
-
-        return self._measurement.items_per_second
-
     def expected_count(self, duration: float) -> int | None:
-        """Estimate how many numbers are factored in a duration at the throughput expected (_items_per_second).
+        """Estimate how many numbers are factored in a duration at the measured throughput, or the seed's.
+
+        While the batch is seeded, they are its share of the seed, as if the seed took the target duration, so that a
+        continuous run's first fetch is of a minute's work, as its later ones are, rather than the whole batch.
 
         Returns:
             int | None: The numbers, or None if no throughput has been measured or seeded.
         """
-        items_per_second = self._items_per_second
+        if self._seed is not None and self.seeded:
+            return int(self._seed * duration / self._target_duration)
+
+        items_per_second = self._measurement.items_per_second
 
         return int(items_per_second * duration) if items_per_second > 0 else None
 
     def expected_duration(self, batch_size: int) -> float | None:
-        """Estimate how long a batch of the given size takes at the throughput expected (_items_per_second).
+        """Estimate how long a batch of the given size takes at the measured throughput.
 
         Returns:
-            float | None: The expected duration in seconds, or None if no throughput has been measured or seeded.
+            float | None: The expected duration in seconds, or None if no throughput has been measured.
         """
-        items_per_second = self._items_per_second
+        items_per_second = self._measurement.items_per_second
 
         return batch_size / items_per_second if items_per_second > 0 else None
 
-    def record_batch(self, batch_size: int, duration: float) -> None:
+    def record_batch(self, batch_size: int, duration: float, *, held: int = 0) -> None:
         """Record the processing of a batch.
 
         Args:
             batch_size: How many numbers were factored.
             duration: How long the batch took, in seconds.
+            held: How many numbers were in hand, if more than were factored, to count as the largest batch, as for a
+                continuous run's seeded batch, recorded before its first fetch is all factored, so that the batch isn't
+                limited to twice the few factored by then (BATCH_MAX_GROWTH).
 
         Raises:
             DatabaseError: If the measurement cannot be stored.
@@ -282,7 +279,7 @@ class BatchController:
 
         measurement.numbers = measurement.numbers * factor + batch_size
         measurement.seconds = measurement.seconds * factor + max(0.0, duration)
-        measurement.largest_batch = max(measurement.largest_batch, batch_size)
+        measurement.largest_batch = max(measurement.largest_batch, batch_size, held)
         measurement.last_update = now
 
         logger.debug(

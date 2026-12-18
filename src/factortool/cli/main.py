@@ -347,21 +347,30 @@ def acquire_numbers(
     return numbers
 
 
-def fit_seeded_batch(model: FactoringModel, cpus: int, budget: float, fetched: Collection[Number]) -> set[Number]:
+def fit_seeded_batch(
+    model: FactoringModel,
+    cpus: int,
+    budget: float,
+    fetched: Collection[Number],
+    *,
+    least: int = 1,
+) -> set[Number]:
     """Keep the smallest numbers fetched whose costs fit a seeded batch's budget.
 
     A batch seeded from the cost of a number at the size assumed (seed_batch_size) may be fetched larger, as when the
     service has no composites that small, and the batch would then end at its time limit with nothing finished. So each
     number is costed at its composites' actual sizes (planner.unsplit_cost), a composite with no cost near its size at
     the dearest cost known among the batch's, and the numbers fetched are kept, smallest first, while the total fits the
-    budget, keeping at least one. If no composite of the batch has a cost, a single number is kept. This is for a
+    budget, keeping no fewer than least. If no composite of the batch has a cost, only least are kept. This is for a
     backend that doesn't assign work, which resumes none and loses nothing by dropping the rest.
 
     Args:
         model: The model.
         cpus: The CPUs a final method's job may hold.
-        budget: The CPU time the batch is sized for, in seconds: its sizing duration on every CPU.
+        budget: The CPU time the numbers are to fill, in seconds: the fetch's share of the batch's sizing duration on
+            every CPU (batch_fit).
         fetched: The numbers fetched.
+        least: The fewest numbers to keep.
 
     Returns:
         set[Number]: The numbers fetched to keep.
@@ -382,7 +391,7 @@ def fit_seeded_batch(model: FactoringModel, cpus: int, budget: float, fetched: C
     known = [cost for digits in {d for x in sizes.values() for d in x} if (cost := cost_at(digits)) is not None]
 
     if not known:
-        first = set(ordered[:1])
+        first = set(ordered[:least])
 
         if len(first) < len(ordered):
             logger.info(
@@ -402,18 +411,20 @@ def fit_seeded_batch(model: FactoringModel, cpus: int, budget: float, fetched: C
     kept: set[Number] = set()
 
     for number in ordered:
-        total += cost_of(number)
+        cost = cost_of(number)
 
-        if total > budget and kept:
+        if total + cost > budget and len(kept) >= least:
             break
 
+        total += cost
         kept.add(number)
 
     if len(kept) < len(ordered):
         logger.info(
-            "Keeping the smallest {} of the {} fetched, as they fill the batch's {:.0f} CPU seconds",
+            "Keeping the smallest {} of the {} fetched, expected to take {:.0f} of the fetch's {:.0f} CPU seconds",
             format_count(len(kept), "number"),
             len(ordered),
+            total,
             budget,
         )
 
@@ -600,7 +611,8 @@ def batch_fit(
 
     They are for a batch seeded from the model's costs, on a backend that doesn't assign work, as one that does was
     seeded at the dearest size it may assign. The budget is the fetch's share of the batch's, as a continuous run's
-    first fetch is only a minute's worth of it (continuous_fetch_size).
+    first fetch is only a minute's worth of it (continuous_fetch_size), which keeps a number for each CPU, as a fetch
+    leaves no CPU without one.
 
     Args:
         args: The arguments.
@@ -620,7 +632,9 @@ def batch_fit(
     share = min(1.0, count / batch_controller.batch_size)
     budget = get_sizing_duration(args, backend) * config.max_threads * share
 
-    return partial(fit_seeded_batch, session.model, config.max_threads, budget)
+    least = config.max_threads if args.continuous else 1
+
+    return partial(fit_seeded_batch, session.model, config.max_threads, budget, least=least)
 
 
 def warn_if_assignments_may_expire(backend: Backend, args: Arguments, batch_controller: BatchController) -> None:
@@ -688,8 +702,14 @@ def account(
     report(session, numbers)
 
 
-def record_throughput(
-    args: Arguments, session: Session, batch_controller: BatchController, factored: int, duration: float
+def record_throughput(  # ruff: ignore[too-many-parameters] (The run, its controller, and what is recorded)
+    args: Arguments,
+    session: Session,
+    batch_controller: BatchController,
+    factored: int,
+    duration: float,
+    *,
+    held: int = 0,
 ) -> None:
     """Log the numbers factored in a time and record the throughput, unless nothing was to be fetched (Cleanup.run).
 
@@ -699,12 +719,13 @@ def record_throughput(
         batch_controller: What records the throughput.
         factored: The numbers factored.
         duration: The seconds they took.
+        held: The numbers in hand to count as the largest batch, if more (BatchController.record_batch).
     """
     logger.info("Factored {} in {:.2f} seconds", format_count(factored, "number"), duration)
 
     # Record the batch only if new work was fetched.
     if not args.no_new_work:
-        session.cleanup.run("record the batch", batch_controller.record_batch, factored, duration)
+        session.cleanup.run("record the batch", partial(batch_controller.record_batch, held=held), factored, duration)
 
 
 def report(session: Session, numbers: Collection[Number]) -> None:
@@ -734,16 +755,16 @@ class Refills:
     Each refill first reports the numbers that ended since the last, those the engine gave up on as their assignments
     expired among them, as a batch does at its end (report), and queues again the results set aside after failing
     (Backend.retry_set_aside), as the next run would. The throughput is recorded once as many numbers have been factored
-    as the last refill fetched, or a batch has, if more, so that the batch size may grow as a batch run's does, or once
-    the time a batch is sized to take has passed, so that a throughput measured too high, which makes the batch too
-    large to be factored in that time, is soon put right (_record_due). It is over the time since it was last recorded
-    less the time refills were underway while no job ran (Refill.idle), so that it is measured as a batch's is. A refill
-    takes up the model refitted if one is due (ModelRefresher), then fetches the numbers continuous_fetch_size gives, or
-    the batch size given, none if the run already holds enough, leaving out those already held and giving up at the
-    run's time limit or once the run fails, giving the refill's CPU back to the run while it does (Refill.released), and
-    has the model explore what the refill adds, taking over its explorer. It stops fetching once an interrupt asks it
-    to, the backend has refused a request or stopped sending results, or the state couldn't be saved, leaving the
-    numbers in hand to be finished.
+    as the last refill fetched, or a batch has, if more, so that the batch size may grow as a batch run's does, or
+    sooner while the batch is seeded, or once the time a batch is sized to take has passed, so that a throughput
+    measured too high, which makes the batch too large to be factored in that time, is soon put right (_record_due). It
+    is over the time since it was last recorded less the time refills were underway while no job ran (Refill.idle), so
+    that it is measured as a batch's is. A refill takes up the model refitted if one is due (ModelRefresher), then
+    fetches the numbers continuous_fetch_size gives, or the batch size given, none if the run already holds enough,
+    leaving out those already held and giving up at the run's time limit or once the run fails, giving the refill's CPU
+    back to the run while it does (Refill.released), and has the model explore what the refill adds, taking over its
+    explorer. It stops fetching once an interrupt asks it to, the backend has refused a request or stopped sending
+    results, or the state couldn't be saved, leaving the numbers in hand to be finished.
 
     The model it takes up isn't the session's (Session.model), which stays the one the run started with.
     """
@@ -800,9 +821,7 @@ class Refills:
         backend.retry_set_aside()
 
         args = self._args
-        batch_size = fetch_size(
-            args, self._batch_controller, session.config.max_threads, len(refill.held), refill.least
-        )
+        batch_size = self._size(refill)
 
         if batch_size <= 0:
             # The run holds a batch's numbers, every CPU having one: none for now, the engine asking again as one ends.
@@ -871,16 +890,37 @@ class Refills:
 
         return fresh
 
+    def _size(self, refill: Refill) -> int:
+        """Give how many numbers a refill fetches (fetch_size).
+
+        While the batch is still seeded once the numbers ended are accounted for, the throughput hasn't been measured,
+        and the seed's minute of work may be far more than a minute: the refill then gives just a number to each CPU
+        without one, until the throughput is recorded (_record_due).
+
+        Returns:
+            int: The numbers, none if the run holds enough.
+        """
+        cpus, held = self._session.config.max_threads, len(refill.held)
+
+        if self._batch_controller.seeded:
+            return max(cpus - held, 0)
+
+        return fetch_size(self._args, self._batch_controller, cpus, held, refill.least)
+
     def early(self, held: int) -> bool:
         """Tell whether a refill made before the CPUs run short would fetch in full (continuous_fetch_full).
 
-        A batch size given is always fetched in full.
+        A batch size given is always fetched in full, and a seeded batch's refill never is, as it gives only the CPUs
+        without a number one (_size).
 
         Returns:
             bool: True if so.
         """
         if self._args.batch_size > 0:
             return True
+
+        if self._batch_controller.seeded:
+            return False
 
         return continuous_fetch_full(self._batch_controller, self._session.config.max_threads, held)
 
@@ -918,11 +958,12 @@ class Refills:
         """Tell whether the throughput is to be recorded, a number having been factored since it last was.
 
         It is once as many have been factored as the last refill fetched, or, where the batch is sized automatically, as
-        a batch has, if more, so that it may grow as a batch run's does. A batch seeded from the model's costs isn't
-        waited for, as its throughput, which may be far off, sizes the fetches until one is measured. A batch size given
-        doesn't grow, so that the throughput is recorded as a batch of it would be. An automatic batch is recorded too
-        once the time it is sized to take has passed, as one sized from a throughput measured too high, or a refill
-        sized from it, would take longer, keeping the throughput from being put right for as long.
+        a batch has, if more, so that it may grow as a batch run's does. A batch size given doesn't grow, so that the
+        throughput is recorded as a batch of it would be. A batch seeded from the model's costs, whose throughput may be
+        far off, is recorded once as many have been factored as there are CPUs, or every number in hand has ended, as
+        the first to end is the quickest and alone would measure too high. An automatic batch is recorded too once the
+        time it is sized to take has passed, as one sized from a throughput measured too high, or a refill sized from
+        it, would take longer, keeping the throughput from being put right for as long.
 
         Returns:
             bool: True if so.
@@ -935,10 +976,11 @@ class Refills:
         if self._args.batch_size > 0:
             return self._factored >= self._fetched
 
-        batch = 0 if controller.seeded else controller.batch_size
+        if controller.seeded:
+            return self._factored >= self._session.config.max_threads or not self.in_hand
 
         return (
-            self._factored >= max(self._fetched, batch)
+            self._factored >= max(self._fetched, controller.batch_size)
             or self._measuring(time.monotonic()) >= controller.target_duration
         )
 
@@ -959,19 +1001,25 @@ class Refills:
         return max(0.0, now - self._since - self._idle)
 
     def _record(self) -> None:
-        """Record the throughput since it was last recorded (record_throughput), leaving out the CPUs' idle refills."""
+        """Record the throughput since it was last recorded (record_throughput), leaving out the CPUs' idle refills.
+
+        A seeded batch's is recorded with the numbers in hand as its largest batch, those factored included
+        (BatchController.record_batch).
+        """
         now = time.monotonic()
-        record_throughput(self._args, self._session, self._batch_controller, self._factored, self._measuring(now))
+        controller = self._batch_controller
+        held = len(self.in_hand) + self._factored if controller.seeded else 0
+        record_throughput(self._args, self._session, controller, self._factored, self._measuring(now), held=held)
         self._since = now
         self._factored = 0
         self._idle = 0.0
 
     def finish(self) -> None:
         """Account for every number left in hand, as the run ends, and end the helper process."""
-        self._factored += len([x for x in self.in_hand if x.factored])
+        ended, self.in_hand = self.in_hand, set()
+        self._factored += len([x for x in ended if x.factored])
         self._record()
-        report(self._session, self.in_hand)
-        self.in_hand = set()
+        report(self._session, ended)
         self._session.cleanup.run("end the helper process", self._refresher.close)
 
     def _explore(self, fresh: Collection[Number], give_up: Callable[[], bool]) -> None:

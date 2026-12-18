@@ -29,7 +29,14 @@ from loguru import logger
 
 from factortool.__about__ import __version__
 from factortool.backends.base import FetchCriteria
-from factortool.batch import BatchController, BatchKey, BatchMeasurement, load_measurements, save_measurements
+from factortool.batch import (
+    BATCH_MAX_GROWTH,
+    BatchController,
+    BatchKey,
+    BatchMeasurement,
+    load_measurements,
+    save_measurements,
+)
 from factortool.chances import Pm1Method
 from factortool.cli.main import (
     COMMAND,
@@ -770,13 +777,15 @@ def run_seeded(
     backend: FakeBackend,
     arguments: Sequence[str],
     cost: Callable[[object, int, int], float | None] = cost_by_size,
+    *,
+    cpus: int = 1,
 ) -> list[int]:
-    """Run a batch seeded from a cost of a number by size, with the arguments given.
+    """Run a batch seeded from a cost of a number by size, with the arguments given, on some CPUs.
 
     Returns:
         list[int]: The numbers the engine was given to factor.
     """
-    write_config(tmp_path)
+    write_config(tmp_path, max_threads=cpus)
     run = Mock(return_value=EngineStatus.SUCCESS)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["factortool", *arguments])
@@ -825,6 +834,27 @@ def test_a_continuous_runs_first_fetch_is_fitted_to_its_share_of_a_seeded_batch(
 
     assert backend.requested == [10]
     assert numbers == fetched[:2]
+
+
+def test_a_continuous_runs_first_fetch_keeps_a_number_for_each_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Test that a continuous run's first fetch keeps a number for each CPU, however few fit its share of the batch.
+
+    The seed is 400 numbers at 6 seconds each on four CPUs, so a minute's worth is 40, whose 240 CPU seconds one number
+    at 300 seconds would fill.
+    """
+    fetched = sized(95, 10)
+    backend = FakeBackend(assigns_work=False, fetched=fetched)
+
+    def cost(_model: object, digits: int, _cpus: int) -> float | None:
+        return 6.0 if digits <= 80 else 300.0
+
+    monkeypatch.setattr("factortool.cli.main.start_refills", Mock(return_value=None))
+    numbers = run_seeded(monkeypatch, tmp_path, backend, ["--continuous", "--min-digits", "80"], cost, cpus=4)
+
+    assert backend.requested == [40]
+    assert numbers == fetched[:4]
 
 
 def test_a_seeded_batch_fetched_at_the_size_assumed_is_kept(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -878,22 +908,22 @@ def test_a_seed_on_a_backend_assigning_work_uses_the_sizing_duration(
 
 
 @pytest.mark.parametrize(
-    ("fetched", "kept"),
-    [((85, 86, 87), (85,)), ((80, 85, 95), (80, 85))],
-    ids=["no-cost-keeps-one", "unknown-costs-the-dearest"],
+    ("fetched", "least", "kept"),
+    [((85, 86, 87), 1, (85,)), ((85, 86, 87), 2, (85, 86)), ((80, 85, 95), 1, (80, 85))],
+    ids=["no-cost-keeps-one", "no-cost-keeps-the-least", "unknown-costs-the-dearest"],
 )
 def test_a_seeded_batch_is_fitted_by_the_costs_known(
-    monkeypatch: pytest.MonkeyPatch, fetched: tuple[int, ...], kept: tuple[int, ...]
+    monkeypatch: pytest.MonkeyPatch, fetched: tuple[int, ...], least: int, kept: tuple[int, ...]
 ) -> None:
     """Test the fit of a seeded batch to a budget of 400 CPU seconds, where some of its sizes have no cost.
 
-    With no cost at any size, a single number is kept. A size with no cost counts at the dearest known among the
-    batch's: 300 seconds for 85 digits beside 95, so 80 and 85 digits fit, but not 95 as well.
+    With no cost at any size, a single number is kept, or the least asked for. A size with no cost counts at the dearest
+    known among the batch's: 300 seconds for 85 digits beside 95, so 80 and 85 digits fit, but not 95 as well.
     """
     monkeypatch.setattr("factortool.cli.main.unsplit_cost", cost_by_size)
     numbers = [make_number(sized(digits, i + 1)[i]) for i, digits in enumerate(fetched)]
 
-    chosen = fit_seeded_batch(make_model(), 1, 400.0, numbers)
+    chosen = fit_seeded_batch(make_model(), 1, 400.0, numbers, least=least)
 
     assert sorted(len(str(x.n)) for x in chosen) == list(kept)
 
@@ -1671,6 +1701,7 @@ def make_refills(
     interrupts: InterruptState | None = None,
     batch_size: int = 0,
     recorded: bool = False,
+    cpus: int = 1,
 ) -> Refills:
     """Build the refills of a continuous run on a fake backend, from the numbers given.
 
@@ -1679,7 +1710,7 @@ def make_refills(
     Returns:
         Refills: The refills.
     """
-    config = make_config(state_path=str(tmp_path / "state"))
+    config = make_config(state_path=str(tmp_path / "state"), max_threads=cpus)
     config.state_path.mkdir(exist_ok=True)
     database = state_database(config)
     session_id = (
@@ -1985,13 +2016,40 @@ def test_the_throughput_is_recorded_once_a_refills_worth_is_factored(tmp_path: P
     assert batch_recorded(tmp_path)
 
 
-def test_a_seeded_throughput_is_recorded_once_a_refills_worth_is_factored(tmp_path: Path) -> None:
-    """Test that a seeded batch isn't waited for to record the throughput, so a measured one soon replaces it."""
+def test_a_seeded_throughput_is_recorded_once_a_cpus_worth_is_factored(tmp_path: Path) -> None:
+    """Test that a seeded batch is recorded once as many numbers are factored as there are CPUs, not at the first.
+
+    The first to end is the quickest, so it alone would measure too high. The numbers in hand count as the largest
+    batch, not the two factored, so the batch isn't cut to four.
+    """
+    backend = FakeBackend(assigns_work=False)
+    numbers = [make_number(n) for n in (4, 6, 8, 9)]
+    refills = make_refills(tmp_path, backend, numbers, cpus=2)
+
+    # A batch of 100 numbers, more than the four held.
+    refills._batch_controller.seed(6.0, 80)
+    numbers[0].prime_factors = [2, 2]
+    numbers[0].composite_factors = []
+
+    _ = refills.more(holding(*numbers[1:]))
+
+    assert not batch_recorded(tmp_path)
+    assert backend.requested == []
+
+    numbers[1].prime_factors = [2, 3]
+    numbers[1].composite_factors = []
+    _ = refills.more(holding(*numbers[2:]))
+
+    assert batch_recorded(tmp_path)
+    assert not refills._batch_controller.seeded
+    assert refills._batch_controller.batch_size == BATCH_MAX_GROWTH * 4
+
+
+def test_a_seeded_throughput_is_recorded_once_every_number_in_hand_has_ended(tmp_path: Path) -> None:
+    """Test that a seeded batch is recorded with fewer factored than CPUs, once no number is left in hand."""
     backend = FakeBackend(assigns_work=False)
     number = make_number(4)
-    refills = make_refills(tmp_path, backend, [number])
-
-    # A batch of 100 numbers, more than the one number last fetched.
+    refills = make_refills(tmp_path, backend, [number], cpus=2)
     refills._batch_controller.seed(6.0, 80)
     number.prime_factors = [2, 2]
     number.composite_factors = []
@@ -1999,7 +2057,34 @@ def test_a_seeded_throughput_is_recorded_once_a_refills_worth_is_factored(tmp_pa
     _ = refills.more(holding())
 
     assert batch_recorded(tmp_path)
-    assert not refills._batch_controller.seeded
+
+
+def test_a_seeded_refill_is_never_made_early(tmp_path: Path) -> None:
+    """Test that a refill before the CPUs run short isn't made while the batch is seeded, as it would fetch none."""
+    refills = make_refills(tmp_path, FakeBackend(assigns_work=False), cpus=8)
+    refills._batch_controller.seed(6.0, 80)
+
+    assert not refills.early(1)
+
+
+def test_a_seeded_refill_with_none_factored_gives_each_cpu_a_number(tmp_path: Path) -> None:
+    """Test that a refill while the batch is seeded and none has been factored fetches a number for each idle CPU only.
+
+    The seed's minute of work, ten numbers here, may be far more, as numbers harder than the seed assumed reach their
+    final methods before any is factored.
+    """
+    backend = FakeBackend(assigns_work=False)
+    held, ended = make_number(4), make_number(6)
+    refills = make_refills(tmp_path, backend, [held, ended])
+    refills._batch_controller.seed(6.0, 80)
+
+    assert refills.more(holding(held)) == set()
+    assert backend.requested == []
+
+    _ = refills.more(holding())
+
+    assert backend.requested == [1]
+    assert refills._batch_controller.seeded
 
 
 def test_the_throughput_is_recorded_once_a_batch_is_factored_if_more_than_a_refill(tmp_path: Path) -> None:
