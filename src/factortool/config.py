@@ -101,6 +101,9 @@ BackendName = Literal["factordb", "mersenne_ca"]
 # The factoring modes that can be selected.
 FactoringMode = Literal["standard", "yafu"]
 
+# The orders a run may start its numbers' jobs in, a refill's after those already in hand (FactorEngine._priority).
+JobOrder = Literal["largest", "smallest", "depth"]
+
 RequestInterval = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 JobDuration = Annotated[float, Field(gt=0, allow_inf_nan=False)]
@@ -160,6 +163,7 @@ class Config(BaseModel):
     factordb_request_interval: RequestInterval = 1.0
     factoring_mode: FactoringMode = "standard"
     gimps_login: str = ""
+    job_order: JobOrder = "largest"
     log_level: CaseInsensitiveLogLevel = DEFAULT_LOG_LEVEL
     # How long a job may take before it is given more CPUs (job_limit).
     max_job_duration: JobDuration | None = None

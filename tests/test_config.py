@@ -176,6 +176,13 @@ def test_explore_share_may_be_any_share(share: float) -> None:
     assert make_config().explore_share == pytest.approx(0.05)
 
 
+@pytest.mark.parametrize("order", ["largest", "smallest", "depth"])
+def test_job_order_may_be_any_policy(order: str) -> None:
+    """Test that job_order may be any of its orders, and is largest by default."""
+    assert make_config(job_order=order).job_order == order
+    assert make_config().job_order == "largest"
+
+
 def test_read_config_rejects_out_of_range_settings(tmp_path: Path) -> None:
     """Test that reading a configuration file with an out of range setting names the setting."""
     (message,) = read_invalid_config(write_config(tmp_path, {**REQUIRED_SETTINGS, "max_threads": 0}))

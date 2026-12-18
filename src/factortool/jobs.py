@@ -406,9 +406,10 @@ class CpuPool:
         exception (below), is passed to dropped, if given, once, in the calling thread, so that work waiting on it can
         be told it won't run. dropped must not raise.
 
-        An item filler marks (by default none) is a branch that only fills CPUs nothing else wants, as its priority
-        should put it after every other item: neither it, queued or running, nor its own chain counts in R below, so
-        that it doesn't shrink the last jobs' share of the spare CPUs. It is never a chain's last job.
+        An item filler marks (by default none) is a branch: neither it, queued or running, nor its own chain counts in R
+        below, so that it doesn't shrink the last jobs' share of the spare CPUs. It is never a chain's last job. Where
+        its priority puts it after every other item, it fills only the CPUs nothing else wants; where it doesn't, it may
+        start ahead of a last job and take CPUs that job would have shared.
 
         A job that isn't the last of its chain, as decided by last (by default every job is), holds one CPU (or what it
         needs). The last job of a chain starting with F CPUs free holds F / R of them, rounded up, where R counts the

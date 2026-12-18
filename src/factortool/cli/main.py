@@ -26,7 +26,7 @@ from factortool.backends.base import Backend, FetchCriteria
 from factortool.backends.factory import create_backend
 from factortool.batch import BatchController, BatchKey
 from factortool.chances import SERIAL_PRETESTS
-from factortool.config import BackendName, FactoringMode, load_config
+from factortool.config import BackendName, FactoringMode, JobOrder, load_config
 from factortool.constants import DEFAULT_TARGET_DURATION
 from factortool.costs import Versions, session_versions
 from factortool.dashboard import Header, dashboard
@@ -74,6 +74,7 @@ class Arguments(ConfigArguments):
 
     backend: BackendName | None
     factoring_mode: FactoringMode | None
+    job_order: JobOrder | None
     min_digits: int
     max_digits: int
     batch_size: int
@@ -109,6 +110,11 @@ COMMAND = click.version_option(__version__, message="Factortool version: %(versi
                 ["--factoring-mode"],
                 type=click.Choice(get_args(FactoringMode)),
                 help="Factoring mode to use (overrides factoring_mode in config)",
+            ),
+            click.Option(
+                ["--job-order"],
+                type=click.Choice(get_args(JobOrder)),
+                help="Order to start the numbers' jobs in (overrides job_order in config)",
             ),
             click.Option(
                 ["--min-digits"],
@@ -1417,6 +1423,7 @@ def run_session_with_state(
         session = replace(session, jobs=jobs)
         logger.info("Using backend: {}", config.backend)
         logger.info("Using factoring mode: {}", config.factoring_mode)
+        logger.info("Using job order: {}", config.job_order)
         logger.info("Using up to {}", format_count(config.max_threads, "CPU"))
 
         # The backend is closed last, as flushing its pending submissions can take some time.
@@ -1451,6 +1458,7 @@ def main() -> None:
         args.config_path,
         backend=args.backend,
         factoring_mode=args.factoring_mode,
+        job_order=args.job_order,
         log_level=args.log_level,
         max_job_duration=args.max_job_duration,
         max_threads=args.max_threads,

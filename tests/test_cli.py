@@ -448,18 +448,21 @@ def test_missing_tools_end_the_run_before_the_backend_is_started(
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        ([], ("factordb", "standard", 1)),
+        ([], ("factordb", "standard", "largest", 1)),
         (
-            ["--backend", "mersenne_ca", "--factoring-mode", "yafu", "--max-threads", "8", "--max-digits", "80"],
-            ("mersenne_ca", "yafu", 8),
+            [
+                *("--backend", "mersenne_ca", "--factoring-mode", "yafu", "--job-order", "depth"),
+                *("--max-threads", "8", "--max-digits", "80"),
+            ],
+            ("mersenne_ca", "yafu", "depth", 8),
         ),
     ],
     ids=["configured", "overridden"],
 )
 def test_the_options_override_the_configuration(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str], expected: tuple[str, str, int]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str], expected: tuple[str, str, str, int]
 ) -> None:
-    """Test that the backend, factoring mode and thread count options override the configured settings."""
+    """Test that the backend, factoring mode, job order and thread count options override the configured settings."""
     write_config(tmp_path, gimps_login="user")
     validate_tools = Mock(side_effect=SystemExit(1))
     monkeypatch.chdir(tmp_path)
@@ -472,7 +475,7 @@ def test_the_options_override_the_configuration(
 
     (config,) = cast("tuple[Config]", validate_tools.call_args.args)
 
-    assert (config.backend, config.factoring_mode, config.max_threads) == expected
+    assert (config.backend, config.factoring_mode, config.job_order, config.max_threads) == expected
 
 
 def test_an_invalid_override_ends_the_run_as_a_configuration_error(

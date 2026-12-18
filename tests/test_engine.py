@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from factortool.chances import PretestMethod
+    from factortool.config import JobOrder
     from factortool.model import ExploreKind
     from factortool.number import ResultSink
 
@@ -991,6 +992,44 @@ def test_the_earliest_step_queued_starts_first(monkeypatch: pytest.MonkeyPatch) 
         *(("tf", n) for n in sorted(COMPOSITES)),
         *((method, n) for method in ("rho", "pm1", "final") for n in COMPOSITES),
     ]
+
+
+@pytest.mark.parametrize(
+    ("order", "steps"),
+    [
+        ("smallest", [(method, n) for method in ("rho", "pm1", "final") for n in sorted(COMPOSITES)]),
+        ("depth", [(method, n) for n in sorted(COMPOSITES) for method in ("rho", "pm1", "final")]),
+    ],
+)
+def test_a_run_starts_its_steps_in_the_job_order(
+    monkeypatch: pytest.MonkeyPatch, order: JobOrder, steps: list[tuple[str, int]]
+) -> None:
+    """Test that a run on one CPU starts the steps by step, smallest number first, or each number's in turn."""
+    engine = FactorEngine(make_config(job_order=order), InterruptState())
+    attempted = stub_steps(monkeypatch, ecm_level=0)
+
+    assert engine.run([make_number(n) for n in COMPOSITES]) == EngineStatus.SUCCESS
+    assert attempted[len(COMPOSITES) :] == steps
+
+
+@pytest.mark.parametrize(("order", "first"), [("largest", max), ("smallest", min), ("depth", min)])
+def test_a_yafu_run_starts_its_numbers_in_the_job_order(
+    monkeypatch: pytest.MonkeyPatch, order: JobOrder, first: Callable[[list[int]], int]
+) -> None:
+    """Test that a yafu run on one CPU starts the largest number first, or the smallest."""
+    engine = FactorEngine(make_config(factoring_mode="yafu", job_order=order), InterruptState())
+    started: list[int] = []
+
+    def factor_yafu_direct(self: Number) -> None:
+        started.append(self.n)
+        self.prime_factors = [*self.prime_factors, *self.composite_factors]
+        self.composite_factors = []
+
+    monkeypatch.setattr("factortool.number.Number.factor_yafu_direct", factor_yafu_direct, raising=True)
+
+    assert engine.run([make_number(n) for n in COMPOSITES]) == EngineStatus.SUCCESS
+    assert started[0] == first(COMPOSITES)
+    assert sorted(started) == sorted(COMPOSITES)
 
 
 def test_a_step_no_longer_needed_when_its_job_starts_is_passed_over(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2180,6 +2219,76 @@ def test_a_refills_numbers_come_after_those_in_hand(monkeypatch: pytest.MonkeyPa
     filler = PendingStep(old, 3, cast("EcmChunk", Mock(part=1)))
     assert engine._priority(PendingStep(new, len(STAGES) - 1)) < engine._priority(filler)
     assert list(engine._numbers) == [old, new]
+
+
+@pytest.mark.parametrize("order", ["largest", "smallest", "depth"])
+def test_each_job_order_puts_a_refills_numbers_after_those_in_hand(order: JobOrder) -> None:
+    """Test that a step of a number in hand goes before any of a refill's, smaller or not, whatever the job order."""
+    engine = FactorEngine(make_config(job_order=order), InterruptState())
+    old, new = make_number(COMPOSITES[0]), make_number(COMPOSITES[2])
+    engine._numbers = (old,)
+    _ = engine.admit([new])
+
+    assert engine._priority(PendingStep(old, len(STAGES) - 1)) < engine._priority(PendingStep(new, 0))
+    # A number in hand whose final method left composites goes through the steps again ahead of the refill's.
+    assert engine._priority(PendingStep(old, 0)) < engine._priority(PendingStep(new, 0))
+    assert engine._number_priority(old) < engine._number_priority(new)
+
+
+@pytest.mark.parametrize(
+    ("order", "first"),
+    [
+        # The earliest step first, and at the same step, the largest number first.
+        ("largest", [("large", 0), ("large", 0)]),
+        # The earliest step first, and at the same step, the smallest number first.
+        ("smallest", [("small", 0), ("large", 0)]),
+        # The smallest number's steps first, whichever step it is at.
+        ("depth", [("small", 0), ("small", 1)]),
+    ],
+)
+def test_each_job_order_starts_a_refills_steps_in_its_order(order: JobOrder, first: list[tuple[str, int]]) -> None:
+    """Test which of two numbers' steps starts first in each job order: at the same step, and with one a step ahead."""
+    engine = FactorEngine(make_config(job_order=order), InterruptState())
+    numbers = {"small": make_number(COMPOSITES[2]), "large": make_number(COMPOSITES[0])}
+
+    def priority(item: tuple[str, int]) -> tuple[int, ...]:
+        return engine._priority(PendingStep(numbers[item[0]], item[1]))
+
+    pairs = [[("small", 0), ("large", 0)], [("small", 1), ("large", 0)]]
+
+    assert [min(pair, key=priority) for pair in pairs] == first
+
+
+def test_the_depth_order_takes_a_numbers_ecm_chunks_with_it() -> None:
+    """Test that in depth order, a number's chunks of ECM go between its neighbours' steps.
+
+    They go before a later number's steps, and after an earlier number's.
+
+    In the other orders, they go after every step, as fillers of the CPUs nothing else wants.
+    """
+    small, large = make_number(COMPOSITES[2]), make_number(COMPOSITES[0])
+    small_filler = PendingStep(small, 3, cast("EcmChunk", Mock(part=1)))
+    large_filler = PendingStep(large, 3, cast("EcmChunk", Mock(part=1)))
+
+    for order, before in (("depth", True), ("largest", False), ("smallest", False)):
+        engine = FactorEngine(make_config(job_order=order), InterruptState())
+
+        assert (engine._priority(small_filler) < engine._priority(PendingStep(large, 0))) is before
+        assert engine._priority(PendingStep(small, len(STAGES) - 1)) < engine._priority(large_filler)
+
+
+def test_the_depth_order_goes_by_the_number_given_not_its_composites_left() -> None:
+    """Test that depth keeps a number partly factored in its place, where smallest goes by its composites left."""
+    # The larger number has only a small composite left.
+    split, whole = make_number(COMPOSITES[0]), make_number(COMPOSITES[2])
+    split.prime_factors = [2, 2]
+    split.composite_factors = [26]
+
+    for order, first in (("depth", whole), ("smallest", split), ("largest", whole)):
+        engine = FactorEngine(make_config(job_order=order), InterruptState())
+
+        assert min((split, whole), key=lambda number: engine._priority(PendingStep(number, 1))) is first
+        assert min((split, whole), key=engine._number_priority) is first
 
 
 def test_a_refill_forgets_the_numbers_no_longer_active() -> None:

@@ -239,10 +239,11 @@ class _Refills[T]:
         """The numbers expected to end while a refill is underway, with a margin (REFILL_MARGIN), or 0 until measured.
 
         They are those that ended while the last refill measured was underway, or, if more, those the rate they end at
-        gives over its duration. The last numbers of a fetch are its smallest, so that they end faster than the rest,
-        and a refill is underway while they do, so that the rate, of them all, may give too few. A refill that fetched
-        nothing, or waited on its service (Refill.waited), isn't measured, and one in which the numbers held ran short
-        of the CPUs counts for twice as many, as more would have ended had there been more.
+        gives over its duration. Where the job order is largest, the last numbers of a fetch are its smallest, so that
+        they end faster than the rest, and a refill is underway while they do, so that the rate, of them all, may give
+        too few. A refill that fetched nothing, or waited on its service (Refill.waited), isn't measured, and one in
+        which the numbers held ran short of the CPUs counts for twice as many, as more would have ended had there been
+        more.
 
         Returns:
             int: The numbers.
@@ -773,10 +774,10 @@ class FactorEngine:
 
         Each number is a job, holding one CPU unless fewer numbers are left to start than CPUs are free, when it is
         given its share of them, or unless it needs more to finish within the job limit or before its deadline
-        (Number.final_cpus), when it waits for them, while those estimated to end before it could start run on the
-        CPUs it can't yet use (Number.final_duration). The numbers with the largest composites start first, leaving the
-        shortest jobs to fill the CPUs at the end, but for those of a later refill. A number sure to outlast its
-        assignment is skipped (_skip_final).
+        (Number.final_cpus), when it waits for them, while those estimated to end before it could start run on the CPUs
+        it can't yet use (Number.final_duration). The numbers start in the order job_order gives (_number_priority),
+        those of a later refill after those already in hand. A number sure to outlast its assignment is skipped
+        (_skip_final).
 
         Numbers aren't trial factored first, as they are in standard mode (_trial_factor): factor() trial divides a
         number and runs rho itself before SIQS or NFS, as its own choices have it, though nothing guarantees that these
@@ -807,7 +808,7 @@ class FactorEngine:
                 items(numbers),
                 partial(self._attempt, factor=factor),
                 skip=self._skip_final,
-                priority=lambda number: (self._generation_of(number), -max(number.composite_factors)),
+                priority=self._number_priority,
                 needs=lambda number: number.final_cpus(self._time_left(number)),
                 duration=lambda number: number.final_duration(self._time_left(number)),
                 supply=refills,
@@ -828,16 +829,16 @@ class FactorEngine:
 
         Each later step a number needs is a job, which once it ends queues the number's next step, so that every CPU is
         kept busy until the batch is ending. A level of ECM the model divides into chunks (Number.factor_stage) is
-        instead run as a job for each chunk, and the number's next step is queued by the job of the chunk that ends
-        last (_run_chunk), so that a number has at most one level running. The earliest step queued starts first and,
-        among numbers at the same step, the one with the largest composite. A level's first chunk takes its step's
-        place, and its job runs the chunks still to start in turn, while the others wait behind every step as fillers
-        of the CPUs nothing else wants (_priority). A number's final method shares the spare CPUs with the numbers yet
-        to reach theirs, as described in CpuPool.run, and its job holds at least the CPUs it needs to finish within the
-        job limit and before its deadline (Number.final_cpus), waiting for them if need be. Meanwhile, the steps and
-        chunks estimated to end before it could start run on the CPUs it can't yet use (_pending_duration). A number
-        sure to outlast its assignment isn't finished (_skip_final). The numbers a refill brings are trial factored in
-        the thread that got them, and their steps follow those of the numbers already in hand.
+        instead run as a job for each chunk, and the number's next step is queued by the job of the chunk that ends last
+        (_run_chunk), so that a number has at most one level running. The steps start in the order job_order gives
+        (_priority). A level's first chunk takes its step's place, and its job runs the chunks still to start in turn,
+        while the others wait as fillers of the CPUs nothing else wants, or in depth order run with their number. A
+        number's final method shares the spare CPUs with the numbers yet to reach theirs, as described in CpuPool.run,
+        and its job holds at least the CPUs it needs to finish within the job limit and before its deadline
+        (Number.final_cpus), waiting for them if need be. Meanwhile, the steps and chunks estimated to end before it
+        could start run on the CPUs it can't yet use (_pending_duration). A number sure to outlast its assignment isn't
+        finished (_skip_final). The numbers a refill brings are trial factored in the thread that got them, and their
+        steps follow those of the numbers already in hand.
 
         Returns:
             EngineStatus: The ending status of the factorization run.
@@ -905,33 +906,53 @@ class FactorEngine:
 
     @staticmethod
     def _is_filler(pending: PendingStep) -> bool:
-        """Whether an item is a chunk of a level of ECM but its first, which fills CPUs nothing else wants.
+        """Whether an item is a chunk of a level of ECM but its first, a branch rather than a chain (CpuPool.run).
 
         Returns:
             bool: True if it is.
         """
         return pending.chunk is not None and pending.chunk.part > 0
 
-    def _priority(self, pending: PendingStep) -> tuple[int, int, int, int]:
-        """Give an item's priority: its number's refill, its step, then its number's largest composite, largest first.
+    def _priority(self, pending: PendingStep) -> tuple[int, ...]:
+        """Give an item's priority: by step, then by its number (_number_priority), or in depth order by number alone.
 
-        Fillers come after every other item, whatever their refill. A number's refill comes first, so that a refill's
-        numbers, whose early steps would otherwise come first, don't hold up the numbers already in hand.
+        The orders are compared by simulation in tests/test_job_order.py.
 
-        The chunks of a level of ECM but its first come after every step, the final one included, so that they run only
-        on CPUs nothing else wants (_is_filler), while the first takes its step's place, and goes on with the others
-        still to start (_run_chunk), so that the number goes through its level at least as it did on one CPU. Taking the
-        largest number's next step first instead was simulated (tests/test_job_order.py): it cuts idle CPUs and
-        completion times in batches of mid-size numbers, but is rejected for delaying the smaller numbers of batches of
-        mixed sizes.
+        The chunks of a level of ECM but its first come after every step, whatever their refill, so that they run only
+        on CPUs nothing else wants (_is_filler), while the first takes its step's place and goes on with the others
+        (_run_chunk). In depth order they come with their number instead.
 
         Returns:
-            tuple[int, int, int, int]: The priority.
+            tuple[int, ...]: The priority.
         """
-        filler = self._is_filler(pending)
-        step = len(STEPS) if filler else pending.step
+        if self._config.job_order == "depth":
+            return self._number_priority(pending.number)
 
-        return (int(filler), self._generation_of(pending.number), step, -max(pending.number.composite_factors))
+        generation, key = self._number_priority(pending.number)
+
+        filler = self._is_filler(pending)
+
+        return (int(filler), generation, len(STEPS) if filler else pending.step, key)
+
+    def _number_priority(self, number: Number) -> tuple[int, int]:
+        """Give a number's priority, which in yafu mode is its job's: its refill, then its place within it by job_order.
+
+        A number's refill comes first, so that a refill's numbers don't hold up those already in hand. Within a refill,
+        largest and smallest go by the number's largest composite, and depth by the number given, smallest first, so
+        that a number whose last step left composites keeps its place.
+
+        Returns:
+            tuple[int, int]: The priority.
+        """
+        generation = self._generation_of(number)
+        order = self._config.job_order
+
+        if order == "depth":
+            return (generation, number.n)
+
+        largest = max(number.composite_factors)
+
+        return (generation, -largest if order == "largest" else largest)
 
     def _skip_pending(self, pending: PendingStep) -> bool:
         """Check if a number's step should not be started (_skip, or for its final step, _skip_final).
@@ -1036,7 +1057,7 @@ class FactorEngine:
         Whether the chunk runs, is abandoned at a deadline, fails or raises, it is counted as ended, so that its level
         never waits for it. The job of a level's first chunk then claims and runs each chunk still to start in turn
         (Number.claim_ecm_chunk), checking _skip before each as the pool would, and stopping once another job has
-        raised (run_failed), so that the level goes on at least on its CPU while the other chunks wait as fillers
+        raised (run_failed), so that the level goes on at least on its CPU while the other chunks wait their turn
         (_priority).
 
         Returns:

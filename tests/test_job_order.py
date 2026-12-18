@@ -156,3 +156,43 @@ def test_largest_number_first_would_delay_the_small_numbers_of_a_mixed_batch(mon
     assert mid_largest.mean_wait < 0.5 * mid.mean_wait
     assert mid_largest.mean_completion < mid.mean_completion
     assert mixed_largest.mean_completion > 1.15 * mixed.mean_completion
+
+
+def run_order(monkeypatch: pytest.MonkeyPatch, name: str, order: str, *, noise: float, seed: int) -> Metrics:
+    """Simulate a scenario's batch in the order the engine starts its jobs in with a job order.
+
+    Returns:
+        Metrics: What the batch shows.
+    """
+    engine = FactorEngine(make_config(max_threads=CPUS, job_order=order), InterruptState())
+
+    return simulate(monkeypatch, name, engine._priority, noise=noise, seed=seed)
+
+
+@pytest.mark.parametrize("order", ["smallest", "depth"])
+@pytest.mark.parametrize("name", list(BOUNDS))
+def test_every_job_order_keeps_the_cpus_busy(monkeypatch: pytest.MonkeyPatch, name: str, order: str) -> None:
+    """Test that each job order but the default finishes each scenario's batch near the least time, few CPUs idle.
+
+    The bounds are the default order's (test_a_batch_keeps_the_cpus_busy), loosened, as smallest and depth leave more
+    CPUs idle at the end of a batch of small numbers, whose last jobs aren't the shortest.
+    """
+    numbers = scenario(name, noise=NOISE)
+    metrics = run_order(monkeypatch, name, order, noise=NOISE, seed=0)
+    makespan, idle = BOUNDS[name]
+
+    assert metrics.makespan <= 1.1 * makespan * lower_bound(numbers)
+    assert metrics.idle <= (idle + 0.07) * CPUS * metrics.makespan
+
+
+@pytest.mark.parametrize("name", ["small", "mid", "mixed"])
+def test_the_depth_order_finishes_numbers_sooner(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Test that depth order finishes a batch's numbers sooner on average than smallest does, and than largest."""
+
+    def mean_completion(order: str) -> float:
+        return sum(run_order(monkeypatch, name, order, noise=0.0, seed=seed).mean_completion for seed in range(3))
+
+    depth = mean_completion("depth")
+
+    assert depth < 0.9 * mean_completion("smallest")
+    assert depth < 0.8 * mean_completion("largest")

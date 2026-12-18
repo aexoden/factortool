@@ -6,6 +6,7 @@
   "factordb_request_interval": 1.0,
   "factoring_mode": "standard",
   "gimps_login": "",
+  "job_order": "largest",
   "log_level": "INFO",
   "max_job_duration": null,
   "max_threads": 2,

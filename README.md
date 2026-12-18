@@ -60,8 +60,9 @@ something like `taskset -c 12-15`.
 Options (`--help` lists them too):
 
 - `--config-path`: The configuration file. Default `config.json`.
-- `--backend`, `--factoring-mode`, `--log-level`, `--max-threads`,
-  `--max-job-duration`: Override the setting of the same name for this run.
+- `--backend`, `--factoring-mode`, `--job-order`, `--log-level`,
+  `--max-threads`, `--max-job-duration`: Override the setting of the same name
+  for this run.
 - `--min-digits`, `--max-digits`: The sizes of composites to fetch.
   `--max-digits` is required on `mersenne_ca`.
 - `--batch-size`: How many composites to fetch. The default, 0, sizes each batch
@@ -140,6 +141,12 @@ says what to use instead. Relative paths are taken from the directory
   whatever `yafu.ini` sets, but its options for YAFU's vectorized rho and P±1
   (`novecrho`, `novecppm1`, `vecppm1_stg2`, `vecppm1_fft`, `prefer_gmpecm`)
   apply.
+- `job_order`: The order a run works on its numbers in. `largest` (default) and
+  `smallest` start the largest or smallest numbers' work first, step by step.
+  `depth` puts each number's work ahead of the next number's, smallest first; in
+  `yafu` mode it is effectively `smallest`. On FactorDB, where others are
+  likeliest to factor the smallest numbers first, `smallest` or `depth` may lose
+  fewer to them.
 - `use_nfs_yafu`: Whether YAFU's NFS may be a final method, for composites of 85
   digits and up. `nfs()` must work in YAFU, including its GGNFS sievers
   (`ggnfs_dir`), and `yafu.ini` mustn't silence YAFU (`silent`, or a negative

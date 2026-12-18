@@ -10,6 +10,10 @@ and this project adheres to
 
 ### Added
 
+- `job_order`, or `--job-order` for one run, chooses the order a run works on
+  its numbers in: `largest` first at each step (the default, as before),
+  `smallest` first, or `depth`, putting each number's steps ahead of the next
+  number's, smallest first.
 - `--continuous` keeps a run going rather than ending it after one batch: before
   the numbers in hand run short of the CPUs, early enough by how many ended
   during the last fetch, or the rate they end and how long a fetch takes, it

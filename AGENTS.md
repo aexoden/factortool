@@ -153,11 +153,12 @@ piece together from them.
   number; `standard` mode trial factors each number, then runs each later step
   (rho, P-1, each ECM level, a final method) as a job in a `CpuPool` of
   `max_threads` CPUs, the next step queued as one ends. Long ECM levels are
-  split into chunks that fill idle CPUs; final methods may hold several CPUs,
-  and the pool backfills by estimated duration while one waits for them.
+  split into chunks that fill idle CPUs, or with `job_order` `depth` spread over
+  CPUs ahead of later numbers' steps; final methods may hold several CPUs, and
+  the pool backfills by estimated duration while one waits for them.
   `tests/test_job_order.py` compares job orders by simulation
-  (`tests/simulation.py`): ordering by number size before step was tried and
-  rejected, as it delayed the smaller numbers of mixed batches.
+  (`tests/simulation.py`): ordering by number size, largest first, before step
+  was tried and rejected, as it delayed the smaller numbers of mixed batches.
 - **Number** (`number.py`): runs the methods over one input's composites and
   reports progress through the `ResultSink` protocol, which backends implement,
   so that `number` doesn't import the backends. ECM chunks of one level run at

@@ -5,7 +5,7 @@
 It drives the pool's own scheduling (jobs._RunState) with simulated jobs in place of threads, so that how the pool
 starts, shares and backfills jobs is the real code's. What it models is the engine's side: each number's chain of
 one-CPU steps, a level of ECM divided into chunks whose first runs the others still to start in turn while the rest wait
-as fillers (FactorEngine._run_chunk), and a final method needing several CPUs and sharing any spare ones, whose time on
+their turn (FactorEngine._run_chunk), and a final method needing several CPUs and sharing any spare ones, whose time on
 the CPUs it holds follows Amdahl's law. Every step finds nothing, and no number has a deadline.
 """
 
@@ -90,6 +90,11 @@ class SimNumber:
     final_estimate: float
     final_time: float
     serial: float
+
+    @property
+    def n(self) -> int:
+        """The number, which is its one composite, as every step finds nothing."""
+        return self.composite_factors[0]
 
     @property
     def needs(self) -> int:
