@@ -159,12 +159,12 @@ def test_the_status_says_what_each_cpu_is_doing_and_how_far_tuning_has_come() ->
 
     assert status.forecast == (made, 1100.0)
     assert status.summary(1700.0) == (
-        "Tuning for 12m, 1 of 2 sizes settled, 1 run made, time left about 2h 30m by the forecast, "
+        "Tuning for 11m 40s, 1 of 2 sizes settled, 1 run made, time left about 2h 30m by the forecast, "
         "1h 48m to the time limit"
     )
     assert status.job_lines(1190.0) == [
-        "CPU 1: SIQS at 92 digits, 3m of about 4m",
-        "CPUs 2\u20133: NFS at 99 digits on 2 threads, 3m",
+        "CPU 1: SIQS at 92 digits, 3m 10s of about 4m 05s",
+        "CPUs 2\u20133: NFS at 99 digits on 2 threads, 3m 00s",
         "CPU 4: free, until the refit running ends",
     ]
 

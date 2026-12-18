@@ -494,7 +494,7 @@ def test_a_challenger_is_first_run_at_its_smallest_size_where_a_run_is_short() -
     assert any(
         x.kind == "first_run_too_long"
         and (x.step, x.digits) == ("CADO-NFS", 120)
-        and format_duration(x.seconds or 0.0) == "36m"
+        and format_duration(x.seconds or 0.0) == "35m 59s"
         for x in assessment.notes
     )
     assert any(
@@ -1910,14 +1910,6 @@ def test_the_report_says_when_every_size_is_settled(capsys: pytest.CaptureFixtur
     assert "built-in" not in output
 
 
-@pytest.mark.parametrize(
-    ("seconds", "expected"), [(0.0123, "0.0123s"), (42.0, "42s"), (99.5, "99.5s"), (150.0, "2m"), (7500.0, "2h 05m")]
-)
-def test_durations_are_given_to_a_sensible_precision(seconds: float, expected: str) -> None:
-    """Test that a time is given in seconds while short, then in minutes, then in hours and minutes."""
-    assert format_duration(seconds) == expected
-
-
 def test_a_tables_columns_are_as_wide_as_their_contents() -> None:
     """Test that a table's columns are aligned, all but the last to the right."""
     assert format_table([["a", "bb", "c"], ["ccc", "d", "ee"]]) == ["    a  bb  c", "  ccc   d  ee"]
@@ -2513,7 +2505,7 @@ def test_a_long_run_is_logged_with_its_expected_time(
     with concurrent.futures.ThreadPoolExecutor(1) as executor:
         tuner._start_runs(executor)
 
-    assert info.call_args.args[1:] == (choice.sample, "10m")
+    assert info.call_args.args[1:] == (choice.sample, "10m 00s")
 
 
 def test_a_run_needing_more_cpus_than_are_free_waits_for_them(

@@ -120,7 +120,7 @@ def render(  # ruff: ignore[too-many-parameters, too-many-positional-parameters]
     sizes = format_sizes(range(header.min_digits, header.max_digits + 1))
     title = (
         f"tune {sizes} · {format_count(header.cpus, 'CPU')} · ±{header.precision:.0%} · "
-        f"{format_duration(now - status.start)}"
+        f"{format_duration(now - status.start, whole=True)}"
     )
     marked = heading(title, (late,))
     top = layout.heading.get((marked, width), lambda: render_lines(console, options, Rule(marked, align="left"), width))
@@ -163,7 +163,9 @@ def _progress(status: TuneStatus, now: float) -> Text:
         parts.append(f"Time left: {left}" if left == "unknown" else f"Time left: {left} (rough forecast)")
 
     if status.time_limit is not None:
-        parts.append(f"{format_duration(max(status.start + status.time_limit - now, 0.0))} to the time limit")
+        parts.append(
+            f"{format_duration(max(status.start + status.time_limit - now, 0.0), whole=True)} to the time limit"
+        )
 
     return Text(" · ".join(parts), style="bold")
 

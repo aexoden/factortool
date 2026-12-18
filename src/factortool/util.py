@@ -89,19 +89,35 @@ def pluralize(count: int, singular: str, plural: str | None = None) -> str:
     return plural if plural is not None else f"{singular}s"
 
 
-def format_duration(seconds: float) -> str:
-    """Format a time for the log and the forecast: seconds to a few digits, or hours and minutes once long.
+def format_duration(seconds: float, *, whole: bool = False) -> str:
+    """Format a time in its two largest units, "45s", "2m 05s" or "1h 05m", or a short one to three digits.
+
+    Args:
+        seconds: The time.
+        whole: Whether to give a short time in whole seconds too, as for a clock that ticks once a second, rather
+            than to three significant digits, as for a time measured.
 
     Returns:
         str: The time.
     """
-    if seconds < 100:  # ruff: ignore[magic-value-comparison] (Up to three significant digits of seconds)
+    # Rounded to whole seconds, or with zero's sign dropped, as neither gives minus nothing.
+    seconds = round(seconds) if whole else seconds + 0.0
+
+    if seconds < 0:
+        return f"-{format_duration(-seconds, whole=whole)}"
+
+    if not whole and seconds < 10:  # ruff: ignore[magic-value-comparison] (Below which whole seconds lose too much)
         return f"{seconds:.3g}s"
 
-    minutes = round(seconds / 60)
+    total = round(seconds)
 
-    if minutes < 60:  # ruff: ignore[magic-value-comparison] (Minutes in an hour)
-        return f"{minutes}m"
+    if total < 60:  # ruff: ignore[magic-value-comparison] (Seconds in a minute)
+        return f"{total}s"
+
+    if total < 3600:  # ruff: ignore[magic-value-comparison] (Seconds in an hour)
+        return f"{total // 60}m {total % 60:02d}s"
+
+    minutes = round(total / 60)
 
     return f"{minutes // 60}h {minutes % 60:02d}m"
 

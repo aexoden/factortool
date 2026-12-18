@@ -123,9 +123,9 @@ def forecast_left(forecast: Forecast, elapsed: float) -> str:
     left = max(forecast.wall - elapsed, 0.0)
 
     if forecast.capped or forecast.probes or forecast.projected:
-        return f"at least {format_duration(left)}" if left >= 1 or forecast.capped else "unknown"
+        return f"at least {format_duration(left, whole=True)}" if left >= 1 or forecast.capped else "unknown"
 
-    return f"about {format_duration(left)}" if left >= 1 else "little"
+    return f"about {format_duration(left, whole=True)}" if left >= 1 else "little"
 
 
 @dataclass(frozen=True)
@@ -273,7 +273,7 @@ class TuneStatus:
         Returns:
             str: The summary.
         """
-        parts = [f"Tuning for {format_duration(now - self.start)}"]
+        parts = [f"Tuning for {format_duration(now - self.start, whole=True)}"]
 
         if self.progress is not None:
             parts.append(f"{len(self.progress.settled)} of {format_count(len(self.progress.sizes), 'size')} settled")
@@ -285,7 +285,9 @@ class TuneStatus:
             parts.append(f"time left {left}" if left == "unknown" else f"time left {left} by the forecast")
 
         if self.time_limit is not None:
-            parts.append(f"{format_duration(max(self.start + self.time_limit - now, 0.0))} to the time limit")
+            parts.append(
+                f"{format_duration(max(self.start + self.time_limit - now, 0.0), whole=True)} to the time limit"
+            )
 
         return ", ".join(parts)
 
@@ -298,8 +300,8 @@ class TuneStatus:
         lines: list[str] = []
 
         for job in self.held():
-            took = format_duration(now - job.began)
-            expected = "" if job.expected is None else f" of about {format_duration(job.expected)}"
+            took = format_duration(now - job.began, whole=True)
+            expected = "" if job.expected is None else f" of about {format_duration(job.expected, whole=True)}"
             lines.append(f"{format_cpus(job.cpus)}: {job.label}, {took}{expected}")
 
         if free := self.free():

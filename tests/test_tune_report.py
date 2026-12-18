@@ -528,7 +528,7 @@ def test_notes_say_what_is_left_unmeasured() -> None:
     growth = explain_note(PlanNote("growth_run_too_long", "CADO-NFS", 110, seconds=7200.0, measured=95))
     above = explain_note(PlanNote("above_range", "CADO-NFS", 130, measured=130))
 
-    assert "its first run, at 120 digits, would take about 36m" in first
+    assert "its first run, at 120 digits, would take about 36m 00s" in first
     assert "Tune smaller sizes first, from 95 digits" in first
     assert "Tune smaller sizes" not in lowest
     assert "max_job_duration" in lowest
@@ -543,7 +543,7 @@ def test_a_note_the_reasons_explain_isnt_repeated(capsys: pytest.CaptureFixture[
     note = PlanNote("first_run_too_long", "CADO-NFS", 120, seconds=2160.0)
     report(assessment([summary(120, [reason], cost=None)], notes=(note,)), width=200)
 
-    assert printed(capsys).count("would take about 36m") == 1
+    assert printed(capsys).count("would take about 36m 00s") == 1
 
 
 def test_the_forecast_explains_its_notes(capsys: pytest.CaptureFixture[str]) -> None:
@@ -553,7 +553,7 @@ def test_the_forecast_explains_its_notes(capsys: pytest.CaptureFixture[str]) -> 
     output = printed(capsys)
 
     assert "No runs are needed." in output
-    assert "its first run, at 120 digits, would take about 36m" in output
+    assert "its first run, at 120 digits, would take about 36m 00s" in output
 
 
 #

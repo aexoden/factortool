@@ -136,12 +136,12 @@ def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits
     drawn = text(busy(), 1700.0)
     lines = [x.rstrip() for x in drawn.splitlines()]
 
-    heading = "factortool · factordb · standard · 60\u2013120 digits · 4 CPUs · continuous · 12m · 1h 53m left"
+    heading = "factortool · factordb · standard · 60\u2013120 digits · 4 CPUs · continuous · 11m 40s · 1h 53m left"
     assert lines[0].startswith(heading)
     assert lines[1].startswith("Jobs · 4 of 4 CPUs busy")
     assert lines[3].startswith("1 ")
     assert lines[3].split()[1:3] == ["SIQS", "C95"]
-    assert "3m / ~4m" in lines[3]
+    assert "3m 20s / ~4m 05s" in lines[3]
     assert lines[4].startswith("2 ")
     assert lines[4].split()[1:3] == ["CADO-NFS", "C110"]
     assert "time unknown" in lines[4]
@@ -150,10 +150,10 @@ def test_the_dashboard_gives_the_run_its_jobs_numbers_methods_backlog_and_splits
     assert any(x.startswith("4 ") and "fetching more numbers" in x for x in lines)
     assert "3 in hand (62\u2013118 digits) · 12 factored (10 in the last hour) · 1 failed" in drawn
     assert "12 factored (48/h, 10 in the last hour)" in text(busy(), 2200.0)
-    assert any(x.split() == ["ECM", "40", "3", "8%", "0", "30m", "45s", "30"] for x in lines)
-    assert any(x.split() == ["SIQS", "5", "5", "100%", "1", "15m", "3m", "2"] for x in lines)
-    assert "Results to send: 2 · Assignments: 3, the first expiring in 18m · Rate limited for 50s" in drawn
-    assert "Tools failing in a row: SIQS 1" in drawn
+    assert any(x.split() == ["ECM", "40", "3", "8%", "0", "30m", "00s", "45s", "30"] for x in lines)
+    assert any(x.split() == ["SIQS", "5", "5", "100%", "1", "15m", "00s", "3m", "00s", "2"] for x in lines)
+    assert "Results to send: 2 · Assignments: 3, the first expiring in 18m 20s · Rate limited for 50s" in drawn
+    assert "Tools failing in a row: SIQS 1" in text(busy(), 1700.0, width=140)
     assert any("C95 into 31 · 64 digits" in x and x.endswith("ECM") for x in lines)
 
 
@@ -302,7 +302,7 @@ def test_the_time_left_is_all_of_it_until_factoring_starts() -> None:
     drawn = text(Snapshot(), 1700.0)
 
     assert drawn.splitlines()[0].startswith(
-        "factortool · factordb · standard · 60\u2013120 digits · 4 CPUs · continuous · 12m · 2h 00m left"
+        "factortool · factordb · standard · 60\u2013120 digits · 4 CPUs · continuous · 11m 40s · 2h 00m left"
     )
 
 
@@ -885,19 +885,19 @@ def test_the_jobs_go_in_two_columns_only_where_one_would_leave_the_log_too_littl
     board = Board(header)
     board.read(Snapshot(), 1700.0)
     board.running = running
-    short = plain(board.lines(console(174, 30), 1700.0)).splitlines()
+    short = plain(board.lines(console(178, 30), 1700.0)).splitlines()
     board.running = running[:1]
-    fewer = plain(board.lines(console(174, 30), 1700.0)).splitlines()
+    fewer = plain(board.lines(console(178, 30), 1700.0)).splitlines()
     board.running = (*running, Job("CADO-NFS", int(C110), (2, 4, 7), 1650.0, None))
-    spread = plain(board.lines(console(174, 30), 1700.0)).splitlines()
-    tall = plain(board.lines(console(174, 60), 1700.0)).splitlines()
+    spread = plain(board.lines(console(178, 30), 1700.0)).splitlines()
+    tall = plain(board.lines(console(178, 60), 1700.0)).splitlines()
     narrow = Board(header)
     narrow.read(Snapshot(), 1700.0)
     narrow.running = running
     single = plain(narrow.lines(console(160, 30), 1700.0)).splitlines()
 
     # The right column starts past the left's half of the width and the gap between them.
-    left, right = [x[:85] for x in short[2:7]], [x[89:] for x in short[2:7]]
+    left, right = [x[:87] for x in short[2:7]], [x[91:] for x in short[2:7]]
 
     assert [x.split()[:2] for x in left] == [["CPU", "Job"], ["1", "ECM"], ["2", "ECM"], ["3", "free"], ["4", "ECM"]]
     assert "ECM t31" in left[2]
@@ -906,7 +906,7 @@ def test_the_jobs_go_in_two_columns_only_where_one_would_leave_the_log_too_littl
     assert fewer[7].startswith("Numbers")
     assert spread[2].count("CPU") == 2
     assert [x.split()[:2] for x in spread[3:7]] == [["1", "ECM"], ["2", "ECM"], ["3", "CADO-NFS"], ["4", "ECM"]]
-    assert [x[89:].split()[:2] for x in spread[3:7]] == [["5", "\u21b3"], ["6", "ECM"], ["7", "ECM"], ["8", "\u21b3"]]
+    assert [x[91:].split()[:2] for x in spread[3:7]] == [["5", "\u21b3"], ["6", "ECM"], ["7", "ECM"], ["8", "\u21b3"]]
     assert tall[2].count("CPU") == 1
     assert [x.split()[0] for x in tall[3:11]] == [str(x) for x in range(1, 9)]
     assert any(C95 in x for x in tall)

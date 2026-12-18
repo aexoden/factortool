@@ -670,7 +670,7 @@ def test_a_fetch_held_to_its_assignments_asks_again_once_one_of_them_ends(
     assert time.monotonic() - start < NO_WORK_DELAY / 2
     assert backend.submitted == [15]
     assert (
-        "No work available from Fake between 1 and unlimited digits (1 assignment held). Retrying in 65s or once an "
+        "No work available from Fake between 1 and unlimited digits (1 assignment held). Retrying in 1m 05s or once an "
         "assignment ends...\n"
     ) in messages
 
@@ -678,13 +678,13 @@ def test_a_fetch_held_to_its_assignments_asks_again_once_one_of_them_ends(
 @pytest.mark.parametrize(
     ("held", "assignments", "max_digits", "expected"),
     [
-        (False, 0, None, "No work available from Fake between 60 and unlimited digits. Retrying in 65s..."),
+        (False, 0, None, "No work available from Fake between 60 and unlimited digits. Retrying in 1m 05s..."),
         (
             False,
             2,
             120,
             (
-                "No work available from Fake between 60 and 120 digits (2 assignments held). Retrying in 65s or "
+                "No work available from Fake between 60 and 120 digits (2 assignments held). Retrying in 1m 05s or "
                 "once an assignment ends..."
             ),
         ),
@@ -693,7 +693,7 @@ def test_a_fetch_held_to_its_assignments_asks_again_once_one_of_them_ends(
             2,
             None,
             (
-                "Fake returned only composites in hand or awaiting submission. Retrying in 65s or once an "
+                "Fake returned only composites in hand or awaiting submission. Retrying in 1m 05s or once an "
                 "assignment ends..."
             ),
         ),

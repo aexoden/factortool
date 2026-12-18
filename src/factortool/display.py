@@ -580,7 +580,7 @@ COLUMNS_GAP = 4
 # The fewest columns each label of a table of jobs drawn in two keeps, as taken with the times this wide, so that
 # whether it is drawn in two depends on the CPUs and the terminal's size alone (job_columns), not on what runs.
 MIN_LABEL_WIDTH = 40
-TIME_ALLOWANCE = len("1h 00m / ~1h 00m")
+TIME_ALLOWANCE = len("59m 59s / ~59m 59s")
 
 
 def job_columns(cpus: int, width: int, room: int) -> int:
@@ -798,10 +798,10 @@ class JobsTable:
 
         if job.expected is None:
             unknown = [] if job.quiet else [Segment("time unknown", console.get_style("dim"))]
-            return [_Row(first, job.label, format_duration(took), None, unknown), *after]
+            return [_Row(first, job.label, format_duration(took, whole=True), None, unknown), *after]
 
         over = took > job.expected
-        time = f"{format_duration(took)} / ~{format_duration(job.expected)}"
+        time = f"{format_duration(took, whole=True)} / ~{format_duration(job.expected, whole=True)}"
         halves = int(2 * BAR_WIDTH * min(max(took / max(job.expected, 1e-9), 0.0), 1.0))
 
         if (bar := self._bars.get((halves, over))) is None:

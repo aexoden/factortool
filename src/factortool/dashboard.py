@@ -477,7 +477,7 @@ class Board:
 
         since = self._failed_at if self.read_at is None else self.read_at
 
-        return f"state unread for {format_duration(at - since)}"
+        return f"state unread for {format_duration(at - since, whole=True)}"
 
     def log(self, message: str) -> None:
         """Add a message to the log's pane, formatted with ANSI escapes, of one line or more."""
@@ -733,14 +733,14 @@ def _heading(header: Header, factoring_started: float | None, now: float) -> str
         f"{sizes} digits",
         format_count(header.cpus, "CPU"),
         *(["continuous"] if header.continuous else []),
-        format_duration(now - header.start),
+        format_duration(now - header.start, whole=True),
     ]
 
     started = now if factoring_started is None else factoring_started
 
     for limit, name in ((header.time_limit, "left"), (header.hard_time_limit, "to the hard limit")):
         if limit is not None:
-            parts.append(f"{format_duration(max(started + limit - now, 0.0))} {name}")
+            parts.append(f"{format_duration(max(started + limit - now, 0.0), whole=True)} {name}")
 
     return " · ".join(parts)
 
@@ -813,11 +813,13 @@ def _backlog(backlog: Backlog, now: float) -> Text:
     text = Text(f"Results to send: {backlog.submissions}")
 
     if backlog.assignments and backlog.first_expiry is not None:
-        expiry = format_duration(max(backlog.first_expiry - now, 0.0))
+        expiry = format_duration(max(backlog.first_expiry - now, 0.0), whole=True)
         _ = text.append(f" · Assignments: {backlog.assignments}, the first expiring in {expiry}")
 
     if backlog.rate_limited_until is not None and backlog.rate_limited_until > now:
-        _ = text.append(f" · Rate limited for {format_duration(backlog.rate_limited_until - now)}", style="yellow")
+        _ = text.append(
+            f" · Rate limited for {format_duration(backlog.rate_limited_until - now, whole=True)}", style="yellow"
+        )
 
     if backlog.failure_streaks:
         streaks = ", ".join(f"{method_name(m)} {n}" for m, n in backlog.failure_streaks)

@@ -32,6 +32,7 @@ from factortool.util import (
     LogLevel,
     format_count,
     format_cpus,
+    format_duration,
     format_number,
     get_work_dir,
     is_prime,
@@ -443,3 +444,42 @@ def test_setup_logger_replaces_the_previous_setup(capsys: pytest.CaptureFixture[
     logger.info("info message")
 
     assert len(capsys.readouterr().err.splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (0.0004, "0.0004s"),
+        (0.0123, "0.0123s"),
+        (9.995, "9.99s"),
+        (42.0, "42s"),
+        (99.5, "1m 40s"),
+        (150.0, "2m 30s"),
+        (3599.4, "59m 59s"),
+        (3599.5, "1h 00m"),
+        (7500.0, "2h 05m"),
+        (-200.0, "-3m 20s"),
+        (-0.0, "0s"),
+    ],
+)
+def test_durations_are_given_to_a_sensible_precision(seconds: float, expected: str) -> None:
+    """Test that a short time is given to three digits, a longer one in its two largest units."""
+    assert format_duration(seconds) == expected
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (0.0004, "0s"),
+        (4.6, "5s"),
+        (42.3, "42s"),
+        (-0.4, "0s"),
+        (-1.2, "-1s"),
+        (59.6, "1m 00s"),
+        (3599.6, "1h 00m"),
+        (3631.0, "1h 01m"),
+    ],
+)
+def test_a_clocks_durations_are_given_in_whole_seconds(seconds: float, expected: str) -> None:
+    """Test that a time read off a clock is given in whole seconds, never as minus nothing."""
+    assert format_duration(seconds, whole=True) == expected

@@ -101,10 +101,10 @@ def test_the_panel_gives_each_cpus_job_and_time_and_how_far_tuning_has_come() ->
     drawn = text(busy_status(), 1700.0)
     lines = [x.rstrip() for x in drawn.splitlines()]
 
-    assert lines[0].startswith("tune 20\u201323 digits \u00b7 4 CPUs \u00b7 \u00b110% \u00b7 12m \u2500")
-    assert any(x.startswith("1 ") and "SIQS at 92 digits" in x and "3m / ~4m" in x for x in lines)
-    assert any(x.startswith("2 ") and "NFS at 99 digits on 2 threads" in x and "3m / ~60s" in x for x in lines)
-    assert any(x.startswith("3    \u21b3 NFS at 99 digits on 2 threads") and "60s" not in x for x in lines)
+    assert lines[0].startswith("tune 20\u201323 digits \u00b7 4 CPUs \u00b7 \u00b110% \u00b7 11m 40s \u2500")
+    assert any(x.startswith("1 ") and "SIQS at 92 digits" in x and "3m 20s / ~4m 05s" in x for x in lines)
+    assert any(x.startswith("2 ") and "NFS at 99 digits on 2 threads" in x and "3m 20s / ~1m 00s" in x for x in lines)
+    assert any(x.startswith("3    \u21b3 NFS at 99 digits on 2 threads") and "1m 00s" not in x for x in lines)
     assert any(x.startswith("4 ") and "refitting the costs" in x and x.endswith("10s") for x in lines)
     assert "Sizes: 2 of 4 settled \u00b7 Runs: 0 made, 1 failed \u00b7 " in drawn
     assert "Time left: about 2h 28m (rough forecast) \u00b7 1h 48m to the time limit" in drawn
@@ -117,7 +117,7 @@ def test_the_panels_heading_says_it_was_drawn_late() -> None:
     lines = render(console, console.options, busy_status(), HEADER, 1700.0, late="drawn 4s late")
 
     assert "".join(x.text for x in lines[0]).startswith(
-        "tune 20\u201323 digits \u00b7 4 CPUs \u00b7 \u00b110% \u00b7 12m \u00b7 drawn 4s late \u2500"
+        "tune 20\u201323 digits \u00b7 4 CPUs \u00b7 \u00b110% \u00b7 11m 40s \u00b7 drawn 4s late \u2500"
     )
 
 
@@ -169,7 +169,7 @@ def test_the_panels_times_stay_put_whatever_the_jobs_labels() -> None:
     short.apply(RunStarted(0, "TF at 20 digits", 1, 60.0, 1000.0))
     layout = Layout()
     ends = [
-        next(x for x in text(status, 1010.0, layout=layout).splitlines() if "/ ~60s" in x).index("/ ~60s")
+        next(x for x in text(status, 1010.0, layout=layout).splitlines() if "/ ~1m 00s" in x).index("/ ~1m 00s")
         for status in (long, short)
     ]
 
@@ -209,7 +209,7 @@ def test_the_panels_times_never_narrow() -> None:
     short.apply(RunStarted(0, "TF at 20 digits", 1, None, 1000.0))
     _ = text(short, 1001.0, layout=layout)
 
-    assert widest == len("3m / ~60s")
+    assert widest == len("3m 20s / ~4m 05s")
     assert layout.jobs.time_width == widest
 
 

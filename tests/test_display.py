@@ -155,7 +155,7 @@ def test_the_jobs_table_shows_each_job_and_the_cpus_free() -> None:
         "free",
         "nowhere",
     ]
-    assert "60s / ~2m" in lines[1]
+    assert "1m 00s / ~2m 00s" in lines[1]
     assert lines[2].endswith("\u21b3 estimated")
     assert "time unknown" in lines[3]
     assert "unknown" not in lines[4]
@@ -210,7 +210,7 @@ def test_a_jobs_number_is_cut_to_fit_its_column_and_its_labels_line_up() -> None
 
     assert "ECM t35  C100  1234567890" in lines[1]
     assert "\u2026" in lines[1]
-    assert lines[1].endswith("60s")
+    assert lines[1].endswith("1m 00s")
     assert lines[1].index("ECM") == lines[2].index("ECM")
     assert lines[3].startswith("4    \u21b3 ECM t35  C100  1234567890")
     assert lines[3].endswith("1234567890")
@@ -262,8 +262,8 @@ def test_a_job_just_started_has_an_empty_bar_however_it_is_drawn() -> None:
     lines = table_text(jobs, [], None, 2, 60.0)
     colored = JobsTable().lines(console, console.options, jobs, [], None, 2, 60.0)[1:]
 
-    assert lines[1].endswith("0s / ~2m")
-    assert lines[2].endswith("-1s / ~2m")
+    assert lines[1].endswith("0s / ~2m 00s")
+    assert lines[2].endswith("-1s / ~2m 00s")
 
     for line in colored:
         bar = Segment.divide(line, [80 - BAR_WIDTH, 80])
@@ -369,8 +369,8 @@ def test_what_would_be_written_to_standard_error_is_logged() -> None:
     [
         (32, 200, 33, 1),
         (32, 200, 32, 2),
-        (32, 172, 20, 1),
-        (32, 173, 20, 2),
+        (32, 176, 20, 1),
+        (32, 177, 20, 2),
         (1, 400, 1, 1),
     ],
     ids=["fits", "too-many-cpus", "too-narrow", "wide-enough", "one-cpu"],
@@ -397,7 +397,7 @@ def test_a_table_of_jobs_in_two_columns_places_each_cpus_row_in_its_half() -> No
         JobRow([6], "right", 0.0, quiet=True),
     ]
     console = Console(width=201, file=io.StringIO())
-    lines = JobsTable().lines(console, console.options, jobs, [0, 1, 7], "waiting for work", 8, 60.0, columns=2)
+    lines = JobsTable().lines(console, console.options, jobs, [0, 1, 7], "waiting for work", 8, 50.0, columns=2)
     text = ["".join(x.text for x in line) for line in lines]
     left, right = [x[:99] for x in text], [x[103:] for x in text]
 
@@ -407,15 +407,15 @@ def test_a_table_of_jobs_in_two_columns_places_each_cpus_row_in_its_half() -> No
     assert [x.split()[:3] for x in left[1:5]] == [
         ["1", "free,", "waiting"],
         ["2", "free"],
-        ["3", "spanning", "60s"],
+        ["3", "spanning", "50s"],
         ["4", "\u21b3", "spanning"],
     ]
     assert [x.split()[:3] for x in right[1:6]] == [
         ["5", "\u21b3", "spanning"],
         ["6", "\u21b3", "spanning"],
-        ["7", "right", "60s"],
+        ["7", "right", "50s"],
         ["8", "free"],
-        ["\u2013", "nowhere", "60s"],
+        ["\u2013", "nowhere", "50s"],
     ]
 
 
@@ -430,7 +430,7 @@ def test_a_job_past_its_time_has_its_time_and_bar_in_red() -> None:
     def red_parts(line: list[Segment]) -> list[str]:
         return [x.text.strip() for x in line if x.text.strip() and x.style is not None and x.style.color == red]
 
-    assert red_parts(late) == ["60s / ~10s", "\u2501" * BAR_WIDTH]
+    assert red_parts(late) == ["1m 00s / ~10s", "\u2501" * BAR_WIDTH]
     assert not red_parts(early)
 
 
