@@ -20,7 +20,7 @@ env:
   # renovate: datasource=pypi depName=prek
   PREK_VERSION: "0.6.1"
   # renovate: datasource=pypi depName=rumdl
-  RUMDL_VERSION: "0.4.2"
+  RUMDL_VERSION: "0.4.3"
 
 # Jobs that don't run tests set FORCE_COLOR, so that their tools color their
 # output, which isn't a terminal here. The test jobs don't, since the tests would
@@ -132,7 +132,7 @@ jobs:
           persist-credentials: false
 
       - name: Lint Markdown with rumdl
-        uses: rvben/rumdl@237760b9734bb27a55594226f9a5aa91eeb33d90 # v0.4.2
+        uses: rvben/rumdl@205caedb219a954402c061503bf9402bf0d90d8b # v0.4.3
         with:
           version: ${{ env.RUMDL_VERSION }}
           report-type: annotations
