@@ -18,7 +18,7 @@ permissions: {}
 # comment above each one.
 env:
   # renovate: datasource=pypi depName=prek
-  PREK_VERSION: "0.6.1"
+  PREK_VERSION: "0.6.2"
   # renovate: datasource=pypi depName=rumdl
   RUMDL_VERSION: "0.4.3"
 
