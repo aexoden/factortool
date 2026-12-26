@@ -42,7 +42,7 @@ tune = "factortool.tune.main:main"
 dev = [
   "basedpyright==1.40.2",
   "gmpy2-stubs==2.2.1.5",
-  "mypy==2.4.1",
+  "mypy==2.5.0",
   "pytest==9.2.0",
   "pytest-cov==7.1.0",
   "pytest-xdist==3.9.0",
