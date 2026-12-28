@@ -150,7 +150,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Tombi
-        uses: tombi-toml/setup-tombi@fa2edcc851695a50452fbb7b08101df1fb0a4893 # v1.12.3
+        uses: tombi-toml/setup-tombi@7354b83f5c3d7844eec6f38bfa48100a554fec52 # v1.12.6
         with:
           enable-cache: false
 
