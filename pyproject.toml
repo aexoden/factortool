@@ -20,7 +20,7 @@ dependencies = [
   "filelock==4.7.0",
   "gmpy2==2.3.2",
   "loguru==0.8.0",
-  "numpy==2.5.5",
+  "numpy==2.6.0",
   "pydantic==2.14.4",
   "requests==2.34.2",
   "rich==15.0.0",
